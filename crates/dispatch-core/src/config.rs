@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -272,18 +272,21 @@ impl ServerConfig {
     }
 }
 
-/// Validates a comma-separated list of strict origins (`http://`, `https://`, or `tauri://`).
+/// Validates and canonicalizes a comma-separated list of strict origins
+/// (`http://`, `https://`, or `tauri://`), normalizing scheme/host casing and
+/// stripping default ports (`:80` for `http`, `:443` for `https`).
 pub fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<String>, ConfigError> {
     let mut origins = Vec::new();
     for entry in raw.split(',') {
         let trimmed = entry.trim();
-        if !is_strict_origin(trimmed) {
-            return Err(ConfigError::InvalidValue {
+        let canonical =
+            canonicalize_strict_origin(trimmed).ok_or_else(|| ConfigError::InvalidValue {
                 key,
                 value: raw.to_string(),
-            });
+            })?;
+        if !origins.contains(&canonical) {
+            origins.push(canonical);
         }
-        origins.push(trimmed.to_string());
     }
     if origins.is_empty() {
         return Err(ConfigError::InvalidValue {
@@ -294,26 +297,24 @@ pub fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<String>, Config
     Ok(origins)
 }
 
-/// Returns true when `origin` is a valid `<scheme>://<host>[:<port>]` without wildcards,
-/// control characters, paths, trailing slashes, userinfo, queries, or fragments.
-pub fn is_strict_origin(origin: &str) -> bool {
+/// Validates and canonicalizes a strict `<scheme>://<host>[:<port>]` origin without
+/// wildcards, control characters, paths, trailing slashes, userinfo, queries, or fragments.
+pub fn canonicalize_strict_origin(origin: &str) -> Option<String> {
     if origin.is_empty()
         || origin.contains('*')
         || !origin
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && byte != b' ')
     {
-        return false;
+        return None;
     }
 
-    let authority = if let Some(rest) = origin.strip_prefix("http://") {
-        rest
-    } else if let Some(rest) = origin.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = origin.strip_prefix("tauri://") {
-        rest
-    } else {
-        return false;
+    let (scheme_raw, authority) = origin.split_once("://")?;
+    let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        "tauri" => "tauri",
+        _ => return None,
     };
 
     if authority.is_empty()
@@ -322,50 +323,69 @@ pub fn is_strict_origin(origin: &str) -> bool {
         || authority.contains('#')
         || authority.contains('@')
     {
-        return false;
+        return None;
     }
 
-    let (host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((ipv6, after_bracket)) = rest.split_once(']') else {
-            return false;
-        };
-        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return false;
-        }
-        if after_bracket.is_empty() {
-            (ipv6, None)
-        } else if let Some(port) = after_bracket.strip_prefix(':') {
-            (ipv6, Some(port))
+    let (canonical_host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        let (ipv6_raw, after_bracket) = rest.split_once(']')?;
+        let addr = ipv6_raw.parse::<Ipv6Addr>().ok()?;
+        let port_opt = if after_bracket.is_empty() {
+            None
         } else {
-            return false;
-        }
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.contains(':') {
-            return false;
-        }
-        (host, Some(port))
+            Some(after_bracket.strip_prefix(':')?)
+        };
+        (format!("[{addr}]"), port_opt)
     } else {
-        (authority, None)
+        let (host_raw, port_opt) = if let Some((host, port)) = authority.rsplit_once(':') {
+            if host.contains(':') {
+                return None;
+            }
+            (host, Some(port))
+        } else {
+            (authority, None)
+        };
+
+        if !is_valid_host(host_raw) {
+            return None;
+        }
+        (host_raw.to_ascii_lowercase(), port_opt)
     };
 
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
-    {
+    let parsed_port = match port_opt {
+        None => None,
+        Some(port_str) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+            let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+            if is_default { None } else { Some(port) }
+        }
+    };
+
+    Some(match parsed_port {
+        Some(port) => format!("{scheme}://{canonical_host}:{port}"),
+        None => format!("{scheme}://{canonical_host}"),
+    })
+}
+
+/// Returns true when `origin` is a valid strict origin.
+pub fn is_strict_origin(origin: &str) -> bool {
+    canonicalize_strict_origin(origin).is_some()
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
         return false;
     }
-
-    if let Some(port) = port_opt {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-            return false;
-        }
-    }
-
-    true
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn get_non_empty(env: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -454,6 +474,24 @@ mod tests {
     }
 
     #[test]
+    fn canonicalizes_origin_case_default_ports_and_ipv6() {
+        let mut env = HashMap::new();
+        env.insert(
+            "DISPATCH_WEB_ORIGIN".into(),
+            "HTTPS://Example.COM:443, http://LOCALHOST:80, http://[0:0:0:0:0:0:0:1]:5173".into(),
+        );
+        let cfg = ServerConfig::from_map(&env).expect("canonicalized origins");
+        assert_eq!(
+            cfg.web_origins,
+            vec![
+                "https://example.com".to_string(),
+                "http://localhost".to_string(),
+                "http://[::1]:5173".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_malformed_or_wildcard_web_origins() {
         for bad in [
             "*",
@@ -465,6 +503,8 @@ mod tests {
             "http://localhost:5173\r\nX-Injected: 1",
             "http://localhost:0",
             "http://localhost:5173,",
+            "http://[abcd]",
+            "http://bad..host",
         ] {
             let mut env = HashMap::new();
             env.insert("DISPATCH_WEB_ORIGIN".into(), bad.into());

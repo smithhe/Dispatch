@@ -74,14 +74,16 @@ impl McpServer {
             ));
         };
 
+        // Per MCP 2024-11-05 (`RequestId = string | number`), absent `id` indicates a
+        // notification, while explicit `null` or non-string/number IDs are invalid requests.
         let id_field = match obj.get("id") {
             None => None,
-            Some(id @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(id.clone()),
+            Some(id @ (Value::Number(_) | Value::String(_))) => Some(id.clone()),
             Some(_) => {
                 return Some(JsonRpcResponse::error(
                     Value::Null,
                     -32600,
-                    "invalid request: id must be a string, number, or null".to_string(),
+                    "invalid request: id must be a string or number".to_string(),
                 ));
             }
         };
@@ -117,7 +119,6 @@ impl McpServer {
         };
 
         // Absent `id` on a valid JSON-RPC 2.0 request is a notification: no response is sent.
-        // Explicit `"id": null` is preserved in `Some(Value::Null)` and receives a response.
         let id = id_field?;
 
         match method {
@@ -274,14 +275,14 @@ mod tests {
     }
 
     #[test]
-    fn explicit_null_id_is_handled_as_request_not_notification() {
+    fn explicit_null_id_is_rejected_with_invalid_request_not_dropped() {
         let server = McpServer::new("http://127.0.0.1:8080");
         let resp = server
             .handle_line(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
-            .expect("explicit null id must receive a response");
+            .expect("explicit null id must receive -32600 response");
         assert_eq!(resp.id, Value::Null);
-        assert!(resp.error.is_none());
-        assert_eq!(resp.result, Some(json!({})));
+        assert!(resp.result.is_none());
+        assert_eq!(resp.error.expect("error").code, -32600);
     }
 
     #[test]

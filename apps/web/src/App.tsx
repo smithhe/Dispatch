@@ -20,7 +20,7 @@ function isPackagedTauriWebview(): boolean {
     return false;
   }
   return (
-    "__TAURI_INTERNALS__" in window ||
+    (!import.meta.env.DEV && "__TAURI_INTERNALS__" in window) ||
     window.location.protocol === "tauri:" ||
     window.location.hostname === "tauri.localhost"
   );
@@ -69,6 +69,9 @@ export function App() {
   }, []);
 
   function handleResizePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) {
+      return;
+    }
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     dragStateRef.current = {
