@@ -1,0 +1,14 @@
+{
+  "name": "dispatch-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "packageManager": "pnpm@10.34.9",
+  "scripts": {
+    "dev:web": "pnpm --filter @dispatch/web dev",
+    "typecheck": "pnpm --filter @dispatch/web typecheck",
+    "build:web": "pnpm --filter @dispatch/web build",
+    "dev:desktop": "pnpm --filter @dispatch/desktop tauri dev",
+    "build:desktop": "pnpm --filter @dispatch/desktop tauri build"
+  }
+}

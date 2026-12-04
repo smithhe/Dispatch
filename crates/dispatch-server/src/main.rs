@@ -1,0 +1,39 @@
+use anyhow::Context;
+use dispatch_core::ServerConfig;
+use dispatch_server::{AppState, build_router};
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,dispatch_server=debug")),
+        )
+        .init();
+
+    let config = ServerConfig::from_env().context("failed to load Dispatch server config")?;
+    let bind_addr = config.bind_addr;
+    let router = build_router(AppState::new(config));
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {bind_addr}"))?;
+
+    tracing::info!(%bind_addr, "dispatch-server listening");
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("dispatch-server terminated with error")?;
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("shutdown signal received");
+}
