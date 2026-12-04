@@ -3,12 +3,40 @@
 .env.*
 !.env.example
 
+# Local untracked planning docs
+docs/product-definition.*
+docs/build-plan.html
+docs/local/
+
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / pnpm / Vite
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.pnpm-store/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
 # OS & editor files
 .DS_Store
 Thumbs.db
 *.swp
 *.swo
 *~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
 
 # Logs
 *.log
+npm-debug.log*
+pnpm-debug.log*
