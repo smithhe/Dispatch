@@ -3,25 +3,17 @@
 //! Designed to compile as a standalone static Rust binary with zero Node.js
 //! runtime dependency across Codex, Hermes, Cursor Cloud, and Antigravity hosts.
 
+use std::borrow::Cow;
+
 use dispatch_core::{ExecutionGuardrails, GoalGuardrails, RuntimeKind, TicketStage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct JsonRpcRequest {
-    pub jsonrpc: String,
-    #[serde(default)]
-    pub id: Option<Value>,
-    pub method: String,
-    #[serde(default)]
-    pub params: Option<Value>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JsonRpcResponse {
-    pub jsonrpc: &'static str,
+    pub jsonrpc: Cow<'static, str>,
     pub id: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -55,15 +47,16 @@ impl McpServer {
         Self::new(server_url)
     }
 
-    /// Processes a single JSON-RPC 2.0 request line. Returns `None` for notifications.
+    /// Processes a single JSON-RPC 2.0 request line. Returns `None` only for valid notifications
+    /// (requests with valid `jsonrpc: "2.0"` and `method` where `id` is omitted).
     pub fn handle_line(&self, line: &str) -> Option<JsonRpcResponse> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
         }
 
-        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(req) => req,
+        let raw: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
             Err(err) => {
                 return Some(JsonRpcResponse::error(
                     Value::Null,
@@ -73,17 +66,61 @@ impl McpServer {
             }
         };
 
-        let id = request.id?;
-
-        if request.jsonrpc != "2.0" {
+        let Some(obj) = raw.as_object() else {
             return Some(JsonRpcResponse::error(
-                id,
+                Value::Null,
                 -32600,
-                "invalid jsonrpc version; expected 2.0".to_string(),
+                "invalid request: expected JSON object".to_string(),
+            ));
+        };
+
+        let id_field = match obj.get("id") {
+            None => None,
+            Some(id @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(id.clone()),
+            Some(_) => {
+                return Some(JsonRpcResponse::error(
+                    Value::Null,
+                    -32600,
+                    "invalid request: id must be a string, number, or null".to_string(),
+                ));
+            }
+        };
+
+        let response_id = id_field.clone().unwrap_or(Value::Null);
+
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(JsonRpcResponse::error(
+                response_id,
+                -32600,
+                "invalid request: jsonrpc must be \"2.0\"".to_string(),
             ));
         }
 
-        match request.method.as_str() {
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(JsonRpcResponse::error(
+                response_id,
+                -32600,
+                "invalid request: method must be a string".to_string(),
+            ));
+        };
+
+        let params = match obj.get("params") {
+            None => None,
+            Some(p @ (Value::Object(_) | Value::Array(_))) => Some(p),
+            Some(_) => {
+                return Some(JsonRpcResponse::error(
+                    response_id,
+                    -32600,
+                    "invalid request: params must be an object or array".to_string(),
+                ));
+            }
+        };
+
+        // Absent `id` on a valid JSON-RPC 2.0 request is a notification: no response is sent.
+        // Explicit `"id": null` is preserved in `Some(Value::Null)` and receives a response.
+        let id = id_field?;
+
+        match method {
             "initialize" => Some(JsonRpcResponse::ok(
                 id,
                 json!({
@@ -123,7 +160,7 @@ impl McpServer {
                     ]
                 }),
             )),
-            "tools/call" => Some(self.handle_tool_call(id, request.params)),
+            "tools/call" => Some(self.handle_tool_call(id, params)),
             other => Some(JsonRpcResponse::error(
                 id,
                 -32601,
@@ -132,9 +169,8 @@ impl McpServer {
         }
     }
 
-    fn handle_tool_call(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+    fn handle_tool_call(&self, id: Value, params: Option<&Value>) -> JsonRpcResponse {
         let tool_name = params
-            .as_ref()
             .and_then(|value| value.get("name"))
             .and_then(Value::as_str);
 
@@ -185,7 +221,7 @@ impl McpServer {
 impl JsonRpcResponse {
     pub fn ok(id: Value, result: Value) -> Self {
         Self {
-            jsonrpc: "2.0",
+            jsonrpc: Cow::Borrowed("2.0"),
             id,
             result: Some(result),
             error: None,
@@ -194,7 +230,7 @@ impl JsonRpcResponse {
 
     pub fn error(id: Value, code: i64, message: String) -> Self {
         Self {
-            jsonrpc: "2.0",
+            jsonrpc: Cow::Borrowed("2.0"),
             id,
             result: None,
             error: Some(JsonRpcError { code, message }),
@@ -235,6 +271,52 @@ mod tests {
                 .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn explicit_null_id_is_handled_as_request_not_notification() {
+        let server = McpServer::new("http://127.0.0.1:8080");
+        let resp = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
+            .expect("explicit null id must receive a response");
+        assert_eq!(resp.id, Value::Null);
+        assert!(resp.error.is_none());
+        assert_eq!(resp.result, Some(json!({})));
+    }
+
+    #[test]
+    fn syntax_errors_return_32700_and_invalid_shapes_return_32600() {
+        let server = McpServer::new("http://127.0.0.1:8080");
+
+        let syntax_err = server
+            .handle_line("{not-json")
+            .expect("syntax error response");
+        assert_eq!(syntax_err.error.expect("error").code, -32700);
+        assert_eq!(syntax_err.id, Value::Null);
+
+        let non_object = server.handle_line("[]").expect("non-object response");
+        assert_eq!(non_object.error.expect("error").code, -32600);
+
+        let missing_method = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":7}"#)
+            .expect("invalid request response");
+        assert_eq!(missing_method.id, json!(7));
+        assert_eq!(missing_method.error.expect("error").code, -32600);
+
+        let bad_version_no_id = server
+            .handle_line(r#"{"jsonrpc":"1.0","method":"notifications/initialized"}"#)
+            .expect("invalid version without id must return -32600");
+        assert_eq!(bad_version_no_id.id, Value::Null);
+        assert_eq!(bad_version_no_id.error.expect("error").code, -32600);
+    }
+
+    #[test]
+    fn response_can_deserialize_from_owned_string() {
+        let owned = serde_json::to_string(&JsonRpcResponse::ok(json!(42), json!({"ok": true})))
+            .expect("serialize");
+        let decoded: JsonRpcResponse = serde_json::from_str(&owned).expect("deserialize owned");
+        assert_eq!(decoded.jsonrpc, "2.0");
+        assert_eq!(decoded.id, json!(42));
     }
 
     #[test]

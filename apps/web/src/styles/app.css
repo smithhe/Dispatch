@@ -333,4 +333,47 @@ body,
   .sidebar {
     width: 176px;
   }
+
+  .ai-resizer {
+    display: none;
+  }
+
+  .ai-drawer {
+    position: fixed;
+    top: var(--topbar-height);
+    right: 0;
+    bottom: 0;
+    width: min(340px, 90vw) !important;
+    z-index: 30;
+    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.45);
+  }
+}
+
+@media (max-width: 640px) {
+  .workspace-body {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 6px 8px;
+  }
+
+  .nav-list {
+    flex-direction: row;
+    overflow-x: auto;
+    gap: 6px;
+  }
+
+  .nav-item {
+    width: auto;
+    white-space: nowrap;
+    padding: 5px 9px;
+  }
+
+  .sidebar-status {
+    display: none;
+  }
 }

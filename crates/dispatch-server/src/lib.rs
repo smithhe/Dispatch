@@ -10,11 +10,13 @@ use axum::extract::State;
 use axum::http::{HeaderValue, Method};
 use axum::routing::get;
 use axum::{Json, Router};
+use dispatch_core::config::is_strict_origin;
 use dispatch_core::{
-    ExecutionGuardrails, GoalGuardrails, ObjectStoreBackend, RuntimeKind, ServerConfig, TicketStage,
+    ConfigError, ExecutionGuardrails, GoalGuardrails, ObjectStoreBackend, RuntimeKind,
+    ServerConfig, TicketStage,
 };
 use serde::Serialize;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
@@ -50,27 +52,47 @@ pub struct MetaResponse {
     pub goal_guardrails: GoalGuardrails,
 }
 
-pub fn build_router(state: AppState) -> Router {
-    let cors = match HeaderValue::from_str(&state.config.web_origin) {
-        Ok(origin) => CorsLayer::new()
-            .allow_origin(origin)
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::PATCH,
-                Method::DELETE,
-            ])
-            .allow_headers(Any),
-        Err(_) => CorsLayer::permissive(),
-    };
+/// Builds the Axum router, failing closed if any configured CORS web origin is invalid.
+pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
+    if state.config.web_origins.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            key: "DISPATCH_WEB_ORIGIN",
+            value: String::new(),
+        });
+    }
 
-    Router::new()
+    let mut allowed_origins = Vec::with_capacity(state.config.web_origins.len());
+    for origin in &state.config.web_origins {
+        if !is_strict_origin(origin) {
+            return Err(ConfigError::InvalidValue {
+                key: "DISPATCH_WEB_ORIGIN",
+                value: origin.clone(),
+            });
+        }
+        let header = HeaderValue::from_str(origin).map_err(|_| ConfigError::InvalidValue {
+            key: "DISPATCH_WEB_ORIGIN",
+            value: origin.clone(),
+        })?;
+        allowed_origins.push(header);
+    }
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed_origins))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
+        .allow_headers(Any);
+
+    Ok(Router::new()
         .route("/healthz", get(healthz))
         .route("/api/v1/meta", get(meta))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
-        .with_state(state)
+        .with_state(state))
 }
 
 async fn healthz() -> Json<HealthResponse> {
@@ -101,7 +123,7 @@ mod tests {
     use std::collections::HashMap;
 
     use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode};
+    use axum::http::{Request, StatusCode, header};
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -121,7 +143,7 @@ mod tests {
         env.insert("OIDC_CLIENT_ID".into(), "dispatch-web".into());
 
         let config = ServerConfig::from_map(&env).expect("valid test config");
-        build_router(AppState::new(config))
+        build_router(AppState::new(config)).expect("valid router")
     }
 
     #[tokio::test]
@@ -153,6 +175,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/meta")
+                    .header(header::ORIGIN, "tauri://localhost")
                     .body(Body::empty())
                     .expect("build request"),
             )
@@ -160,6 +183,14 @@ mod tests {
             .expect("serve request");
 
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("tauri://localhost")
+        );
+
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
@@ -171,5 +202,41 @@ mod tests {
         assert_eq!(parsed["object_store_backend"], "s3");
         assert_eq!(parsed["stages"].as_array().map(Vec::len), Some(6));
         assert_eq!(parsed["runtimes"].as_array().map(Vec::len), Some(4));
+    }
+
+    #[tokio::test]
+    async fn cors_omits_allow_origin_for_unconfigured_origin() {
+        let app = test_router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/meta")
+                    .header(header::ORIGIN, "https://untrusted.example")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("serve request");
+
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_router_fails_closed_on_invalid_origin() {
+        let mut config = ServerConfig::from_map(&HashMap::new()).expect("default config");
+        config.web_origins = vec!["*".to_string()];
+        let err = build_router(AppState::new(config)).expect_err("must reject wildcard origin");
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue {
+                key: "DISPATCH_WEB_ORIGIN",
+                ..
+            }
+        ));
     }
 }
