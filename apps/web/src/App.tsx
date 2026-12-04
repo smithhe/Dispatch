@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
 import { BOARD_COLUMNS, type NavSection, type ServerMeta } from "./types";
 
 const NAV_ITEMS: readonly { id: NavSection; label: string }[] = [
@@ -13,49 +13,93 @@ const NAV_ITEMS: readonly { id: NavSection; label: string }[] = [
 
 const MIN_AI_WIDTH = 320;
 const MAX_AI_WIDTH = 560;
+const DEFAULT_DESKTOP_API_BASE_URL = "http://127.0.0.1:8080";
+
+function isPackagedTauriWebview(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  return (
+    "__TAURI_INTERNALS__" in window ||
+    window.location.protocol === "tauri:" ||
+    window.location.hostname === "tauri.localhost"
+  );
+}
+
+function resolveApiBaseUrl(): string {
+  const configured = import.meta.env.VITE_API_BASE_URL?.trim();
+  if (configured) {
+    return configured.replace(/\/+$/, "");
+  }
+  return isPackagedTauriWebview() ? DEFAULT_DESKTOP_API_BASE_URL : "";
+}
 
 export function App() {
   const [activeNav, setActiveNav] = useState<NavSection>("board");
   const [searchQuery, setSearchQuery] = useState("");
-  const [aiOpen, setAiOpen] = useState(true);
+  const [aiOpen, setAiOpen] = useState(() =>
+    typeof window === "undefined" ? true : window.innerWidth >= 1024,
+  );
   const [aiWidth, setAiWidth] = useState(340);
   const [serverMeta, setServerMeta] = useState<ServerMeta | null>(null);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
 
   useEffect(() => {
-    let active = true;
-    fetch("/api/v1/meta")
+    const controller = new AbortController();
+    const apiBaseUrl = resolveApiBaseUrl();
+
+    fetch(`${apiBaseUrl}/api/v1/meta`, { signal: controller.signal })
       .then((res) => (res.ok ? (res.json() as Promise<ServerMeta>) : null))
       .then((data) => {
-        if (active && data) {
+        if (data) {
           setServerMeta(data);
         }
       })
       .catch(() => {
         // Backend server may not be running during standalone UI builds.
       });
+
     return () => {
-      active = false;
+      controller.abort();
     };
   }, []);
 
-  function startResize(event: React.MouseEvent<HTMLDivElement>) {
+  function handleResizePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = aiWidth;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragStateRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: aiWidth,
+    };
+  }
 
-    function onMove(moveEvent: MouseEvent) {
-      const delta = startX - moveEvent.clientX;
-      const clamped = Math.min(MAX_AI_WIDTH, Math.max(MIN_AI_WIDTH, startWidth + delta));
-      setAiWidth(clamped);
+  function handleResizePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
     }
+    const delta = drag.startX - event.clientX;
+    const clamped = Math.min(
+      MAX_AI_WIDTH,
+      Math.max(MIN_AI_WIDTH, drag.startWidth + delta),
+    );
+    setAiWidth(clamped);
+  }
 
-    function onUp() {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+  function handleResizePointerEnd(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
     }
-
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    dragStateRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
   }
 
   return (
@@ -189,7 +233,11 @@ export function App() {
               role="separator"
               aria-orientation="vertical"
               aria-label="Resize AI panel"
-              onMouseDown={startResize}
+              onPointerDown={handleResizePointerDown}
+              onPointerMove={handleResizePointerMove}
+              onPointerUp={handleResizePointerEnd}
+              onPointerCancel={handleResizePointerEnd}
+              onLostPointerCapture={handleResizePointerEnd}
             />
             <aside
               className="ai-drawer"

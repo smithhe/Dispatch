@@ -1,10 +1,42 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fmt;
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::guardrails::{ExecutionGuardrails, GoalGuardrails, GuardrailError};
+
+const DEFAULT_WEB_ORIGINS: &str = "http://localhost:5173,http://tauri.localhost,tauri://localhost";
+
+const KNOWN_ENV_KEYS: &[&str] = &[
+    "DISPATCH_BIND_ADDR",
+    "DISPATCH_PUBLIC_URL",
+    "DISPATCH_WEB_ORIGIN",
+    "DATABASE_URL",
+    "OIDC_ISSUER_URL",
+    "OIDC_CLIENT_ID",
+    "OIDC_REDIRECT_URI",
+    "OIDC_DESKTOP_REDIRECT_URI",
+    "OIDC_SCOPES",
+    "OIDC_ALLOWED_SUBJECT",
+    "OBJECT_STORE_BACKEND",
+    "OBJECT_STORE_ENDPOINT",
+    "OBJECT_STORE_REGION",
+    "OBJECT_STORE_BUCKET",
+    "OBJECT_STORE_PREFIX",
+    "OBJECT_STORE_ACCESS_KEY_ID",
+    "OBJECT_STORE_SECRET_ACCESS_KEY",
+    "OBJECT_STORE_LOCAL_DIR",
+    "OBJECT_STORE_LOG_RETENTION_DAYS",
+    "DISPATCH_STALL_TIMEOUT_SECS",
+    "DISPATCH_SOFT_CHECKPOINT_SECS",
+    "DISPATCH_HARD_CEILING_SECS",
+    "DISPATCH_GOAL_MAX_ACTIVE_SECS",
+    "DISPATCH_GOAL_MAX_ATTEMPTS",
+    "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
+];
 
 /// Supported artifact storage backends compatible with the Rust `object_store` crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +62,7 @@ impl ObjectStoreBackend {
 }
 
 /// Configuration for private artifact storage (Backblaze B2 S3-compatible API or local/in-memory dev).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ObjectStoreConfig {
     pub backend: ObjectStoreBackend,
     pub endpoint: Option<String>,
@@ -41,6 +73,28 @@ pub struct ObjectStoreConfig {
     pub secret_access_key: Option<String>,
     pub local_dir: Option<String>,
     pub log_retention_days: u32,
+}
+
+impl fmt::Debug for ObjectStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectStoreConfig")
+            .field("backend", &self.backend)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field(
+                "access_key_id",
+                &self.access_key_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("local_dir", &self.local_dir)
+            .field("log_retention_days", &self.log_retention_days)
+            .finish()
+    }
 }
 
 /// Configuration for standard OIDC + PKCE owner authentication (e.g. Pocket ID).
@@ -55,16 +109,34 @@ pub struct OidcConfig {
 }
 
 /// Top-level Dispatch server configuration loaded from environment variables.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub public_url: String,
-    pub web_origin: String,
+    pub web_origins: Vec<String>,
     pub database_url: Option<String>,
     pub oidc: OidcConfig,
     pub object_store: ObjectStoreConfig,
     pub execution_guardrails: ExecutionGuardrails,
     pub goal_guardrails: GoalGuardrails,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("public_url", &self.public_url)
+            .field("web_origins", &self.web_origins)
+            .field(
+                "database_url",
+                &self.database_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oidc", &self.oidc)
+            .field("object_store", &self.object_store)
+            .field("execution_guardrails", &self.execution_guardrails)
+            .field("goal_guardrails", &self.goal_guardrails)
+            .finish()
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -76,9 +148,27 @@ pub enum ConfigError {
 }
 
 impl ServerConfig {
-    /// Loads server configuration from process environment variables.
+    /// Loads server configuration from known process environment variables without
+    /// panicking on unrelated non-UTF-8 inherited variables.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let env: HashMap<String, String> = std::env::vars().collect();
+        Self::from_os_lookup(|key| std::env::var_os(key))
+    }
+
+    /// Loads server configuration using a raw `OsString` lookup callback.
+    pub fn from_os_lookup<F>(mut lookup: F) -> Result<Self, ConfigError>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        let mut env = HashMap::new();
+        for &key in KNOWN_ENV_KEYS {
+            if let Some(raw) = lookup(key) {
+                let value = raw.into_string().map_err(|_| ConfigError::InvalidValue {
+                    key,
+                    value: "<non-utf8>".to_string(),
+                })?;
+                env.insert(key.to_string(), value);
+            }
+        }
         Self::from_map(&env)
     }
 
@@ -93,7 +183,8 @@ impl ServerConfig {
             })?;
 
         let public_url = get_or(env, "DISPATCH_PUBLIC_URL", "http://localhost:8080");
-        let web_origin = get_or(env, "DISPATCH_WEB_ORIGIN", "http://localhost:5173");
+        let web_origin_raw = get_or(env, "DISPATCH_WEB_ORIGIN", DEFAULT_WEB_ORIGINS);
+        let web_origins = parse_origins("DISPATCH_WEB_ORIGIN", &web_origin_raw)?;
         let database_url = get_non_empty(env, "DATABASE_URL");
 
         let oidc = OidcConfig {
@@ -171,7 +262,7 @@ impl ServerConfig {
         Ok(Self {
             bind_addr,
             public_url,
-            web_origin,
+            web_origins,
             database_url,
             oidc,
             object_store,
@@ -179,6 +270,102 @@ impl ServerConfig {
             goal_guardrails,
         })
     }
+}
+
+/// Validates a comma-separated list of strict origins (`http://`, `https://`, or `tauri://`).
+pub fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<String>, ConfigError> {
+    let mut origins = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if !is_strict_origin(trimmed) {
+            return Err(ConfigError::InvalidValue {
+                key,
+                value: raw.to_string(),
+            });
+        }
+        origins.push(trimmed.to_string());
+    }
+    if origins.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            key,
+            value: raw.to_string(),
+        });
+    }
+    Ok(origins)
+}
+
+/// Returns true when `origin` is a valid `<scheme>://<host>[:<port>]` without wildcards,
+/// control characters, paths, trailing slashes, userinfo, queries, or fragments.
+pub fn is_strict_origin(origin: &str) -> bool {
+    if origin.is_empty()
+        || origin.contains('*')
+        || !origin
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b' ')
+    {
+        return false;
+    }
+
+    let authority = if let Some(rest) = origin.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = origin.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = origin.strip_prefix("tauri://") {
+        rest
+    } else {
+        return false;
+    };
+
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return false;
+    }
+
+    let (host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return false;
+        }
+        if after_bracket.is_empty() {
+            (ipv6, None)
+        } else if let Some(port) = after_bracket.strip_prefix(':') {
+            (ipv6, Some(port))
+        } else {
+            return false;
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return false;
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+    {
+        return false;
+    }
+
+    if let Some(port) = port_opt {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn get_non_empty(env: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -226,6 +413,14 @@ mod tests {
     fn defaults_parse_from_empty_env() {
         let cfg = ServerConfig::from_map(&HashMap::new()).expect("default config");
         assert_eq!(cfg.bind_addr, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(
+            cfg.web_origins,
+            vec![
+                "http://localhost:5173".to_string(),
+                "http://tauri.localhost".to_string(),
+                "tauri://localhost".to_string(),
+            ]
+        );
         assert_eq!(cfg.object_store.backend, ObjectStoreBackend::Memory);
         assert_eq!(cfg.object_store.log_retention_days, 90);
         assert_eq!(cfg.oidc.desktop_redirect_uri, "dispatch://auth/callback");
@@ -255,6 +450,77 @@ mod tests {
         assert_eq!(
             cfg.oidc.issuer_url.as_deref(),
             Some("https://id.example.internal")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_wildcard_web_origins() {
+        for bad in [
+            "*",
+            "http://localhost:5173/",
+            "http://localhost:5173/app",
+            "https://example.com?foo=bar",
+            "ftp://example.com",
+            "http://user:pass@localhost:5173",
+            "http://localhost:5173\r\nX-Injected: 1",
+            "http://localhost:0",
+            "http://localhost:5173,",
+        ] {
+            let mut env = HashMap::new();
+            env.insert("DISPATCH_WEB_ORIGIN".into(), bad.into());
+            let err = ServerConfig::from_map(&env).expect_err(bad);
+            assert!(matches!(
+                err,
+                ConfigError::InvalidValue {
+                    key: "DISPATCH_WEB_ORIGIN",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_credentials() {
+        let mut env = HashMap::new();
+        env.insert(
+            "DATABASE_URL".into(),
+            "postgres://dispatch:db-secret-pw@127.0.0.1:5432/dispatch".into(),
+        );
+        env.insert("OBJECT_STORE_ACCESS_KEY_ID".into(), "b2-key-id-123".into());
+        env.insert(
+            "OBJECT_STORE_SECRET_ACCESS_KEY".into(),
+            "b2-app-secret-456".into(),
+        );
+
+        let cfg = ServerConfig::from_map(&env).expect("valid config");
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("db-secret-pw"));
+        assert!(!debug.contains("b2-key-id-123"));
+        assert!(!debug.contains("b2-app-secret-456"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_os_lookup_handles_non_utf8_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_os = OsString::from_vec(vec![0xff, 0xfe]);
+        let err = ServerConfig::from_os_lookup(|key| {
+            if key == "DISPATCH_PUBLIC_URL" {
+                Some(bad_os.clone())
+            } else {
+                None
+            }
+        })
+        .expect_err("non-utf8 dispatch key should error");
+
+        assert_eq!(
+            err,
+            ConfigError::InvalidValue {
+                key: "DISPATCH_PUBLIC_URL",
+                value: "<non-utf8>".to_string(),
+            }
         );
     }
 }

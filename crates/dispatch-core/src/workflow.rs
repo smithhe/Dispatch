@@ -44,12 +44,33 @@ pub struct BlockerState {
     pub prior_stage: TicketStage,
 }
 
+impl BlockerState {
+    fn validate(&self) -> Result<(), WorkflowError> {
+        if self.reason.trim().is_empty()
+            || self.owner.trim().is_empty()
+            || self.next_action.trim().is_empty()
+        {
+            return Err(WorkflowError::IncompleteBlockerMetadata);
+        }
+        if matches!(self.prior_stage, TicketStage::Blocked | TicketStage::Done) {
+            return Err(WorkflowError::InvalidPriorStage);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorkflowError {
     #[error("cannot block a ticket that is already blocked")]
     AlreadyBlocked,
     #[error("cannot block a completed ticket")]
     CannotBlockDone,
+    #[error("blocked tickets must be constructed with blocker metadata")]
+    BlockedRequiresMetadata,
+    #[error("non-blocked tickets cannot retain blocker metadata")]
+    UnexpectedBlockerMetadata,
+    #[error("blocker prior_stage cannot be Blocked or Done")]
+    InvalidPriorStage,
     #[error("ticket is not currently blocked")]
     NotBlocked,
     #[error("blocker reason, owner, and next action must not be empty")]
@@ -58,19 +79,58 @@ pub enum WorkflowError {
     CompletionRequirementsUnmet,
 }
 
+#[derive(Deserialize)]
+struct RawTicketWorkflow {
+    stage: TicketStage,
+    blocker: Option<BlockerState>,
+}
+
 /// Tracks a ticket's canonical workflow stage and remembers its prior stage when blocked.
+///
+/// Invariant: `stage == TicketStage::Blocked` if and only if `blocker.is_some()` with valid
+/// non-empty metadata and a non-Blocked, non-Done `prior_stage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTicketWorkflow")]
 pub struct TicketWorkflow {
     stage: TicketStage,
     blocker: Option<BlockerState>,
 }
 
+impl TryFrom<RawTicketWorkflow> for TicketWorkflow {
+    type Error = WorkflowError;
+
+    fn try_from(raw: RawTicketWorkflow) -> Result<Self, Self::Error> {
+        match (raw.stage, raw.blocker) {
+            (TicketStage::Blocked, Some(blocker)) => Self::new_blocked(blocker),
+            (TicketStage::Blocked, None) => Err(WorkflowError::BlockedRequiresMetadata),
+            (_, Some(_)) => Err(WorkflowError::UnexpectedBlockerMetadata),
+            (stage, None) => Ok(Self {
+                stage,
+                blocker: None,
+            }),
+        }
+    }
+}
+
 impl TicketWorkflow {
-    pub const fn new(stage: TicketStage) -> Self {
-        Self {
+    /// Creates a workflow in any non-`Blocked` stage. Use [`Self::new_blocked`] for blocked tickets.
+    pub fn new(stage: TicketStage) -> Result<Self, WorkflowError> {
+        if stage == TicketStage::Blocked {
+            return Err(WorkflowError::BlockedRequiresMetadata);
+        }
+        Ok(Self {
             stage,
             blocker: None,
-        }
+        })
+    }
+
+    /// Creates a workflow already in the `Blocked` stage with validated blocker metadata.
+    pub fn new_blocked(blocker: BlockerState) -> Result<Self, WorkflowError> {
+        blocker.validate()?;
+        Ok(Self {
+            stage: TicketStage::Blocked,
+            blocker: Some(blocker),
+        })
     }
 
     pub const fn stage(&self) -> TicketStage {
@@ -94,21 +154,16 @@ impl TicketWorkflow {
             _ => {}
         }
 
-        let reason = reason.into();
-        let owner = owner.into();
-        let next_action = next_action.into();
-        if reason.trim().is_empty() || owner.trim().is_empty() || next_action.trim().is_empty() {
-            return Err(WorkflowError::IncompleteBlockerMetadata);
-        }
+        let blocker = BlockerState {
+            reason: reason.into(),
+            owner: owner.into(),
+            next_action: next_action.into(),
+            prior_stage: self.stage,
+        };
+        blocker.validate()?;
 
-        let prior_stage = self.stage;
         self.stage = TicketStage::Blocked;
-        self.blocker = Some(BlockerState {
-            reason,
-            owner,
-            next_action,
-            prior_stage,
-        });
+        self.blocker = Some(blocker);
         Ok(())
     }
 
@@ -139,7 +194,7 @@ mod tests {
 
     #[test]
     fn block_and_unblock_preserves_prior_stage() {
-        let mut wf = TicketWorkflow::new(TicketStage::InProgress);
+        let mut wf = TicketWorkflow::new(TicketStage::InProgress).expect("valid stage");
         wf.block(
             "Awaiting scope expansion decision",
             "owner",
@@ -158,14 +213,60 @@ mod tests {
     }
 
     #[test]
+    fn new_rejects_blocked_without_metadata_and_new_blocked_validates() {
+        assert_eq!(
+            TicketWorkflow::new(TicketStage::Blocked),
+            Err(WorkflowError::BlockedRequiresMetadata)
+        );
+
+        let invalid_prior = BlockerState {
+            reason: "waiting".into(),
+            owner: "owner".into(),
+            next_action: "decide".into(),
+            prior_stage: TicketStage::Blocked,
+        };
+        assert_eq!(
+            TicketWorkflow::new_blocked(invalid_prior),
+            Err(WorkflowError::InvalidPriorStage)
+        );
+
+        let valid = BlockerState {
+            reason: "waiting".into(),
+            owner: "owner".into(),
+            next_action: "decide".into(),
+            prior_stage: TicketStage::Ready,
+        };
+        let mut wf = TicketWorkflow::new_blocked(valid).expect("valid blocked workflow");
+        assert_eq!(wf.unblock().expect("unblock"), TicketStage::Ready);
+    }
+
+    #[test]
+    fn deserialize_enforces_stage_and_blocker_invariant() {
+        let missing_blocker: Result<TicketWorkflow, _> =
+            serde_json::from_str(r#"{"stage":"blocked","blocker":null}"#);
+        assert!(missing_blocker.is_err());
+
+        let unexpected_blocker: Result<TicketWorkflow, _> = serde_json::from_str(
+            r#"{"stage":"ready","blocker":{"reason":"x","owner":"y","next_action":"z","prior_stage":"ready"}}"#,
+        );
+        assert!(unexpected_blocker.is_err());
+
+        let valid: TicketWorkflow = serde_json::from_str(
+            r#"{"stage":"blocked","blocker":{"reason":"x","owner":"y","next_action":"z","prior_stage":"in_progress"}}"#,
+        )
+        .expect("valid blocked json");
+        assert_eq!(valid.stage(), TicketStage::Blocked);
+    }
+
+    #[test]
     fn blocking_requires_non_empty_metadata_and_rejects_done() {
-        let mut wf = TicketWorkflow::new(TicketStage::Ready);
+        let mut wf = TicketWorkflow::new(TicketStage::Ready).expect("valid stage");
         assert_eq!(
             wf.block("", "owner", "respond"),
             Err(WorkflowError::IncompleteBlockerMetadata)
         );
 
-        let mut done = TicketWorkflow::new(TicketStage::Done);
+        let mut done = TicketWorkflow::new(TicketStage::Done).expect("valid stage");
         assert_eq!(
             done.block("reason", "owner", "action"),
             Err(WorkflowError::CannotBlockDone)
@@ -174,7 +275,7 @@ mod tests {
 
     #[test]
     fn done_requires_merge_and_verification() {
-        let mut wf = TicketWorkflow::new(TicketStage::InReview);
+        let mut wf = TicketWorkflow::new(TicketStage::InReview).expect("valid stage");
         assert_eq!(
             wf.complete(false, true),
             Err(WorkflowError::CompletionRequirementsUnmet)
