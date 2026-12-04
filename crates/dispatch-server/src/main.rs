@@ -38,6 +38,7 @@ async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!(error = %err, "failed to listen for SIGINT");
+            std::future::pending::<()>().await;
         }
     };
 

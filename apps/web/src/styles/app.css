@@ -290,6 +290,7 @@ body,
 .ai-resizer {
   width: 5px;
   cursor: col-resize;
+  touch-action: none;
   background: transparent;
   flex-shrink: 0;
 }

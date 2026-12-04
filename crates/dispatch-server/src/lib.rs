@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::{HeaderValue, Method};
 use axum::routing::get;
 use axum::{Json, Router};
-use dispatch_core::config::is_strict_origin;
+use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{
     ConfigError, ExecutionGuardrails, GoalGuardrails, ObjectStoreBackend, RuntimeKind,
     ServerConfig, TicketStage,
@@ -63,13 +63,12 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
 
     let mut allowed_origins = Vec::with_capacity(state.config.web_origins.len());
     for origin in &state.config.web_origins {
-        if !is_strict_origin(origin) {
-            return Err(ConfigError::InvalidValue {
+        let canonical =
+            canonicalize_strict_origin(origin).ok_or_else(|| ConfigError::InvalidValue {
                 key: "DISPATCH_WEB_ORIGIN",
                 value: origin.clone(),
-            });
-        }
-        let header = HeaderValue::from_str(origin).map_err(|_| ConfigError::InvalidValue {
+            })?;
+        let header = HeaderValue::from_str(&canonical).map_err(|_| ConfigError::InvalidValue {
             key: "DISPATCH_WEB_ORIGIN",
             value: origin.clone(),
         })?;
