@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::ProtocolError as WsProtocolError;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
+use super::catchup::parse_http_date_header;
 use super::{
     BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache, EventSource,
     GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig, LinearSyncError,
@@ -28,7 +29,9 @@ const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
 const MAX_SUBSCRIPTION_ERROR_CHARS: usize = 512;
 const MAX_IN_SESSION_RESUBSCRIBES: u32 = 1;
 const MAX_PENDING_LIVE_DELIVERY: usize = 1_024;
-const SUBSCRIBE_PROBE_GRACE_WINDOW: Duration = Duration::from_millis(150);
+const SUBSCRIBE_PROBE_CORRELATED_GRACE: Duration = Duration::from_millis(150);
+const SUBSCRIBE_PROBE_UNCORRELATED_WINDOW: Duration = Duration::from_millis(500);
+const CLOCK_SKEW_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 
 /// A GraphQL subscription operation to register after `connection_ack`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +167,7 @@ type CatchUpFuture = BoxFuture<
 struct InFlightCatchUpBatch {
     remaining: usize,
     generation: u64,
-    started_at: DateTime<Utc>,
+    advance_anchor: DateTime<Utc>,
     succeeded_floor: ResourceWatermarks,
 }
 
@@ -624,23 +627,12 @@ impl LinearSubscriptionClient {
                 continue;
             }
 
-            // Capture per-resource fallback floors BEFORE sending the first `subscribe` frame so
-            // any resource that has not yet delivered an event has a safe pre-subscribe floor.
-            if catchup_enabled && !unseen_floors_initialized {
-                let now = Utc::now();
-                for resource in [
-                    ResourceKind::Issue,
-                    ResourceKind::Comment,
-                    ResourceKind::Project,
-                ] {
-                    if live_watermarks.get(resource).is_none()
-                        && pending_catchup.get(resource).is_none()
-                    {
-                        unseen_resource_floors.set(resource, Some(now));
-                    }
-                }
-                unseen_floors_initialized = true;
-            }
+            // Snapshot a skew-safe pre-subscribe floor BEFORE sending the first `subscribe` frame
+            // (preferring the server's HTTP `Date` header from the upgrade response, falling back
+            // to `Utc::now() - CLOCK_SKEW_SAFETY_MARGIN`), but only latch `unseen_resource_floors`
+            // after all `subscribe` frames succeed so a mid-loop send failure doesn't strand state.
+            let pre_subscribe_floor = parse_http_date_header(response.headers())
+                .unwrap_or_else(|| local_skew_safe_floor(Utc::now()));
 
             // Subscribe before starting catch-up so events occurring during catch-up are buffered
             // on the socket and deduplicated cleanly by DedupeCache.
@@ -677,6 +669,21 @@ impl LinearSubscriptionClient {
                     break;
                 }
                 continue;
+            }
+
+            if catchup_enabled && !unseen_floors_initialized {
+                for resource in [
+                    ResourceKind::Issue,
+                    ResourceKind::Comment,
+                    ResourceKind::Project,
+                ] {
+                    if live_watermarks.get(resource).is_none()
+                        && pending_catchup.get(resource).is_none()
+                    {
+                        unseen_resource_floors.set(resource, Some(pre_subscribe_floor));
+                    }
+                }
+                unseen_floors_initialized = true;
             }
 
             metrics.connections_established = metrics.connections_established.saturating_add(1);
@@ -781,6 +788,9 @@ impl LinearSubscriptionClient {
                         let generation_current = completed_gen == catchup_generation;
                         match result {
                             Ok(outcome) => {
+                                let advance_anchor = outcome
+                                    .server_time
+                                    .unwrap_or_else(|| local_skew_safe_floor(started_at));
                                 let succeeded_floor =
                                     completed_floor.select_resources(&outcome.succeeded_resources);
                                 if !outcome.succeeded_resources.is_empty() {
@@ -791,7 +801,7 @@ impl LinearSubscriptionClient {
                                                 &mut unseen_resource_floors,
                                                 &live_watermarks,
                                                 &succeeded_floor,
-                                                started_at,
+                                                advance_anchor,
                                             );
                                         }
                                     } else {
@@ -803,7 +813,7 @@ impl LinearSubscriptionClient {
                                             InFlightCatchUpBatch {
                                                 remaining: outcome.events.len(),
                                                 generation: completed_gen,
-                                                started_at,
+                                                advance_anchor,
                                                 succeeded_floor,
                                             },
                                         );
@@ -822,7 +832,7 @@ impl LinearSubscriptionClient {
                                     if generation_current {
                                         catchup_backoff.reset();
                                     }
-                                } else {
+                                } else if generation_current {
                                     let delay = catchup_backoff.next_delay();
                                     for (resource, err) in outcome.failed_resources {
                                         metrics.catchup_failures =
@@ -835,22 +845,37 @@ impl LinearSubscriptionClient {
                                             "missed-event catch-up failed for resource; retaining its recovery floor and scheduling retry"
                                         );
                                     }
-                                    if generation_current {
-                                        catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                    catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                } else {
+                                    for (resource, err) in outcome.failed_resources {
+                                        metrics.catchup_failures =
+                                            metrics.catchup_failures.saturating_add(1);
+                                        tracing::warn!(
+                                            resource = ?resource,
+                                            error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                            catchup_failures = metrics.catchup_failures,
+                                            "superseded catch-up generation failed for resource; will run fresh sweep"
+                                        );
                                     }
                                 }
                             }
                             Err(err) => {
                                 metrics.catchup_failures = metrics.catchup_failures.saturating_add(1);
-                                let delay = catchup_backoff.next_delay();
-                                tracing::warn!(
-                                    error = %redact_secret_occurrences(&err.to_string(), raw_secret),
-                                    catchup_failures = metrics.catchup_failures,
-                                    retry_delay_ms = delay.as_millis(),
-                                    "missed-event catch-up query failed; retaining recovery floor and scheduling retry"
-                                );
                                 if generation_current {
+                                    let delay = catchup_backoff.next_delay();
+                                    tracing::warn!(
+                                        error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                        catchup_failures = metrics.catchup_failures,
+                                        retry_delay_ms = delay.as_millis(),
+                                        "missed-event catch-up query failed; retaining recovery floor and scheduling retry"
+                                    );
                                     catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                } else {
+                                    tracing::warn!(
+                                        error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                        catchup_failures = metrics.catchup_failures,
+                                        "superseded catch-up generation failed; will run fresh sweep"
+                                    );
                                 }
                             }
                         }
@@ -919,7 +944,7 @@ impl LinearSubscriptionClient {
                                             &mut unseen_resource_floors,
                                             &live_watermarks,
                                             &batch.succeeded_floor,
-                                            batch.started_at,
+                                            batch.advance_anchor,
                                         );
                                         if pending_catchup.is_empty() {
                                             catchup_backoff.reset();
@@ -1196,11 +1221,31 @@ impl LinearSubscriptionClient {
             }
         }
 
-        let safe_checkpoint = if catchup_enabled {
+        let mut safe_checkpoint = if catchup_enabled {
             live_watermarks.min_with(&pending_catchup)
         } else {
-            live_watermarks
+            live_watermarks.clone()
         };
+        if catchup_enabled {
+            // Preserve unseen-resource fallback floors on graceful shutdown / consumer drop so
+            // stop-and-resume callers never skip events for quiet resources.
+            let live_min = live_watermarks.overall_min();
+            for resource in [
+                ResourceKind::Issue,
+                ResourceKind::Comment,
+                ResourceKind::Project,
+            ] {
+                if safe_checkpoint.get(resource).is_none() {
+                    let floor = match (unseen_resource_floors.get(resource), live_min) {
+                        (Some(unseen), Some(sibling)) => Some(unseen.min(sibling)),
+                        (Some(unseen), None) => Some(unseen),
+                        (None, Some(sibling)) => Some(sibling),
+                        (None, None) => None,
+                    };
+                    safe_checkpoint.set(resource, floor);
+                }
+            }
+        }
         let safe_resume_watermark = safe_checkpoint.overall_min();
         metrics.duplicates_suppressed = dedupe.suppressed_count();
         metrics.safe_resume_watermark = safe_resume_watermark;
@@ -1295,11 +1340,17 @@ fn record_disconnect_floor(
     }
 }
 
+fn local_skew_safe_floor(now: DateTime<Utc>) -> DateTime<Utc> {
+    let margin = ChronoDuration::from_std(CLOCK_SKEW_SAFETY_MARGIN)
+        .unwrap_or_else(|_| ChronoDuration::zero());
+    now - margin
+}
+
 fn advance_unseen_floors_after_catchup(
     unseen_resource_floors: &mut ResourceWatermarks,
     live_watermarks: &ResourceWatermarks,
     succeeded_floor: &ResourceWatermarks,
-    catchup_started_at: DateTime<Utc>,
+    advance_anchor: DateTime<Utc>,
 ) {
     for resource in [
         ResourceKind::Issue,
@@ -1311,8 +1362,8 @@ fn advance_unseen_floors_after_catchup(
         }
         if live_watermarks.get(resource).is_some() {
             unseen_resource_floors.set(resource, None);
-        } else if unseen_resource_floors.get(resource).is_some() {
-            unseen_resource_floors.set(resource, Some(catchup_started_at));
+        } else if let Some(existing) = unseen_resource_floors.get(resource) {
+            unseen_resource_floors.set(resource, Some(existing.max(advance_anchor)));
         }
     }
 }
@@ -1637,103 +1688,74 @@ where
     .await
     .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
 
-    let mut barrier_pong_seen = false;
-    let result = timeout(probe_timeout, async {
-        while let Some(frame) = ws_stream.next().await {
-            let frame =
-                frame.map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
-            match frame {
-                Message::Text(text) => match ServerMessage::from_json(text.as_ref()) {
-                    Ok(ServerMessage::Error { id, payload }) if id == operation.id => {
-                        let msg = redact_secret_occurrences(&payload.to_string(), raw_secret);
-                        return Err(truncate_snippet(&msg, MAX_SUBSCRIPTION_ERROR_CHARS));
-                    }
-                    Ok(ServerMessage::Complete { id }) if id == operation.id => {
-                        return Err(format!(
-                            "server immediately completed probe subscription `{id}`"
-                        ));
-                    }
-                    Ok(ServerMessage::Next { id, .. }) if id == operation.id => {
-                        return Ok(true);
-                    }
-                    Ok(ServerMessage::Pong { payload })
-                        if is_compatible_probe_pong(payload.as_ref()) =>
-                    {
-                        barrier_pong_seen = true;
-                        return Ok(false);
-                    }
-                    Ok(ServerMessage::Ping { payload }) => {
-                        if let Ok(pong) = ClientMessage::pong(payload).to_json() {
-                            let _ = ws_stream.send(Message::Text(pong.into())).await;
-                        }
-                    }
-                    _ => {}
-                },
-                Message::Ping(bytes) => {
-                    let _ = ws_stream.send(Message::Pong(bytes)).await;
+    let probe_deadline = tokio::time::Instant::now() + probe_timeout;
+    let mut accept_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let wait_until = accept_deadline
+            .map(|deadline| deadline.min(probe_deadline))
+            .unwrap_or(probe_deadline);
+
+        let frame = match tokio::time::timeout_at(wait_until, ws_stream.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(err))) => {
+                return Err(redact_secret_occurrences(&err.to_string(), raw_secret));
+            }
+            Ok(None) => return Err("WebSocket closed during subscribe probe".to_string()),
+            Err(_) => {
+                if accept_deadline.is_some() {
+                    // Observation window after pong elapsed with no error/complete/close.
+                    break;
                 }
-                Message::Close(frame) => {
-                    return Err(redact_secret_occurrences(
-                        &format!("server closed connection during subscribe probe: {frame:?}"),
-                        raw_secret,
+                return Err(format!("subscribe probe timed out after {probe_timeout:?}"));
+            }
+        };
+
+        match frame {
+            Message::Text(text) => match ServerMessage::from_json(text.as_ref()) {
+                Ok(ServerMessage::Error { id, payload }) if id == operation.id => {
+                    let msg = redact_secret_occurrences(&payload.to_string(), raw_secret);
+                    return Err(truncate_snippet(&msg, MAX_SUBSCRIPTION_ERROR_CHARS));
+                }
+                Ok(ServerMessage::Complete { id }) if id == operation.id => {
+                    return Err(format!(
+                        "server completed probe subscription `{id}` during subscribe probe"
                     ));
                 }
-                _ => {}
-            }
-        }
-        Err("WebSocket closed during subscribe probe".to_string())
-    })
-    .await
-    .map_err(|_| format!("subscribe probe timed out after {probe_timeout:?}"))?;
-
-    let confirmed_next = result?;
-    if !confirmed_next && barrier_pong_seen {
-        // After the matching barrier pong, observe a brief grace window to catch delayed
-        // asynchronous `error`/`complete`/close rejections before declaring acceptance.
-        let grace = probe_timeout.min(SUBSCRIBE_PROBE_GRACE_WINDOW);
-        let grace_res = timeout(grace, async {
-            while let Some(frame) = ws_stream.next().await {
-                let frame =
-                    frame.map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
-                match frame {
-                    Message::Text(text) => match ServerMessage::from_json(text.as_ref()) {
-                        Ok(ServerMessage::Error { id, payload }) if id == operation.id => {
-                            let msg = redact_secret_occurrences(&payload.to_string(), raw_secret);
-                            return Err(truncate_snippet(&msg, MAX_SUBSCRIPTION_ERROR_CHARS));
-                        }
-                        Ok(ServerMessage::Complete { id }) if id == operation.id => {
-                            return Err(format!(
-                                "server completed probe subscription `{id}` during post-pong grace window"
-                            ));
-                        }
-                        Ok(ServerMessage::Next { id, .. }) if id == operation.id => {
-                            return Ok(());
-                        }
-                        Ok(ServerMessage::Ping { payload }) => {
-                            if let Ok(pong) = ClientMessage::pong(payload).to_json() {
-                                let _ = ws_stream.send(Message::Text(pong.into())).await;
-                            }
-                        }
-                        _ => {}
-                    },
-                    Message::Ping(bytes) => {
-                        let _ = ws_stream.send(Message::Pong(bytes)).await;
-                    }
-                    Message::Close(frame) => {
-                        return Err(redact_secret_occurrences(
-                            &format!("server closed connection during subscribe grace window: {frame:?}"),
-                            raw_secret,
-                        ));
-                    }
-                    _ => {}
+                Ok(ServerMessage::Next { id, .. }) if id == operation.id => {
+                    break;
                 }
+                Ok(ServerMessage::Pong { payload }) => {
+                    if is_correlated_probe_pong(payload.as_ref()) {
+                        let grace_end =
+                            tokio::time::Instant::now() + SUBSCRIBE_PROBE_CORRELATED_GRACE;
+                        accept_deadline = Some(match accept_deadline {
+                            Some(existing) => existing.min(grace_end),
+                            None => grace_end,
+                        });
+                    } else if is_empty_pong_payload(payload.as_ref()) && accept_deadline.is_none() {
+                        let obs_end =
+                            tokio::time::Instant::now() + SUBSCRIBE_PROBE_UNCORRELATED_WINDOW;
+                        accept_deadline = Some(obs_end);
+                    }
+                }
+                Ok(ServerMessage::Ping { payload }) => {
+                    if let Ok(pong) = ClientMessage::pong(payload).to_json() {
+                        let _ = ws_stream.send(Message::Text(pong.into())).await;
+                    }
+                }
+                _ => {}
+            },
+            Message::Ping(bytes) => {
+                let _ = ws_stream.send(Message::Pong(bytes)).await;
             }
-            Err("WebSocket closed during subscribe grace window".to_string())
-        })
-        .await;
-
-        if let Ok(inner) = grace_res {
-            inner?;
+            Message::Close(frame) => {
+                return Err(redact_secret_occurrences(
+                    &format!("server closed connection during subscribe probe: {frame:?}"),
+                    raw_secret,
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -1750,15 +1772,18 @@ where
     Ok(())
 }
 
-/// Under `graphql-transport-ws`, `pong.payload` is optional and compliant servers commonly reply
-/// with `{"type":"pong"}` (`payload: None`) or `{}` without echoing `ping.payload`. Accept those
-/// as well as an echoed `{"subscribe_probe": true}` payload, while ignoring pongs carrying some
-/// other unrelated payload.
-fn is_compatible_probe_pong(payload: Option<&Value>) -> bool {
+fn is_correlated_probe_pong(payload: Option<&Value>) -> bool {
+    payload
+        .and_then(|value| value.get("subscribe_probe"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn is_empty_pong_payload(payload: Option<&Value>) -> bool {
     match payload {
         None | Some(Value::Null) => true,
-        Some(Value::Object(map)) if map.is_empty() => true,
-        Some(value) => value.get("subscribe_probe").and_then(Value::as_bool) == Some(true),
+        Some(Value::Object(map)) => map.is_empty(),
+        _ => false,
     }
 }
 

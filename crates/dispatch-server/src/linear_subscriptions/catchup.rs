@@ -3,7 +3,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, DATE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -186,6 +186,9 @@ pub struct CatchUpBatchOutcome {
     pub events: Vec<NormalizedLinearEvent>,
     pub succeeded_resources: Vec<ResourceKind>,
     pub failed_resources: Vec<(ResourceKind, LinearSyncError)>,
+    /// Earliest server-reported timestamp parsed from HTTP `Date` response headers during the
+    /// sweep, used to advance unseen-resource floors without relying on local host clock.
+    pub server_time: Option<DateTime<Utc>>,
 }
 
 /// Secret-safe HTTP GraphQL client for schema introspection and missed-event gap recovery.
@@ -251,7 +254,7 @@ impl LinearHttpClient {
     /// `subscriptionType` and what fields (if any) it supports.
     pub async fn introspect_schema(&self) -> Result<SchemaIntrospectionReport, LinearSyncError> {
         let started = Instant::now();
-        let (status, body) = self
+        let (status, _server_date, body) = self
             .post_graphql(ROOT_TYPES_INTROSPECTION_QUERY, json!({}))
             .await?;
 
@@ -278,7 +281,7 @@ impl LinearHttpClient {
 
         let mut subscription_fields = Vec::new();
         if let Some(ref root_sub_name) = subscription_type_name {
-            let (_sub_status, sub_body) = self
+            let (_sub_status, _sub_date, sub_body) = self
                 .post_graphql(
                     TYPE_FIELDS_INTROSPECTION_QUERY,
                     json!({ "typeName": root_sub_name }),
@@ -295,7 +298,7 @@ impl LinearHttpClient {
 
         // Also inspect any object type named `Subscription` to distinguish Linear's billing/model
         // object type from a GraphQL root `subscriptionType`.
-        let (_obj_status, obj_body) = self
+        let (_obj_status, _obj_date, obj_body) = self
             .post_graphql(
                 r#"query DispatchSubscriptionObjectProbe { __type(name: "Subscription") { kind name fields { name } } }"#,
                 json!({}),
@@ -391,6 +394,7 @@ impl LinearHttpClient {
         let mut events = Vec::new();
         let mut succeeded_resources = Vec::new();
         let mut failed_resources = Vec::new();
+        let mut earliest_server_time: Option<DateTime<Utc>> = None;
 
         for (resource, query, connection_key, since_opt) in [
             (
@@ -429,7 +433,13 @@ impl LinearHttpClient {
                 )
                 .await
             {
-                Ok(()) => {
+                Ok(resource_server_time) => {
+                    if let Some(ts) = resource_server_time {
+                        earliest_server_time = Some(match earliest_server_time {
+                            Some(existing) => existing.min(ts),
+                            None => ts,
+                        });
+                    }
                     events.extend(resource_events);
                     succeeded_resources.push(resource);
                 }
@@ -449,6 +459,7 @@ impl LinearHttpClient {
             events,
             succeeded_resources,
             failed_resources,
+            server_time: earliest_server_time,
         })
     }
 
@@ -463,10 +474,11 @@ impl LinearHttpClient {
         max_pages: usize,
         observed_at: DateTime<Utc>,
         out: &mut Vec<NormalizedLinearEvent>,
-    ) -> Result<(), LinearSyncError> {
+    ) -> Result<Option<DateTime<Utc>>, LinearSyncError> {
         let mut after: Option<String> = None;
         let mut pages_fetched = 0_usize;
         let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut earliest_server_time: Option<DateTime<Utc>> = None;
 
         loop {
             pages_fetched = pages_fetched.saturating_add(1);
@@ -475,7 +487,13 @@ impl LinearHttpClient {
                 "first": page_size,
                 "after": after,
             });
-            let (_status, body) = self.post_graphql(query, variables).await?;
+            let (_status, server_date, body) = self.post_graphql(query, variables).await?;
+            if let Some(ts) = server_date {
+                earliest_server_time = Some(match earliest_server_time {
+                    Some(existing) => existing.min(ts),
+                    None => ts,
+                });
+            }
 
             let errors = extract_redacted_errors(&body, self.auth.raw_secret());
             if !errors.is_empty() {
@@ -540,7 +558,7 @@ impl LinearHttpClient {
             after = Some(end_cursor);
         }
 
-        Ok(())
+        Ok(earliest_server_time)
     }
 
     /// Runs a diagnostic catch-up probe and returns redacted summaries.
@@ -584,7 +602,7 @@ impl LinearHttpClient {
         &self,
         query: &str,
         variables: Value,
-    ) -> Result<(u16, Value), LinearSyncError> {
+    ) -> Result<(u16, Option<DateTime<Utc>>, Value), LinearSyncError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let auth_header =
@@ -614,6 +632,7 @@ impl LinearHttpClient {
             })?;
 
         let status = response.status().as_u16();
+        let server_date = parse_http_date_header(response.headers());
 
         if !(200..300).contains(&status) {
             let error_bytes = read_bounded_body_truncating(
@@ -647,8 +666,16 @@ impl LinearHttpClient {
             ))
         })?;
 
-        Ok((status, parsed))
+        Ok((status, server_date, parsed))
     }
+}
+
+pub(crate) fn parse_http_date_header(headers: &HeaderMap) -> Option<DateTime<Utc>> {
+    headers
+        .get(DATE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| DateTime::parse_from_rfc2822(raw.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 async fn read_bounded_body_strict(
