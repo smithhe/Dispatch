@@ -179,6 +179,34 @@ pub struct CatchUpProbeResult {
     pub error: Option<String>,
 }
 
+/// Per-resource monotonic instants corresponding to [`CatchUpBatchOutcome::resource_server_times`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResourceInstants {
+    pub issues: Option<Instant>,
+    pub comments: Option<Instant>,
+    pub projects: Option<Instant>,
+}
+
+impl ResourceInstants {
+    pub(crate) const fn get(&self, resource: ResourceKind) -> Option<Instant> {
+        match resource {
+            ResourceKind::Issue => self.issues,
+            ResourceKind::Comment => self.comments,
+            ResourceKind::Project => self.projects,
+            ResourceKind::Unknown => None,
+        }
+    }
+
+    pub(crate) fn set(&mut self, resource: ResourceKind, value: Option<Instant>) {
+        match resource {
+            ResourceKind::Issue => self.issues = value,
+            ResourceKind::Comment => self.comments = value,
+            ResourceKind::Project => self.projects = value,
+            ResourceKind::Unknown => {}
+        }
+    }
+}
+
 /// Per-resource catch-up outcome allowing successful resources to deliver events and clear their
 /// recovery floors independently of any sibling resource that failed or hit its page cap.
 #[derive(Debug)]
@@ -189,6 +217,8 @@ pub struct CatchUpBatchOutcome {
     /// Per-resource lower-bound server timestamps parsed from each resource's own HTTP `Date`
     /// response headers (adjusted by request elapsed duration + 1s HTTP `Date` truncation margin).
     pub resource_server_times: ResourceWatermarks,
+    /// Per-resource monotonic `Instant` when the earliest server-dated HTTP request started.
+    pub(crate) resource_server_instants: ResourceInstants,
 }
 
 /// Secret-safe HTTP GraphQL client for schema introspection and missed-event gap recovery.
@@ -395,6 +425,7 @@ impl LinearHttpClient {
         let mut succeeded_resources = Vec::new();
         let mut failed_resources = Vec::new();
         let mut resource_server_times = ResourceWatermarks::default();
+        let mut resource_server_instants = ResourceInstants::default();
 
         for (resource, query, connection_key, since_opt) in [
             (
@@ -433,8 +464,11 @@ impl LinearHttpClient {
                 )
                 .await
             {
-                Ok(resource_server_time) => {
-                    resource_server_times.set(resource, resource_server_time);
+                Ok(resource_server_sample) => {
+                    if let Some((server_ts, request_started)) = resource_server_sample {
+                        resource_server_times.set(resource, Some(server_ts));
+                        resource_server_instants.set(resource, Some(request_started));
+                    }
                     events.extend(resource_events);
                     succeeded_resources.push(resource);
                 }
@@ -455,6 +489,7 @@ impl LinearHttpClient {
             succeeded_resources,
             failed_resources,
             resource_server_times,
+            resource_server_instants,
         })
     }
 
@@ -469,11 +504,11 @@ impl LinearHttpClient {
         max_pages: usize,
         observed_at: DateTime<Utc>,
         out: &mut Vec<NormalizedLinearEvent>,
-    ) -> Result<Option<DateTime<Utc>>, LinearSyncError> {
+    ) -> Result<Option<(DateTime<Utc>, Instant)>, LinearSyncError> {
         let mut after: Option<String> = None;
         let mut pages_fetched = 0_usize;
         let mut seen_cursors: HashSet<String> = HashSet::new();
-        let mut earliest_server_time: Option<DateTime<Utc>> = None;
+        let mut earliest_server_time: Option<(DateTime<Utc>, Instant)> = None;
 
         loop {
             pages_fetched = pages_fetched.saturating_add(1);
@@ -492,8 +527,10 @@ impl LinearHttpClient {
                         .unwrap_or_else(|_| ChronoDuration::seconds(1));
                 let lower_bound = ts - adjustment;
                 earliest_server_time = Some(match earliest_server_time {
-                    Some(existing) => existing.min(lower_bound),
-                    None => lower_bound,
+                    Some((existing_ts, existing_instant)) if existing_ts <= lower_bound => {
+                        (existing_ts, existing_instant)
+                    }
+                    _ => (lower_bound, request_started),
                 });
             }
 
