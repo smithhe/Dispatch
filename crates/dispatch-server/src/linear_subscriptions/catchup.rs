@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -7,9 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    EventSource, LinearAuth, LinearSyncError, NormalizedLinearEvent, RedactedEventSummary,
-    ResourceKind, json_field_shape, redact_secret_occurrences,
+    DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE, DEFAULT_MAX_HTTP_RESPONSE_BYTES, EventSource,
+    LinearAuth, LinearSyncError, NormalizedLinearEvent, RedactedEventSummary, ResourceKind,
+    ResourceWatermarks, json_field_shape, redact_secret_occurrences, validate_endpoint_url,
+    validate_positive_duration,
 };
+
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 const ROOT_TYPES_INTROSPECTION_QUERY: &str = r#"
 query DispatchRootTypesProbe {
@@ -54,13 +59,18 @@ query DispatchTypeFieldsProbe($typeName: String!) {
 }
 "#;
 
-const CATCHUP_QUERY: &str = r#"
-query DispatchCatchUpSince($since: DateTimeOrDuration!, $first: Int!) {
+const ISSUES_CATCHUP_QUERY: &str = r#"
+query DispatchCatchUpIssues($since: DateTimeOrDuration!, $first: Int!, $after: String) {
   issues(
     first: $first
+    after: $after
     filter: { updatedAt: { gte: $since } }
     orderBy: updatedAt
   ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
     nodes {
       id
       createdAt
@@ -84,11 +94,21 @@ query DispatchCatchUpSince($since: DateTimeOrDuration!, $first: Int!) {
       }
     }
   }
+}
+"#;
+
+const COMMENTS_CATCHUP_QUERY: &str = r#"
+query DispatchCatchUpComments($since: DateTimeOrDuration!, $first: Int!, $after: String) {
   comments(
     first: $first
+    after: $after
     filter: { updatedAt: { gte: $since } }
     orderBy: updatedAt
   ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
     nodes {
       id
       createdAt
@@ -98,11 +118,21 @@ query DispatchCatchUpSince($since: DateTimeOrDuration!, $first: Int!) {
       }
     }
   }
+}
+"#;
+
+const PROJECTS_CATCHUP_QUERY: &str = r#"
+query DispatchCatchUpProjects($since: DateTimeOrDuration!, $first: Int!, $after: String) {
   projects(
     first: $first
+    after: $after
     filter: { updatedAt: { gte: $since } }
     orderBy: updatedAt
   ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
     nodes {
       id
       createdAt
@@ -155,6 +185,7 @@ pub struct LinearHttpClient {
     http_url: String,
     auth: LinearAuth,
     client: reqwest::Client,
+    max_response_bytes: usize,
 }
 
 impl fmt::Debug for LinearHttpClient {
@@ -162,6 +193,7 @@ impl fmt::Debug for LinearHttpClient {
         f.debug_struct("LinearHttpClient")
             .field("http_url", &self.http_url)
             .field("auth", &self.auth)
+            .field("max_response_bytes", &self.max_response_bytes)
             .finish()
     }
 }
@@ -172,6 +204,13 @@ impl LinearHttpClient {
         auth: LinearAuth,
         timeout: Duration,
     ) -> Result<Self, LinearSyncError> {
+        let http_url = http_url.into();
+        if auth.is_empty() {
+            return Err(LinearSyncError::MissingCredential("LINEAR_API_KEY"));
+        }
+        validate_endpoint_url(&http_url, "https", "http", "LINEAR_GRAPHQL_URL")?;
+        validate_positive_duration(timeout, "http_timeout")?;
+
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .user_agent(concat!("dispatch-linear-spike/", env!("CARGO_PKG_VERSION")))
@@ -179,10 +218,22 @@ impl LinearHttpClient {
             .map_err(|err| LinearSyncError::Http(err.to_string()))?;
 
         Ok(Self {
-            http_url: http_url.into(),
+            http_url,
             auth,
             client,
+            max_response_bytes: DEFAULT_MAX_HTTP_RESPONSE_BYTES,
         })
+    }
+
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Result<Self, LinearSyncError> {
+        if max_bytes < 1024 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "max_http_response_bytes",
+                reason: "must be at least 1024 bytes".to_string(),
+            });
+        }
+        self.max_response_bytes = max_bytes;
+        Ok(self)
     }
 
     /// Executes lightweight authenticated GraphQL introspection queries (staying well within
@@ -278,50 +329,75 @@ impl LinearHttpClient {
         })
     }
 
-    /// Queries issues, comments, and projects updated at or after `since` for gap recovery.
+    /// Queries issues, comments, and projects updated at or after `since` for gap recovery,
+    /// paginating each connection until `hasNextPage == false` (up to the default safety cap).
     pub async fn fetch_catchup_since(
         &self,
         since: DateTime<Utc>,
         limit_per_resource: usize,
     ) -> Result<Vec<NormalizedLinearEvent>, LinearSyncError> {
-        let variables = json!({
-            "since": since.to_rfc3339(),
-            "first": limit_per_resource.clamp(1, 250),
-        });
-        let (_status, body) = self.post_graphql(CATCHUP_QUERY, variables).await?;
+        self.fetch_catchup_by_resource(
+            &ResourceWatermarks::uniform(Some(since)),
+            limit_per_resource,
+            DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE,
+        )
+        .await
+    }
 
-        let errors = extract_redacted_errors(&body, self.auth.raw_secret());
-        if !errors.is_empty() {
-            return Err(LinearSyncError::GraphQl(errors.join("; ")));
+    /// Queries each resource with its own watermark window, paginating via `pageInfo` + `after`
+    /// cursors until `hasNextPage == false` and failing explicitly if `max_pages_per_resource`
+    /// is exceeded so callers never advance a watermark over a truncated gap.
+    pub async fn fetch_catchup_by_resource(
+        &self,
+        windows: &ResourceWatermarks,
+        limit_per_resource: usize,
+        max_pages_per_resource: usize,
+    ) -> Result<Vec<NormalizedLinearEvent>, LinearSyncError> {
+        if max_pages_per_resource == 0 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "catchup_max_pages_per_resource",
+                reason: "must be at least 1".to_string(),
+            });
         }
-
-        let data = body.get("data").ok_or_else(|| {
-            LinearSyncError::Decode("catch-up GraphQL response missing `data`".to_string())
-        })?;
+        let page_size = limit_per_resource.clamp(1, 250);
         let observed_at = Utc::now();
-
         let mut events = Vec::new();
-        collect_resource_nodes(
-            data,
-            "issues",
-            ResourceKind::Issue,
-            observed_at,
-            &mut events,
-        );
-        collect_resource_nodes(
-            data,
-            "comments",
-            ResourceKind::Comment,
-            observed_at,
-            &mut events,
-        );
-        collect_resource_nodes(
-            data,
-            "projects",
-            ResourceKind::Project,
-            observed_at,
-            &mut events,
-        );
+
+        for (resource, query, connection_key, since_opt) in [
+            (
+                ResourceKind::Issue,
+                ISSUES_CATCHUP_QUERY,
+                "issues",
+                windows.issues,
+            ),
+            (
+                ResourceKind::Comment,
+                COMMENTS_CATCHUP_QUERY,
+                "comments",
+                windows.comments,
+            ),
+            (
+                ResourceKind::Project,
+                PROJECTS_CATCHUP_QUERY,
+                "projects",
+                windows.projects,
+            ),
+        ] {
+            let Some(since) = since_opt else {
+                continue;
+            };
+            self.fetch_resource_pages(
+                resource,
+                query,
+                connection_key,
+                since,
+                page_size,
+                max_pages_per_resource,
+                observed_at,
+                &mut events,
+            )
+            .await?;
+        }
 
         events.sort_by(|a, b| {
             a.updated_at
@@ -330,6 +406,97 @@ impl LinearHttpClient {
         });
 
         Ok(events)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_resource_pages(
+        &self,
+        resource: ResourceKind,
+        query: &str,
+        connection_key: &str,
+        since: DateTime<Utc>,
+        page_size: usize,
+        max_pages: usize,
+        observed_at: DateTime<Utc>,
+        out: &mut Vec<NormalizedLinearEvent>,
+    ) -> Result<(), LinearSyncError> {
+        let mut after: Option<String> = None;
+        let mut pages_fetched = 0_usize;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+
+        loop {
+            pages_fetched = pages_fetched.saturating_add(1);
+            let variables = json!({
+                "since": since.to_rfc3339(),
+                "first": page_size,
+                "after": after,
+            });
+            let (_status, body) = self.post_graphql(query, variables).await?;
+
+            let errors = extract_redacted_errors(&body, self.auth.raw_secret());
+            if !errors.is_empty() {
+                return Err(LinearSyncError::GraphQl(errors.join("; ")));
+            }
+
+            let data = body.get("data").ok_or_else(|| {
+                LinearSyncError::Decode("catch-up GraphQL response missing `data`".to_string())
+            })?;
+            let connection = data.get(connection_key).ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up GraphQL response missing `{connection_key}` connection"
+                ))
+            })?;
+
+            collect_resource_nodes(connection, resource, observed_at, out);
+
+            let page_info = connection.get("pageInfo").ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}` connection missing `pageInfo`"
+                ))
+            })?;
+            let has_next_page = page_info
+                .get("hasNextPage")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    LinearSyncError::Decode(format!(
+                        "catch-up `{connection_key}.pageInfo` missing boolean `hasNextPage`"
+                    ))
+                })?;
+
+            if !has_next_page {
+                break;
+            }
+
+            if pages_fetched >= max_pages {
+                return Err(LinearSyncError::CatchUpLimitExceeded {
+                    resource,
+                    pages_fetched,
+                    max_pages,
+                });
+            }
+
+            let end_cursor = page_info
+                .get("endCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|cursor| !cursor.is_empty())
+                .ok_or_else(|| {
+                    LinearSyncError::Decode(format!(
+                        "catch-up `{connection_key}.pageInfo` reported hasNextPage=true without endCursor"
+                    ))
+                })?
+                .to_string();
+
+            if !seen_cursors.insert(end_cursor.clone()) {
+                return Err(LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}` returned repeated pagination cursor"
+                )));
+            }
+
+            after = Some(end_cursor);
+        }
+
+        Ok(())
     }
 
     /// Runs a diagnostic catch-up probe and returns redacted summaries.
@@ -385,7 +552,7 @@ impl LinearHttpClient {
             })?;
         headers.insert(AUTHORIZATION, auth_header);
 
-        let response = self
+        let mut response = self
             .client
             .post(&self.http_url)
             .headers(headers)
@@ -403,14 +570,15 @@ impl LinearHttpClient {
             })?;
 
         let status = response.status().as_u16();
-        let text = response.text().await.map_err(|err| {
-            LinearSyncError::Http(redact_secret_occurrences(
-                &err.to_string(),
-                self.auth.raw_secret(),
-            ))
-        })?;
 
         if !(200..300).contains(&status) {
+            let error_bytes = read_bounded_body_truncating(
+                &mut response,
+                MAX_HTTP_ERROR_BODY_BYTES,
+                self.auth.raw_secret(),
+            )
+            .await?;
+            let text = String::from_utf8_lossy(&error_bytes);
             let snippet = truncate_snippet(
                 &redact_secret_occurrences(&text, self.auth.raw_secret()),
                 300,
@@ -421,7 +589,14 @@ impl LinearHttpClient {
             });
         }
 
-        let parsed: Value = serde_json::from_str(&text).map_err(|err| {
+        let body_bytes = read_bounded_body_strict(
+            &mut response,
+            self.max_response_bytes,
+            self.auth.raw_secret(),
+        )
+        .await?;
+
+        let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|err| {
             LinearSyncError::Decode(redact_secret_occurrences(
                 &err.to_string(),
                 self.auth.raw_secret(),
@@ -432,18 +607,58 @@ impl LinearHttpClient {
     }
 }
 
+async fn read_bounded_body_strict(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    raw_secret: &str,
+) -> Result<Vec<u8>, LinearSyncError> {
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(LinearSyncError::ResponseTooLarge { max_bytes });
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        LinearSyncError::Http(redact_secret_occurrences(&err.to_string(), raw_secret))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LinearSyncError::ResponseTooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_body_truncating(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    raw_secret: &str,
+) -> Result<Vec<u8>, LinearSyncError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        LinearSyncError::Http(redact_secret_occurrences(&err.to_string(), raw_secret))
+    })? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 fn collect_resource_nodes(
-    data: &Value,
-    connection_key: &str,
+    connection: &Value,
     resource: ResourceKind,
     observed_at: DateTime<Utc>,
     out: &mut Vec<NormalizedLinearEvent>,
 ) {
-    let Some(nodes) = data
-        .get(connection_key)
-        .and_then(|conn| conn.get("nodes"))
-        .and_then(Value::as_array)
-    else {
+    let Some(nodes) = connection.get("nodes").and_then(Value::as_array) else {
         return;
     };
 

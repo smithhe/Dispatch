@@ -1,18 +1,18 @@
 use anyhow::Context;
 use dispatch_core::ServerConfig;
+use dispatch_server::linear_subscriptions::build_safe_env_filter;
 use dispatch_server::{AppState, build_router};
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,dispatch_server=debug")),
-        )
+        .with_env_filter(build_safe_env_filter(
+            std::env::var("RUST_LOG").ok().as_deref(),
+            "info,dispatch_server=debug",
+        ))
         .init();
 
     let config = ServerConfig::from_env().context("failed to load Dispatch server config")?;

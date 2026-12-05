@@ -14,10 +14,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_server::linear_subscriptions::{
     DEFAULT_LINEAR_HTTP_URL, DEFAULT_LINEAR_WS_URL, LinearAuth, LinearHttpClient,
     LinearSubscriptionClient, LinearSubscriptionConfig, LiveProbeReport, NormalizedLinearEvent,
-    SessionCommand, SubscriptionOperation, default_linear_subscriptions,
+    SessionCommand, SubscriptionOperation, build_safe_env_filter, default_linear_subscriptions,
+    evaluate_private_subscription_gate,
 };
 use tokio::sync::mpsc;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -177,10 +177,10 @@ async fn main() -> anyhow::Result<()> {
 
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,dispatch_server=info")),
-        )
+        .with_env_filter(build_safe_env_filter(
+            std::env::var("RUST_LOG").ok().as_deref(),
+            "info,dispatch_server=info",
+        ))
         .init();
 
     let cli = CliArgs::parse()?;
@@ -229,44 +229,45 @@ async fn run_probe(
         config.http_url.clone(),
         config.auth.clone(),
         config.http_timeout,
-    )?;
+    )?
+    .with_max_response_bytes(config.max_http_response_bytes)?;
     let ws_client = LinearSubscriptionClient::new(config.clone())?;
 
     let schema = http_client
         .introspect_schema()
         .await
         .context("failed to introspect Linear GraphQL schema")?;
-    let websocket = ws_client.probe_websocket_endpoint().await;
+    let probe_operation =
+        if schema.subscription_type_name.is_some() && !schema.subscription_fields.is_empty() {
+            default_linear_subscriptions()
+                .into_iter()
+                .find(|op| {
+                    schema
+                        .subscription_fields
+                        .iter()
+                        .any(|f| op.payload.query.contains(&f.name))
+                })
+                .or_else(|| {
+                    schema.subscription_fields.first().map(|f| {
+                        SubscriptionOperation::new(
+                            "probe-sub",
+                            format!("subscription DispatchProbe {{ {} {{ id }} }}", f.name),
+                        )
+                    })
+                })
+        } else {
+            None
+        };
+    let websocket = ws_client
+        .probe_websocket_endpoint_with_subscription(probe_operation.as_ref())
+        .await;
     let since = Utc::now() - ChronoDuration::minutes(catchup_lookback_mins.max(1));
     let catchup = http_client
         .probe_catchup(since, config.catchup_limit_per_resource)
         .await;
 
-    let mut gaps = Vec::new();
-    if !schema.viewer_authenticated {
-        gaps.push("Personal API key failed viewer authentication".to_string());
-    }
-    if schema.subscription_type_name.is_none() || schema.subscription_fields.is_empty() {
-        gaps.push(
-            "GraphQL schema exposes no root subscriptionType / subscription fields".to_string(),
-        );
-    }
-    if !websocket.upgrade_succeeded || !websocket.connection_ack_received {
-        let detail = websocket
-            .error
-            .clone()
-            .unwrap_or_else(|| "WebSocket handshake did not complete".to_string());
-        gaps.push(format!(
-            "Outbound graphql-transport-ws connection failed: {detail}"
-        ));
-    }
-
-    let passes_private_subscription_gate = gaps.is_empty();
-    let gap_summary = if gaps.is_empty() {
-        None
-    } else {
-        Some(gaps.join("; "))
-    };
+    let (passes_private_subscription_gate, gap_summary) =
+        evaluate_private_subscription_gate(&schema, &websocket, &catchup);
 
     let report = LiveProbeReport {
         probed_at: Utc::now(),
@@ -304,7 +305,8 @@ async fn run_watch(
         config.http_url.clone(),
         config.auth.clone(),
         config.http_timeout,
-    )?;
+    )?
+    .with_max_response_bytes(config.max_http_response_bytes)?;
     let ws_client = LinearSubscriptionClient::new(config)?;
     let (event_tx, mut event_rx) = mpsc::channel::<NormalizedLinearEvent>(256);
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
@@ -341,14 +343,7 @@ async fn run_watch(
     });
 
     let metrics = ws_client
-        .run_with_reconnect(
-            operations,
-            event_tx,
-            cmd_rx,
-            Some(Utc::now()),
-            Some(http_client),
-            None,
-        )
+        .run_with_reconnect(operations, event_tx, cmd_rx, None, Some(http_client), None)
         .await?;
     let events = collector.await.unwrap_or_default();
 
