@@ -167,8 +167,48 @@ type CatchUpFuture = BoxFuture<
 struct InFlightCatchUpBatch {
     remaining: usize,
     generation: u64,
-    advance_anchor: DateTime<Utc>,
+    started_at: DateTime<Utc>,
     succeeded_floor: ResourceWatermarks,
+    resource_server_times: ResourceWatermarks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloorSource {
+    ServerDate,
+    LocalFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnseenFloor {
+    ts: DateTime<Utc>,
+    source: FloorSource,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UnseenResourceFloors {
+    issues: Option<UnseenFloor>,
+    comments: Option<UnseenFloor>,
+    projects: Option<UnseenFloor>,
+}
+
+impl UnseenResourceFloors {
+    const fn get(&self, resource: ResourceKind) -> Option<UnseenFloor> {
+        match resource {
+            ResourceKind::Issue => self.issues,
+            ResourceKind::Comment => self.comments,
+            ResourceKind::Project => self.projects,
+            ResourceKind::Unknown => None,
+        }
+    }
+
+    fn set(&mut self, resource: ResourceKind, value: Option<UnseenFloor>) {
+        match resource {
+            ResourceKind::Issue => self.issues = value,
+            ResourceKind::Comment => self.comments = value,
+            ResourceKind::Project => self.projects = value,
+            ResourceKind::Unknown => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,9 +561,9 @@ impl LinearSubscriptionClient {
         } else {
             ResourceWatermarks::default()
         };
-        // Per-resource fallback floors captured right before sending the first `subscribe` frame
-        // for any resource without an initial or observed watermark.
-        let mut unseen_resource_floors = ResourceWatermarks::default();
+        // Per-resource fallback floors (with provenance) captured before the first `subscribe`
+        // frame for any resource without an initial or observed watermark.
+        let mut unseen_resource_floors = UnseenResourceFloors::default();
         let mut unseen_floors_initialized = false;
 
         let op_map: HashMap<String, SubscriptionOperation> = operations
@@ -628,11 +668,18 @@ impl LinearSubscriptionClient {
             }
 
             // Snapshot a skew-safe pre-subscribe floor BEFORE sending the first `subscribe` frame
-            // (preferring the server's HTTP `Date` header from the upgrade response, falling back
+            // (preferring the server's HTTP `Date` header minus 1s truncation margin, falling back
             // to `Utc::now() - CLOCK_SKEW_SAFETY_MARGIN`), but only latch `unseen_resource_floors`
             // after all `subscribe` frames succeed so a mid-loop send failure doesn't strand state.
             let pre_subscribe_floor = parse_http_date_header(response.headers())
-                .unwrap_or_else(|| local_skew_safe_floor(Utc::now()));
+                .map(|server_date| UnseenFloor {
+                    ts: server_date - ChronoDuration::seconds(1),
+                    source: FloorSource::ServerDate,
+                })
+                .unwrap_or_else(|| UnseenFloor {
+                    ts: local_skew_safe_floor(Utc::now()),
+                    source: FloorSource::LocalFallback,
+                });
 
             // Subscribe before starting catch-up so events occurring during catch-up are buffered
             // on the socket and deduplicated cleanly by DedupeCache.
@@ -788,20 +835,18 @@ impl LinearSubscriptionClient {
                         let generation_current = completed_gen == catchup_generation;
                         match result {
                             Ok(outcome) => {
-                                let advance_anchor = outcome
-                                    .server_time
-                                    .unwrap_or_else(|| local_skew_safe_floor(started_at));
                                 let succeeded_floor =
                                     completed_floor.select_resources(&outcome.succeeded_resources);
                                 if !outcome.succeeded_resources.is_empty() {
                                     if outcome.events.is_empty() {
                                         if generation_current {
-                                            pending_catchup.clear_matching(&succeeded_floor);
-                                            advance_unseen_floors_after_catchup(
+                                            apply_catchup_completion(
+                                                &mut pending_catchup,
                                                 &mut unseen_resource_floors,
                                                 &live_watermarks,
                                                 &succeeded_floor,
-                                                advance_anchor,
+                                                &outcome.resource_server_times,
+                                                started_at,
                                             );
                                         }
                                     } else {
@@ -813,8 +858,10 @@ impl LinearSubscriptionClient {
                                             InFlightCatchUpBatch {
                                                 remaining: outcome.events.len(),
                                                 generation: completed_gen,
-                                                advance_anchor,
+                                                started_at,
                                                 succeeded_floor,
+                                                resource_server_times: outcome
+                                                    .resource_server_times,
                                             },
                                         );
                                         for event in outcome.events {
@@ -939,12 +986,13 @@ impl LinearSubscriptionClient {
                                     if let Some(batch) = finished_batch
                                         && batch.generation == catchup_generation
                                     {
-                                        pending_catchup.clear_matching(&batch.succeeded_floor);
-                                        advance_unseen_floors_after_catchup(
+                                        apply_catchup_completion(
+                                            &mut pending_catchup,
                                             &mut unseen_resource_floors,
                                             &live_watermarks,
                                             &batch.succeeded_floor,
-                                            batch.advance_anchor,
+                                            &batch.resource_server_times,
+                                            batch.started_at,
                                         );
                                         if pending_catchup.is_empty() {
                                             catchup_backoff.reset();
@@ -1226,23 +1274,20 @@ impl LinearSubscriptionClient {
         } else {
             live_watermarks.clone()
         };
-        if catchup_enabled {
+        if catchup_enabled && unseen_floors_initialized {
             // Preserve unseen-resource fallback floors on graceful shutdown / consumer drop so
-            // stop-and-resume callers never skip events for quiet resources.
+            // stop-and-resume callers never skip events for quiet resources, without fabricating
+            // checkpoints for unsubscribed resources or pulling server-anchored floors backward.
             let live_min = live_watermarks.overall_min();
             for resource in [
                 ResourceKind::Issue,
                 ResourceKind::Comment,
                 ResourceKind::Project,
             ] {
-                if safe_checkpoint.get(resource).is_none() {
-                    let floor = match (unseen_resource_floors.get(resource), live_min) {
-                        (Some(unseen), Some(sibling)) => Some(unseen.min(sibling)),
-                        (Some(unseen), None) => Some(unseen),
-                        (None, Some(sibling)) => Some(sibling),
-                        (None, None) => None,
-                    };
-                    safe_checkpoint.set(resource, floor);
+                if safe_checkpoint.get(resource).is_none()
+                    && let Some(unseen) = unseen_resource_floors.get(resource)
+                {
+                    safe_checkpoint.set(resource, Some(effective_unseen_floor(unseen, live_min)));
                 }
             }
         }
@@ -1309,10 +1354,24 @@ impl LinearSubscriptionClient {
     }
 }
 
+fn effective_unseen_floor(unseen: UnseenFloor, live_min: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    match unseen.source {
+        // Server-anchored floors come from an authoritative HTTP `Date` header and must not be
+        // pulled backward by a stale sibling's watermark.
+        FloorSource::ServerDate => unseen.ts,
+        // Uncalibrated local fallbacks clamp to `live_min` so positive host skew cannot jump
+        // ahead of server timestamps observed on sibling resources.
+        FloorSource::LocalFallback => match live_min {
+            Some(sibling) => unseen.ts.min(sibling),
+            None => unseen.ts,
+        },
+    }
+}
+
 fn record_disconnect_floor(
     pending_catchup: &mut ResourceWatermarks,
     live_watermarks: &ResourceWatermarks,
-    unseen_resource_floors: &ResourceWatermarks,
+    unseen_resource_floors: &UnseenResourceFloors,
 ) {
     let live_min = live_watermarks.overall_min();
     for resource in [
@@ -1325,16 +1384,10 @@ fn record_disconnect_floor(
         }
         let floor = if let Some(own) = live_watermarks.get(resource) {
             Some(own)
+        } else if let Some(unseen) = unseen_resource_floors.get(resource) {
+            Some(effective_unseen_floor(unseen, live_min))
         } else {
-            // For a resource that has never seen its own event, take the earlier of its
-            // pre-subscribe fallback floor and `live_min` so neither real-time sibling lag nor
-            // host-vs-server clock skew can skip events.
-            match (unseen_resource_floors.get(resource), live_min) {
-                (Some(unseen), Some(sibling)) => Some(unseen.min(sibling)),
-                (Some(unseen), None) => Some(unseen),
-                (None, Some(sibling)) => Some(sibling),
-                (None, None) => None,
-            }
+            live_min
         };
         pending_catchup.set(resource, floor);
     }
@@ -1346,24 +1399,84 @@ fn local_skew_safe_floor(now: DateTime<Utc>) -> DateTime<Utc> {
     now - margin
 }
 
-fn advance_unseen_floors_after_catchup(
-    unseen_resource_floors: &mut ResourceWatermarks,
+fn apply_catchup_completion(
+    pending_catchup: &mut ResourceWatermarks,
+    unseen_resource_floors: &mut UnseenResourceFloors,
     live_watermarks: &ResourceWatermarks,
     succeeded_floor: &ResourceWatermarks,
-    advance_anchor: DateTime<Utc>,
+    resource_server_times: &ResourceWatermarks,
+    catchup_started_at: DateTime<Utc>,
 ) {
     for resource in [
         ResourceKind::Issue,
         ResourceKind::Comment,
         ResourceKind::Project,
     ] {
-        if succeeded_floor.get(resource).is_none() {
+        let Some(queried_floor) = succeeded_floor.get(resource) else {
             continue;
-        }
+        };
+
         if live_watermarks.get(resource).is_some() {
             unseen_resource_floors.set(resource, None);
-        } else if let Some(existing) = unseen_resource_floors.get(resource) {
-            unseen_resource_floors.set(resource, Some(existing.max(advance_anchor)));
+            if pending_catchup.get(resource) == Some(queried_floor) {
+                pending_catchup.set(resource, None);
+            }
+            continue;
+        }
+
+        let existing = unseen_resource_floors.get(resource);
+        match resource_server_times.get(resource) {
+            Some(server_ts) => {
+                // If an uncalibrated local fallback overshot the server's authoritative clock,
+                // re-anchor to `server_ts` and retain recovery so a calibrated sweep runs next.
+                if existing.is_some_and(|e| e.source == FloorSource::LocalFallback)
+                    && queried_floor > server_ts
+                {
+                    unseen_resource_floors.set(
+                        resource,
+                        Some(UnseenFloor {
+                            ts: server_ts,
+                            source: FloorSource::ServerDate,
+                        }),
+                    );
+                    if pending_catchup.get(resource) == Some(queried_floor) {
+                        pending_catchup.set(resource, Some(server_ts));
+                    }
+                } else {
+                    if pending_catchup.get(resource) == Some(queried_floor) {
+                        pending_catchup.set(resource, None);
+                    }
+                    let next_ts = match existing {
+                        Some(e) if e.source == FloorSource::ServerDate => e.ts.max(server_ts),
+                        _ => server_ts,
+                    };
+                    unseen_resource_floors.set(
+                        resource,
+                        Some(UnseenFloor {
+                            ts: next_ts,
+                            source: FloorSource::ServerDate,
+                        }),
+                    );
+                }
+            }
+            None => {
+                if pending_catchup.get(resource) == Some(queried_floor) {
+                    pending_catchup.set(resource, None);
+                }
+                if let Some(e) = existing
+                    && e.source == FloorSource::LocalFallback
+                {
+                    // Never overwrite a `ServerDate` floor with local host time; advance only
+                    // when the existing floor is also a local fallback.
+                    unseen_resource_floors.set(
+                        resource,
+                        Some(UnseenFloor {
+                            ts: e.ts.max(local_skew_safe_floor(catchup_started_at)),
+                            source: FloorSource::LocalFallback,
+                        }),
+                    );
+                }
+            }
         }
     }
 }
@@ -1703,8 +1816,8 @@ where
             }
             Ok(None) => return Err("WebSocket closed during subscribe probe".to_string()),
             Err(_) => {
-                if accept_deadline.is_some() {
-                    // Observation window after pong elapsed with no error/complete/close.
+                if accept_deadline.is_some_and(|deadline| deadline <= probe_deadline) {
+                    // The full observation window after pong elapsed before `probe_deadline`.
                     break;
                 }
                 return Err(format!("subscribe probe timed out after {probe_timeout:?}"));
@@ -1740,14 +1853,34 @@ where
                     }
                 }
                 Ok(ServerMessage::Ping { payload }) => {
-                    if let Ok(pong) = ClientMessage::pong(payload).to_json() {
-                        let _ = ws_stream.send(Message::Text(pong.into())).await;
-                    }
+                    let pong = ClientMessage::pong(payload)
+                        .to_json()
+                        .map_err(|err| err.to_string())?;
+                    let send_deadline = wait_until.min(tokio::time::Instant::now() + io_timeout);
+                    tokio::time::timeout_at(
+                        send_deadline,
+                        ws_stream.send(Message::Text(pong.into())),
+                    )
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "timed out sending pong during subscribe probe after {io_timeout:?}"
+                        )
+                    })?
+                    .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
                 }
                 _ => {}
             },
             Message::Ping(bytes) => {
-                let _ = ws_stream.send(Message::Pong(bytes)).await;
+                let send_deadline = wait_until.min(tokio::time::Instant::now() + io_timeout);
+                tokio::time::timeout_at(send_deadline, ws_stream.send(Message::Pong(bytes)))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "timed out sending WebSocket pong during subscribe probe after {io_timeout:?}"
+                        )
+                    })?
+                    .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
             }
             Message::Close(frame) => {
                 return Err(redact_secret_occurrences(
@@ -2110,5 +2243,118 @@ mod tests {
         assert!(default_linear_subscription_for_field("issueUpdated").is_some());
         assert!(default_linear_subscription_for_field("id").is_none());
         assert!(default_linear_subscription_for_field("team").is_none());
+    }
+
+    #[test]
+    fn unseen_floor_provenance_handles_overshoot_missing_date_and_sibling_isolation() {
+        let server_t0 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let server_t1 = DateTime::parse_from_rfc3339("2026-06-01T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stale_sibling = DateTime::parse_from_rfc3339("2026-06-01T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fast_host_floor = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. Overshot LocalFallback floor is lowered to authoritative ServerDate and retained in
+        //    pending_catchup for a calibrated retry, then clears cleanly on retry.
+        let mut unseen = UnseenResourceFloors::default();
+        unseen.set(
+            ResourceKind::Issue,
+            Some(UnseenFloor {
+                ts: fast_host_floor,
+                source: FloorSource::LocalFallback,
+            }),
+        );
+        let mut pending = ResourceWatermarks {
+            issues: Some(fast_host_floor),
+            ..Default::default()
+        };
+        let live = ResourceWatermarks::default();
+        let succeeded = pending.clone();
+        let server_times = ResourceWatermarks {
+            issues: Some(server_t0),
+            ..Default::default()
+        };
+
+        apply_catchup_completion(
+            &mut pending,
+            &mut unseen,
+            &live,
+            &succeeded,
+            &server_times,
+            fast_host_floor,
+        );
+        assert_eq!(pending.issues, Some(server_t0));
+        assert_eq!(
+            unseen.get(ResourceKind::Issue),
+            Some(UnseenFloor {
+                ts: server_t0,
+                source: FloorSource::ServerDate,
+            })
+        );
+
+        // Calibrated retry from server_t0 clears pending_catchup cleanly.
+        let calibrated_succeeded = pending.clone();
+        apply_catchup_completion(
+            &mut pending,
+            &mut unseen,
+            &live,
+            &calibrated_succeeded,
+            &server_times,
+            fast_host_floor,
+        );
+        assert_eq!(pending.issues, None);
+
+        // 2. When a subsequent sweep omits HTTP Date (None), an existing ServerDate floor is NOT
+        //    overwritten by a fast local host clock.
+        pending.issues = Some(server_t0);
+        let no_date = ResourceWatermarks::default();
+        apply_catchup_completion(
+            &mut pending,
+            &mut unseen,
+            &live,
+            &ResourceWatermarks {
+                issues: Some(server_t0),
+                ..Default::default()
+            },
+            &no_date,
+            fast_host_floor,
+        );
+        assert_eq!(pending.issues, None);
+        assert_eq!(
+            unseen.get(ResourceKind::Issue),
+            Some(UnseenFloor {
+                ts: server_t0,
+                source: FloorSource::ServerDate,
+            })
+        );
+
+        // 3. ServerDate floor is NOT pulled backward by a stale sibling's watermark, whereas a
+        //    LocalFallback floor IS clamped to the sibling's server timestamp.
+        assert_eq!(
+            effective_unseen_floor(
+                UnseenFloor {
+                    ts: server_t1,
+                    source: FloorSource::ServerDate,
+                },
+                Some(stale_sibling)
+            ),
+            server_t1
+        );
+        assert_eq!(
+            effective_unseen_floor(
+                UnseenFloor {
+                    ts: fast_host_floor,
+                    source: FloorSource::LocalFallback,
+                },
+                Some(stale_sibling)
+            ),
+            stale_sibling
+        );
     }
 }
