@@ -32,7 +32,7 @@ const MAX_PENDING_LIVE_DELIVERY: usize = 1_024;
 const SUBSCRIBE_PROBE_CORRELATED_GRACE: Duration = Duration::from_millis(150);
 const SUBSCRIBE_PROBE_UNCORRELATED_WINDOW: Duration = Duration::from_millis(500);
 const CLOCK_SKEW_SAFETY_MARGIN: Duration = Duration::from_secs(60);
-const UPGRADE_DATE_CALIBRATION_TOLERANCE: Duration = Duration::from_secs(2);
+const UPGRADE_DATE_CALIBRATION_TOLERANCE: Duration = Duration::from_secs(1);
 
 /// A GraphQL subscription operation to register after `connection_ack`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +159,6 @@ type CatchUpFuture = BoxFuture<
     'static,
     (
         u64,
-        DateTime<Utc>,
         Instant,
         ResourceWatermarks,
         Result<CatchUpBatchOutcome, LinearSyncError>,
@@ -169,7 +168,6 @@ type CatchUpFuture = BoxFuture<
 struct InFlightCatchUpBatch {
     remaining: usize,
     generation: u64,
-    started_at: DateTime<Utc>,
     started_instant: Instant,
     succeeded_floor: ResourceWatermarks,
     resource_server_times: ResourceWatermarks,
@@ -849,7 +847,7 @@ impl LinearSubscriptionClient {
                             .await
                     }, if catchup_fut.is_some() => {
                         catchup_fut = None;
-                        let (completed_gen, started_at, started_instant, completed_floor, result) =
+                        let (completed_gen, started_instant, completed_floor, result) =
                             catchup_res;
                         let generation_current = completed_gen == catchup_generation;
                         match result {
@@ -866,7 +864,7 @@ impl LinearSubscriptionClient {
                                                 &succeeded_floor,
                                                 &outcome.resource_server_times,
                                                 &outcome.resource_server_instants,
-                                                started_at,
+                                                self.config.catchup_overlap,
                                                 started_instant,
                                             );
                                         }
@@ -879,7 +877,6 @@ impl LinearSubscriptionClient {
                                             InFlightCatchUpBatch {
                                                 remaining: outcome.events.len(),
                                                 generation: completed_gen,
-                                                started_at,
                                                 started_instant,
                                                 succeeded_floor,
                                                 resource_server_times: outcome
@@ -1022,7 +1019,7 @@ impl LinearSubscriptionClient {
                                             &batch.succeeded_floor,
                                             &batch.resource_server_times,
                                             &batch.resource_server_instants,
-                                            batch.started_at,
+                                            self.config.catchup_overlap,
                                             batch.started_instant,
                                         );
                                         if pending_catchup.is_empty() {
@@ -1439,11 +1436,13 @@ fn apply_catchup_completion(
     succeeded_floor: &ResourceWatermarks,
     resource_server_times: &ResourceWatermarks,
     resource_server_instants: &ResourceInstants,
-    catchup_started_at: DateTime<Utc>,
+    catchup_overlap: Duration,
     catchup_started_instant: Instant,
 ) {
+    let overlap_chrono =
+        ChronoDuration::from_std(catchup_overlap).unwrap_or_else(|_| ChronoDuration::zero());
     let upgrade_tolerance = ChronoDuration::from_std(UPGRADE_DATE_CALIBRATION_TOLERANCE)
-        .unwrap_or_else(|_| ChronoDuration::seconds(2));
+        .unwrap_or_else(|_| ChronoDuration::seconds(1));
 
     for resource in [
         ResourceKind::Issue,
@@ -1453,6 +1452,8 @@ fn apply_catchup_completion(
         let Some(queried_floor) = succeeded_floor.get(resource) else {
             continue;
         };
+        // Actual `$since` sent on the wire after applying `catchup_overlap`.
+        let queried_since = queried_floor - overlap_chrono;
 
         let existing = unseen_resource_floors.get(resource);
         let server_sample = resource_server_times.get(resource).map(|server_ts| {
@@ -1463,9 +1464,11 @@ fn apply_catchup_completion(
         });
 
         // Calibrate any uncalibrated floor (`LocalFallback` or `UpgradeDate`) by projecting the
-        // GraphQL `server_ts` back to `existing.captured_at` using monotonic elapsed time. This
-        // detects overshoot even after long outages/sessions and rewinds recovery to before the
-        // outage/subscribe boundary rather than reconnect time.
+        // GraphQL `server_ts` back to `existing.captured_at` using monotonic elapsed time.
+        // Because `fetch_resource_pages` already subtracts `request_elapsed + 1s`,
+        // `calibrated_floor <= S_0 - 1s`, so comparing the actual queried `$since` against
+        // `calibrated_floor + 1s <= S_0` avoids both missed-event gaps under zero overlap and
+        // redundant retries when upgrade/GraphQL clocks match.
         let overshoot_calibrated_floor = server_sample.and_then(|(server_ts, sample_instant)| {
             existing.and_then(|e| {
                 let elapsed = sample_instant.saturating_duration_since(e.captured_at);
@@ -1474,9 +1477,9 @@ fn apply_catchup_completion(
                 let calibrated_floor = server_ts - elapsed_chrono;
                 match e.source {
                     FloorSource::LocalFallback => {
-                        (queried_floor > calibrated_floor).then_some(calibrated_floor)
+                        (queried_since > calibrated_floor).then_some(calibrated_floor)
                     }
-                    FloorSource::UpgradeDate => (queried_floor
+                    FloorSource::UpgradeDate => (queried_since
                         > calibrated_floor + upgrade_tolerance)
                         .then_some(calibrated_floor),
                     FloorSource::CatchUpServerDate => None,
@@ -1516,46 +1519,26 @@ fn apply_catchup_completion(
             pending_catchup.set(resource, None);
         }
 
-        match server_sample {
-            Some((server_ts, sample_instant)) => {
-                let (next_ts, next_captured_at) = match existing {
-                    Some(e) if e.source == FloorSource::CatchUpServerDate && e.ts >= server_ts => {
-                        (e.ts, e.captured_at)
-                    }
-                    _ => (server_ts, sample_instant),
-                };
-                unseen_resource_floors.set(
-                    resource,
-                    Some(UnseenFloor {
-                        ts: next_ts,
-                        source: FloorSource::CatchUpServerDate,
-                        captured_at: next_captured_at,
-                    }),
-                );
-            }
-            None => {
-                if let Some(e) = existing
-                    && e.source == FloorSource::LocalFallback
-                {
-                    // Never overwrite a server-dated floor with local host time; advance only
-                    // when the existing floor is also a local fallback.
-                    let next_local_ts = local_skew_safe_floor(catchup_started_at);
-                    let (next_ts, next_captured_at) = if next_local_ts > e.ts {
-                        (next_local_ts, catchup_started_instant)
-                    } else {
-                        (e.ts, e.captured_at)
-                    };
-                    unseen_resource_floors.set(
-                        resource,
-                        Some(UnseenFloor {
-                            ts: next_ts,
-                            source: FloorSource::LocalFallback,
-                            captured_at: next_captured_at,
-                        }),
-                    );
+        if let Some((server_ts, sample_instant)) = server_sample {
+            let (next_ts, next_captured_at) = match existing {
+                Some(e) if e.source == FloorSource::CatchUpServerDate && e.ts >= server_ts => {
+                    (e.ts, e.captured_at)
                 }
-            }
+                _ => (server_ts, sample_instant),
+            };
+            unseen_resource_floors.set(
+                resource,
+                Some(UnseenFloor {
+                    ts: next_ts,
+                    source: FloorSource::CatchUpServerDate,
+                    captured_at: next_captured_at,
+                }),
+            );
         }
+        // When `server_sample` is `None` (no HTTP `Date` header), leave any existing unseen floor
+        // (`CatchUpServerDate`, `UpgradeDate`, or `LocalFallback`) pinned at its original `ts` and
+        // `captured_at` so a later dated sweep can still calibrate across the full uncalibrated
+        // interval and local host time never overwrites server time.
     }
 }
 
@@ -1568,7 +1551,6 @@ fn spawn_catchup_future(
     max_pages_per_resource: usize,
 ) -> CatchUpFuture {
     let client = http_client.clone();
-    let started_at = Utc::now();
     let started_instant = Instant::now();
     let query_windows = floor_snapshot.with_overlap(overlap);
     Box::pin(async move {
@@ -1579,13 +1561,7 @@ fn spawn_catchup_future(
                 max_pages_per_resource,
             )
             .await;
-        (
-            generation,
-            started_at,
-            started_instant,
-            floor_snapshot,
-            result,
-        )
+        (generation, started_instant, floor_snapshot, result)
     })
 }
 
@@ -2398,7 +2374,7 @@ mod tests {
             &succeeded,
             &server_times,
             &server_instants,
-            fast_host_floor,
+            Duration::ZERO,
             t_after_40s,
         );
         assert_eq!(pending.issues, Some(server_t0));
@@ -2421,7 +2397,7 @@ mod tests {
             &calibrated_succeeded,
             &server_times,
             &server_instants,
-            fast_host_floor,
+            Duration::ZERO,
             t_after_40s,
         );
         assert_eq!(pending.issues, None);
@@ -2471,14 +2447,14 @@ mod tests {
                 issues: Some(t_after_600s),
                 ..Default::default()
             },
-            fast_host_floor,
+            Duration::ZERO,
             t_after_600s,
         );
         assert_eq!(long_pending.issues, Some(server_t0));
         assert_eq!(long_unseen.get(ResourceKind::Issue), None);
 
-        // 2. When a subsequent sweep omits HTTP Date (None), an existing CatchUpServerDate floor
-        //    is NOT overwritten by a fast local host clock.
+        // 2a. When a subsequent sweep omits HTTP Date (None), an existing CatchUpServerDate floor
+        //     is NOT overwritten by a fast local host clock.
         pending.issues = Some(server_t_plus_40s);
         let no_date = ResourceWatermarks::default();
         let no_instants = ResourceInstants::default();
@@ -2492,7 +2468,7 @@ mod tests {
             },
             &no_date,
             &no_instants,
-            fast_host_floor,
+            Duration::ZERO,
             t_after_600s,
         );
         assert_eq!(pending.issues, None);
@@ -2505,20 +2481,87 @@ mod tests {
             })
         );
 
-        // 3. UpgradeDate vs CatchUpServerDate:
-        //    - An ahead WS upgrade proxy Date rewinds to calibrated GraphQL time and retries.
-        let ahead_proxy_floor = server_t0 + ChronoDuration::seconds(30);
+        // 2b. When an undated sweep runs against a LocalFallback floor, both `ts` and the original
+        //     pre-outage `captured_at` remain pinned so a later dated sweep still rewinds across
+        //     the entire uncalibrated interval back to `t0`.
+        let mut undated_unseen = UnseenResourceFloors::default();
+        undated_unseen.set(
+            ResourceKind::Issue,
+            Some(UnseenFloor {
+                ts: fast_host_floor,
+                source: FloorSource::LocalFallback,
+                captured_at: t0,
+            }),
+        );
+        let mut undated_pending = ResourceWatermarks {
+            issues: Some(fast_host_floor),
+            ..Default::default()
+        };
+        apply_catchup_completion(
+            &mut undated_pending,
+            &mut undated_unseen,
+            &live,
+            &ResourceWatermarks {
+                issues: Some(fast_host_floor),
+                ..Default::default()
+            },
+            &no_date,
+            &no_instants,
+            Duration::ZERO,
+            t_after_40s,
+        );
+        assert_eq!(undated_pending.issues, None);
+        assert_eq!(
+            undated_unseen.get(ResourceKind::Issue),
+            Some(UnseenFloor {
+                ts: fast_host_floor,
+                source: FloorSource::LocalFallback,
+                captured_at: t0,
+            })
+        );
+        // Subsequent dated sweep at t0 + 600s still projects back to t0 (server_t0), not t0 + 40s.
+        undated_pending.issues = Some(fast_host_floor);
+        apply_catchup_completion(
+            &mut undated_pending,
+            &mut undated_unseen,
+            &live,
+            &ResourceWatermarks {
+                issues: Some(fast_host_floor),
+                ..Default::default()
+            },
+            &ResourceWatermarks {
+                issues: Some(server_t_plus_600s),
+                ..Default::default()
+            },
+            &ResourceInstants {
+                issues: Some(t_after_600s),
+                ..Default::default()
+            },
+            Duration::ZERO,
+            t_after_600s,
+        );
+        assert_eq!(undated_pending.issues, Some(server_t0));
+
+        // 3. UpgradeDate vs CatchUpServerDate (comparing actual queried `since = floor - overlap`
+        //    against `calibrated_floor + 1s`):
+        //    - With `catchup_overlap = 0`, a +2s WS proxy clock skew (`queried_floor = 10:00:01Z`,
+        //      `calibrated_floor = 09:59:59.030Z`, `calibrated_floor + 1s = 10:00:00.030Z`) MUST
+        //      detect overshoot and rewind to `calibrated_floor` so events at `10:00:00.500Z` are
+        //      never skipped.
+        let proxy_skew_floor = server_t0 + ChronoDuration::seconds(1);
+        let calibrated_just_before = server_t0 - ChronoDuration::milliseconds(970);
+        let server_ts_skew = calibrated_just_before + ChronoDuration::seconds(40);
         let mut proxy_unseen = UnseenResourceFloors::default();
         proxy_unseen.set(
             ResourceKind::Comment,
             Some(UnseenFloor {
-                ts: ahead_proxy_floor,
+                ts: proxy_skew_floor,
                 source: FloorSource::UpgradeDate,
                 captured_at: t0,
             }),
         );
         let mut proxy_pending = ResourceWatermarks {
-            comments: Some(ahead_proxy_floor),
+            comments: Some(proxy_skew_floor),
             ..Default::default()
         };
         apply_catchup_completion(
@@ -2526,32 +2569,78 @@ mod tests {
             &mut proxy_unseen,
             &live,
             &ResourceWatermarks {
-                comments: Some(ahead_proxy_floor),
+                comments: Some(proxy_skew_floor),
                 ..Default::default()
             },
             &ResourceWatermarks {
-                comments: Some(server_t_plus_40s),
+                comments: Some(server_ts_skew),
                 ..Default::default()
             },
             &ResourceInstants {
                 comments: Some(t_after_40s),
                 ..Default::default()
             },
-            fast_host_floor,
+            Duration::ZERO,
             t_after_40s,
         );
-        assert_eq!(proxy_pending.comments, Some(server_t0));
+        assert_eq!(proxy_pending.comments, Some(calibrated_just_before));
         assert_eq!(
             proxy_unseen.get(ResourceKind::Comment),
             Some(UnseenFloor {
-                ts: server_t0,
+                ts: calibrated_just_before,
                 source: FloorSource::CatchUpServerDate,
                 captured_at: t0,
             })
         );
 
-        //    - A matched WS upgrade Date (within 2s truncation/jitter tolerance) does NOT trigger a
-        //      redundant retry and promotes cleanly to CatchUpServerDate.
+        //    - With default 5s `catchup_overlap`, the same +2s proxy skew already queried
+        //      `since = 09:59:56Z <= calibrated_floor + 1s`, so no redundant retry is needed and
+        //      it promotes directly to CatchUpServerDate.
+        let mut overlap_unseen = UnseenResourceFloors::default();
+        overlap_unseen.set(
+            ResourceKind::Comment,
+            Some(UnseenFloor {
+                ts: proxy_skew_floor,
+                source: FloorSource::UpgradeDate,
+                captured_at: t0,
+            }),
+        );
+        let mut overlap_pending = ResourceWatermarks {
+            comments: Some(proxy_skew_floor),
+            ..Default::default()
+        };
+        apply_catchup_completion(
+            &mut overlap_pending,
+            &mut overlap_unseen,
+            &live,
+            &ResourceWatermarks {
+                comments: Some(proxy_skew_floor),
+                ..Default::default()
+            },
+            &ResourceWatermarks {
+                comments: Some(server_ts_skew),
+                ..Default::default()
+            },
+            &ResourceInstants {
+                comments: Some(t_after_40s),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            t_after_40s,
+        );
+        assert_eq!(overlap_pending.comments, None);
+        assert_eq!(
+            overlap_unseen.get(ResourceKind::Comment),
+            Some(UnseenFloor {
+                ts: server_ts_skew,
+                source: FloorSource::CatchUpServerDate,
+                captured_at: t_after_40s,
+            })
+        );
+
+        //    - A matched WS upgrade Date (within 1s truncation tolerance, `queried_floor = S_0 - 1s`,
+        //      `calibrated_floor = S_0 - 2s`, `calibrated_floor + 1s = S_0 - 1s`) does NOT trigger
+        //      a redundant retry even with `catchup_overlap = 0`, and promotes cleanly.
         let matched_upgrade_floor = server_t0 + ChronoDuration::seconds(1);
         let mut matched_unseen = UnseenResourceFloors::default();
         matched_unseen.set(
@@ -2582,7 +2671,7 @@ mod tests {
                 projects: Some(t_after_40s),
                 ..Default::default()
             },
-            fast_host_floor,
+            Duration::ZERO,
             t_after_40s,
         );
         assert_eq!(matched_pending.projects, None);
@@ -2630,5 +2719,154 @@ mod tests {
             ),
             stale_sibling
         );
+    }
+
+    #[tokio::test]
+    async fn probe_subscribe_operation_pong_write_spanning_accept_deadline_succeeds() {
+        use std::io;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+        use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+        use tokio::sync::Notify;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        struct GatedWriteStream {
+            inner: DuplexStream,
+            gate_writes: Arc<AtomicBool>,
+            write_blocked: Arc<Notify>,
+            write_waker: Arc<Mutex<Option<Waker>>>,
+        }
+
+        impl AsyncRead for GatedWriteStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for GatedWriteStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.gate_writes.load(Ordering::SeqCst) {
+                    *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
+                    self.write_blocked.notify_one();
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let gate_writes = Arc::new(AtomicBool::new(false));
+        let write_blocked = Arc::new(Notify::new());
+        let write_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+
+        let gated_client = GatedWriteStream {
+            inner: client_io,
+            gate_writes: Arc::clone(&gate_writes),
+            write_blocked: Arc::clone(&write_blocked),
+            write_waker: Arc::clone(&write_waker),
+        };
+        let mut client_ws =
+            WebSocketStream::from_raw_socket(gated_client, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+
+        let op = SubscriptionOperation::new("probe-sub", "subscription { issueUpdated { id } }");
+        let probe_task = tokio::spawn(async move {
+            probe_subscribe_operation(
+                &mut client_ws,
+                &op,
+                Duration::from_secs(3),
+                Duration::from_secs(2),
+                "secret",
+            )
+            .await
+        });
+
+        let _sub = server_ws.next().await.expect("sub").expect("frame");
+        let barrier = server_ws.next().await.expect("barrier").expect("frame");
+        let barrier_payload = match barrier {
+            Message::Text(t) => serde_json::from_str::<Value>(t.as_ref())
+                .ok()
+                .and_then(|v| v.get("payload").cloned()),
+            _ => None,
+        };
+        // Correlated pong sets `accept_deadline = now + 150ms`.
+        server_ws
+            .send(Message::Text(
+                serde_json::to_string(&ServerMessage::Pong {
+                    payload: barrier_payload,
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        // Gate client writes and send a server ping so the client's pong write is held pending
+        // across `accept_deadline` (150ms) before releasing well within `probe_deadline` (2s).
+        gate_writes.store(true, Ordering::SeqCst);
+        server_ws
+            .send(Message::Text(
+                serde_json::to_string(&ServerMessage::Ping {
+                    payload: Some(json!({ "from": "server-spanning-accept" })),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        write_blocked.notified().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !probe_task.is_finished(),
+            "pong write must stay bounded by probe_deadline rather than failing at accept_deadline"
+        );
+
+        gate_writes.store(false, Ordering::SeqCst);
+        if let Some(waker) = write_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+
+        let pong_frame = server_ws.next().await.expect("pong").expect("frame");
+        match pong_frame {
+            Message::Text(text) => {
+                let parsed: Value = serde_json::from_str(text.as_ref()).expect("json");
+                assert_eq!(parsed.get("type").and_then(Value::as_str), Some("pong"));
+            }
+            other => panic!("expected pong text frame, got {other:?}"),
+        }
+
+        let complete_frame = server_ws.next().await.expect("complete").expect("frame");
+        match complete_frame {
+            Message::Text(text) => {
+                let parsed: Value = serde_json::from_str(text.as_ref()).expect("json");
+                assert_eq!(parsed.get("type").and_then(Value::as_str), Some("complete"));
+            }
+            other => panic!("expected complete text frame, got {other:?}"),
+        }
+
+        let probe_result = probe_task.await.expect("join probe task");
+        assert_eq!(probe_result, Ok(()));
     }
 }

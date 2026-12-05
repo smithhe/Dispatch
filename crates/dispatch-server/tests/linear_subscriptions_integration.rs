@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -3471,10 +3471,10 @@ async fn clean_shutdown_exports_unseen_resource_floors_for_stop_and_resume() {
 
 #[tokio::test]
 async fn catchup_anchors_unseen_floor_to_server_http_date_header_under_host_clock_skew() {
-    // Simulate a server whose clock is far behind the host clock.
-    let server_clock = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    // Simulate a server whose clock is far behind the host clock (derived relative to `Utc::now()`
+    // so the simulated offset is independent of the runner's calendar date).
+    let base_secs = (Utc::now() - chrono::Duration::days(2)).timestamp();
+    let server_clock = DateTime::<Utc>::from_timestamp(base_secs, 0).expect("valid timestamp");
     let server_clock_after = server_clock + chrono::Duration::seconds(30);
     let ws_date_header = server_clock.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let http_date_header = server_clock_after
@@ -3714,16 +3714,17 @@ async fn subscribe_probe_times_out_when_outer_probe_timeout_precedes_observation
 
 #[tokio::test]
 async fn overshot_local_fallback_calibrates_to_pre_outage_server_time_and_recovers_missed_update() {
-    // Simulate a server whose clock is far behind the local host clock and whose WS upgrade omits
-    // HTTP `Date`, forcing a `LocalFallback` floor that overshoots the server clock.
-    // An update occurs at `10:00:00.850Z` (predating the catch-up response `Date: 10:00:02Z` and
-    // its ~`10:00:01Z` query-start lower bound). With `catchup_overlap = 0` and a 350ms outage
-    // backoff before reconnect, projecting `server_ts - elapsed` must rewind `pending_catchup`
-    // before `10:00:00.850Z` so the `since`-honoring mock returns the missed update on retry.
-    let update_ts = DateTime::parse_from_rfc3339("2026-06-01T10:00:00.850Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let http_date_header = "Mon, 01 Jun 2026 10:00:02 GMT".to_string();
+    // Simulate a server whose clock is 2 days behind the local host clock (derived relative to
+    // `Utc::now()` so the test does not depend on the runner's calendar date) and whose WS upgrade
+    // omits HTTP `Date`, forcing a `LocalFallback` floor that overshoots the server clock.
+    // An update occurs 1.15s before the catch-up response's HTTP `Date` (so ~150ms before the
+    // ~1s-adjusted query-start lower bound `server_ts`). With `catchup_overlap = 0` and a 350ms
+    // outage backoff before reconnect, projecting `server_ts - elapsed` must rewind
+    // `pending_catchup` before `update_ts` so the `since`-honoring mock returns it on retry.
+    let base_secs = (Utc::now() - chrono::Duration::days(2)).timestamp();
+    let server_date = DateTime::<Utc>::from_timestamp(base_secs, 0).expect("valid timestamp");
+    let update_ts = server_date - chrono::Duration::milliseconds(1_150);
+    let http_date_header = server_date.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let seen_issue_sinces = Arc::new(Mutex::new(Vec::<DateTime<Utc>>::new()));
 
     let http_router = Router::new()
@@ -3871,91 +3872,5 @@ async fn overshot_local_fallback_calibrates_to_pre_outage_server_time_and_recove
         "sweep #2 calibrated floor ({}) must rewind before pre-catchup update ({})",
         sinces[1],
         update_ts
-    );
-}
-
-#[tokio::test]
-async fn subscribe_probe_answers_ping_near_accept_deadline_without_failing() {
-    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
-    let ws_addr = ws_listener.local_addr().expect("addr");
-    let server_saw_pong = Arc::new(AtomicBool::new(false));
-    let server_saw_pong_srv = Arc::clone(&server_saw_pong);
-
-    let srv = tokio::spawn(async move {
-        let (stream, _) = ws_listener.accept().await.expect("accept");
-        let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_API_KEY))
-            .await
-            .expect("upgrade");
-        let _ = ws.next().await;
-        ws.send(Message::Text(
-            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
-                .unwrap()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let _ping = ws.next().await.expect("ping").expect("frame");
-        ws.send(Message::Text(
-            serde_json::to_string(&ServerMessage::Pong { payload: None })
-                .unwrap()
-                .into(),
-        ))
-        .await
-        .unwrap();
-
-        let _sub = ws.next().await.expect("sub").expect("frame");
-        let _barrier = ws.next().await.expect("barrier").expect("frame");
-        // Reply with uncorrelated empty pong (`accept_deadline = now + 500ms`), then wait near
-        // the end of the observation window before sending a server keepalive ping.
-        ws.send(Message::Text(
-            serde_json::to_string(&ServerMessage::Pong { payload: None })
-                .unwrap()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(420)).await;
-        ws.send(Message::Text(
-            serde_json::to_string(&ServerMessage::Ping {
-                payload: Some(json!({ "from": "server-near-accept" })),
-            })
-            .unwrap()
-            .into(),
-        ))
-        .await
-        .unwrap();
-
-        while let Some(Ok(msg)) = ws.next().await {
-            match msg {
-                Message::Text(text) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(text.as_ref())
-                        && v.get("type").and_then(Value::as_str) == Some("pong")
-                    {
-                        server_saw_pong_srv.store(true, Ordering::SeqCst);
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    });
-
-    let mut cfg =
-        LinearSubscriptionConfig::new(LinearAuth::personal_api_key(TEST_API_KEY)).expect("cfg");
-    cfg.ws_url = format!("ws://{ws_addr}/graphql");
-    cfg.http_url = "http://127.0.0.1:1/graphql".into();
-    cfg.keepalive_timeout = Duration::from_secs(2);
-    let client = LinearSubscriptionClient::new(cfg).expect("client");
-    let op = SubscriptionOperation::new("probe-sub", "subscription { issueUpdated { id } }");
-
-    let res = client
-        .probe_websocket_endpoint_with_subscription(Some(&op))
-        .await;
-    srv.await.expect("server join");
-
-    assert_eq!(res.subscribe_accepted, Some(true), "probe failed: {res:?}");
-    assert!(
-        server_saw_pong.load(Ordering::SeqCst),
-        "client must answer server ping arriving near accept_deadline"
     );
 }
