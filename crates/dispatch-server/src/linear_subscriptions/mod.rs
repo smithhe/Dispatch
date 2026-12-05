@@ -25,12 +25,14 @@ use url::{Host, Url};
 
 pub use backoff::{BackoffPolicy, BackoffState};
 pub use catchup::{
-    CatchUpBatchOutcome, CatchUpProbeResult, IntrospectedField, LinearHttpClient,
-    SchemaIntrospectionReport,
+    AgentActivityAckResult, AgentSessionSchemaReport, CatchUpBatchOutcome, CatchUpProbeResult,
+    IntrospectedField, LinearHttpClient, SchemaIntrospectionReport,
 };
 pub use client::{
-    LinearSubscriptionClient, SessionCommand, SessionMetrics, SubscriptionOperation,
-    WebSocketProbeResult, default_linear_subscription_for_field, default_linear_subscriptions,
+    AgentSubscriptionProbeResult, LinearSubscriptionClient, SessionCommand, SessionMetrics,
+    SubscriptionOperation, WebSocketProbeResult, build_agent_subscription_probe_operations,
+    default_agent_session_subscription_for_field, default_agent_session_subscriptions,
+    default_linear_subscription_for_field, default_linear_subscriptions,
 };
 pub use dedupe::DedupeCache;
 pub use protocol::{
@@ -43,6 +45,10 @@ pub const DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE: usize = 20;
 pub const DEFAULT_CATCHUP_OVERLAP: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Linear's documented responsiveness window for acknowledging a newly created `AgentSession`.
+pub const LINEAR_AGENT_SESSION_SLA_MS: i64 = 10_000;
+/// Target immediate acknowledgement latency for `AgentSession` thought responses.
+pub const TARGET_IMMEDIATE_ACK_MS: i64 = 2_000;
 
 const PROTECTED_TRANSPORT_CRATES: &[&str] = &[
     "tungstenite",
@@ -91,8 +97,28 @@ impl LinearAuth {
         Self::PersonalApiKey(SecretString::new(key))
     }
 
+    /// Creates an OAuth 2.0 bearer credential, normalizing away an optional leading `Bearer `
+    /// prefix so callers cannot accidentally double-prefix the `Authorization` header and
+    /// [`Self::raw_secret`] always returns the bare token for redaction.
     pub fn oauth_bearer(token: impl Into<String>) -> Self {
-        Self::OAuthBearer(SecretString::new(token))
+        let raw = token.into();
+        let trimmed = raw.trim();
+        let stripped = strip_bearer_prefix(trimmed);
+        Self::OAuthBearer(SecretString::new(stripped))
+    }
+
+    pub const fn auth_mode(&self) -> &'static str {
+        match self {
+            Self::PersonalApiKey(_) => "personal_api_key",
+            Self::OAuthBearer(_) => "oauth_bearer",
+        }
+    }
+
+    pub const fn credential_env_key(&self) -> &'static str {
+        match self {
+            Self::PersonalApiKey(_) => "LINEAR_API_KEY",
+            Self::OAuthBearer(_) => "LINEAR_OAUTH_TOKEN",
+        }
     }
 
     pub fn authorization_header_value(&self) -> String {
@@ -110,6 +136,21 @@ impl LinearAuth {
 
     pub fn is_empty(&self) -> bool {
         self.raw_secret().is_empty()
+    }
+}
+
+fn strip_bearer_prefix(value: &str) -> String {
+    if value.eq_ignore_ascii_case("bearer") {
+        return String::new();
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 7
+        && bytes[..6].eq_ignore_ascii_case(b"bearer")
+        && bytes[6].is_ascii_whitespace()
+    {
+        value[6..].trim().to_string()
+    } else {
+        value.to_string()
     }
 }
 
@@ -143,6 +184,8 @@ pub struct LinearSubscriptionConfig {
     pub catchup_overlap: Duration,
     pub max_ws_message_bytes: usize,
     pub max_http_response_bytes: usize,
+    /// When true, watermark gap recovery also queries `agentSessions` alongside issues/comments/projects.
+    pub enable_agent_session_catchup: bool,
 }
 
 impl fmt::Debug for LinearSubscriptionConfig {
@@ -169,6 +212,10 @@ impl fmt::Debug for LinearSubscriptionConfig {
             .field("catchup_overlap", &self.catchup_overlap)
             .field("max_ws_message_bytes", &self.max_ws_message_bytes)
             .field("max_http_response_bytes", &self.max_http_response_bytes)
+            .field(
+                "enable_agent_session_catchup",
+                &self.enable_agent_session_catchup,
+            )
             .finish()
     }
 }
@@ -191,6 +238,7 @@ impl LinearSubscriptionConfig {
             catchup_overlap: DEFAULT_CATCHUP_OVERLAP,
             max_ws_message_bytes: DEFAULT_MAX_WS_MESSAGE_BYTES,
             max_http_response_bytes: DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+            enable_agent_session_catchup: false,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -198,7 +246,12 @@ impl LinearSubscriptionConfig {
 
     pub fn from_env() -> Result<Self, LinearSyncError> {
         let mut map = HashMap::new();
-        for key in ["LINEAR_API_KEY", "LINEAR_GRAPHQL_URL", "LINEAR_WS_URL"] {
+        for key in [
+            "LINEAR_OAUTH_TOKEN",
+            "LINEAR_API_KEY",
+            "LINEAR_GRAPHQL_URL",
+            "LINEAR_WS_URL",
+        ] {
             if let Ok(val) = std::env::var(key) {
                 map.insert(key.to_string(), val);
             }
@@ -207,13 +260,23 @@ impl LinearSubscriptionConfig {
     }
 
     pub fn from_map(env: &HashMap<String, String>) -> Result<Self, LinearSyncError> {
-        let api_key = env
+        let auth = if let Some(oauth_token) = env
+            .get("LINEAR_OAUTH_TOKEN")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            LinearAuth::oauth_bearer(oauth_token)
+        } else if let Some(api_key) = env
             .get("LINEAR_API_KEY")
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
-            .ok_or(LinearSyncError::MissingCredential("LINEAR_API_KEY"))?;
+        {
+            LinearAuth::personal_api_key(api_key)
+        } else {
+            return Err(LinearSyncError::MissingCredential("LINEAR_API_KEY"));
+        };
 
-        let mut cfg = Self::new(LinearAuth::personal_api_key(api_key))?;
+        let mut cfg = Self::new(auth)?;
         if let Some(http_url) = env
             .get("LINEAR_GRAPHQL_URL")
             .map(|value| value.trim())
@@ -234,7 +297,9 @@ impl LinearSubscriptionConfig {
 
     pub fn validate(&self) -> Result<(), LinearSyncError> {
         if self.auth.is_empty() {
-            return Err(LinearSyncError::MissingCredential("LINEAR_API_KEY"));
+            return Err(LinearSyncError::MissingCredential(
+                self.auth.credential_env_key(),
+            ));
         }
         validate_endpoint_url(&self.http_url, "https", "http", "LINEAR_GRAPHQL_URL")?;
         validate_endpoint_url(&self.ws_url, "wss", "ws", "LINEAR_WS_URL")?;
@@ -423,6 +488,8 @@ pub enum ResourceKind {
     Issue,
     Comment,
     Project,
+    AgentSession,
+    AgentActivity,
     Unknown,
 }
 
@@ -432,6 +499,8 @@ impl ResourceKind {
             Self::Issue => "issue",
             Self::Comment => "comment",
             Self::Project => "project",
+            Self::AgentSession => "agent_session",
+            Self::AgentActivity => "agent_activity",
             Self::Unknown => "unknown",
         }
     }
@@ -527,6 +596,8 @@ pub struct ResourceWatermarks {
     pub issues: Option<DateTime<Utc>>,
     pub comments: Option<DateTime<Utc>>,
     pub projects: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_sessions: Option<DateTime<Utc>>,
 }
 
 impl ResourceWatermarks {
@@ -535,6 +606,16 @@ impl ResourceWatermarks {
             issues: ts,
             comments: ts,
             projects: ts,
+            agent_sessions: None,
+        }
+    }
+
+    pub const fn uniform_with_agent_sessions(ts: Option<DateTime<Utc>>) -> Self {
+        Self {
+            issues: ts,
+            comments: ts,
+            projects: ts,
+            agent_sessions: ts,
         }
     }
 
@@ -543,7 +624,8 @@ impl ResourceWatermarks {
             ResourceKind::Issue => &mut self.issues,
             ResourceKind::Comment => &mut self.comments,
             ResourceKind::Project => &mut self.projects,
-            ResourceKind::Unknown => return,
+            ResourceKind::AgentSession => &mut self.agent_sessions,
+            ResourceKind::AgentActivity | ResourceKind::Unknown => return,
         };
         *slot = Some(match *slot {
             Some(existing) if existing > ts => existing,
@@ -556,7 +638,8 @@ impl ResourceWatermarks {
             ResourceKind::Issue => self.issues,
             ResourceKind::Comment => self.comments,
             ResourceKind::Project => self.projects,
-            ResourceKind::Unknown => None,
+            ResourceKind::AgentSession => self.agent_sessions,
+            ResourceKind::AgentActivity | ResourceKind::Unknown => None,
         }
     }
 
@@ -565,22 +648,33 @@ impl ResourceWatermarks {
             ResourceKind::Issue => self.issues = value,
             ResourceKind::Comment => self.comments = value,
             ResourceKind::Project => self.projects = value,
-            ResourceKind::Unknown => {}
+            ResourceKind::AgentSession => self.agent_sessions = value,
+            ResourceKind::AgentActivity | ResourceKind::Unknown => {}
         }
     }
 
     pub fn overall_max(&self) -> Option<DateTime<Utc>> {
-        [self.issues, self.comments, self.projects]
-            .into_iter()
-            .flatten()
-            .max()
+        [
+            self.issues,
+            self.comments,
+            self.projects,
+            self.agent_sessions,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
     }
 
     pub fn overall_min(&self) -> Option<DateTime<Utc>> {
-        [self.issues, self.comments, self.projects]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.issues,
+            self.comments,
+            self.projects,
+            self.agent_sessions,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Returns this resource's own watermark, or falls back to the minimum observed watermark
@@ -602,6 +696,9 @@ impl ResourceWatermarks {
         if self.projects.is_none() {
             self.projects = live.effective_for(ResourceKind::Project);
         }
+        if self.agent_sessions.is_none() && live.agent_sessions.is_some() {
+            self.agent_sessions = live.agent_sessions;
+        }
     }
 
     /// Returns a copy shifted earlier by `overlap` (bounded overlap lookback backed by
@@ -612,6 +709,7 @@ impl ResourceWatermarks {
             issues: self.issues.map(|ts| ts - delta),
             comments: self.comments.map(|ts| ts - delta),
             projects: self.projects.map(|ts| ts - delta),
+            agent_sessions: self.agent_sessions.map(|ts| ts - delta),
         }
     }
 
@@ -627,6 +725,7 @@ impl ResourceWatermarks {
             issues: pick_min(self.issues, other.issues),
             comments: pick_min(self.comments, other.comments),
             projects: pick_min(self.projects, other.projects),
+            agent_sessions: pick_min(self.agent_sessions, other.agent_sessions),
         }
     }
 
@@ -640,6 +739,9 @@ impl ResourceWatermarks {
         }
         if completed.projects.is_some() && self.projects == completed.projects {
             self.projects = None;
+        }
+        if completed.agent_sessions.is_some() && self.agent_sessions == completed.agent_sessions {
+            self.agent_sessions = None;
         }
     }
 
@@ -661,11 +763,19 @@ impl ResourceWatermarks {
             } else {
                 None
             },
+            agent_sessions: if resources.contains(&ResourceKind::AgentSession) {
+                self.agent_sessions
+            } else {
+                None
+            },
         }
     }
 
     pub const fn is_empty(&self) -> bool {
-        self.issues.is_none() && self.comments.is_none() && self.projects.is_none()
+        self.issues.is_none()
+            && self.comments.is_none()
+            && self.projects.is_none()
+            && self.agent_sessions.is_none()
     }
 }
 
@@ -678,7 +788,7 @@ pub fn evaluate_private_subscription_gate(
 ) -> (bool, Option<String>) {
     let mut gaps = Vec::new();
     if !schema.viewer_authenticated {
-        gaps.push("Personal API key failed viewer authentication".to_string());
+        gaps.push("Configured Linear credential failed viewer authentication".to_string());
     }
     let schema_has_subscriptions =
         schema.subscription_type_name.is_some() && !schema.subscription_fields.is_empty();
@@ -740,10 +850,151 @@ pub fn evaluate_private_subscription_gate(
     (passes, summary)
 }
 
+/// Evaluates whether the schema, OAuth WebSocket probe, and `agentSession*` subscription probes
+/// satisfy the outbound `AgentSession` GraphQL subscription capability gate.
+pub fn evaluate_agent_session_gate(
+    schema: &SchemaIntrospectionReport,
+    agent_schema: &AgentSessionSchemaReport,
+    websocket: &WebSocketProbeResult,
+    agent_probes: &[AgentSubscriptionProbeResult],
+) -> (bool, Option<String>) {
+    let mut gaps = Vec::new();
+    if !schema.viewer_authenticated {
+        gaps.push("OAuth credential failed viewer authentication".to_string());
+    }
+    if !websocket.upgrade_succeeded || !websocket.connection_ack_received {
+        let detail = websocket
+            .error
+            .clone()
+            .unwrap_or_else(|| "WebSocket handshake did not complete".to_string());
+        gaps.push(format!(
+            "Outbound graphql-transport-ws connection failed under OAuth auth: {detail}"
+        ));
+    } else {
+        if websocket.negotiated_subprotocol.as_deref() != Some(GRAPHQL_TRANSPORT_WS_PROTOCOL) {
+            gaps.push(format!(
+                "WebSocket negotiated subprotocol {:?} does not match expected `{GRAPHQL_TRANSPORT_WS_PROTOCOL}`",
+                websocket.negotiated_subprotocol
+            ));
+        }
+        if !websocket.keepalive_pong_received {
+            let detail = websocket
+                .error
+                .clone()
+                .unwrap_or_else(|| "no pong received".to_string());
+            gaps.push(format!(
+                "WebSocket keepalive ping/pong verification failed: {detail}"
+            ));
+        }
+    }
+
+    let has_agent_session_created = agent_schema
+        .agent_subscription_fields
+        .iter()
+        .any(|f| f.name == "agentSessionCreated");
+    if !has_agent_session_created {
+        gaps.push(
+            "GraphQL root subscriptionType does not expose `agentSessionCreated`".to_string(),
+        );
+    } else {
+        match agent_probes
+            .iter()
+            .find(|p| p.field_name == "agentSessionCreated")
+        {
+            None => {
+                gaps.push("`agentSessionCreated` subscription operation was not probed".to_string())
+            }
+            Some(probe) if !probe.accepted => {
+                let reason = probe
+                    .error
+                    .as_deref()
+                    .unwrap_or("subscription rejected by server");
+                gaps.push(format!(
+                    "`agentSessionCreated` GraphQL subscription was rejected: {reason}"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    let passes = gaps.is_empty();
+    let summary = if gaps.is_empty() {
+        None
+    } else {
+        Some(gaps.join("; "))
+    };
+    (passes, summary)
+}
+
+/// Redacted latency and immediate-acknowledgement measurement for a single `AgentSession` /
+/// `AgentActivity` event evaluated against Linear's 10-second responsiveness requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionLatencyMeasurement {
+    pub resource: ResourceKind,
+    pub action: String,
+    pub event_timestamp: DateTime<Utc>,
+    pub observed_at: DateTime<Utc>,
+    pub delivery_latency_ms: i64,
+    pub within_10s_sla: bool,
+    pub ack_attempted: bool,
+    pub ack_succeeded: Option<bool>,
+    pub ack_rpc_latency_ms: Option<u64>,
+    pub end_to_end_ack_ms: Option<i64>,
+    pub ack_within_2s_target: Option<bool>,
+    pub ack_within_10s_sla: Option<bool>,
+    pub ack_error: Option<String>,
+    pub field_shape: Vec<String>,
+}
+
+impl AgentSessionLatencyMeasurement {
+    pub fn from_event(event: &NormalizedLinearEvent) -> Self {
+        let delivery_latency_ms = (event.observed_at - event.updated_at).num_milliseconds();
+        Self {
+            resource: event.resource,
+            action: event.action.clone(),
+            event_timestamp: event.updated_at,
+            observed_at: event.observed_at,
+            delivery_latency_ms,
+            within_10s_sla: delivery_latency_ms <= LINEAR_AGENT_SESSION_SLA_MS,
+            ack_attempted: false,
+            ack_succeeded: None,
+            ack_rpc_latency_ms: None,
+            end_to_end_ack_ms: None,
+            ack_within_2s_target: None,
+            ack_within_10s_sla: None,
+            ack_error: None,
+            field_shape: event.field_shape.clone(),
+        }
+    }
+
+    pub fn record_ack_success(&mut self, ack: &AgentActivityAckResult) {
+        let end_to_end_ack_ms = (ack.completed_at - self.event_timestamp).num_milliseconds();
+        self.ack_attempted = true;
+        self.ack_succeeded = Some(ack.success);
+        self.ack_rpc_latency_ms = Some(ack.rpc_latency_ms);
+        self.end_to_end_ack_ms = Some(end_to_end_ack_ms);
+        self.ack_within_2s_target =
+            Some(ack.success && end_to_end_ack_ms <= TARGET_IMMEDIATE_ACK_MS);
+        self.ack_within_10s_sla =
+            Some(ack.success && end_to_end_ack_ms <= LINEAR_AGENT_SESSION_SLA_MS);
+        self.ack_error = None;
+    }
+
+    pub fn record_ack_failure(&mut self, error: String) {
+        self.ack_attempted = true;
+        self.ack_succeeded = Some(false);
+        self.ack_within_2s_target = Some(false);
+        self.ack_within_10s_sla = Some(false);
+        self.ack_error = Some(error);
+    }
+}
+
 /// Combined redacted evidence report from running the live capability probe against Linear.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveProbeReport {
     pub probed_at: DateTime<Utc>,
+    #[serde(default)]
+    pub auth_mode: String,
     pub http_url: String,
     pub ws_url: String,
     pub schema: SchemaIntrospectionReport,
@@ -751,9 +1002,18 @@ pub struct LiveProbeReport {
     pub catchup: CatchUpProbeResult,
     pub passes_private_subscription_gate: bool,
     pub gap_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_schema: Option<AgentSessionSchemaReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_subscription_probes: Vec<AgentSubscriptionProbeResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passes_agent_session_gate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_gap_summary: Option<String>,
 }
 
-/// Scrubs the configured secret and any recognizable Linear token prefix from diagnostic text.
+/// Scrubs the configured secret, recognizable Linear token prefixes, and `Bearer <token>` values
+/// from diagnostic text.
 pub fn redact_secret_occurrences(input: &str, secret: &str) -> String {
     let mut output = if secret.is_empty() {
         input.to_string()
@@ -764,7 +1024,63 @@ pub fn redact_secret_occurrences(input: &str, secret: &str) -> String {
     for prefix in ["lin_api_", "lin_oauth_"] {
         output = redact_prefixed_tokens(&output, prefix);
     }
+    output = redact_bearer_tokens(&output);
     output
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = find_ascii_case_insensitive(rest, "bearer ") {
+        result.push_str(&rest[..idx]);
+        result.push_str(&rest[idx..idx + 7]);
+        let after_prefix = &rest[idx + 7..];
+        let trimmed_ws_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+        result.push_str(&after_prefix[..trimmed_ws_len]);
+        let token_start = &after_prefix[trimmed_ws_len..];
+        if let Some(stripped) = token_start.strip_prefix("[REDACTED]") {
+            result.push_str("[REDACTED]");
+            rest = stripped;
+            continue;
+        }
+        let token_len = token_start
+            .bytes()
+            .take_while(|b| {
+                !b.is_ascii_whitespace()
+                    && *b != b'"'
+                    && *b != b'\''
+                    && *b != b','
+                    && *b != b';'
+                    && *b != b'}'
+                    && *b != b')'
+            })
+            .count();
+        if token_len > 0 {
+            result.push_str("[REDACTED]");
+            rest = &token_start[token_len..];
+        } else {
+            rest = token_start;
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let needle = needle_lower.as_bytes();
+    let bytes = haystack.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=(bytes.len() - needle.len()) {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn redact_prefixed_tokens(input: &str, prefix: &str) -> String {
@@ -1048,5 +1364,169 @@ mod tests {
         assert_eq!(pending.issues, Some(t1));
         assert_eq!(pending.comments, Some(t2));
         assert_eq!(pending.projects, Some(t2));
+    }
+
+    #[test]
+    fn oauth_bearer_normalizes_prefix_and_redacts_in_debug_and_errors() {
+        let auth_raw = LinearAuth::oauth_bearer("opaque_app_token_xyz987");
+        assert_eq!(auth_raw.auth_mode(), "oauth_bearer");
+        assert_eq!(auth_raw.credential_env_key(), "LINEAR_OAUTH_TOKEN");
+        assert_eq!(auth_raw.raw_secret(), "opaque_app_token_xyz987");
+        assert_eq!(
+            auth_raw.authorization_header_value(),
+            "Bearer opaque_app_token_xyz987"
+        );
+
+        let auth_prefixed = LinearAuth::oauth_bearer("  Bearer   opaque_app_token_xyz987  ");
+        assert_eq!(auth_prefixed.raw_secret(), "opaque_app_token_xyz987");
+        assert_eq!(
+            auth_prefixed.authorization_header_value(),
+            "Bearer opaque_app_token_xyz987"
+        );
+
+        let debug = format!("{auth_prefixed:?}");
+        assert!(!debug.contains("opaque_app_token_xyz987"));
+        assert!(debug.contains("OAuthBearer(\"[REDACTED]\")"));
+
+        let mut env = HashMap::new();
+        env.insert(
+            "LINEAR_OAUTH_TOKEN".into(),
+            "Bearer opaque_app_token_xyz987".into(),
+        );
+        env.insert("LINEAR_API_KEY".into(), "lin_api_fallback".into());
+        let cfg = LinearSubscriptionConfig::from_map(&env).expect("valid oauth config");
+        assert_eq!(cfg.auth.auth_mode(), "oauth_bearer");
+        assert_eq!(cfg.auth.raw_secret(), "opaque_app_token_xyz987");
+
+        let scrubbed = redact_secret_occurrences(
+            "upstream rejected Authorization: Bearer other_random_jwt.123.456 and Bearer opaque_app_token_xyz987",
+            cfg.auth.raw_secret(),
+        );
+        assert!(!scrubbed.contains("other_random_jwt"));
+        assert!(!scrubbed.contains("opaque_app_token_xyz987"));
+        assert_eq!(
+            scrubbed,
+            "upstream rejected Authorization: Bearer [REDACTED] and Bearer [REDACTED]"
+        );
+
+        let empty_oauth = LinearSubscriptionConfig::new(LinearAuth::oauth_bearer("Bearer   "));
+        assert!(matches!(
+            empty_oauth,
+            Err(LinearSyncError::MissingCredential("LINEAR_OAUTH_TOKEN"))
+        ));
+    }
+
+    #[test]
+    fn agent_session_gate_and_sla_measurement_evaluate_pass_and_fail_conditions() {
+        let base_schema = SchemaIntrospectionReport {
+            http_status: 200,
+            latency_ms: 42,
+            viewer_authenticated: true,
+            query_type_name: Some("Query".into()),
+            mutation_type_name: Some("Mutation".into()),
+            subscription_type_name: Some("Subscription".into()),
+            subscription_fields: vec![IntrospectedField {
+                name: "agentSessionCreated".into(),
+                description: None,
+                return_type: "AgentSession".into(),
+                arg_names: vec![],
+            }],
+            subscription_object_type_kind: Some("OBJECT".into()),
+            subscription_object_field_names: vec![],
+            graphql_errors: vec![],
+        };
+        let agent_schema = AgentSessionSchemaReport {
+            viewer_is_app: Some(true),
+            agent_subscription_fields: base_schema.subscription_fields.clone(),
+            agent_query_fields: vec![],
+            agent_mutation_fields: vec![],
+            agent_session_type_fields: vec!["id".into(), "status".into()],
+            agent_activity_type_fields: vec!["id".into(), "ephemeral".into()],
+            graphql_errors: vec![],
+        };
+        let ws_ok = WebSocketProbeResult {
+            ws_url: DEFAULT_LINEAR_WS_URL.into(),
+            requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.into(),
+            upgrade_succeeded: true,
+            http_status: Some(101),
+            negotiated_subprotocol: Some(GRAPHQL_TRANSPORT_WS_PROTOCOL.into()),
+            response_headers: std::collections::BTreeMap::new(),
+            connection_ack_received: true,
+            handshake_latency_ms: Some(120),
+            keepalive_pong_received: true,
+            keepalive_rtt_ms: Some(40),
+            subscribe_accepted: Some(true),
+            subscribe_error: None,
+            response_body_snippet: None,
+            error: None,
+        };
+        let accepted = vec![AgentSubscriptionProbeResult {
+            field_name: "agentSessionCreated".into(),
+            operation_id: "agent-session-created".into(),
+            accepted: true,
+            error: None,
+        }];
+        let (pass, summary) =
+            evaluate_agent_session_gate(&base_schema, &agent_schema, &ws_ok, &accepted);
+        assert!(pass, "expected pass, got {summary:?}");
+        assert!(summary.is_none());
+
+        let rejected_created_only_updated_accepted = vec![
+            AgentSubscriptionProbeResult {
+                field_name: "agentSessionCreated".into(),
+                operation_id: "agent-session-created".into(),
+                accepted: false,
+                error: Some("Forbidden".into()),
+            },
+            AgentSubscriptionProbeResult {
+                field_name: "agentSessionUpdated".into(),
+                operation_id: "agent-session-updated".into(),
+                accepted: true,
+                error: None,
+            },
+        ];
+        let (pass, summary) = evaluate_agent_session_gate(
+            &base_schema,
+            &agent_schema,
+            &ws_ok,
+            &rejected_created_only_updated_accepted,
+        );
+        assert!(!pass);
+        assert!(
+            summary
+                .as_deref()
+                .is_some_and(|s| s.contains("agentSessionCreated") && s.contains("Forbidden"))
+        );
+
+        let created = DateTime::parse_from_rfc3339("2026-06-01T10:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let observed = created + ChronoDuration::milliseconds(85);
+        let event = NormalizedLinearEvent {
+            dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+                ResourceKind::AgentSession,
+                "as-1",
+                created,
+            ),
+            resource: ResourceKind::AgentSession,
+            action: "create".into(),
+            entity_id: "as-1".into(),
+            updated_at: created,
+            observed_at: observed,
+            source: EventSource::Subscription,
+            field_shape: vec!["createdAt".into(), "id".into(), "status".into()],
+        };
+        let mut measurement = AgentSessionLatencyMeasurement::from_event(&event);
+        assert_eq!(measurement.delivery_latency_ms, 85);
+        assert!(measurement.within_10s_sla);
+        measurement.record_ack_success(&AgentActivityAckResult {
+            success: true,
+            rpc_latency_ms: 140,
+            completed_at: observed + ChronoDuration::milliseconds(140),
+            created_at: Some(observed + ChronoDuration::milliseconds(100)),
+        });
+        assert_eq!(measurement.end_to_end_ack_ms, Some(225));
+        assert_eq!(measurement.ack_within_2s_target, Some(true));
+        assert_eq!(measurement.ack_within_10s_sla, Some(true));
     }
 }

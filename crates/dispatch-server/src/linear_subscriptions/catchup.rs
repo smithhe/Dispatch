@@ -147,6 +147,64 @@ query DispatchCatchUpProjects($since: DateTimeOrDuration!, $first: Int!, $after:
 }
 "#;
 
+const VIEWER_APP_PROBE_QUERY: &str = r#"
+query DispatchViewerActorProbe {
+  viewer {
+    id
+    app
+  }
+}
+"#;
+
+const TYPE_FIELD_NAMES_QUERY: &str = r#"
+query DispatchTypeFieldNamesProbe($typeName: String!) {
+  __type(name: $typeName) {
+    kind
+    name
+    fields {
+      name
+    }
+  }
+}
+"#;
+
+const AGENT_SESSIONS_CATCHUP_QUERY: &str = r#"
+query DispatchCatchUpAgentSessions($first: Int!, $after: String) {
+  agentSessions(
+    first: $first
+    after: $after
+    orderBy: updatedAt
+  ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      id
+      createdAt
+      updatedAt
+      status
+      issue {
+        id
+      }
+    }
+  }
+}
+"#;
+
+const AGENT_ACTIVITY_CREATE_MUTATION: &str = r#"
+mutation DispatchAgentThoughtAck($input: AgentActivityCreateInput!) {
+  agentActivityCreate(input: $input) {
+    success
+    agentActivity {
+      id
+      createdAt
+      ephemeral
+    }
+  }
+}
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntrospectedField {
     pub name: String,
@@ -170,6 +228,25 @@ pub struct SchemaIntrospectionReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionSchemaReport {
+    pub viewer_is_app: Option<bool>,
+    pub agent_subscription_fields: Vec<IntrospectedField>,
+    pub agent_query_fields: Vec<IntrospectedField>,
+    pub agent_mutation_fields: Vec<IntrospectedField>,
+    pub agent_session_type_fields: Vec<String>,
+    pub agent_activity_type_fields: Vec<String>,
+    pub graphql_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActivityAckResult {
+    pub success: bool,
+    pub rpc_latency_ms: u64,
+    pub completed_at: DateTime<Utc>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatchUpProbeResult {
     pub succeeded: bool,
     pub latency_ms: u64,
@@ -185,6 +262,7 @@ pub(crate) struct ResourceInstants {
     pub issues: Option<Instant>,
     pub comments: Option<Instant>,
     pub projects: Option<Instant>,
+    pub agent_sessions: Option<Instant>,
 }
 
 impl ResourceInstants {
@@ -193,7 +271,8 @@ impl ResourceInstants {
             ResourceKind::Issue => self.issues,
             ResourceKind::Comment => self.comments,
             ResourceKind::Project => self.projects,
-            ResourceKind::Unknown => None,
+            ResourceKind::AgentSession => self.agent_sessions,
+            ResourceKind::AgentActivity | ResourceKind::Unknown => None,
         }
     }
 
@@ -202,7 +281,8 @@ impl ResourceInstants {
             ResourceKind::Issue => self.issues = value,
             ResourceKind::Comment => self.comments = value,
             ResourceKind::Project => self.projects = value,
-            ResourceKind::Unknown => {}
+            ResourceKind::AgentSession => self.agent_sessions = value,
+            ResourceKind::AgentActivity | ResourceKind::Unknown => {}
         }
     }
 }
@@ -248,7 +328,9 @@ impl LinearHttpClient {
     ) -> Result<Self, LinearSyncError> {
         let http_url = http_url.into();
         if auth.is_empty() {
-            return Err(LinearSyncError::MissingCredential("LINEAR_API_KEY"));
+            return Err(LinearSyncError::MissingCredential(
+                auth.credential_env_key(),
+            ));
         }
         validate_endpoint_url(&http_url, "https", "http", "LINEAR_GRAPHQL_URL")?;
         validate_positive_duration(timeout, "http_timeout")?;
@@ -372,6 +454,214 @@ impl LinearHttpClient {
         })
     }
 
+    /// Inspects `AgentSession` / `AgentActivity` subscription, query, mutation, and object fields,
+    /// plus whether the authenticated viewer is an `actor=app` OAuth application identity.
+    pub async fn introspect_agent_session_schema(
+        &self,
+        base_schema: &SchemaIntrospectionReport,
+    ) -> Result<AgentSessionSchemaReport, LinearSyncError> {
+        let mut graphql_errors = Vec::new();
+
+        let agent_subscription_fields: Vec<IntrospectedField> = base_schema
+            .subscription_fields
+            .iter()
+            .filter(|field| field.name.to_ascii_lowercase().contains("agent"))
+            .cloned()
+            .collect();
+
+        // Check `viewer { id app }` best-effort so mock/older schemas without `app` don't abort.
+        let viewer_is_app = match self.post_graphql(VIEWER_APP_PROBE_QUERY, json!({})).await {
+            Ok((_status, _date, body)) => {
+                graphql_errors.extend(extract_redacted_errors(&body, self.auth.raw_secret()));
+                body.pointer("/data/viewer/app").and_then(Value::as_bool)
+            }
+            Err(err) => {
+                graphql_errors.push(redact_secret_occurrences(
+                    &err.to_string(),
+                    self.auth.raw_secret(),
+                ));
+                None
+            }
+        };
+
+        let mut agent_query_fields = Vec::new();
+        if let Some(ref query_type) = base_schema.query_type_name {
+            match self
+                .post_graphql(
+                    TYPE_FIELDS_INTROSPECTION_QUERY,
+                    json!({ "typeName": query_type }),
+                )
+                .await
+            {
+                Ok((_status, _date, body)) => {
+                    graphql_errors.extend(extract_redacted_errors(&body, self.auth.raw_secret()));
+                    if let Some(fields) = body
+                        .pointer("/data/__type/fields")
+                        .and_then(Value::as_array)
+                    {
+                        agent_query_fields = fields
+                            .iter()
+                            .filter_map(parse_introspected_field)
+                            .filter(|field| field.name.to_ascii_lowercase().contains("agent"))
+                            .collect();
+                    }
+                }
+                Err(err) => graphql_errors.push(redact_secret_occurrences(
+                    &err.to_string(),
+                    self.auth.raw_secret(),
+                )),
+            }
+        }
+
+        let mut agent_mutation_fields = Vec::new();
+        if let Some(ref mutation_type) = base_schema.mutation_type_name {
+            match self
+                .post_graphql(
+                    TYPE_FIELDS_INTROSPECTION_QUERY,
+                    json!({ "typeName": mutation_type }),
+                )
+                .await
+            {
+                Ok((_status, _date, body)) => {
+                    graphql_errors.extend(extract_redacted_errors(&body, self.auth.raw_secret()));
+                    if let Some(fields) = body
+                        .pointer("/data/__type/fields")
+                        .and_then(Value::as_array)
+                    {
+                        agent_mutation_fields = fields
+                            .iter()
+                            .filter_map(parse_introspected_field)
+                            .filter(|field| field.name.to_ascii_lowercase().contains("agent"))
+                            .collect();
+                    }
+                }
+                Err(err) => graphql_errors.push(redact_secret_occurrences(
+                    &err.to_string(),
+                    self.auth.raw_secret(),
+                )),
+            }
+        }
+
+        let agent_session_type_fields = self
+            .introspect_type_field_names("AgentSession", &mut graphql_errors)
+            .await;
+        let agent_activity_type_fields = self
+            .introspect_type_field_names("AgentActivity", &mut graphql_errors)
+            .await;
+
+        Ok(AgentSessionSchemaReport {
+            viewer_is_app,
+            agent_subscription_fields,
+            agent_query_fields,
+            agent_mutation_fields,
+            agent_session_type_fields,
+            agent_activity_type_fields,
+            graphql_errors,
+        })
+    }
+
+    async fn introspect_type_field_names(
+        &self,
+        type_name: &str,
+        graphql_errors: &mut Vec<String>,
+    ) -> Vec<String> {
+        match self
+            .post_graphql(TYPE_FIELD_NAMES_QUERY, json!({ "typeName": type_name }))
+            .await
+        {
+            Ok((_status, _date, body)) => {
+                graphql_errors.extend(extract_redacted_errors(&body, self.auth.raw_secret()));
+                body.pointer("/data/__type/fields")
+                    .and_then(Value::as_array)
+                    .map(|fields| {
+                        fields
+                            .iter()
+                            .filter_map(|field| {
+                                field
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            Err(err) => {
+                graphql_errors.push(redact_secret_occurrences(
+                    &err.to_string(),
+                    self.auth.raw_secret(),
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Emits an immediate `AgentActivity` thought acknowledgement on an `AgentSession` via
+    /// `agentActivityCreate`, returning redacted RPC latency and completion timestamps.
+    pub async fn create_agent_thought_activity(
+        &self,
+        agent_session_id: &str,
+        body: &str,
+        ephemeral: bool,
+    ) -> Result<AgentActivityAckResult, LinearSyncError> {
+        let trimmed_id = agent_session_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "agent_session_id",
+                reason: "must be non-empty".to_string(),
+            });
+        }
+        let started = Instant::now();
+        let variables = json!({
+            "input": {
+                "agentSessionId": trimmed_id,
+                "ephemeral": ephemeral,
+                "content": {
+                    "type": "thought",
+                    "body": body,
+                }
+            }
+        });
+        let (_status, _date, response_body) = self
+            .post_graphql(AGENT_ACTIVITY_CREATE_MUTATION, variables)
+            .await?;
+        let completed_at = Utc::now();
+        let rpc_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let errors = extract_redacted_errors(&response_body, self.auth.raw_secret());
+        if !errors.is_empty() {
+            return Err(LinearSyncError::GraphQl(errors.join("; ")));
+        }
+
+        let payload = response_body
+            .pointer("/data/agentActivityCreate")
+            .ok_or_else(|| {
+                LinearSyncError::Decode(
+                    "agentActivityCreate response missing `data.agentActivityCreate`".to_string(),
+                )
+            })?;
+        let success = payload
+            .get("success")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                LinearSyncError::Decode(
+                    "agentActivityCreate response missing boolean `success`".to_string(),
+                )
+            })?;
+        let created_at = payload
+            .pointer("/agentActivity/createdAt")
+            .and_then(Value::as_str)
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
+        Ok(AgentActivityAckResult {
+            success,
+            rpc_latency_ms,
+            completed_at,
+            created_at,
+        })
+    }
+
     /// Queries issues, comments, and projects updated at or after `since` for gap recovery,
     /// paginating each connection until `hasNextPage == false` (up to the default safety cap).
     pub async fn fetch_catchup_since(
@@ -427,24 +717,34 @@ impl LinearHttpClient {
         let mut resource_server_times = ResourceWatermarks::default();
         let mut resource_server_instants = ResourceInstants::default();
 
-        for (resource, query, connection_key, since_opt) in [
+        for (resource, query, connection_key, since_opt, server_side_filter) in [
             (
                 ResourceKind::Issue,
                 ISSUES_CATCHUP_QUERY,
                 "issues",
                 windows.issues,
+                true,
             ),
             (
                 ResourceKind::Comment,
                 COMMENTS_CATCHUP_QUERY,
                 "comments",
                 windows.comments,
+                true,
             ),
             (
                 ResourceKind::Project,
                 PROJECTS_CATCHUP_QUERY,
                 "projects",
                 windows.projects,
+                true,
+            ),
+            (
+                ResourceKind::AgentSession,
+                AGENT_SESSIONS_CATCHUP_QUERY,
+                "agentSessions",
+                windows.agent_sessions,
+                false,
             ),
         ] {
             let Some(since) = since_opt else {
@@ -457,6 +757,7 @@ impl LinearHttpClient {
                     query,
                     connection_key,
                     since,
+                    server_side_filter,
                     page_size,
                     max_pages_per_resource,
                     observed_at,
@@ -500,6 +801,7 @@ impl LinearHttpClient {
         query: &str,
         connection_key: &str,
         since: DateTime<Utc>,
+        server_side_filter: bool,
         page_size: usize,
         max_pages: usize,
         observed_at: DateTime<Utc>,
@@ -512,11 +814,18 @@ impl LinearHttpClient {
 
         loop {
             pages_fetched = pages_fetched.saturating_add(1);
-            let variables = json!({
-                "since": since.to_rfc3339(),
-                "first": page_size,
-                "after": after,
-            });
+            let variables = if server_side_filter {
+                json!({
+                    "since": since.to_rfc3339(),
+                    "first": page_size,
+                    "after": after,
+                })
+            } else {
+                json!({
+                    "first": page_size,
+                    "after": after,
+                })
+            };
             let request_started = Instant::now();
             let (_status, server_date, body) = self.post_graphql(query, variables).await?;
             if let Some(ts) = server_date {
@@ -548,7 +857,15 @@ impl LinearHttpClient {
                 ))
             })?;
 
-            collect_resource_nodes(connection, connection_key, resource, observed_at, out)?;
+            let local_since = (!server_side_filter).then_some(since);
+            let crossed_watermark = collect_resource_nodes(
+                connection,
+                connection_key,
+                resource,
+                observed_at,
+                local_since,
+                out,
+            )?;
 
             let page_info = connection.get("pageInfo").ok_or_else(|| {
                 LinearSyncError::Decode(format!(
@@ -564,7 +881,7 @@ impl LinearHttpClient {
                     ))
                 })?;
 
-            if !has_next_page {
+            if crossed_watermark || !has_next_page {
                 break;
             }
 
@@ -647,7 +964,7 @@ impl LinearHttpClient {
         let auth_header =
             HeaderValue::from_str(&self.auth.authorization_header_value()).map_err(|_| {
                 LinearSyncError::InvalidEndpoint {
-                    field: "LINEAR_API_KEY",
+                    field: self.auth.credential_env_key(),
                     reason: "authorization header contains invalid characters".to_string(),
                 }
             })?;
@@ -762,13 +1079,18 @@ async fn read_bounded_body_truncating(
     Ok(buf)
 }
 
+/// Collects normalized events from a connection's `nodes` array.
+/// When `local_since` is `Some(watermark)` (for descending `orderBy: updatedAt` connections that
+/// do not expose a server-side `filter` argument), nodes older than `watermark` are skipped and
+/// the function returns `Ok(true)` once the watermark boundary is crossed.
 fn collect_resource_nodes(
     connection: &Value,
     connection_key: &str,
     resource: ResourceKind,
     observed_at: DateTime<Utc>,
+    local_since: Option<DateTime<Utc>>,
     out: &mut Vec<NormalizedLinearEvent>,
-) -> Result<(), LinearSyncError> {
+) -> Result<bool, LinearSyncError> {
     let nodes = connection
         .get("nodes")
         .and_then(Value::as_array)
@@ -778,6 +1100,7 @@ fn collect_resource_nodes(
             ))
         })?;
 
+    let mut crossed_watermark = false;
     for (idx, node) in nodes.iter().enumerate() {
         let entity_id = node
             .get("id")
@@ -804,6 +1127,12 @@ fn collect_resource_nodes(
                 ))
             })?
             .with_timezone(&Utc);
+        if let Some(since) = local_since
+            && updated_at < since
+        {
+            crossed_watermark = true;
+            break;
+        }
         let created_raw = node.get("createdAt").and_then(Value::as_str);
         let action = if created_raw == Some(updated_raw) {
             "create"
@@ -823,7 +1152,7 @@ fn collect_resource_nodes(
         });
     }
 
-    Ok(())
+    Ok(crossed_watermark)
 }
 
 fn parse_introspected_field(field: &Value) -> Option<IntrospectedField> {
