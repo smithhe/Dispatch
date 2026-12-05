@@ -1,5 +1,6 @@
 [package]
 name = "dispatch-server"
+default-run = "dispatch-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,14 +13,21 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+chrono.workspace = true
 dispatch-core.workspace = true
 dotenvy.workspace = true
+futures-util.workspace = true
+http.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tower.workspace = true

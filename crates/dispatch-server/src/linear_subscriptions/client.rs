@@ -1,0 +1,2360 @@
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures_util::future::BoxFuture;
+use futures_util::{SinkExt, StreamExt};
+use http::header::{AUTHORIZATION, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::time::{MissedTickBehavior, Sleep, interval, sleep, timeout};
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::ProtocolError as WsProtocolError;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+
+use super::catchup::parse_http_date_header;
+use super::{
+    BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache, EventSource,
+    GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig, LinearSyncError,
+    NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage, SubscribePayload,
+    json_field_shape, redact_secret_occurrences,
+};
+
+const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
+const MAX_SUBSCRIPTION_ERROR_CHARS: usize = 512;
+const MAX_IN_SESSION_RESUBSCRIBES: u32 = 1;
+const MAX_PENDING_LIVE_DELIVERY: usize = 1_024;
+const SUBSCRIBE_PROBE_CORRELATED_GRACE: Duration = Duration::from_millis(150);
+const SUBSCRIBE_PROBE_UNCORRELATED_WINDOW: Duration = Duration::from_millis(500);
+const CLOCK_SKEW_SAFETY_MARGIN: Duration = Duration::from_secs(60);
+
+/// A GraphQL subscription operation to register after `connection_ack`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionOperation {
+    pub id: String,
+    pub payload: SubscribePayload,
+}
+
+impl SubscriptionOperation {
+    pub fn new(id: impl Into<String>, query: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            payload: SubscribePayload::new(query),
+        }
+    }
+}
+
+/// Core Linear GraphQL subscription operations covering issues, comments, and projects,
+/// paired with their exact root GraphQL subscription field names.
+const DEFAULT_LINEAR_SUBSCRIPTION_SPECS: &[(&str, &str, &str)] = &[
+    (
+        "issueCreated",
+        "issue-created",
+        "subscription DispatchIssueCreated { issueCreated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
+    ),
+    (
+        "issueUpdated",
+        "issue-updated",
+        "subscription DispatchIssueUpdated { issueUpdated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
+    ),
+    (
+        "commentCreated",
+        "comment-created",
+        "subscription DispatchCommentCreated { commentCreated { id createdAt updatedAt issue { id } } }",
+    ),
+    (
+        "commentUpdated",
+        "comment-updated",
+        "subscription DispatchCommentUpdated { commentUpdated { id createdAt updatedAt issue { id } } }",
+    ),
+    (
+        "projectCreated",
+        "project-created",
+        "subscription DispatchProjectCreated { projectCreated { id createdAt updatedAt status { id name type } } }",
+    ),
+    (
+        "projectUpdated",
+        "project-updated",
+        "subscription DispatchProjectUpdated { projectUpdated { id createdAt updatedAt status { id name type } } }",
+    ),
+];
+
+/// Core Linear GraphQL subscription operations covering issues, comments, and projects.
+pub fn default_linear_subscriptions() -> Vec<SubscriptionOperation> {
+    DEFAULT_LINEAR_SUBSCRIPTION_SPECS
+        .iter()
+        .map(|(_root_field, id, query)| SubscriptionOperation::new(*id, *query))
+        .collect()
+}
+
+/// Returns the default subscription operation whose root GraphQL subscription field matches
+/// `root_field_name` exactly (avoiding substring collisions against nested selection fields).
+pub fn default_linear_subscription_for_field(
+    root_field_name: &str,
+) -> Option<SubscriptionOperation> {
+    DEFAULT_LINEAR_SUBSCRIPTION_SPECS
+        .iter()
+        .find(|(root_field, _, _)| *root_field == root_field_name)
+        .map(|(_, id, query)| SubscriptionOperation::new(*id, *query))
+}
+
+/// External control signals for testing and graceful shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCommand {
+    /// Forces an abrupt disconnect to exercise reconnect, backoff, catch-up, and deduplication.
+    SimulateDisconnect,
+    /// Gracefully completes active subscriptions and exits the reconnect loop.
+    Shutdown,
+}
+
+/// Metrics collected across a streaming session run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetrics {
+    pub connections_established: u32,
+    pub reconnect_attempts: u32,
+    pub keepalive_pings_sent: u64,
+    pub keepalive_pongs_received: u64,
+    pub server_pings_answered: u64,
+    pub subscription_events_delivered: u64,
+    pub catchup_events_delivered: u64,
+    pub catchup_failures: u64,
+    pub duplicates_suppressed: u64,
+    pub subscription_error_count: u64,
+    pub subscription_errors: Vec<String>,
+    /// High-water mark across resources when no catch-up floor is pending, or clamped to the
+    /// oldest unrecovered floor (`safe_resume_watermark`) whenever catch-up remains incomplete.
+    pub last_watermark: Option<DateTime<Utc>>,
+    /// Conservative scalar resume checkpoint (`resource_watermarks.overall_min()`) guaranteed
+    /// never to advance past any resource's watermark or unrecovered catch-up floor.
+    pub safe_resume_watermark: Option<DateTime<Utc>>,
+    pub resource_watermarks: ResourceWatermarks,
+}
+
+/// Result of probing an outbound WebSocket endpoint for `graphql-transport-ws` support.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSocketProbeResult {
+    pub ws_url: String,
+    pub requested_subprotocol: String,
+    pub upgrade_succeeded: bool,
+    pub http_status: Option<u16>,
+    pub negotiated_subprotocol: Option<String>,
+    pub response_headers: BTreeMap<String, String>,
+    pub connection_ack_received: bool,
+    pub handshake_latency_ms: Option<u64>,
+    pub keepalive_pong_received: bool,
+    pub keepalive_rtt_ms: Option<u64>,
+    pub subscribe_accepted: Option<bool>,
+    pub subscribe_error: Option<String>,
+    pub response_body_snippet: Option<String>,
+    pub error: Option<String>,
+}
+
+type CatchUpFuture = BoxFuture<
+    'static,
+    (
+        u64,
+        DateTime<Utc>,
+        ResourceWatermarks,
+        Result<CatchUpBatchOutcome, LinearSyncError>,
+    ),
+>;
+
+struct InFlightCatchUpBatch {
+    remaining: usize,
+    generation: u64,
+    started_at: DateTime<Utc>,
+    succeeded_floor: ResourceWatermarks,
+    resource_server_times: ResourceWatermarks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloorSource {
+    ServerDate,
+    LocalFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnseenFloor {
+    ts: DateTime<Utc>,
+    source: FloorSource,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UnseenResourceFloors {
+    issues: Option<UnseenFloor>,
+    comments: Option<UnseenFloor>,
+    projects: Option<UnseenFloor>,
+}
+
+impl UnseenResourceFloors {
+    const fn get(&self, resource: ResourceKind) -> Option<UnseenFloor> {
+        match resource {
+            ResourceKind::Issue => self.issues,
+            ResourceKind::Comment => self.comments,
+            ResourceKind::Project => self.projects,
+            ResourceKind::Unknown => None,
+        }
+    }
+
+    fn set(&mut self, resource: ResourceKind, value: Option<UnseenFloor>) {
+        match resource {
+            ResourceKind::Issue => self.issues = value,
+            ResourceKind::Comment => self.comments = value,
+            ResourceKind::Project => self.projects = value,
+            ResourceKind::Unknown => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResubscribeOutcome {
+    Ignored,
+    Resubscribed,
+    Reconnect,
+}
+
+struct PendingDeliveryItem {
+    event: NormalizedLinearEvent,
+    has_server_timestamp: bool,
+    secondary_dedupe_key: Option<String>,
+    catchup_batch_id: Option<u64>,
+}
+
+struct ExtractedEvent {
+    event: NormalizedLinearEvent,
+    has_server_timestamp: bool,
+    secondary_dedupe_key: Option<String>,
+}
+
+/// Outbound `tokio-tungstenite` client speaking `graphql-transport-ws` with reconnect + catch-up.
+#[derive(Debug, Clone)]
+pub struct LinearSubscriptionClient {
+    config: LinearSubscriptionConfig,
+}
+
+impl LinearSubscriptionClient {
+    pub fn new(config: LinearSubscriptionConfig) -> Result<Self, LinearSyncError> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    pub fn config(&self) -> &LinearSubscriptionConfig {
+        &self.config
+    }
+
+    fn ws_config(&self) -> WebSocketConfig {
+        let mut ws_config = WebSocketConfig::default();
+        ws_config.max_message_size = Some(self.config.max_ws_message_bytes);
+        ws_config.max_frame_size = Some(self.config.max_ws_message_bytes);
+        ws_config
+    }
+
+    fn control_io_timeout(&self) -> Duration {
+        self.config
+            .handshake_timeout
+            .min(self.config.keepalive_timeout)
+    }
+
+    /// Probes the configured WebSocket endpoint for `graphql-transport-ws` upgrade,
+    /// `connection_init`/`connection_ack` handshake, and `ping`/`pong` keepalive support.
+    pub async fn probe_websocket_endpoint(&self) -> WebSocketProbeResult {
+        self.probe_websocket_endpoint_with_subscription(None).await
+    }
+
+    /// Probes the configured WebSocket endpoint for `graphql-transport-ws` upgrade,
+    /// `connection_init`/`connection_ack` handshake, `ping`/`pong` keepalive, and optionally
+    /// verifies that a representative `subscribe` operation is accepted.
+    pub async fn probe_websocket_endpoint_with_subscription(
+        &self,
+        probe_operation: Option<&SubscriptionOperation>,
+    ) -> WebSocketProbeResult {
+        let started = Instant::now();
+        let io_timeout = self.control_io_timeout();
+        let raw_secret = self.config.auth.raw_secret();
+
+        let request = match self.build_ws_request() {
+            Ok(req) => req,
+            Err(err) => {
+                return WebSocketProbeResult {
+                    ws_url: self.config.ws_url.clone(),
+                    requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+                    upgrade_succeeded: false,
+                    http_status: None,
+                    negotiated_subprotocol: None,
+                    response_headers: BTreeMap::new(),
+                    connection_ack_received: false,
+                    handshake_latency_ms: None,
+                    keepalive_pong_received: false,
+                    keepalive_rtt_ms: None,
+                    subscribe_accepted: None,
+                    subscribe_error: None,
+                    response_body_snippet: None,
+                    error: Some(redact_secret_occurrences(&err.to_string(), raw_secret)),
+                };
+            }
+        };
+
+        let connect_result = timeout(
+            self.config.handshake_timeout,
+            connect_async_with_config(request, Some(self.ws_config()), false),
+        )
+        .await;
+        let (mut ws_stream, response) = match connect_result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(WsError::Http(resp))) => {
+                let status = resp.status().as_u16();
+                let headers = extract_safe_headers(resp.headers(), raw_secret);
+                let negotiated = headers.get("sec-websocket-protocol").cloned();
+                let body_snippet = resp.body().as_ref().map(|bytes| {
+                    let raw = String::from_utf8_lossy(bytes);
+                    truncate_snippet(&redact_secret_occurrences(&raw, raw_secret), 300)
+                });
+                return WebSocketProbeResult {
+                    ws_url: self.config.ws_url.clone(),
+                    requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+                    upgrade_succeeded: false,
+                    http_status: Some(status),
+                    negotiated_subprotocol: negotiated,
+                    response_headers: headers,
+                    connection_ack_received: false,
+                    handshake_latency_ms: Some(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    ),
+                    keepalive_pong_received: false,
+                    keepalive_rtt_ms: None,
+                    subscribe_accepted: None,
+                    subscribe_error: None,
+                    response_body_snippet: body_snippet,
+                    error: Some(format!(
+                        "WebSocket HTTP upgrade rejected with status {status}"
+                    )),
+                };
+            }
+            Ok(Err(err)) => {
+                return WebSocketProbeResult {
+                    ws_url: self.config.ws_url.clone(),
+                    requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+                    upgrade_succeeded: false,
+                    http_status: None,
+                    negotiated_subprotocol: None,
+                    response_headers: BTreeMap::new(),
+                    connection_ack_received: false,
+                    handshake_latency_ms: Some(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    ),
+                    keepalive_pong_received: false,
+                    keepalive_rtt_ms: None,
+                    subscribe_accepted: None,
+                    subscribe_error: None,
+                    response_body_snippet: None,
+                    error: Some(redact_secret_occurrences(&err.to_string(), raw_secret)),
+                };
+            }
+            Err(_) => {
+                return WebSocketProbeResult {
+                    ws_url: self.config.ws_url.clone(),
+                    requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+                    upgrade_succeeded: false,
+                    http_status: None,
+                    negotiated_subprotocol: None,
+                    response_headers: BTreeMap::new(),
+                    connection_ack_received: false,
+                    handshake_latency_ms: Some(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    ),
+                    keepalive_pong_received: false,
+                    keepalive_rtt_ms: None,
+                    subscribe_accepted: None,
+                    subscribe_error: None,
+                    response_body_snippet: None,
+                    error: Some(format!(
+                        "WebSocket connect timed out after {:?}",
+                        self.config.handshake_timeout
+                    )),
+                };
+            }
+        };
+
+        let http_status = Some(response.status().as_u16());
+        let headers = extract_safe_headers(response.headers(), raw_secret);
+        let negotiated_subprotocol = headers.get("sec-websocket-protocol").cloned();
+
+        let ack_result = perform_handshake(
+            &mut ws_stream,
+            &self.config.auth.authorization_header_value(),
+            self.config.handshake_timeout,
+            raw_secret,
+        )
+        .await;
+
+        let handshake_latency_ms =
+            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+
+        if let Err(err) = ack_result {
+            // Drop socket directly on handshake error/timeout instead of risking an untimed close.
+            drop(ws_stream);
+            return WebSocketProbeResult {
+                ws_url: self.config.ws_url.clone(),
+                requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+                upgrade_succeeded: true,
+                http_status,
+                negotiated_subprotocol,
+                response_headers: headers,
+                connection_ack_received: false,
+                handshake_latency_ms,
+                keepalive_pong_received: false,
+                keepalive_rtt_ms: None,
+                subscribe_accepted: None,
+                subscribe_error: None,
+                response_body_snippet: None,
+                error: Some(redact_secret_occurrences(&err.to_string(), raw_secret)),
+            };
+        }
+
+        // Verify keepalive ping/pong round trip.
+        let ping_started = Instant::now();
+        let ping_frame = ClientMessage::ping(Some(json!({"probe": true})))
+            .to_json()
+            .expect("serialize ping");
+        if let Err(err) = send_ws_timed(
+            &mut ws_stream,
+            Message::Text(ping_frame.into()),
+            io_timeout,
+            raw_secret,
+        )
+        .await
+        {
+            drop(ws_stream);
+            return WebSocketProbeResult {
+                ws_url: self.config.ws_url.clone(),
+                requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+                upgrade_succeeded: true,
+                http_status,
+                negotiated_subprotocol,
+                response_headers: headers,
+                connection_ack_received: true,
+                handshake_latency_ms,
+                keepalive_pong_received: false,
+                keepalive_rtt_ms: None,
+                subscribe_accepted: None,
+                subscribe_error: None,
+                response_body_snippet: None,
+                error: Some(redact_secret_occurrences(&err.to_string(), raw_secret)),
+            };
+        }
+
+        let pong_wait = wait_for_pong(&mut ws_stream, self.config.keepalive_timeout).await;
+        let (keepalive_pong_received, keepalive_rtt_ms, probe_error) = match pong_wait {
+            Ok(()) => (
+                true,
+                Some(u64::try_from(ping_started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                None,
+            ),
+            Err(err) => {
+                drop(ws_stream);
+                return WebSocketProbeResult {
+                    ws_url: self.config.ws_url.clone(),
+                    requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+                    upgrade_succeeded: true,
+                    http_status,
+                    negotiated_subprotocol,
+                    response_headers: headers,
+                    connection_ack_received: true,
+                    handshake_latency_ms,
+                    keepalive_pong_received: false,
+                    keepalive_rtt_ms: None,
+                    subscribe_accepted: None,
+                    subscribe_error: None,
+                    response_body_snippet: None,
+                    error: Some(redact_secret_occurrences(&err.to_string(), raw_secret)),
+                };
+            }
+        };
+
+        let (subscribe_accepted, subscribe_error) = if let Some(op) = probe_operation {
+            match probe_subscribe_operation(
+                &mut ws_stream,
+                op,
+                self.config.keepalive_timeout,
+                io_timeout,
+                raw_secret,
+            )
+            .await
+            {
+                Ok(()) => (Some(true), None),
+                Err(reason) => (Some(false), Some(reason)),
+            }
+        } else {
+            (None, None)
+        };
+
+        close_ws_gracefully(&mut ws_stream, io_timeout).await;
+
+        WebSocketProbeResult {
+            ws_url: self.config.ws_url.clone(),
+            requested_subprotocol: GRAPHQL_TRANSPORT_WS_PROTOCOL.to_string(),
+            upgrade_succeeded: true,
+            http_status,
+            negotiated_subprotocol,
+            response_headers: headers,
+            connection_ack_received: true,
+            handshake_latency_ms,
+            keepalive_pong_received,
+            keepalive_rtt_ms,
+            subscribe_accepted,
+            subscribe_error,
+            response_body_snippet: None,
+            error: probe_error,
+        }
+    }
+
+    /// Runs the resilient outbound subscription loop with bounded exponential backoff + jitter,
+    /// keepalive monitoring, duplicate suppression, and per-resource watermark catch-up.
+    ///
+    /// When `initial_watermark` is `Some(ts)`, catch-up runs immediately on the first established
+    /// connection as well as on subsequent reconnects. When `None`, catch-up begins after the
+    /// first disconnect or in-session resubscribe.
+    pub async fn run_with_reconnect(
+        &self,
+        operations: Vec<SubscriptionOperation>,
+        event_tx: mpsc::Sender<NormalizedLinearEvent>,
+        control_rx: mpsc::Receiver<SessionCommand>,
+        initial_watermark: Option<DateTime<Utc>>,
+        catchup_client: Option<LinearHttpClient>,
+        max_reconnects: Option<u32>,
+    ) -> Result<SessionMetrics, LinearSyncError> {
+        self.run_with_reconnect_watermarks(
+            operations,
+            event_tx,
+            control_rx,
+            ResourceWatermarks::uniform(initial_watermark),
+            catchup_client,
+            max_reconnects,
+        )
+        .await
+    }
+
+    /// Per-resource watermark variant of [`Self::run_with_reconnect`] allowing callers to resume
+    /// directly from a previously exported `SessionMetrics::resource_watermarks` checkpoint.
+    pub async fn run_with_reconnect_watermarks(
+        &self,
+        operations: Vec<SubscriptionOperation>,
+        event_tx: mpsc::Sender<NormalizedLinearEvent>,
+        mut control_rx: mpsc::Receiver<SessionCommand>,
+        initial_watermarks: ResourceWatermarks,
+        catchup_client: Option<LinearHttpClient>,
+        max_reconnects: Option<u32>,
+    ) -> Result<SessionMetrics, LinearSyncError> {
+        let mut metrics = SessionMetrics::default();
+        let mut backoff = BackoffState::new(self.config.backoff);
+        let mut catchup_backoff = BackoffState::new(self.config.backoff);
+        let mut dedupe = DedupeCache::new(self.config.dedupe_capacity, self.config.dedupe_ttl);
+        let catchup_enabled = catchup_client.is_some();
+        let mut live_watermarks = initial_watermarks.clone();
+        let mut pending_catchup = if catchup_enabled {
+            initial_watermarks
+        } else {
+            ResourceWatermarks::default()
+        };
+        // Per-resource fallback floors (with provenance) captured before the first `subscribe`
+        // frame for any resource without an initial or observed watermark.
+        let mut unseen_resource_floors = UnseenResourceFloors::default();
+        let mut unseen_floors_initialized = false;
+
+        let op_map: HashMap<String, SubscriptionOperation> = operations
+            .iter()
+            .cloned()
+            .map(|op| (op.id.clone(), op))
+            .collect();
+        let io_timeout = self.control_io_timeout();
+        let raw_secret = self.config.auth.raw_secret();
+
+        loop {
+            let request = self.build_ws_request()?;
+
+            let connect_res = timeout(
+                self.config.handshake_timeout,
+                connect_async_with_config(request, Some(self.ws_config()), false),
+            )
+            .await;
+            let (mut ws_stream, response) = match connect_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    if let Some(fatal) = classify_ws_connect_error(&err, raw_secret) {
+                        return Err(fatal);
+                    }
+                    tracing::warn!(
+                        error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                        attempt = backoff.attempt(),
+                        "Linear WebSocket connect failed; scheduling reconnect"
+                    );
+                    if !self
+                        .wait_for_reconnect(
+                            &mut backoff,
+                            &mut metrics,
+                            &mut control_rx,
+                            max_reconnects,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        timeout = ?self.config.handshake_timeout,
+                        attempt = backoff.attempt(),
+                        "Linear WebSocket connect timed out; scheduling reconnect"
+                    );
+                    if !self
+                        .wait_for_reconnect(
+                            &mut backoff,
+                            &mut metrics,
+                            &mut control_rx,
+                            max_reconnects,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let negotiated = response
+                .headers()
+                .get(SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim);
+            if negotiated != Some(GRAPHQL_TRANSPORT_WS_PROTOCOL) {
+                drop(ws_stream);
+                return Err(LinearSyncError::FatalProtocolRejection {
+                    code: 4406,
+                    reason: format!(
+                        "server negotiated WebSocket subprotocol {negotiated:?}, expected `{GRAPHQL_TRANSPORT_WS_PROTOCOL}`"
+                    ),
+                });
+            }
+
+            if let Err(err) = perform_handshake(
+                &mut ws_stream,
+                &self.config.auth.authorization_header_value(),
+                self.config.handshake_timeout,
+                raw_secret,
+            )
+            .await
+            {
+                drop(ws_stream);
+                if is_fatal_error(&err) {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                    "graphql-transport-ws handshake failed; scheduling reconnect"
+                );
+                if !self
+                    .wait_for_reconnect(&mut backoff, &mut metrics, &mut control_rx, max_reconnects)
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
+
+            // Snapshot a skew-safe pre-subscribe floor BEFORE sending the first `subscribe` frame
+            // (preferring the server's HTTP `Date` header minus 1s truncation margin, falling back
+            // to `Utc::now() - CLOCK_SKEW_SAFETY_MARGIN`), but only latch `unseen_resource_floors`
+            // after all `subscribe` frames succeed so a mid-loop send failure doesn't strand state.
+            let pre_subscribe_floor = parse_http_date_header(response.headers())
+                .map(|server_date| UnseenFloor {
+                    ts: server_date - ChronoDuration::seconds(1),
+                    source: FloorSource::ServerDate,
+                })
+                .unwrap_or_else(|| UnseenFloor {
+                    ts: local_skew_safe_floor(Utc::now()),
+                    source: FloorSource::LocalFallback,
+                });
+
+            // Subscribe before starting catch-up so events occurring during catch-up are buffered
+            // on the socket and deduplicated cleanly by DedupeCache.
+            let mut active_subscriptions: HashSet<String> =
+                HashSet::with_capacity(operations.len());
+            let mut subscribe_failed = false;
+            for op in &operations {
+                let frame =
+                    ClientMessage::subscribe(op.id.clone(), op.payload.clone()).to_json()?;
+                if let Err(err) = send_ws_timed(
+                    &mut ws_stream,
+                    Message::Text(frame.into()),
+                    io_timeout,
+                    raw_secret,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        operation_id = %op.id,
+                        error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                        "failed to send subscribe frame"
+                    );
+                    subscribe_failed = true;
+                    break;
+                }
+                active_subscriptions.insert(op.id.clone());
+            }
+            if subscribe_failed {
+                drop(ws_stream);
+                if !self
+                    .wait_for_reconnect(&mut backoff, &mut metrics, &mut control_rx, max_reconnects)
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
+
+            if catchup_enabled && !unseen_floors_initialized {
+                for resource in [
+                    ResourceKind::Issue,
+                    ResourceKind::Comment,
+                    ResourceKind::Project,
+                ] {
+                    if live_watermarks.get(resource).is_none()
+                        && pending_catchup.get(resource).is_none()
+                    {
+                        unseen_resource_floors.set(resource, Some(pre_subscribe_floor));
+                    }
+                }
+                unseen_floors_initialized = true;
+            }
+
+            metrics.connections_established = metrics.connections_established.saturating_add(1);
+            let session_started_at = Instant::now();
+            let mut backoff_reset_for_session = false;
+            let mut resubscribe_attempts: HashMap<String, u32> = HashMap::new();
+
+            tracing::info!(
+                connections_established = metrics.connections_established,
+                subscription_count = active_subscriptions.len(),
+                "graphql-transport-ws subscriptions active"
+            );
+
+            // Active session loop: drives concurrent catch-up, backpressure-safe delivery,
+            // keepalive ping/pong, and control commands simultaneously.
+            let mut keepalive_tick = interval(self.config.keepalive_interval);
+            keepalive_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // Skip immediate first tick so we don't spam a ping at t=0.
+            keepalive_tick.tick().await;
+
+            let mut awaiting_pong_since: Option<Instant> = None;
+            let mut pong_check_tick = interval(Duration::from_millis(50));
+            pong_check_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+            let mut pending_delivery: VecDeque<PendingDeliveryItem> = VecDeque::new();
+            let mut live_pending_count = 0_usize;
+            let mut next_catchup_batch_id = 0_u64;
+            let mut catchup_generation = 0_u64;
+            let mut in_flight_catchup_batches: HashMap<u64, InFlightCatchUpBatch> = HashMap::new();
+            let mut catchup_fut: Option<CatchUpFuture> = None;
+            let mut catchup_retry_sleep: Option<Pin<Box<Sleep>>> = None;
+
+            let mut shutdown_requested = false;
+            let mut fatal_error: Option<LinearSyncError> = None;
+
+            loop {
+                if !backoff_reset_for_session
+                    && awaiting_pong_since.is_none()
+                    && (operations.is_empty() || !active_subscriptions.is_empty())
+                    && session_started_at.elapsed() >= self.config.keepalive_interval
+                {
+                    backoff.reset();
+                    backoff_reset_for_session = true;
+                }
+
+                if catchup_fut.is_none()
+                    && catchup_retry_sleep.is_none()
+                    && in_flight_catchup_batches.is_empty()
+                    && !pending_catchup.is_empty()
+                    && let Some(http_client) = catchup_client.as_ref()
+                {
+                    catchup_fut = Some(spawn_catchup_future(
+                        http_client,
+                        catchup_generation,
+                        pending_catchup.clone(),
+                        self.config.catchup_overlap,
+                        self.config.catchup_limit_per_resource,
+                        self.config.catchup_max_pages_per_resource,
+                    ));
+                }
+
+                tokio::select! {
+                    cmd = control_rx.recv() => {
+                        match cmd {
+                            Some(SessionCommand::Shutdown) | None => {
+                                // Enforce a single total timeout budget across all `complete`
+                                // frames and the closing handshake so an unresponsive socket
+                                // cannot multiply `io_timeout` per subscription.
+                                let _ = timeout(io_timeout, async {
+                                    for id in &active_subscriptions {
+                                        if let Ok(frame) =
+                                            ClientMessage::complete(id.clone()).to_json()
+                                            && ws_stream
+                                                .send(Message::Text(frame.into()))
+                                                .await
+                                                .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    let _ = ws_stream.close(None).await;
+                                })
+                                .await;
+                                shutdown_requested = true;
+                                break;
+                            }
+                            Some(SessionCommand::SimulateDisconnect) => {
+                                tracing::info!("simulating outbound WebSocket disconnect");
+                                close_ws_gracefully(&mut ws_stream, io_timeout).await;
+                                break;
+                            }
+                        }
+                    }
+                    catchup_res = async {
+                        catchup_fut
+                            .as_mut()
+                            .expect("catchup future guarded by is_some")
+                            .await
+                    }, if catchup_fut.is_some() => {
+                        catchup_fut = None;
+                        let (completed_gen, started_at, completed_floor, result) = catchup_res;
+                        let generation_current = completed_gen == catchup_generation;
+                        match result {
+                            Ok(outcome) => {
+                                let succeeded_floor =
+                                    completed_floor.select_resources(&outcome.succeeded_resources);
+                                if !outcome.succeeded_resources.is_empty() {
+                                    if outcome.events.is_empty() {
+                                        if generation_current {
+                                            apply_catchup_completion(
+                                                &mut pending_catchup,
+                                                &mut unseen_resource_floors,
+                                                &live_watermarks,
+                                                &succeeded_floor,
+                                                &outcome.resource_server_times,
+                                                started_at,
+                                            );
+                                        }
+                                    } else {
+                                        next_catchup_batch_id =
+                                            next_catchup_batch_id.saturating_add(1);
+                                        let batch_id = next_catchup_batch_id;
+                                        in_flight_catchup_batches.insert(
+                                            batch_id,
+                                            InFlightCatchUpBatch {
+                                                remaining: outcome.events.len(),
+                                                generation: completed_gen,
+                                                started_at,
+                                                succeeded_floor,
+                                                resource_server_times: outcome
+                                                    .resource_server_times,
+                                            },
+                                        );
+                                        for event in outcome.events {
+                                            pending_delivery.push_back(PendingDeliveryItem {
+                                                event,
+                                                has_server_timestamp: true,
+                                                secondary_dedupe_key: None,
+                                                catchup_batch_id: Some(batch_id),
+                                            });
+                                        }
+                                    }
+                                }
+
+                                if outcome.failed_resources.is_empty() {
+                                    if generation_current {
+                                        catchup_backoff.reset();
+                                    }
+                                } else if generation_current {
+                                    let delay = catchup_backoff.next_delay();
+                                    for (resource, err) in outcome.failed_resources {
+                                        metrics.catchup_failures =
+                                            metrics.catchup_failures.saturating_add(1);
+                                        tracing::warn!(
+                                            resource = ?resource,
+                                            error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                            catchup_failures = metrics.catchup_failures,
+                                            retry_delay_ms = delay.as_millis(),
+                                            "missed-event catch-up failed for resource; retaining its recovery floor and scheduling retry"
+                                        );
+                                    }
+                                    catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                } else {
+                                    for (resource, err) in outcome.failed_resources {
+                                        metrics.catchup_failures =
+                                            metrics.catchup_failures.saturating_add(1);
+                                        tracing::warn!(
+                                            resource = ?resource,
+                                            error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                            catchup_failures = metrics.catchup_failures,
+                                            "superseded catch-up generation failed for resource; will run fresh sweep"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                metrics.catchup_failures = metrics.catchup_failures.saturating_add(1);
+                                if generation_current {
+                                    let delay = catchup_backoff.next_delay();
+                                    tracing::warn!(
+                                        error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                        catchup_failures = metrics.catchup_failures,
+                                        retry_delay_ms = delay.as_millis(),
+                                        "missed-event catch-up query failed; retaining recovery floor and scheduling retry"
+                                    );
+                                    catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                } else {
+                                    tracing::warn!(
+                                        error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                        catchup_failures = metrics.catchup_failures,
+                                        "superseded catch-up generation failed; will run fresh sweep"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    () = async {
+                        catchup_retry_sleep
+                            .as_mut()
+                            .expect("catchup retry timer guarded by is_some")
+                            .await
+                    }, if catchup_retry_sleep.is_some() => {
+                        catchup_retry_sleep = None;
+                    }
+                    permit = event_tx.reserve(), if !pending_delivery.is_empty() => {
+                        match permit {
+                            Ok(permit) => {
+                                let item = pending_delivery
+                                    .pop_front()
+                                    .expect("pending_delivery guarded by !is_empty");
+                                if item.catchup_batch_id.is_none() {
+                                    live_pending_count = live_pending_count.saturating_sub(1);
+                                }
+                                let is_new = dedupe.record_with_alias(
+                                    item.event.dedupe_key.clone(),
+                                    item.secondary_dedupe_key,
+                                );
+                                if is_new {
+                                    if item.has_server_timestamp {
+                                        live_watermarks
+                                            .observe(item.event.resource, item.event.updated_at);
+                                        unseen_resource_floors.set(item.event.resource, None);
+                                    }
+                                    match item.event.source {
+                                        EventSource::Subscription => {
+                                            metrics.subscription_events_delivered = metrics
+                                                .subscription_events_delivered
+                                                .saturating_add(1);
+                                        }
+                                        EventSource::CatchUpQuery => {
+                                            metrics.catchup_events_delivered =
+                                                metrics.catchup_events_delivered.saturating_add(1);
+                                        }
+                                    }
+                                    permit.send(item.event);
+                                } else {
+                                    drop(permit);
+                                }
+
+                                if let Some(batch_id) = item.catchup_batch_id {
+                                    let finished_batch = if let Some(batch) =
+                                        in_flight_catchup_batches.get_mut(&batch_id)
+                                    {
+                                        batch.remaining = batch.remaining.saturating_sub(1);
+                                        if batch.remaining == 0 {
+                                            in_flight_catchup_batches.remove(&batch_id)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(batch) = finished_batch
+                                        && batch.generation == catchup_generation
+                                    {
+                                        apply_catchup_completion(
+                                            &mut pending_catchup,
+                                            &mut unseen_resource_floors,
+                                            &live_watermarks,
+                                            &batch.succeeded_floor,
+                                            &batch.resource_server_times,
+                                            batch.started_at,
+                                        );
+                                        if pending_catchup.is_empty() {
+                                            catchup_backoff.reset();
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Consumer dropped: exit without mutating dedupe, watermark, or
+                                // delivery counters for the unsent event.
+                                close_ws_gracefully(&mut ws_stream, io_timeout).await;
+                                shutdown_requested = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ = keepalive_tick.tick() => {
+                        if awaiting_pong_since.is_none() {
+                            let ping_json = ClientMessage::ping(None).to_json()?;
+                            if send_ws_timed(
+                                &mut ws_stream,
+                                Message::Text(ping_json.into()),
+                                io_timeout,
+                                raw_secret,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                drop(ws_stream);
+                                break;
+                            }
+                            metrics.keepalive_pings_sent = metrics.keepalive_pings_sent.saturating_add(1);
+                            awaiting_pong_since = Some(Instant::now());
+                        }
+                    }
+                    _ = pong_check_tick.tick(), if awaiting_pong_since.is_some() => {
+                        if let Some(sent_at) = awaiting_pong_since
+                            && sent_at.elapsed() >= self.config.keepalive_timeout
+                        {
+                            tracing::warn!(
+                                timeout = ?self.config.keepalive_timeout,
+                                "keepalive pong timed out; dropping socket and reconnecting"
+                            );
+                            // Drop directly instead of awaiting close on an unresponsive socket.
+                            drop(ws_stream);
+                            break;
+                        }
+                    }
+                    incoming = ws_stream.next() => {
+                        match incoming {
+                            Some(Ok(Message::Text(text))) => {
+                                match ServerMessage::from_json(text.as_ref()) {
+                                    Ok(ServerMessage::Ping { payload }) => {
+                                        let pong_json = ClientMessage::pong(payload).to_json()?;
+                                        if send_ws_timed(
+                                            &mut ws_stream,
+                                            Message::Text(pong_json.into()),
+                                            io_timeout,
+                                            raw_secret,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            drop(ws_stream);
+                                            break;
+                                        }
+                                        metrics.server_pings_answered =
+                                            metrics.server_pings_answered.saturating_add(1);
+                                    }
+                                    Ok(ServerMessage::Pong { .. }) => {
+                                        awaiting_pong_since = None;
+                                        metrics.keepalive_pongs_received =
+                                            metrics.keepalive_pongs_received.saturating_add(1);
+                                        if !backoff_reset_for_session
+                                            && (operations.is_empty()
+                                                || !active_subscriptions.is_empty())
+                                        {
+                                            backoff.reset();
+                                            backoff_reset_for_session = true;
+                                        }
+                                    }
+                                    Ok(ServerMessage::Next { id, payload }) => {
+                                        if !backoff_reset_for_session
+                                            && active_subscriptions.contains(&id)
+                                        {
+                                            backoff.reset();
+                                            backoff_reset_for_session = true;
+                                        }
+                                        let observed_at = Utc::now();
+                                        let extracted = extract_subscription_events_detailed(
+                                            &id,
+                                            &payload,
+                                            observed_at,
+                                        );
+                                        if live_pending_count.saturating_add(extracted.len())
+                                            > MAX_PENDING_LIVE_DELIVERY
+                                        {
+                                            tracing::warn!(
+                                                pending = live_pending_count,
+                                                limit = MAX_PENDING_LIVE_DELIVERY,
+                                                "consumer backpressure buffer exceeded; reconnecting with watermark recovery"
+                                            );
+                                            close_ws_gracefully(&mut ws_stream, io_timeout).await;
+                                            break;
+                                        }
+                                        for item in extracted {
+                                            live_pending_count = live_pending_count.saturating_add(1);
+                                            pending_delivery.push_back(PendingDeliveryItem {
+                                                event: item.event,
+                                                has_server_timestamp: item.has_server_timestamp,
+                                                secondary_dedupe_key: item.secondary_dedupe_key,
+                                                catchup_batch_id: None,
+                                            });
+                                        }
+                                    }
+                                    Ok(ServerMessage::Error { id, payload }) => {
+                                        metrics.subscription_error_count =
+                                            metrics.subscription_error_count.saturating_add(1);
+                                        let redacted = redact_secret_occurrences(
+                                            &format!("subscription `{id}` error: {payload}"),
+                                            raw_secret,
+                                        );
+                                        let truncated =
+                                            truncate_snippet(&redacted, MAX_SUBSCRIPTION_ERROR_CHARS);
+                                        if metrics.subscription_errors.len()
+                                            < MAX_RETAINED_SUBSCRIPTION_ERRORS
+                                        {
+                                            metrics.subscription_errors.push(truncated.clone());
+                                        }
+                                        tracing::warn!(
+                                            operation_id = %id,
+                                            error = %truncated,
+                                            "subscription terminated with server error"
+                                        );
+                                        active_subscriptions.remove(&id);
+                                        match try_resubscribe_or_disconnect(
+                                            &id,
+                                            &op_map,
+                                            &mut active_subscriptions,
+                                            &mut resubscribe_attempts,
+                                            &mut ws_stream,
+                                            io_timeout,
+                                            raw_secret,
+                                        )
+                                        .await?
+                                        {
+                                            ResubscribeOutcome::Ignored => {}
+                                            ResubscribeOutcome::Resubscribed => {
+                                                if catchup_enabled {
+                                                    catchup_generation =
+                                                        catchup_generation.saturating_add(1);
+                                                    record_disconnect_floor(
+                                                        &mut pending_catchup,
+                                                        &live_watermarks,
+                                                        &unseen_resource_floors,
+                                                    );
+                                                    catchup_retry_sleep = None;
+                                                }
+                                            }
+                                            ResubscribeOutcome::Reconnect => {
+                                                close_ws_gracefully(&mut ws_stream, io_timeout)
+                                                    .await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(ServerMessage::Complete { id }) => {
+                                        tracing::warn!(
+                                            operation_id = %id,
+                                            "server unexpectedly completed active subscription"
+                                        );
+                                        active_subscriptions.remove(&id);
+                                        match try_resubscribe_or_disconnect(
+                                            &id,
+                                            &op_map,
+                                            &mut active_subscriptions,
+                                            &mut resubscribe_attempts,
+                                            &mut ws_stream,
+                                            io_timeout,
+                                            raw_secret,
+                                        )
+                                        .await?
+                                        {
+                                            ResubscribeOutcome::Ignored => {}
+                                            ResubscribeOutcome::Resubscribed => {
+                                                if catchup_enabled {
+                                                    catchup_generation =
+                                                        catchup_generation.saturating_add(1);
+                                                    record_disconnect_floor(
+                                                        &mut pending_catchup,
+                                                        &live_watermarks,
+                                                        &unseen_resource_floors,
+                                                    );
+                                                    catchup_retry_sleep = None;
+                                                }
+                                            }
+                                            ResubscribeOutcome::Reconnect => {
+                                                close_ws_gracefully(&mut ws_stream, io_timeout)
+                                                    .await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(ServerMessage::ConnectionAck { .. }) => {
+                                        tracing::debug!("ignoring duplicate connection_ack");
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "ignoring malformed graphql-transport-ws frame");
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(bytes))) => {
+                                if send_ws_timed(
+                                    &mut ws_stream,
+                                    Message::Pong(bytes),
+                                    io_timeout,
+                                    raw_secret,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    drop(ws_stream);
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(Message::Close(frame))) => {
+                                if let Some(fatal) =
+                                    classify_ws_close(frame.as_ref(), raw_secret)
+                                {
+                                    fatal_error = Some(fatal);
+                                }
+                                break;
+                            }
+                            None => {
+                                break;
+                            }
+                            Some(Ok(Message::Binary(_) | Message::Frame(_))) => {}
+                            Some(Err(err)) => {
+                                tracing::warn!(
+                                    error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                    "WebSocket read error; reconnecting"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(fatal) = fatal_error {
+                return Err(fatal);
+            }
+
+            if shutdown_requested {
+                break;
+            }
+
+            // Preserve any older unrecovered floor while capturing the latest live watermarks
+            // (and per-resource pre-subscribe fallback floors for siblings with no events yet).
+            if catchup_enabled {
+                record_disconnect_floor(
+                    &mut pending_catchup,
+                    &live_watermarks,
+                    &unseen_resource_floors,
+                );
+            }
+
+            if !self
+                .wait_for_reconnect(&mut backoff, &mut metrics, &mut control_rx, max_reconnects)
+                .await
+            {
+                break;
+            }
+        }
+
+        let mut safe_checkpoint = if catchup_enabled {
+            live_watermarks.min_with(&pending_catchup)
+        } else {
+            live_watermarks.clone()
+        };
+        if catchup_enabled && unseen_floors_initialized {
+            // Preserve unseen-resource fallback floors on graceful shutdown / consumer drop so
+            // stop-and-resume callers never skip events for quiet resources, without fabricating
+            // checkpoints for unsubscribed resources or pulling server-anchored floors backward.
+            let live_min = live_watermarks.overall_min();
+            for resource in [
+                ResourceKind::Issue,
+                ResourceKind::Comment,
+                ResourceKind::Project,
+            ] {
+                if safe_checkpoint.get(resource).is_none()
+                    && let Some(unseen) = unseen_resource_floors.get(resource)
+                {
+                    safe_checkpoint.set(resource, Some(effective_unseen_floor(unseen, live_min)));
+                }
+            }
+        }
+        let safe_resume_watermark = safe_checkpoint.overall_min();
+        metrics.duplicates_suppressed = dedupe.suppressed_count();
+        metrics.safe_resume_watermark = safe_resume_watermark;
+        metrics.last_watermark = if !pending_catchup.is_empty() {
+            safe_resume_watermark
+        } else {
+            safe_checkpoint.overall_max()
+        };
+        metrics.resource_watermarks = safe_checkpoint;
+        Ok(metrics)
+    }
+
+    async fn wait_for_reconnect(
+        &self,
+        backoff: &mut BackoffState,
+        metrics: &mut SessionMetrics,
+        control_rx: &mut mpsc::Receiver<SessionCommand>,
+        max_reconnects: Option<u32>,
+    ) -> bool {
+        if let Some(limit) = max_reconnects
+            && metrics.reconnect_attempts >= limit
+        {
+            return false;
+        }
+        metrics.reconnect_attempts = metrics.reconnect_attempts.saturating_add(1);
+        let delay = backoff.next_delay();
+        tracing::info!(
+            reconnect_attempt = metrics.reconnect_attempts,
+            delay_ms = delay.as_millis(),
+            "backing off before reconnecting"
+        );
+
+        tokio::select! {
+            () = sleep(delay) => true,
+            cmd = control_rx.recv() => !matches!(cmd, Some(SessionCommand::Shutdown) | None),
+        }
+    }
+
+    fn build_ws_request(&self) -> Result<http::Request<()>, LinearSyncError> {
+        let mut request = self
+            .config
+            .ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|err| LinearSyncError::InvalidEndpoint {
+                field: "LINEAR_WS_URL",
+                reason: err.to_string(),
+            })?;
+
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(GRAPHQL_TRANSPORT_WS_PROTOCOL),
+        );
+        let auth_value = HeaderValue::from_str(&self.config.auth.authorization_header_value())
+            .map_err(|_| LinearSyncError::InvalidEndpoint {
+                field: "LINEAR_API_KEY",
+                reason: "authorization header contains invalid characters".to_string(),
+            })?;
+        request.headers_mut().insert(AUTHORIZATION, auth_value);
+        Ok(request)
+    }
+}
+
+fn effective_unseen_floor(unseen: UnseenFloor, live_min: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    match unseen.source {
+        // Server-anchored floors come from an authoritative HTTP `Date` header and must not be
+        // pulled backward by a stale sibling's watermark.
+        FloorSource::ServerDate => unseen.ts,
+        // Uncalibrated local fallbacks clamp to `live_min` so positive host skew cannot jump
+        // ahead of server timestamps observed on sibling resources.
+        FloorSource::LocalFallback => match live_min {
+            Some(sibling) => unseen.ts.min(sibling),
+            None => unseen.ts,
+        },
+    }
+}
+
+fn record_disconnect_floor(
+    pending_catchup: &mut ResourceWatermarks,
+    live_watermarks: &ResourceWatermarks,
+    unseen_resource_floors: &UnseenResourceFloors,
+) {
+    let live_min = live_watermarks.overall_min();
+    for resource in [
+        ResourceKind::Issue,
+        ResourceKind::Comment,
+        ResourceKind::Project,
+    ] {
+        if pending_catchup.get(resource).is_some() {
+            continue;
+        }
+        let floor = if let Some(own) = live_watermarks.get(resource) {
+            Some(own)
+        } else if let Some(unseen) = unseen_resource_floors.get(resource) {
+            Some(effective_unseen_floor(unseen, live_min))
+        } else {
+            live_min
+        };
+        pending_catchup.set(resource, floor);
+    }
+}
+
+fn local_skew_safe_floor(now: DateTime<Utc>) -> DateTime<Utc> {
+    let margin = ChronoDuration::from_std(CLOCK_SKEW_SAFETY_MARGIN)
+        .unwrap_or_else(|_| ChronoDuration::zero());
+    now - margin
+}
+
+fn apply_catchup_completion(
+    pending_catchup: &mut ResourceWatermarks,
+    unseen_resource_floors: &mut UnseenResourceFloors,
+    live_watermarks: &ResourceWatermarks,
+    succeeded_floor: &ResourceWatermarks,
+    resource_server_times: &ResourceWatermarks,
+    catchup_started_at: DateTime<Utc>,
+) {
+    for resource in [
+        ResourceKind::Issue,
+        ResourceKind::Comment,
+        ResourceKind::Project,
+    ] {
+        let Some(queried_floor) = succeeded_floor.get(resource) else {
+            continue;
+        };
+
+        if live_watermarks.get(resource).is_some() {
+            unseen_resource_floors.set(resource, None);
+            if pending_catchup.get(resource) == Some(queried_floor) {
+                pending_catchup.set(resource, None);
+            }
+            continue;
+        }
+
+        let existing = unseen_resource_floors.get(resource);
+        match resource_server_times.get(resource) {
+            Some(server_ts) => {
+                // If an uncalibrated local fallback overshot the server's authoritative clock,
+                // re-anchor to `server_ts` and retain recovery so a calibrated sweep runs next.
+                if existing.is_some_and(|e| e.source == FloorSource::LocalFallback)
+                    && queried_floor > server_ts
+                {
+                    unseen_resource_floors.set(
+                        resource,
+                        Some(UnseenFloor {
+                            ts: server_ts,
+                            source: FloorSource::ServerDate,
+                        }),
+                    );
+                    if pending_catchup.get(resource) == Some(queried_floor) {
+                        pending_catchup.set(resource, Some(server_ts));
+                    }
+                } else {
+                    if pending_catchup.get(resource) == Some(queried_floor) {
+                        pending_catchup.set(resource, None);
+                    }
+                    let next_ts = match existing {
+                        Some(e) if e.source == FloorSource::ServerDate => e.ts.max(server_ts),
+                        _ => server_ts,
+                    };
+                    unseen_resource_floors.set(
+                        resource,
+                        Some(UnseenFloor {
+                            ts: next_ts,
+                            source: FloorSource::ServerDate,
+                        }),
+                    );
+                }
+            }
+            None => {
+                if pending_catchup.get(resource) == Some(queried_floor) {
+                    pending_catchup.set(resource, None);
+                }
+                if let Some(e) = existing
+                    && e.source == FloorSource::LocalFallback
+                {
+                    // Never overwrite a `ServerDate` floor with local host time; advance only
+                    // when the existing floor is also a local fallback.
+                    unseen_resource_floors.set(
+                        resource,
+                        Some(UnseenFloor {
+                            ts: e.ts.max(local_skew_safe_floor(catchup_started_at)),
+                            source: FloorSource::LocalFallback,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn spawn_catchup_future(
+    http_client: &LinearHttpClient,
+    generation: u64,
+    floor_snapshot: ResourceWatermarks,
+    overlap: Duration,
+    limit_per_resource: usize,
+    max_pages_per_resource: usize,
+) -> CatchUpFuture {
+    let client = http_client.clone();
+    let started_at = Utc::now();
+    let query_windows = floor_snapshot.with_overlap(overlap);
+    Box::pin(async move {
+        let result = client
+            .fetch_catchup_by_resource_partial(
+                &query_windows,
+                limit_per_resource,
+                max_pages_per_resource,
+            )
+            .await;
+        (generation, started_at, floor_snapshot, result)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_resubscribe_or_disconnect<S>(
+    id: &str,
+    op_map: &HashMap<String, SubscriptionOperation>,
+    active_subscriptions: &mut HashSet<String>,
+    resubscribe_attempts: &mut HashMap<String, u32>,
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    io_timeout: Duration,
+    raw_secret: &str,
+) -> Result<ResubscribeOutcome, LinearSyncError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(op) = op_map.get(id) else {
+        // Unknown/untracked operation ID: keep session alive if configured subscriptions remain.
+        return if op_map.is_empty() || !active_subscriptions.is_empty() {
+            Ok(ResubscribeOutcome::Ignored)
+        } else {
+            Ok(ResubscribeOutcome::Reconnect)
+        };
+    };
+
+    let attempts = resubscribe_attempts.entry(op.id.clone()).or_insert(0);
+    if *attempts >= MAX_IN_SESSION_RESUBSCRIBES {
+        tracing::warn!(
+            operation_id = %op.id,
+            attempts = *attempts,
+            "in-session resubscribe retries exhausted; reconnecting"
+        );
+        return Ok(ResubscribeOutcome::Reconnect);
+    }
+
+    *attempts = attempts.saturating_add(1);
+    let frame = ClientMessage::subscribe(op.id.clone(), op.payload.clone()).to_json()?;
+    if let Err(err) = send_ws_timed(
+        ws_stream,
+        Message::Text(frame.into()),
+        io_timeout,
+        raw_secret,
+    )
+    .await
+    {
+        tracing::warn!(
+            operation_id = %op.id,
+            error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+            "in-session resubscribe send failed; reconnecting"
+        );
+        return Ok(ResubscribeOutcome::Reconnect);
+    }
+
+    active_subscriptions.insert(op.id.clone());
+    tracing::info!(
+        operation_id = %op.id,
+        attempt = *attempts,
+        "resubscribed terminated operation in-session"
+    );
+    Ok(ResubscribeOutcome::Resubscribed)
+}
+
+async fn send_ws_timed<S>(
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    message: Message,
+    io_timeout: Duration,
+    raw_secret: &str,
+) -> Result<(), LinearSyncError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    timeout(io_timeout, ws_stream.send(message))
+        .await
+        .map_err(|_| {
+            LinearSyncError::WebSocket(format!("WebSocket send timed out after {io_timeout:?}"))
+        })?
+        .map_err(|err| {
+            LinearSyncError::WebSocket(redact_secret_occurrences(&err.to_string(), raw_secret))
+        })
+}
+
+async fn close_ws_gracefully<S>(
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    io_timeout: Duration,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = timeout(io_timeout, ws_stream.close(None)).await;
+}
+
+fn is_fatal_error(err: &LinearSyncError) -> bool {
+    matches!(
+        err,
+        LinearSyncError::AuthRejected { .. } | LinearSyncError::FatalProtocolRejection { .. }
+    )
+}
+
+fn classify_ws_connect_error(err: &WsError, raw_secret: &str) -> Option<LinearSyncError> {
+    match err {
+        WsError::Protocol(WsProtocolError::SecWebSocketSubProtocolError(sub_err)) => {
+            Some(LinearSyncError::FatalProtocolRejection {
+                code: 4406,
+                reason: format!(
+                    "WebSocket subprotocol negotiation failed (expected `{GRAPHQL_TRANSPORT_WS_PROTOCOL}`): {sub_err}"
+                ),
+            })
+        }
+        WsError::Http(resp) => {
+            let status = resp.status().as_u16();
+            let snippet = resp
+                .body()
+                .as_ref()
+                .map(|bytes| {
+                    let raw = String::from_utf8_lossy(bytes);
+                    truncate_snippet(&redact_secret_occurrences(&raw, raw_secret), 300)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("HTTP upgrade rejected with status {status}"));
+
+            match status {
+                401 | 403 => Some(LinearSyncError::AuthRejected {
+                    code: status,
+                    reason: snippet,
+                }),
+                400 | 404 | 405 | 410 => Some(LinearSyncError::FatalProtocolRejection {
+                    code: status,
+                    reason: snippet,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn classify_ws_close(frame: Option<&CloseFrame>, raw_secret: &str) -> Option<LinearSyncError> {
+    let frame = frame?;
+    let code = u16::from(frame.code);
+    let reason = if frame.reason.is_empty() {
+        format!("WebSocket closed with code {code}")
+    } else {
+        truncate_snippet(
+            &redact_secret_occurrences(frame.reason.as_ref(), raw_secret),
+            300,
+        )
+    };
+    match code {
+        4401 | 4403 => Some(LinearSyncError::AuthRejected { code, reason }),
+        4400 | 4406 => Some(LinearSyncError::FatalProtocolRejection { code, reason }),
+        // Note: 4429 (`Too many initialisation requests`, also used by some servers/proxies for
+        // transient rate limiting) falls through so exponential backoff retries safely.
+        _ => None,
+    }
+}
+
+async fn perform_handshake<S>(
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    authorization_header: &str,
+    handshake_timeout: Duration,
+    raw_secret: &str,
+) -> Result<(), LinearSyncError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let init_json =
+        ClientMessage::connection_init_with_authorization(authorization_header).to_json()?;
+
+    timeout(handshake_timeout, async {
+        ws_stream
+            .send(Message::Text(init_json.into()))
+            .await
+            .map_err(|err| {
+                LinearSyncError::WebSocket(redact_secret_occurrences(&err.to_string(), raw_secret))
+            })?;
+
+        while let Some(frame) = ws_stream.next().await {
+            let frame = frame.map_err(|err| {
+                LinearSyncError::WebSocket(redact_secret_occurrences(&err.to_string(), raw_secret))
+            })?;
+            match frame {
+                Message::Text(text) => match ServerMessage::from_json(text.as_ref())? {
+                    ServerMessage::ConnectionAck { .. } => return Ok(()),
+                    ServerMessage::Ping { payload } => {
+                        let pong = ClientMessage::pong(payload).to_json()?;
+                        ws_stream
+                            .send(Message::Text(pong.into()))
+                            .await
+                            .map_err(|err| {
+                                LinearSyncError::WebSocket(redact_secret_occurrences(
+                                    &err.to_string(),
+                                    raw_secret,
+                                ))
+                            })?;
+                    }
+                    other => {
+                        return Err(LinearSyncError::WebSocket(format!(
+                            "unexpected frame before connection_ack: {other:?}"
+                        )));
+                    }
+                },
+                Message::Ping(bytes) => {
+                    ws_stream
+                        .send(Message::Pong(bytes))
+                        .await
+                        .map_err(|err| LinearSyncError::WebSocket(err.to_string()))?;
+                }
+                Message::Close(frame) => {
+                    if let Some(fatal) = classify_ws_close(frame.as_ref(), raw_secret) {
+                        return Err(fatal);
+                    }
+                    return Err(LinearSyncError::WebSocket(format!(
+                        "server closed connection before connection_ack: {frame:?}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Err(LinearSyncError::WebSocket(
+            "WebSocket closed before connection_ack".to_string(),
+        ))
+    })
+    .await
+    .map_err(|_| LinearSyncError::HandshakeTimeout(handshake_timeout))?
+}
+
+async fn wait_for_pong<S>(
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    keepalive_timeout: Duration,
+) -> Result<(), LinearSyncError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    timeout(keepalive_timeout, async {
+        while let Some(frame) = ws_stream.next().await {
+            let frame = frame.map_err(|err| LinearSyncError::WebSocket(err.to_string()))?;
+            match frame {
+                Message::Text(text) => match ServerMessage::from_json(text.as_ref())? {
+                    ServerMessage::Pong { .. } => return Ok(()),
+                    ServerMessage::Ping { payload } => {
+                        let pong = ClientMessage::pong(payload).to_json()?;
+                        ws_stream
+                            .send(Message::Text(pong.into()))
+                            .await
+                            .map_err(|err| LinearSyncError::WebSocket(err.to_string()))?;
+                    }
+                    _ => {}
+                },
+                Message::Close(frame) => {
+                    return Err(LinearSyncError::WebSocket(format!(
+                        "server closed connection while awaiting pong: {frame:?}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Err(LinearSyncError::WebSocket(
+            "WebSocket closed before pong".to_string(),
+        ))
+    })
+    .await
+    .map_err(|_| LinearSyncError::KeepaliveTimeout(keepalive_timeout))?
+}
+
+/// Sends a representative `subscribe` operation followed by a `ping` barrier and verifies that
+/// the server does not reject (`error`), terminate (`complete`), or close the socket before
+/// responding with `pong` or `next`.
+async fn probe_subscribe_operation<S>(
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    operation: &SubscriptionOperation,
+    probe_timeout: Duration,
+    io_timeout: Duration,
+    raw_secret: &str,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let sub_frame = ClientMessage::subscribe(operation.id.clone(), operation.payload.clone())
+        .to_json()
+        .map_err(|err| err.to_string())?;
+    send_ws_timed(
+        ws_stream,
+        Message::Text(sub_frame.into()),
+        io_timeout,
+        raw_secret,
+    )
+    .await
+    .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
+
+    let ping_frame = ClientMessage::ping(Some(json!({"subscribe_probe": true})))
+        .to_json()
+        .map_err(|err| err.to_string())?;
+    send_ws_timed(
+        ws_stream,
+        Message::Text(ping_frame.into()),
+        io_timeout,
+        raw_secret,
+    )
+    .await
+    .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
+
+    let probe_deadline = tokio::time::Instant::now() + probe_timeout;
+    let mut accept_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let wait_until = accept_deadline
+            .map(|deadline| deadline.min(probe_deadline))
+            .unwrap_or(probe_deadline);
+
+        let frame = match tokio::time::timeout_at(wait_until, ws_stream.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(err))) => {
+                return Err(redact_secret_occurrences(&err.to_string(), raw_secret));
+            }
+            Ok(None) => return Err("WebSocket closed during subscribe probe".to_string()),
+            Err(_) => {
+                if accept_deadline.is_some_and(|deadline| deadline <= probe_deadline) {
+                    // The full observation window after pong elapsed before `probe_deadline`.
+                    break;
+                }
+                return Err(format!("subscribe probe timed out after {probe_timeout:?}"));
+            }
+        };
+
+        match frame {
+            Message::Text(text) => match ServerMessage::from_json(text.as_ref()) {
+                Ok(ServerMessage::Error { id, payload }) if id == operation.id => {
+                    let msg = redact_secret_occurrences(&payload.to_string(), raw_secret);
+                    return Err(truncate_snippet(&msg, MAX_SUBSCRIPTION_ERROR_CHARS));
+                }
+                Ok(ServerMessage::Complete { id }) if id == operation.id => {
+                    return Err(format!(
+                        "server completed probe subscription `{id}` during subscribe probe"
+                    ));
+                }
+                Ok(ServerMessage::Next { id, .. }) if id == operation.id => {
+                    break;
+                }
+                Ok(ServerMessage::Pong { payload }) => {
+                    if is_correlated_probe_pong(payload.as_ref()) {
+                        let grace_end =
+                            tokio::time::Instant::now() + SUBSCRIBE_PROBE_CORRELATED_GRACE;
+                        accept_deadline = Some(match accept_deadline {
+                            Some(existing) => existing.min(grace_end),
+                            None => grace_end,
+                        });
+                    } else if is_empty_pong_payload(payload.as_ref()) && accept_deadline.is_none() {
+                        let obs_end =
+                            tokio::time::Instant::now() + SUBSCRIBE_PROBE_UNCORRELATED_WINDOW;
+                        accept_deadline = Some(obs_end);
+                    }
+                }
+                Ok(ServerMessage::Ping { payload }) => {
+                    let pong = ClientMessage::pong(payload)
+                        .to_json()
+                        .map_err(|err| err.to_string())?;
+                    let send_deadline = wait_until.min(tokio::time::Instant::now() + io_timeout);
+                    tokio::time::timeout_at(
+                        send_deadline,
+                        ws_stream.send(Message::Text(pong.into())),
+                    )
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "timed out sending pong during subscribe probe after {io_timeout:?}"
+                        )
+                    })?
+                    .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
+                }
+                _ => {}
+            },
+            Message::Ping(bytes) => {
+                let send_deadline = wait_until.min(tokio::time::Instant::now() + io_timeout);
+                tokio::time::timeout_at(send_deadline, ws_stream.send(Message::Pong(bytes)))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "timed out sending WebSocket pong during subscribe probe after {io_timeout:?}"
+                        )
+                    })?
+                    .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
+            }
+            Message::Close(frame) => {
+                return Err(redact_secret_occurrences(
+                    &format!("server closed connection during subscribe probe: {frame:?}"),
+                    raw_secret,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(complete_frame) = ClientMessage::complete(operation.id.clone()).to_json() {
+        let _ = send_ws_timed(
+            ws_stream,
+            Message::Text(complete_frame.into()),
+            io_timeout,
+            raw_secret,
+        )
+        .await;
+    }
+
+    Ok(())
+}
+
+fn is_correlated_probe_pong(payload: Option<&Value>) -> bool {
+    payload
+        .and_then(|value| value.get("subscribe_probe"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn is_empty_pong_payload(payload: Option<&Value>) -> bool {
+    match payload {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(map)) => map.is_empty(),
+        _ => false,
+    }
+}
+
+/// Normalizes a `graphql-transport-ws` `next` payload into one or more [`NormalizedLinearEvent`]s.
+pub fn extract_subscription_events(
+    operation_id: &str,
+    payload: &Value,
+    observed_at: DateTime<Utc>,
+) -> Vec<NormalizedLinearEvent> {
+    extract_subscription_events_detailed(operation_id, payload, observed_at)
+        .into_iter()
+        .map(|item| item.event)
+        .collect()
+}
+
+fn extract_subscription_events_detailed(
+    operation_id: &str,
+    payload: &Value,
+    observed_at: DateTime<Utc>,
+) -> Vec<ExtractedEvent> {
+    let Some(data) = payload.get("data").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut events = Vec::new();
+    for (root_field, value) in data {
+        let Some(obj) = value.as_object() else {
+            continue;
+        };
+
+        // Support both direct entity objects (`{ id, updatedAt, ... }`) and envelope objects
+        // (`{ action, type, data: { id, updatedAt, ... } }`).
+        let entity = obj.get("data").and_then(Value::as_object).unwrap_or(obj);
+
+        let resource = infer_resource_kind(obj.get("type").and_then(Value::as_str), root_field);
+        let action = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| infer_action(root_field).to_string());
+        let entity_id = entity
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("id").and_then(Value::as_str))
+            .unwrap_or(operation_id)
+            .to_string();
+
+        let server_timestamp = entity
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("updatedAt").and_then(Value::as_str))
+            .or_else(|| entity.get("createdAt").and_then(Value::as_str))
+            .or_else(|| obj.get("createdAt").and_then(Value::as_str))
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
+        let has_server_timestamp = server_timestamp.is_some();
+        let updated_at = server_timestamp.unwrap_or(observed_at);
+
+        // Always use the canonical cross-source dedupe key so live events with an envelope
+        // `eventId` deduplicate cleanly against HTTP catch-up records.
+        let dedupe_key = NormalizedLinearEvent::build_dedupe_key(resource, &entity_id, updated_at);
+        let secondary_dedupe_key = obj
+            .get("eventId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("event_id:{id}"));
+
+        let mut shape_value = Value::Object(entity.clone());
+        if shape_value.as_object().is_none_or(|m| m.is_empty()) {
+            shape_value = value.clone();
+        }
+
+        events.push(ExtractedEvent {
+            event: NormalizedLinearEvent {
+                dedupe_key,
+                resource,
+                action,
+                entity_id,
+                updated_at,
+                observed_at,
+                source: EventSource::Subscription,
+                field_shape: json_field_shape(&shape_value),
+            },
+            has_server_timestamp,
+            secondary_dedupe_key,
+        });
+    }
+
+    events
+}
+
+fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> ResourceKind {
+    let candidate = explicit_type.unwrap_or(root_field).to_ascii_lowercase();
+    if candidate.contains("comment") {
+        ResourceKind::Comment
+    } else if candidate.contains("project") {
+        ResourceKind::Project
+    } else if candidate.contains("issue") {
+        ResourceKind::Issue
+    } else {
+        ResourceKind::Unknown
+    }
+}
+
+fn infer_action(root_field: &str) -> &'static str {
+    let lower = root_field.to_ascii_lowercase();
+    if lower.ends_with("created") {
+        "create"
+    } else if lower.ends_with("unarchived") {
+        "unarchive"
+    } else if lower.ends_with("archived") {
+        "archive"
+    } else if lower.ends_with("deleted") || lower.ends_with("removed") {
+        "delete"
+    } else {
+        "update"
+    }
+}
+
+fn extract_safe_headers(headers: &http::HeaderMap, secret: &str) -> BTreeMap<String, String> {
+    const SAFE_KEYS: &[&str] = &[
+        "content-type",
+        "sec-websocket-protocol",
+        "server",
+        "allow",
+        "cf-ray",
+        "x-request-id",
+    ];
+    let mut out = BTreeMap::new();
+    for key in SAFE_KEYS {
+        if let Ok(name) = HeaderName::from_bytes(key.as_bytes())
+            && let Some(val) = headers.get(&name)
+            && let Ok(text) = val.to_str()
+        {
+            out.insert((*key).to_string(), redact_secret_occurrences(text, secret));
+        }
+    }
+    out
+}
+
+fn truncate_snippet(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_subscriptions_cover_issues_comments_and_projects() {
+        let ops = default_linear_subscriptions();
+        assert_eq!(ops.len(), 6);
+        let ids: Vec<&str> = ops.iter().map(|op| op.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "issue-created",
+                "issue-updated",
+                "comment-created",
+                "comment-updated",
+                "project-created",
+                "project-updated",
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_direct_entity_linear_subscription_payloads_and_actions() {
+        let observed = Utc::now();
+        let issue_payload = json!({
+            "data": {
+                "issueCreated": {
+                    "id": "iss-42",
+                    "createdAt": "2026-06-01T10:00:00.000Z",
+                    "updatedAt": "2026-06-01T10:00:00.000Z",
+                    "state": { "id": "st-1", "name": "Todo", "type": "unstarted" },
+                    "assignee": null,
+                    "delegate": { "id": "app-1" },
+                    "project": { "id": "prj-1" },
+                    "team": { "id": "tm-1" }
+                }
+            }
+        });
+        let issue_events = extract_subscription_events("issue-created", &issue_payload, observed);
+        assert_eq!(issue_events.len(), 1);
+        assert_eq!(issue_events[0].resource, ResourceKind::Issue);
+        assert_eq!(issue_events[0].action, "create");
+        assert_eq!(issue_events[0].entity_id, "iss-42");
+        assert!(
+            issue_events[0]
+                .field_shape
+                .contains(&"delegate".to_string())
+        );
+        assert!(issue_events[0].field_shape.contains(&"state".to_string()));
+
+        let project_payload = json!({
+            "data": {
+                "projectUpdated": {
+                    "id": "prj-9",
+                    "createdAt": "2026-06-01T09:00:00.000Z",
+                    "updatedAt": "2026-06-01T10:05:00.000Z",
+                    "status": { "id": "ps-2", "name": "In Progress", "type": "started" }
+                }
+            }
+        });
+        let project_events =
+            extract_subscription_events("project-updated", &project_payload, observed);
+        assert_eq!(project_events.len(), 1);
+        assert_eq!(project_events[0].resource, ResourceKind::Project);
+        assert_eq!(project_events[0].action, "update");
+        assert_eq!(project_events[0].entity_id, "prj-9");
+        assert!(
+            project_events[0]
+                .field_shape
+                .contains(&"status".to_string())
+        );
+
+        let comment_payload = json!({
+            "data": {
+                "commentUpdated": {
+                    "id": "cmt-7",
+                    "createdAt": "2026-06-01T10:00:00.000Z",
+                    "updatedAt": "2026-06-01T10:06:00.000Z",
+                    "issue": { "id": "iss-42" }
+                }
+            }
+        });
+        let comment_events =
+            extract_subscription_events("comment-updated", &comment_payload, observed);
+        assert_eq!(comment_events.len(), 1);
+        assert_eq!(comment_events[0].resource, ResourceKind::Comment);
+        assert_eq!(comment_events[0].action, "update");
+        assert_eq!(comment_events[0].entity_id, "cmt-7");
+    }
+
+    #[test]
+    fn envelope_with_event_id_uses_canonical_cross_source_dedupe_key_and_entity_created_at() {
+        let observed = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let created = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let payload = json!({
+            "data": {
+                "commentCreated": {
+                    "eventId": "evt-linear-999",
+                    "action": "create",
+                    "type": "Comment",
+                    "data": {
+                        "id": "cmt-99",
+                        "createdAt": "2026-06-01T10:00:00Z"
+                    }
+                }
+            }
+        });
+        let extracted = extract_subscription_events_detailed("comment-created", &payload, observed);
+        assert_eq!(extracted.len(), 1);
+        assert!(extracted[0].has_server_timestamp);
+        assert_eq!(extracted[0].event.updated_at, created);
+        assert_eq!(
+            extracted[0].event.dedupe_key,
+            NormalizedLinearEvent::build_dedupe_key(ResourceKind::Comment, "cmt-99", created)
+        );
+        assert_eq!(
+            extracted[0].secondary_dedupe_key.as_deref(),
+            Some("event_id:evt-linear-999")
+        );
+
+        let missing_ts = json!({
+            "data": {
+                "issueUpdated": {
+                    "id": "iss-no-ts"
+                }
+            }
+        });
+        let extracted_no_ts =
+            extract_subscription_events_detailed("issue-updated", &missing_ts, observed);
+        assert_eq!(extracted_no_ts.len(), 1);
+        assert!(!extracted_no_ts[0].has_server_timestamp);
+        assert_eq!(extracted_no_ts[0].event.updated_at, observed);
+
+        // Envelope-level `updatedAt` must win over immutable `entity.createdAt`.
+        let envelope_updated = DateTime::parse_from_rfc3339("2026-06-01T11:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let update_envelope = json!({
+            "data": {
+                "issueUpdated": {
+                    "eventId": "evt-2",
+                    "action": "update",
+                    "type": "Issue",
+                    "updatedAt": "2026-06-01T11:30:00Z",
+                    "data": {
+                        "id": "iss-55",
+                        "createdAt": "2026-06-01T10:00:00Z"
+                    }
+                }
+            }
+        });
+        let extracted_upd =
+            extract_subscription_events_detailed("issue-updated", &update_envelope, observed);
+        assert_eq!(extracted_upd.len(), 1);
+        assert_eq!(extracted_upd[0].event.updated_at, envelope_updated);
+        assert_eq!(
+            extracted_upd[0].event.dedupe_key,
+            NormalizedLinearEvent::build_dedupe_key(
+                ResourceKind::Issue,
+                "iss-55",
+                envelope_updated
+            )
+        );
+
+        // Exact root field lookup must not match nested field names like `id` or `team`.
+        assert!(default_linear_subscription_for_field("issueUpdated").is_some());
+        assert!(default_linear_subscription_for_field("id").is_none());
+        assert!(default_linear_subscription_for_field("team").is_none());
+    }
+
+    #[test]
+    fn unseen_floor_provenance_handles_overshoot_missing_date_and_sibling_isolation() {
+        let server_t0 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let server_t1 = DateTime::parse_from_rfc3339("2026-06-01T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stale_sibling = DateTime::parse_from_rfc3339("2026-06-01T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fast_host_floor = DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. Overshot LocalFallback floor is lowered to authoritative ServerDate and retained in
+        //    pending_catchup for a calibrated retry, then clears cleanly on retry.
+        let mut unseen = UnseenResourceFloors::default();
+        unseen.set(
+            ResourceKind::Issue,
+            Some(UnseenFloor {
+                ts: fast_host_floor,
+                source: FloorSource::LocalFallback,
+            }),
+        );
+        let mut pending = ResourceWatermarks {
+            issues: Some(fast_host_floor),
+            ..Default::default()
+        };
+        let live = ResourceWatermarks::default();
+        let succeeded = pending.clone();
+        let server_times = ResourceWatermarks {
+            issues: Some(server_t0),
+            ..Default::default()
+        };
+
+        apply_catchup_completion(
+            &mut pending,
+            &mut unseen,
+            &live,
+            &succeeded,
+            &server_times,
+            fast_host_floor,
+        );
+        assert_eq!(pending.issues, Some(server_t0));
+        assert_eq!(
+            unseen.get(ResourceKind::Issue),
+            Some(UnseenFloor {
+                ts: server_t0,
+                source: FloorSource::ServerDate,
+            })
+        );
+
+        // Calibrated retry from server_t0 clears pending_catchup cleanly.
+        let calibrated_succeeded = pending.clone();
+        apply_catchup_completion(
+            &mut pending,
+            &mut unseen,
+            &live,
+            &calibrated_succeeded,
+            &server_times,
+            fast_host_floor,
+        );
+        assert_eq!(pending.issues, None);
+
+        // 2. When a subsequent sweep omits HTTP Date (None), an existing ServerDate floor is NOT
+        //    overwritten by a fast local host clock.
+        pending.issues = Some(server_t0);
+        let no_date = ResourceWatermarks::default();
+        apply_catchup_completion(
+            &mut pending,
+            &mut unseen,
+            &live,
+            &ResourceWatermarks {
+                issues: Some(server_t0),
+                ..Default::default()
+            },
+            &no_date,
+            fast_host_floor,
+        );
+        assert_eq!(pending.issues, None);
+        assert_eq!(
+            unseen.get(ResourceKind::Issue),
+            Some(UnseenFloor {
+                ts: server_t0,
+                source: FloorSource::ServerDate,
+            })
+        );
+
+        // 3. ServerDate floor is NOT pulled backward by a stale sibling's watermark, whereas a
+        //    LocalFallback floor IS clamped to the sibling's server timestamp.
+        assert_eq!(
+            effective_unseen_floor(
+                UnseenFloor {
+                    ts: server_t1,
+                    source: FloorSource::ServerDate,
+                },
+                Some(stale_sibling)
+            ),
+            server_t1
+        );
+        assert_eq!(
+            effective_unseen_floor(
+                UnseenFloor {
+                    ts: fast_host_floor,
+                    source: FloorSource::LocalFallback,
+                },
+                Some(stale_sibling)
+            ),
+            stale_sibling
+        );
+    }
+}

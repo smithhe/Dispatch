@@ -4,6 +4,8 @@
 //! `object_store` artifact storage, OpenAPI (`utoipa`) generation, and Linear/GitHub
 //! sync adapters onto this router.
 
+pub mod linear_subscriptions;
+
 use std::sync::Arc;
 
 use axum::extract::State;

@@ -1,0 +1,866 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, DATE, HeaderMap, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE, DEFAULT_MAX_HTTP_RESPONSE_BYTES, EventSource,
+    LinearAuth, LinearSyncError, NormalizedLinearEvent, RedactedEventSummary, ResourceKind,
+    ResourceWatermarks, json_field_shape, redact_secret_occurrences, validate_endpoint_url,
+    validate_positive_duration,
+};
+
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+const ROOT_TYPES_INTROSPECTION_QUERY: &str = r#"
+query DispatchRootTypesProbe {
+  viewer {
+    id
+  }
+  __schema {
+    queryType {
+      name
+    }
+    mutationType {
+      name
+    }
+    subscriptionType {
+      name
+    }
+  }
+}
+"#;
+
+const TYPE_FIELDS_INTROSPECTION_QUERY: &str = r#"
+query DispatchTypeFieldsProbe($typeName: String!) {
+  __type(name: $typeName) {
+    kind
+    name
+    fields {
+      name
+      description
+      args {
+        name
+      }
+      type {
+        name
+        kind
+        ofType {
+          name
+          kind
+        }
+      }
+    }
+  }
+}
+"#;
+
+const ISSUES_CATCHUP_QUERY: &str = r#"
+query DispatchCatchUpIssues($since: DateTimeOrDuration!, $first: Int!, $after: String) {
+  issues(
+    first: $first
+    after: $after
+    filter: { updatedAt: { gte: $since } }
+    orderBy: updatedAt
+  ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      id
+      createdAt
+      updatedAt
+      state {
+        id
+        name
+        type
+      }
+      assignee {
+        id
+      }
+      delegate {
+        id
+      }
+      project {
+        id
+      }
+      team {
+        id
+      }
+    }
+  }
+}
+"#;
+
+const COMMENTS_CATCHUP_QUERY: &str = r#"
+query DispatchCatchUpComments($since: DateTimeOrDuration!, $first: Int!, $after: String) {
+  comments(
+    first: $first
+    after: $after
+    filter: { updatedAt: { gte: $since } }
+    orderBy: updatedAt
+  ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      id
+      createdAt
+      updatedAt
+      issue {
+        id
+      }
+    }
+  }
+}
+"#;
+
+const PROJECTS_CATCHUP_QUERY: &str = r#"
+query DispatchCatchUpProjects($since: DateTimeOrDuration!, $first: Int!, $after: String) {
+  projects(
+    first: $first
+    after: $after
+    filter: { updatedAt: { gte: $since } }
+    orderBy: updatedAt
+  ) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes {
+      id
+      createdAt
+      updatedAt
+      status {
+        id
+        name
+        type
+      }
+    }
+  }
+}
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntrospectedField {
+    pub name: String,
+    pub description: Option<String>,
+    pub return_type: String,
+    pub arg_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaIntrospectionReport {
+    pub http_status: u16,
+    pub latency_ms: u64,
+    pub viewer_authenticated: bool,
+    pub query_type_name: Option<String>,
+    pub mutation_type_name: Option<String>,
+    pub subscription_type_name: Option<String>,
+    pub subscription_fields: Vec<IntrospectedField>,
+    pub subscription_object_type_kind: Option<String>,
+    pub subscription_object_field_names: Vec<String>,
+    pub graphql_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpProbeResult {
+    pub succeeded: bool,
+    pub latency_ms: u64,
+    pub since: DateTime<Utc>,
+    pub recovered_count: usize,
+    pub sample_shapes: Vec<RedactedEventSummary>,
+    pub error: Option<String>,
+}
+
+/// Per-resource catch-up outcome allowing successful resources to deliver events and clear their
+/// recovery floors independently of any sibling resource that failed or hit its page cap.
+#[derive(Debug)]
+pub struct CatchUpBatchOutcome {
+    pub events: Vec<NormalizedLinearEvent>,
+    pub succeeded_resources: Vec<ResourceKind>,
+    pub failed_resources: Vec<(ResourceKind, LinearSyncError)>,
+    /// Per-resource lower-bound server timestamps parsed from each resource's own HTTP `Date`
+    /// response headers (adjusted by request elapsed duration + 1s HTTP `Date` truncation margin).
+    pub resource_server_times: ResourceWatermarks,
+}
+
+/// Secret-safe HTTP GraphQL client for schema introspection and missed-event gap recovery.
+#[derive(Clone)]
+pub struct LinearHttpClient {
+    http_url: String,
+    auth: LinearAuth,
+    client: reqwest::Client,
+    max_response_bytes: usize,
+}
+
+impl fmt::Debug for LinearHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinearHttpClient")
+            .field("http_url", &self.http_url)
+            .field("auth", &self.auth)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
+}
+
+impl LinearHttpClient {
+    pub fn new(
+        http_url: impl Into<String>,
+        auth: LinearAuth,
+        timeout: Duration,
+    ) -> Result<Self, LinearSyncError> {
+        let http_url = http_url.into();
+        if auth.is_empty() {
+            return Err(LinearSyncError::MissingCredential("LINEAR_API_KEY"));
+        }
+        validate_endpoint_url(&http_url, "https", "http", "LINEAR_GRAPHQL_URL")?;
+        validate_positive_duration(timeout, "http_timeout")?;
+
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("dispatch-linear-spike/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| LinearSyncError::Http(err.to_string()))?;
+
+        Ok(Self {
+            http_url,
+            auth,
+            client,
+            max_response_bytes: DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+        })
+    }
+
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Result<Self, LinearSyncError> {
+        if max_bytes < 1024 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "max_http_response_bytes",
+                reason: "must be at least 1024 bytes".to_string(),
+            });
+        }
+        self.max_response_bytes = max_bytes;
+        Ok(self)
+    }
+
+    /// Executes lightweight authenticated GraphQL introspection queries (staying well within
+    /// Linear's GraphQL query complexity budget) to verify whether the API exposes a root
+    /// `subscriptionType` and what fields (if any) it supports.
+    pub async fn introspect_schema(&self) -> Result<SchemaIntrospectionReport, LinearSyncError> {
+        let started = Instant::now();
+        let (status, _server_date, body) = self
+            .post_graphql(ROOT_TYPES_INTROSPECTION_QUERY, json!({}))
+            .await?;
+
+        let mut graphql_errors = extract_redacted_errors(&body, self.auth.raw_secret());
+        let data = body.get("data").unwrap_or(&Value::Null);
+
+        let viewer_authenticated = data
+            .pointer("/viewer/id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+
+        let query_type_name = data
+            .pointer("/__schema/queryType/name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mutation_type_name = data
+            .pointer("/__schema/mutationType/name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let subscription_type_name = data
+            .pointer("/__schema/subscriptionType/name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let mut subscription_fields = Vec::new();
+        if let Some(ref root_sub_name) = subscription_type_name {
+            let (_sub_status, _sub_date, sub_body) = self
+                .post_graphql(
+                    TYPE_FIELDS_INTROSPECTION_QUERY,
+                    json!({ "typeName": root_sub_name }),
+                )
+                .await?;
+            graphql_errors.extend(extract_redacted_errors(&sub_body, self.auth.raw_secret()));
+            if let Some(fields) = sub_body
+                .pointer("/data/__type/fields")
+                .and_then(Value::as_array)
+            {
+                subscription_fields = fields.iter().filter_map(parse_introspected_field).collect();
+            }
+        }
+
+        // Also inspect any object type named `Subscription` to distinguish Linear's billing/model
+        // object type from a GraphQL root `subscriptionType`.
+        let (_obj_status, _obj_date, obj_body) = self
+            .post_graphql(
+                r#"query DispatchSubscriptionObjectProbe { __type(name: "Subscription") { kind name fields { name } } }"#,
+                json!({}),
+            )
+            .await?;
+        graphql_errors.extend(extract_redacted_errors(&obj_body, self.auth.raw_secret()));
+
+        let subscription_object_type_kind = obj_body
+            .pointer("/data/__type/kind")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let subscription_object_field_names = obj_body
+            .pointer("/data/__type/fields")
+            .and_then(Value::as_array)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|field| {
+                        field
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(SchemaIntrospectionReport {
+            http_status: status,
+            latency_ms,
+            viewer_authenticated,
+            query_type_name,
+            mutation_type_name,
+            subscription_type_name,
+            subscription_fields,
+            subscription_object_type_kind,
+            subscription_object_field_names,
+            graphql_errors,
+        })
+    }
+
+    /// Queries issues, comments, and projects updated at or after `since` for gap recovery,
+    /// paginating each connection until `hasNextPage == false` (up to the default safety cap).
+    pub async fn fetch_catchup_since(
+        &self,
+        since: DateTime<Utc>,
+        limit_per_resource: usize,
+    ) -> Result<Vec<NormalizedLinearEvent>, LinearSyncError> {
+        self.fetch_catchup_by_resource(
+            &ResourceWatermarks::uniform(Some(since)),
+            limit_per_resource,
+            DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE,
+        )
+        .await
+    }
+
+    /// Queries each resource with its own watermark window, paginating via `pageInfo` + `after`
+    /// cursors until `hasNextPage == false` and failing explicitly if any resource fails or
+    /// exceeds `max_pages_per_resource`.
+    pub async fn fetch_catchup_by_resource(
+        &self,
+        windows: &ResourceWatermarks,
+        limit_per_resource: usize,
+        max_pages_per_resource: usize,
+    ) -> Result<Vec<NormalizedLinearEvent>, LinearSyncError> {
+        let outcome = self
+            .fetch_catchup_by_resource_partial(windows, limit_per_resource, max_pages_per_resource)
+            .await?;
+        if let Some((_resource, err)) = outcome.failed_resources.into_iter().next() {
+            return Err(err);
+        }
+        Ok(outcome.events)
+    }
+
+    /// Queries each resource independently so a failure or page-cap hit on one resource does not
+    /// starve or discard recovered pages from sibling resources.
+    pub async fn fetch_catchup_by_resource_partial(
+        &self,
+        windows: &ResourceWatermarks,
+        limit_per_resource: usize,
+        max_pages_per_resource: usize,
+    ) -> Result<CatchUpBatchOutcome, LinearSyncError> {
+        if max_pages_per_resource == 0 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "catchup_max_pages_per_resource",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        let page_size = limit_per_resource.clamp(1, 250);
+        let observed_at = Utc::now();
+        let mut events = Vec::new();
+        let mut succeeded_resources = Vec::new();
+        let mut failed_resources = Vec::new();
+        let mut resource_server_times = ResourceWatermarks::default();
+
+        for (resource, query, connection_key, since_opt) in [
+            (
+                ResourceKind::Issue,
+                ISSUES_CATCHUP_QUERY,
+                "issues",
+                windows.issues,
+            ),
+            (
+                ResourceKind::Comment,
+                COMMENTS_CATCHUP_QUERY,
+                "comments",
+                windows.comments,
+            ),
+            (
+                ResourceKind::Project,
+                PROJECTS_CATCHUP_QUERY,
+                "projects",
+                windows.projects,
+            ),
+        ] {
+            let Some(since) = since_opt else {
+                continue;
+            };
+            let mut resource_events = Vec::new();
+            match self
+                .fetch_resource_pages(
+                    resource,
+                    query,
+                    connection_key,
+                    since,
+                    page_size,
+                    max_pages_per_resource,
+                    observed_at,
+                    &mut resource_events,
+                )
+                .await
+            {
+                Ok(resource_server_time) => {
+                    resource_server_times.set(resource, resource_server_time);
+                    events.extend(resource_events);
+                    succeeded_resources.push(resource);
+                }
+                Err(err) => {
+                    failed_resources.push((resource, err));
+                }
+            }
+        }
+
+        events.sort_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.dedupe_key.cmp(&b.dedupe_key))
+        });
+
+        Ok(CatchUpBatchOutcome {
+            events,
+            succeeded_resources,
+            failed_resources,
+            resource_server_times,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_resource_pages(
+        &self,
+        resource: ResourceKind,
+        query: &str,
+        connection_key: &str,
+        since: DateTime<Utc>,
+        page_size: usize,
+        max_pages: usize,
+        observed_at: DateTime<Utc>,
+        out: &mut Vec<NormalizedLinearEvent>,
+    ) -> Result<Option<DateTime<Utc>>, LinearSyncError> {
+        let mut after: Option<String> = None;
+        let mut pages_fetched = 0_usize;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut earliest_server_time: Option<DateTime<Utc>> = None;
+
+        loop {
+            pages_fetched = pages_fetched.saturating_add(1);
+            let variables = json!({
+                "since": since.to_rfc3339(),
+                "first": page_size,
+                "after": after,
+            });
+            let request_started = Instant::now();
+            let (_status, server_date, body) = self.post_graphql(query, variables).await?;
+            if let Some(ts) = server_date {
+                // Subtract local request duration plus 1s for HTTP Date 1-second truncation so
+                // this lower bound precedes when the server executed the query snapshot.
+                let adjustment =
+                    ChronoDuration::from_std(request_started.elapsed() + Duration::from_secs(1))
+                        .unwrap_or_else(|_| ChronoDuration::seconds(1));
+                let lower_bound = ts - adjustment;
+                earliest_server_time = Some(match earliest_server_time {
+                    Some(existing) => existing.min(lower_bound),
+                    None => lower_bound,
+                });
+            }
+
+            let errors = extract_redacted_errors(&body, self.auth.raw_secret());
+            if !errors.is_empty() {
+                return Err(LinearSyncError::GraphQl(errors.join("; ")));
+            }
+
+            let data = body.get("data").ok_or_else(|| {
+                LinearSyncError::Decode("catch-up GraphQL response missing `data`".to_string())
+            })?;
+            let connection = data.get(connection_key).ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up GraphQL response missing `{connection_key}` connection"
+                ))
+            })?;
+
+            collect_resource_nodes(connection, connection_key, resource, observed_at, out)?;
+
+            let page_info = connection.get("pageInfo").ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}` connection missing `pageInfo`"
+                ))
+            })?;
+            let has_next_page = page_info
+                .get("hasNextPage")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    LinearSyncError::Decode(format!(
+                        "catch-up `{connection_key}.pageInfo` missing boolean `hasNextPage`"
+                    ))
+                })?;
+
+            if !has_next_page {
+                break;
+            }
+
+            if pages_fetched >= max_pages {
+                return Err(LinearSyncError::CatchUpLimitExceeded {
+                    resource,
+                    pages_fetched,
+                    max_pages,
+                });
+            }
+
+            let end_cursor = page_info
+                .get("endCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|cursor| !cursor.is_empty())
+                .ok_or_else(|| {
+                    LinearSyncError::Decode(format!(
+                        "catch-up `{connection_key}.pageInfo` reported hasNextPage=true without endCursor"
+                    ))
+                })?
+                .to_string();
+
+            if !seen_cursors.insert(end_cursor.clone()) {
+                return Err(LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}` returned repeated pagination cursor"
+                )));
+            }
+
+            after = Some(end_cursor);
+        }
+
+        Ok(earliest_server_time)
+    }
+
+    /// Runs a diagnostic catch-up probe and returns redacted summaries.
+    pub async fn probe_catchup(
+        &self,
+        since: DateTime<Utc>,
+        limit_per_resource: usize,
+    ) -> CatchUpProbeResult {
+        let started = Instant::now();
+        match self.fetch_catchup_since(since, limit_per_resource).await {
+            Ok(events) => {
+                let sample_shapes = events
+                    .iter()
+                    .take(5)
+                    .map(NormalizedLinearEvent::redacted_summary)
+                    .collect();
+                CatchUpProbeResult {
+                    succeeded: true,
+                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    since,
+                    recovered_count: events.len(),
+                    sample_shapes,
+                    error: None,
+                }
+            }
+            Err(err) => CatchUpProbeResult {
+                succeeded: false,
+                latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                since,
+                recovered_count: 0,
+                sample_shapes: Vec::new(),
+                error: Some(redact_secret_occurrences(
+                    &err.to_string(),
+                    self.auth.raw_secret(),
+                )),
+            },
+        }
+    }
+
+    async fn post_graphql(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<(u16, Option<DateTime<Utc>>, Value), LinearSyncError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let auth_header =
+            HeaderValue::from_str(&self.auth.authorization_header_value()).map_err(|_| {
+                LinearSyncError::InvalidEndpoint {
+                    field: "LINEAR_API_KEY",
+                    reason: "authorization header contains invalid characters".to_string(),
+                }
+            })?;
+        headers.insert(AUTHORIZATION, auth_header);
+
+        let mut response = self
+            .client
+            .post(&self.http_url)
+            .headers(headers)
+            .json(&json!({
+                "query": query,
+                "variables": variables,
+            }))
+            .send()
+            .await
+            .map_err(|err| {
+                LinearSyncError::Http(redact_secret_occurrences(
+                    &err.to_string(),
+                    self.auth.raw_secret(),
+                ))
+            })?;
+
+        let status = response.status().as_u16();
+        let server_date = parse_http_date_header(response.headers());
+
+        if !(200..300).contains(&status) {
+            let error_bytes = read_bounded_body_truncating(
+                &mut response,
+                MAX_HTTP_ERROR_BODY_BYTES,
+                self.auth.raw_secret(),
+            )
+            .await?;
+            let text = String::from_utf8_lossy(&error_bytes);
+            let snippet = truncate_snippet(
+                &redact_secret_occurrences(&text, self.auth.raw_secret()),
+                300,
+            );
+            return Err(LinearSyncError::HttpStatus {
+                status,
+                body_snippet: snippet,
+            });
+        }
+
+        let body_bytes = read_bounded_body_strict(
+            &mut response,
+            self.max_response_bytes,
+            self.auth.raw_secret(),
+        )
+        .await?;
+
+        let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|err| {
+            LinearSyncError::Decode(redact_secret_occurrences(
+                &err.to_string(),
+                self.auth.raw_secret(),
+            ))
+        })?;
+
+        Ok((status, server_date, parsed))
+    }
+}
+
+pub(crate) fn parse_http_date_header(headers: &HeaderMap) -> Option<DateTime<Utc>> {
+    headers
+        .get(DATE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| DateTime::parse_from_rfc2822(raw.trim()).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+async fn read_bounded_body_strict(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    raw_secret: &str,
+) -> Result<Vec<u8>, LinearSyncError> {
+    if let Some(content_len) = response.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(LinearSyncError::ResponseTooLarge { max_bytes });
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        LinearSyncError::Http(redact_secret_occurrences(&err.to_string(), raw_secret))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LinearSyncError::ResponseTooLarge { max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_body_truncating(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    raw_secret: &str,
+) -> Result<Vec<u8>, LinearSyncError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        LinearSyncError::Http(redact_secret_occurrences(&err.to_string(), raw_secret))
+    })? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+fn collect_resource_nodes(
+    connection: &Value,
+    connection_key: &str,
+    resource: ResourceKind,
+    observed_at: DateTime<Utc>,
+    out: &mut Vec<NormalizedLinearEvent>,
+) -> Result<(), LinearSyncError> {
+    let nodes = connection
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            LinearSyncError::Decode(format!(
+                "catch-up `{connection_key}` connection missing array `nodes`"
+            ))
+        })?;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let entity_id = node
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}.nodes[{idx}]` missing non-empty `id`"
+                ))
+            })?;
+        let updated_raw = node
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}.nodes[{idx}]` missing `updatedAt`"
+                ))
+            })?;
+        let updated_at = DateTime::parse_from_rfc3339(updated_raw)
+            .map_err(|_| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}.nodes[{idx}]` has invalid RFC3339 `updatedAt`"
+                ))
+            })?
+            .with_timezone(&Utc);
+        let created_raw = node.get("createdAt").and_then(Value::as_str);
+        let action = if created_raw == Some(updated_raw) {
+            "create"
+        } else {
+            "update"
+        };
+
+        out.push(NormalizedLinearEvent {
+            dedupe_key: NormalizedLinearEvent::build_dedupe_key(resource, entity_id, updated_at),
+            resource,
+            action: action.to_string(),
+            entity_id: entity_id.to_string(),
+            updated_at,
+            observed_at,
+            source: EventSource::CatchUpQuery,
+            field_shape: json_field_shape(node),
+        });
+    }
+
+    Ok(())
+}
+
+fn parse_introspected_field(field: &Value) -> Option<IntrospectedField> {
+    let name = field.get("name")?.as_str()?.to_string();
+    let description = field
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let return_type = format_type_ref(field.get("type"));
+    let arg_names = field
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|args| {
+            args.iter()
+                .filter_map(|arg| arg.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(IntrospectedField {
+        name,
+        description,
+        return_type,
+        arg_names,
+    })
+}
+
+fn format_type_ref(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return "Unknown".to_string();
+    };
+    if let Some(name) = value.get("name").and_then(Value::as_str) {
+        return name.to_string();
+    }
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
+    if let Some(of_type) = value.get("ofType") {
+        let inner = format_type_ref(Some(of_type));
+        match kind {
+            "NON_NULL" => format!("{inner}!"),
+            "LIST" => format!("[{inner}]"),
+            _ => format!("{kind}({inner})"),
+        }
+    } else {
+        kind.to_string()
+    }
+}
+
+fn extract_redacted_errors(body: &Value, secret: &str) -> Vec<String> {
+    body.get("errors")
+        .and_then(Value::as_array)
+        .map(|errs| {
+            errs.iter()
+                .map(|err| {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err.to_string());
+                    redact_secret_occurrences(&msg, secret)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn truncate_snippet(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
+}
