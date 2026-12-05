@@ -1467,8 +1467,11 @@ fn apply_catchup_completion(
         // GraphQL `server_ts` back to `existing.captured_at` using monotonic elapsed time.
         // Because `fetch_resource_pages` already subtracts `request_elapsed + 1s`,
         // `calibrated_floor <= S_0 - 1s`, so comparing the actual queried `$since` against
-        // `calibrated_floor + 1s <= S_0` avoids both missed-event gaps under zero overlap and
-        // redundant retries when upgrade/GraphQL clocks match.
+        // `calibrated_floor + 1s <= S_0` avoids missed-event gaps under zero overlap and skips
+        // redundant retries on fast matched clocks. Tradeoff: with `catchup_overlap == 0` and a
+        // slow catch-up response (`request_elapsed > ~1s`), `calibrated_floor + 1s` can dip below
+        // `queried_since` and trigger at most one conservative retry before promoting to
+        // `CatchUpServerDate`.
         let overshoot_calibrated_floor = server_sample.and_then(|(server_ts, sample_instant)| {
             existing.and_then(|e| {
                 let elapsed = sample_instant.saturating_duration_since(e.captured_at);
@@ -2791,7 +2794,7 @@ mod tests {
         let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
 
         let op = SubscriptionOperation::new("probe-sub", "subscription { issueUpdated { id } }");
-        let probe_task = tokio::spawn(async move {
+        let mut probe_task = tokio::spawn(async move {
             probe_subscribe_operation(
                 &mut client_ws,
                 &op,
@@ -2804,12 +2807,21 @@ mod tests {
 
         let _sub = server_ws.next().await.expect("sub").expect("frame");
         let barrier = server_ws.next().await.expect("barrier").expect("frame");
-        let barrier_payload = match barrier {
-            Message::Text(t) => serde_json::from_str::<Value>(t.as_ref())
-                .ok()
-                .and_then(|v| v.get("payload").cloned()),
-            _ => None,
+        let barrier_json: Value = match barrier {
+            Message::Text(t) => serde_json::from_str(t.as_ref()).expect("barrier ping JSON"),
+            other => panic!("expected text barrier ping frame, got {other:?}"),
         };
+        assert_eq!(
+            barrier_json.get("type").and_then(Value::as_str),
+            Some("ping"),
+            "expected subscribe probe barrier ping, got {barrier_json}"
+        );
+        let barrier_payload = barrier_json.get("payload").cloned();
+        assert_eq!(
+            barrier_payload,
+            Some(json!({ "subscribe_probe": true })),
+            "barrier ping must carry correlated subscribe_probe payload so accept_deadline is 150ms"
+        );
         // Correlated pong sets `accept_deadline = now + 150ms`.
         server_ws
             .send(Message::Text(
@@ -2823,7 +2835,7 @@ mod tests {
             .unwrap();
 
         // Gate client writes and send a server ping so the client's pong write is held pending
-        // across `accept_deadline` (150ms) before releasing well within `probe_deadline` (2s).
+        // across `accept_deadline` (150ms) before releasing well within `probe_deadline` (3s).
         gate_writes.store(true, Ordering::SeqCst);
         server_ws
             .send(Message::Text(
@@ -2836,7 +2848,16 @@ mod tests {
             .await
             .unwrap();
 
-        write_blocked.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = write_blocked.notified() => {}
+                res = &mut probe_task => {
+                    panic!("probe_task exited before hitting gated pong write: {res:?}");
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for client to enter gated pong write");
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(
             !probe_task.is_finished(),
