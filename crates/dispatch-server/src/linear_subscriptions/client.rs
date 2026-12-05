@@ -123,7 +123,12 @@ pub struct SessionMetrics {
     pub duplicates_suppressed: u64,
     pub subscription_error_count: u64,
     pub subscription_errors: Vec<String>,
+    /// High-water mark across resources when no catch-up floor is pending, or clamped to the
+    /// oldest unrecovered floor (`safe_resume_watermark`) whenever catch-up remains incomplete.
     pub last_watermark: Option<DateTime<Utc>>,
+    /// Conservative scalar resume checkpoint (`resource_watermarks.overall_min()`) guaranteed
+    /// never to advance past any resource's watermark or unrecovered catch-up floor.
+    pub safe_resume_watermark: Option<DateTime<Utc>>,
     pub resource_watermarks: ResourceWatermarks,
 }
 
@@ -149,10 +154,19 @@ pub struct WebSocketProbeResult {
 type CatchUpFuture = BoxFuture<
     'static,
     (
+        u64,
+        DateTime<Utc>,
         ResourceWatermarks,
         Result<CatchUpBatchOutcome, LinearSyncError>,
     ),
 >;
+
+struct InFlightCatchUpBatch {
+    remaining: usize,
+    generation: u64,
+    started_at: DateTime<Utc>,
+    succeeded_floor: ResourceWatermarks,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResubscribeOutcome {
@@ -461,13 +475,35 @@ impl LinearSubscriptionClient {
     ///
     /// When `initial_watermark` is `Some(ts)`, catch-up runs immediately on the first established
     /// connection as well as on subsequent reconnects. When `None`, catch-up begins after the
-    /// first disconnect once server timestamps have been observed.
+    /// first disconnect or in-session resubscribe.
     pub async fn run_with_reconnect(
         &self,
         operations: Vec<SubscriptionOperation>,
         event_tx: mpsc::Sender<NormalizedLinearEvent>,
-        mut control_rx: mpsc::Receiver<SessionCommand>,
+        control_rx: mpsc::Receiver<SessionCommand>,
         initial_watermark: Option<DateTime<Utc>>,
+        catchup_client: Option<LinearHttpClient>,
+        max_reconnects: Option<u32>,
+    ) -> Result<SessionMetrics, LinearSyncError> {
+        self.run_with_reconnect_watermarks(
+            operations,
+            event_tx,
+            control_rx,
+            ResourceWatermarks::uniform(initial_watermark),
+            catchup_client,
+            max_reconnects,
+        )
+        .await
+    }
+
+    /// Per-resource watermark variant of [`Self::run_with_reconnect`] allowing callers to resume
+    /// directly from a previously exported `SessionMetrics::resource_watermarks` checkpoint.
+    pub async fn run_with_reconnect_watermarks(
+        &self,
+        operations: Vec<SubscriptionOperation>,
+        event_tx: mpsc::Sender<NormalizedLinearEvent>,
+        mut control_rx: mpsc::Receiver<SessionCommand>,
+        initial_watermarks: ResourceWatermarks,
         catchup_client: Option<LinearHttpClient>,
         max_reconnects: Option<u32>,
     ) -> Result<SessionMetrics, LinearSyncError> {
@@ -475,11 +511,17 @@ impl LinearSubscriptionClient {
         let mut backoff = BackoffState::new(self.config.backoff);
         let mut catchup_backoff = BackoffState::new(self.config.backoff);
         let mut dedupe = DedupeCache::new(self.config.dedupe_capacity, self.config.dedupe_ttl);
-        let mut live_watermarks = ResourceWatermarks::uniform(initial_watermark);
-        let mut pending_catchup = ResourceWatermarks::uniform(initial_watermark);
-        // Fallback disconnect floor captured on first connect when `initial_watermark` is None,
-        // used only if a disconnect/resubscribe occurs before any server-timestamped event arrives.
-        let mut session_disconnect_floor: Option<DateTime<Utc>> = None;
+        let catchup_enabled = catchup_client.is_some();
+        let mut live_watermarks = initial_watermarks.clone();
+        let mut pending_catchup = if catchup_enabled {
+            initial_watermarks
+        } else {
+            ResourceWatermarks::default()
+        };
+        // Per-resource fallback floors captured right before sending the first `subscribe` frame
+        // for any resource without an initial or observed watermark.
+        let mut unseen_resource_floors = ResourceWatermarks::default();
+        let mut unseen_floors_initialized = false;
 
         let op_map: HashMap<String, SubscriptionOperation> = operations
             .iter()
@@ -582,6 +624,24 @@ impl LinearSubscriptionClient {
                 continue;
             }
 
+            // Capture per-resource fallback floors BEFORE sending the first `subscribe` frame so
+            // any resource that has not yet delivered an event has a safe pre-subscribe floor.
+            if catchup_enabled && !unseen_floors_initialized {
+                let now = Utc::now();
+                for resource in [
+                    ResourceKind::Issue,
+                    ResourceKind::Comment,
+                    ResourceKind::Project,
+                ] {
+                    if live_watermarks.get(resource).is_none()
+                        && pending_catchup.get(resource).is_none()
+                    {
+                        unseen_resource_floors.set(resource, Some(now));
+                    }
+                }
+                unseen_floors_initialized = true;
+            }
+
             // Subscribe before starting catch-up so events occurring during catch-up are buffered
             // on the socket and deduplicated cleanly by DedupeCache.
             let mut active_subscriptions: HashSet<String> =
@@ -620,9 +680,6 @@ impl LinearSubscriptionClient {
             }
 
             metrics.connections_established = metrics.connections_established.saturating_add(1);
-            if initial_watermark.is_none() && session_disconnect_floor.is_none() {
-                session_disconnect_floor = Some(Utc::now());
-            }
             let session_started_at = Instant::now();
             let mut backoff_reset_for_session = false;
             let mut resubscribe_attempts: HashMap<String, u32> = HashMap::new();
@@ -647,8 +704,8 @@ impl LinearSubscriptionClient {
             let mut pending_delivery: VecDeque<PendingDeliveryItem> = VecDeque::new();
             let mut live_pending_count = 0_usize;
             let mut next_catchup_batch_id = 0_u64;
-            let mut in_flight_catchup_batches: HashMap<u64, (usize, ResourceWatermarks)> =
-                HashMap::new();
+            let mut catchup_generation = 0_u64;
+            let mut in_flight_catchup_batches: HashMap<u64, InFlightCatchUpBatch> = HashMap::new();
             let mut catchup_fut: Option<CatchUpFuture> = None;
             let mut catchup_retry_sleep: Option<Pin<Box<Sleep>>> = None;
 
@@ -673,6 +730,7 @@ impl LinearSubscriptionClient {
                 {
                     catchup_fut = Some(spawn_catchup_future(
                         http_client,
+                        catchup_generation,
                         pending_catchup.clone(),
                         self.config.catchup_overlap,
                         self.config.catchup_limit_per_resource,
@@ -719,20 +777,36 @@ impl LinearSubscriptionClient {
                             .await
                     }, if catchup_fut.is_some() => {
                         catchup_fut = None;
-                        let (completed_floor, result) = catchup_res;
+                        let (completed_gen, started_at, completed_floor, result) = catchup_res;
+                        let generation_current = completed_gen == catchup_generation;
                         match result {
                             Ok(outcome) => {
                                 let succeeded_floor =
                                     completed_floor.select_resources(&outcome.succeeded_resources);
                                 if !outcome.succeeded_resources.is_empty() {
                                     if outcome.events.is_empty() {
-                                        pending_catchup.clear_matching(&succeeded_floor);
+                                        if generation_current {
+                                            pending_catchup.clear_matching(&succeeded_floor);
+                                            advance_unseen_floors_after_catchup(
+                                                &mut unseen_resource_floors,
+                                                &live_watermarks,
+                                                &succeeded_floor,
+                                                started_at,
+                                            );
+                                        }
                                     } else {
                                         next_catchup_batch_id =
                                             next_catchup_batch_id.saturating_add(1);
                                         let batch_id = next_catchup_batch_id;
-                                        in_flight_catchup_batches
-                                            .insert(batch_id, (outcome.events.len(), succeeded_floor));
+                                        in_flight_catchup_batches.insert(
+                                            batch_id,
+                                            InFlightCatchUpBatch {
+                                                remaining: outcome.events.len(),
+                                                generation: completed_gen,
+                                                started_at,
+                                                succeeded_floor,
+                                            },
+                                        );
                                         for event in outcome.events {
                                             pending_delivery.push_back(PendingDeliveryItem {
                                                 event,
@@ -745,7 +819,9 @@ impl LinearSubscriptionClient {
                                 }
 
                                 if outcome.failed_resources.is_empty() {
-                                    catchup_backoff.reset();
+                                    if generation_current {
+                                        catchup_backoff.reset();
+                                    }
                                 } else {
                                     let delay = catchup_backoff.next_delay();
                                     for (resource, err) in outcome.failed_resources {
@@ -759,7 +835,9 @@ impl LinearSubscriptionClient {
                                             "missed-event catch-up failed for resource; retaining its recovery floor and scheduling retry"
                                         );
                                     }
-                                    catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                    if generation_current {
+                                        catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -771,7 +849,9 @@ impl LinearSubscriptionClient {
                                     retry_delay_ms = delay.as_millis(),
                                     "missed-event catch-up query failed; retaining recovery floor and scheduling retry"
                                 );
-                                catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                if generation_current {
+                                    catchup_retry_sleep = Some(Box::pin(sleep(delay)));
+                                }
                             }
                         }
                     }
@@ -800,6 +880,7 @@ impl LinearSubscriptionClient {
                                     if item.has_server_timestamp {
                                         live_watermarks
                                             .observe(item.event.resource, item.event.updated_at);
+                                        unseen_resource_floors.set(item.event.resource, None);
                                     }
                                     match item.event.source {
                                         EventSource::Subscription => {
@@ -818,22 +899,28 @@ impl LinearSubscriptionClient {
                                 }
 
                                 if let Some(batch_id) = item.catchup_batch_id {
-                                    let finished_floor = if let Some((remaining, _)) =
+                                    let finished_batch = if let Some(batch) =
                                         in_flight_catchup_batches.get_mut(&batch_id)
                                     {
-                                        *remaining = remaining.saturating_sub(1);
-                                        if *remaining == 0 {
-                                            in_flight_catchup_batches
-                                                .remove(&batch_id)
-                                                .map(|(_, floor)| floor)
+                                        batch.remaining = batch.remaining.saturating_sub(1);
+                                        if batch.remaining == 0 {
+                                            in_flight_catchup_batches.remove(&batch_id)
                                         } else {
                                             None
                                         }
                                     } else {
                                         None
                                     };
-                                    if let Some(floor) = finished_floor {
-                                        pending_catchup.clear_matching(&floor);
+                                    if let Some(batch) = finished_batch
+                                        && batch.generation == catchup_generation
+                                    {
+                                        pending_catchup.clear_matching(&batch.succeeded_floor);
+                                        advance_unseen_floors_after_catchup(
+                                            &mut unseen_resource_floors,
+                                            &live_watermarks,
+                                            &batch.succeeded_floor,
+                                            batch.started_at,
+                                        );
                                         if pending_catchup.is_empty() {
                                             catchup_backoff.reset();
                                         }
@@ -981,12 +1068,16 @@ impl LinearSubscriptionClient {
                                         {
                                             ResubscribeOutcome::Ignored => {}
                                             ResubscribeOutcome::Resubscribed => {
-                                                record_disconnect_floor(
-                                                    &mut pending_catchup,
-                                                    &live_watermarks,
-                                                    session_disconnect_floor,
-                                                );
-                                                catchup_retry_sleep = None;
+                                                if catchup_enabled {
+                                                    catchup_generation =
+                                                        catchup_generation.saturating_add(1);
+                                                    record_disconnect_floor(
+                                                        &mut pending_catchup,
+                                                        &live_watermarks,
+                                                        &unseen_resource_floors,
+                                                    );
+                                                    catchup_retry_sleep = None;
+                                                }
                                             }
                                             ResubscribeOutcome::Reconnect => {
                                                 close_ws_gracefully(&mut ws_stream, io_timeout)
@@ -1014,12 +1105,16 @@ impl LinearSubscriptionClient {
                                         {
                                             ResubscribeOutcome::Ignored => {}
                                             ResubscribeOutcome::Resubscribed => {
-                                                record_disconnect_floor(
-                                                    &mut pending_catchup,
-                                                    &live_watermarks,
-                                                    session_disconnect_floor,
-                                                );
-                                                catchup_retry_sleep = None;
+                                                if catchup_enabled {
+                                                    catchup_generation =
+                                                        catchup_generation.saturating_add(1);
+                                                    record_disconnect_floor(
+                                                        &mut pending_catchup,
+                                                        &live_watermarks,
+                                                        &unseen_resource_floors,
+                                                    );
+                                                    catchup_retry_sleep = None;
+                                                }
                                             }
                                             ResubscribeOutcome::Reconnect => {
                                                 close_ws_gracefully(&mut ws_stream, io_timeout)
@@ -1084,12 +1179,14 @@ impl LinearSubscriptionClient {
             }
 
             // Preserve any older unrecovered floor while capturing the latest live watermarks
-            // (or session-start fallback floor if no timestamped event arrived yet).
-            record_disconnect_floor(
-                &mut pending_catchup,
-                &live_watermarks,
-                session_disconnect_floor,
-            );
+            // (and per-resource pre-subscribe fallback floors for siblings with no events yet).
+            if catchup_enabled {
+                record_disconnect_floor(
+                    &mut pending_catchup,
+                    &live_watermarks,
+                    &unseen_resource_floors,
+                );
+            }
 
             if !self
                 .wait_for_reconnect(&mut backoff, &mut metrics, &mut control_rx, max_reconnects)
@@ -1099,9 +1196,19 @@ impl LinearSubscriptionClient {
             }
         }
 
-        let safe_checkpoint = live_watermarks.min_with(&pending_catchup);
+        let safe_checkpoint = if catchup_enabled {
+            live_watermarks.min_with(&pending_catchup)
+        } else {
+            live_watermarks
+        };
+        let safe_resume_watermark = safe_checkpoint.overall_min();
         metrics.duplicates_suppressed = dedupe.suppressed_count();
-        metrics.last_watermark = safe_checkpoint.overall_max();
+        metrics.safe_resume_watermark = safe_resume_watermark;
+        metrics.last_watermark = if !pending_catchup.is_empty() {
+            safe_resume_watermark
+        } else {
+            safe_checkpoint.overall_max()
+        };
         metrics.resource_watermarks = safe_checkpoint;
         Ok(metrics)
     }
@@ -1160,24 +1267,66 @@ impl LinearSubscriptionClient {
 fn record_disconnect_floor(
     pending_catchup: &mut ResourceWatermarks,
     live_watermarks: &ResourceWatermarks,
-    session_disconnect_floor: Option<DateTime<Utc>>,
+    unseen_resource_floors: &ResourceWatermarks,
 ) {
-    pending_catchup.merge_floor(live_watermarks);
-    if live_watermarks.is_empty()
-        && let Some(floor) = session_disconnect_floor
-    {
-        pending_catchup.merge_floor(&ResourceWatermarks::uniform(Some(floor)));
+    let live_min = live_watermarks.overall_min();
+    for resource in [
+        ResourceKind::Issue,
+        ResourceKind::Comment,
+        ResourceKind::Project,
+    ] {
+        if pending_catchup.get(resource).is_some() {
+            continue;
+        }
+        let floor = if let Some(own) = live_watermarks.get(resource) {
+            Some(own)
+        } else {
+            // For a resource that has never seen its own event, take the earlier of its
+            // pre-subscribe fallback floor and `live_min` so neither real-time sibling lag nor
+            // host-vs-server clock skew can skip events.
+            match (unseen_resource_floors.get(resource), live_min) {
+                (Some(unseen), Some(sibling)) => Some(unseen.min(sibling)),
+                (Some(unseen), None) => Some(unseen),
+                (None, Some(sibling)) => Some(sibling),
+                (None, None) => None,
+            }
+        };
+        pending_catchup.set(resource, floor);
+    }
+}
+
+fn advance_unseen_floors_after_catchup(
+    unseen_resource_floors: &mut ResourceWatermarks,
+    live_watermarks: &ResourceWatermarks,
+    succeeded_floor: &ResourceWatermarks,
+    catchup_started_at: DateTime<Utc>,
+) {
+    for resource in [
+        ResourceKind::Issue,
+        ResourceKind::Comment,
+        ResourceKind::Project,
+    ] {
+        if succeeded_floor.get(resource).is_none() {
+            continue;
+        }
+        if live_watermarks.get(resource).is_some() {
+            unseen_resource_floors.set(resource, None);
+        } else if unseen_resource_floors.get(resource).is_some() {
+            unseen_resource_floors.set(resource, Some(catchup_started_at));
+        }
     }
 }
 
 fn spawn_catchup_future(
     http_client: &LinearHttpClient,
+    generation: u64,
     floor_snapshot: ResourceWatermarks,
     overlap: Duration,
     limit_per_resource: usize,
     max_pages_per_resource: usize,
 ) -> CatchUpFuture {
     let client = http_client.clone();
+    let started_at = Utc::now();
     let query_windows = floor_snapshot.with_overlap(overlap);
     Box::pin(async move {
         let result = client
@@ -1187,7 +1336,7 @@ fn spawn_catchup_future(
                 max_pages_per_resource,
             )
             .await;
-        (floor_snapshot, result)
+        (generation, started_at, floor_snapshot, result)
     })
 }
 
@@ -1508,11 +1657,7 @@ where
                         return Ok(true);
                     }
                     Ok(ServerMessage::Pong { payload })
-                        if payload
-                            .as_ref()
-                            .and_then(|p| p.get("subscribe_probe"))
-                            .and_then(Value::as_bool)
-                            == Some(true) =>
+                        if is_compatible_probe_pong(payload.as_ref()) =>
                     {
                         barrier_pong_seen = true;
                         return Ok(false);
@@ -1603,6 +1748,18 @@ where
     }
 
     Ok(())
+}
+
+/// Under `graphql-transport-ws`, `pong.payload` is optional and compliant servers commonly reply
+/// with `{"type":"pong"}` (`payload: None`) or `{}` without echoing `ping.payload`. Accept those
+/// as well as an echoed `{"subscribe_probe": true}` payload, while ignoring pongs carrying some
+/// other unrelated payload.
+fn is_compatible_probe_pong(payload: Option<&Value>) -> bool {
+    match payload {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(map)) if map.is_empty() => true,
+        Some(value) => value.get("subscribe_probe").and_then(Value::as_bool) == Some(true),
+    }
 }
 
 /// Normalizes a `graphql-transport-ws` `next` payload into one or more [`NormalizedLinearEvent`]s.

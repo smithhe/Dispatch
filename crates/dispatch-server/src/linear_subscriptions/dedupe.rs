@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 pub struct DedupeCache {
     max_entries: usize,
     ttl: Duration,
-    entries: HashMap<String, Instant>,
-    order: VecDeque<(String, Instant)>,
+    entries: HashMap<String, (Instant, u64)>,
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
     suppressed_count: u64,
 }
 
@@ -18,6 +19,7 @@ impl DedupeCache {
             ttl,
             entries: HashMap::with_capacity(max_entries.min(4096)),
             order: VecDeque::with_capacity(max_entries.min(4096)),
+            next_seq: 0,
             suppressed_count: 0,
         }
     }
@@ -60,14 +62,23 @@ impl DedupeCache {
 
         if primary_seen || alias_seen {
             self.suppressed_count = self.suppressed_count.saturating_add(1);
-            // Backfill complementary keys while ensuring `primary` always outlives `alias_key`.
-            if self.max_entries >= 2
-                && let Some(alias_key) = alias
-                && !alias_seen
-            {
-                self.insert_key(alias_key, now);
-            }
-            if !primary_seen {
+            // Backfill complementary keys without ever evicting `primary` or placing `alias_key`
+            // behind `primary` in FIFO eviction order.
+            if primary_seen {
+                // Move `primary` to the back of the queue before inserting any missing alias so
+                // `alias_key` cannot evict `primary`, then re-refresh `primary` last so `primary`
+                // stays newer than `alias_key`.
+                if self.max_entries >= 2
+                    && let Some(alias_key) = alias
+                    && !alias_seen
+                {
+                    self.insert_key(primary.clone(), now);
+                    self.insert_key(alias_key, now);
+                    self.insert_key(primary, now);
+                }
+            } else {
+                // `alias_seen` matched while `primary` was absent: backfill canonical `primary`
+                // (never letting an alias outlive `primary`).
                 self.insert_key(primary, now);
             }
             return false;
@@ -86,23 +97,39 @@ impl DedupeCache {
         if self.max_entries == 0 {
             return;
         }
-        while self.entries.len() >= self.max_entries {
-            let Some((oldest_key, oldest_at)) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.get(&oldest_key) == Some(&oldest_at) {
-                self.entries.remove(&oldest_key);
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= self.max_entries {
+                let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&oldest_key)
+                    .is_some_and(|(_, cur_seq)| *cur_seq == oldest_seq)
+                {
+                    self.entries.remove(&oldest_key);
+                }
             }
         }
 
-        self.entries.insert(key.clone(), now);
-        self.order.push_back((key, now));
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key.clone(), (now, seq));
+        self.order.push_back((key, seq));
+
+        if self.order.len() > self.max_entries.saturating_mul(4).max(16) {
+            self.order.retain(|(k, s)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(_, cur_seq)| *cur_seq == *s)
+            });
+        }
     }
 
     pub fn contains_at(&self, key: &str, now: Instant) -> bool {
         self.entries
             .get(key)
-            .is_some_and(|&seen_at| now.saturating_duration_since(seen_at) < self.ttl)
+            .is_some_and(|&(seen_at, _)| now.saturating_duration_since(seen_at) < self.ttl)
     }
 
     pub fn len(&self) -> usize {
@@ -118,13 +145,19 @@ impl DedupeCache {
     }
 
     fn evict_expired(&mut self, now: Instant) {
-        while let Some((_front_key, front_at)) = self.order.front() {
-            if now.saturating_duration_since(*front_at) < self.ttl {
-                break;
-            }
-            let (expired_key, expired_at) = self.order.pop_front().expect("checked front");
-            if self.entries.get(&expired_key) == Some(&expired_at) {
-                self.entries.remove(&expired_key);
+        while let Some((front_key, front_seq)) = self.order.front() {
+            match self.entries.get(front_key) {
+                Some(&(seen_at, cur_seq)) if cur_seq == *front_seq => {
+                    if now.saturating_duration_since(seen_at) < self.ttl {
+                        break;
+                    }
+                    let (expired_key, _) = self.order.pop_front().expect("checked front");
+                    self.entries.remove(&expired_key);
+                }
+                _ => {
+                    // Drop stale queue entry superseded by a newer refresh or eviction.
+                    self.order.pop_front();
+                }
             }
         }
     }
@@ -188,5 +221,20 @@ mod tests {
         assert!(!pair.contains_at("event_id:a1", start + Duration::from_secs(1)));
         assert!(pair.contains_at("issue:1:t1", start + Duration::from_secs(1)));
         assert!(pair.contains_at("issue:2:t2", start + Duration::from_secs(1)));
+
+        // Regression: `A -> B -> (A, alias)` at capacity 2 (even with identical Instant) must
+        // never evict `A` when backfilling `alias`, and a subsequent `C` must evict `alias`
+        // while keeping canonical `A`.
+        let mut backfill = DedupeCache::new(2, Duration::from_secs(300));
+        assert!(backfill.record_at("A", start));
+        assert!(backfill.record_at("B", start));
+        assert!(!backfill.record_with_alias_at("A", Some("alias_A".into()), start));
+        assert!(backfill.contains_at("A", start));
+        assert!(backfill.contains_at("alias_A", start));
+        assert!(!backfill.contains_at("B", start));
+        assert!(backfill.record_at("C", start));
+        assert!(backfill.contains_at("A", start));
+        assert!(backfill.contains_at("C", start));
+        assert!(!backfill.contains_at("alias_A", start));
     }
 }

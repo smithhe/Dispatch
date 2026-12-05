@@ -560,6 +560,15 @@ impl ResourceWatermarks {
         }
     }
 
+    pub fn set(&mut self, resource: ResourceKind, value: Option<DateTime<Utc>>) {
+        match resource {
+            ResourceKind::Issue => self.issues = value,
+            ResourceKind::Comment => self.comments = value,
+            ResourceKind::Project => self.projects = value,
+            ResourceKind::Unknown => {}
+        }
+    }
+
     pub fn overall_max(&self) -> Option<DateTime<Utc>> {
         [self.issues, self.comments, self.projects]
             .into_iter()
