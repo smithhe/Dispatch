@@ -28,22 +28,61 @@ impl DedupeCache {
         self.record_at(key, Instant::now())
     }
 
+    /// Records `primary` along with an optional secondary alias key (e.g., an envelope `eventId`).
+    /// Returns `false` if either key was already seen within the active window, incrementing
+    /// `suppressed_count` at most once per event.
+    pub fn record_with_alias(&mut self, primary: impl Into<String>, alias: Option<String>) -> bool {
+        self.record_with_alias_at(primary, alias, Instant::now())
+    }
+
     /// Deterministic variant of [`Self::record`] accepting an explicit timestamp.
     pub fn record_at(&mut self, key: impl Into<String>, now: Instant) -> bool {
+        self.record_with_alias_at(key, None, now)
+    }
+
+    /// Deterministic variant of [`Self::record_with_alias`] accepting an explicit timestamp.
+    pub fn record_with_alias_at(
+        &mut self,
+        primary: impl Into<String>,
+        alias: Option<String>,
+        now: Instant,
+    ) -> bool {
         self.evict_expired(now);
 
-        let key = key.into();
+        let primary = primary.into();
         if self.max_entries == 0 {
             return true;
         }
 
-        if let Some(&seen_at) = self.entries.get(&key)
-            && now.saturating_duration_since(seen_at) < self.ttl
-        {
+        let alias = alias.filter(|a| !a.is_empty() && a != &primary);
+        let primary_seen = self.contains_at(&primary, now);
+        let alias_seen = alias.as_deref().is_some_and(|a| self.contains_at(a, now));
+
+        if primary_seen || alias_seen {
             self.suppressed_count = self.suppressed_count.saturating_add(1);
+            // Backfill the complementary key so subsequent lookups by either key also hit.
+            if !primary_seen {
+                self.insert_key(primary, now);
+            }
+            if let Some(alias_key) = alias
+                && !alias_seen
+            {
+                self.insert_key(alias_key, now);
+            }
             return false;
         }
 
+        self.insert_key(primary, now);
+        if let Some(alias_key) = alias {
+            self.insert_key(alias_key, now);
+        }
+        true
+    }
+
+    fn insert_key(&mut self, key: String, now: Instant) {
+        if self.max_entries == 0 {
+            return;
+        }
         while self.entries.len() >= self.max_entries {
             let Some((oldest_key, oldest_at)) = self.order.pop_front() else {
                 break;
@@ -55,7 +94,6 @@ impl DedupeCache {
 
         self.entries.insert(key.clone(), now);
         self.order.push_back((key, now));
-        true
     }
 
     pub fn contains_at(&self, key: &str, now: Instant) -> bool {

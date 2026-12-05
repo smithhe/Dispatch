@@ -1,5 +1,6 @@
 [package]
 name = "dispatch-server"
+default-run = "dispatch-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

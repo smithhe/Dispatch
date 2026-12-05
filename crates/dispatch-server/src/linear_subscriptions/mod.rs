@@ -16,11 +16,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use url::Url;
+use tracing_subscriber::EnvFilter;
+use url::{Host, Url};
 
 pub use backoff::{BackoffPolicy, BackoffState};
 pub use catchup::{
@@ -37,6 +38,19 @@ pub use protocol::{
 
 pub const DEFAULT_LINEAR_HTTP_URL: &str = "https://api.linear.app/graphql";
 pub const DEFAULT_LINEAR_WS_URL: &str = "wss://api.linear.app/graphql";
+pub const DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE: usize = 20;
+pub const DEFAULT_CATCHUP_OVERLAP: Duration = Duration::from_secs(5);
+pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+const PROTECTED_TRANSPORT_CRATES: &[&str] = &[
+    "tungstenite",
+    "tokio_tungstenite",
+    "hyper",
+    "hyper_util",
+    "reqwest",
+    "h2",
+];
 
 /// Secret wrapper that never prints its underlying value in `Debug` output.
 #[derive(Clone, PartialEq, Eq)]
@@ -124,6 +138,10 @@ pub struct LinearSubscriptionConfig {
     pub dedupe_capacity: usize,
     pub dedupe_ttl: Duration,
     pub catchup_limit_per_resource: usize,
+    pub catchup_max_pages_per_resource: usize,
+    pub catchup_overlap: Duration,
+    pub max_ws_message_bytes: usize,
+    pub max_http_response_bytes: usize,
 }
 
 impl fmt::Debug for LinearSubscriptionConfig {
@@ -143,6 +161,13 @@ impl fmt::Debug for LinearSubscriptionConfig {
                 "catchup_limit_per_resource",
                 &self.catchup_limit_per_resource,
             )
+            .field(
+                "catchup_max_pages_per_resource",
+                &self.catchup_max_pages_per_resource,
+            )
+            .field("catchup_overlap", &self.catchup_overlap)
+            .field("max_ws_message_bytes", &self.max_ws_message_bytes)
+            .field("max_http_response_bytes", &self.max_http_response_bytes)
             .finish()
     }
 }
@@ -161,6 +186,10 @@ impl LinearSubscriptionConfig {
             dedupe_capacity: 4_096,
             dedupe_ttl: Duration::from_secs(300),
             catchup_limit_per_resource: 50,
+            catchup_max_pages_per_resource: DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE,
+            catchup_overlap: DEFAULT_CATCHUP_OVERLAP,
+            max_ws_message_bytes: DEFAULT_MAX_WS_MESSAGE_BYTES,
+            max_http_response_bytes: DEFAULT_MAX_HTTP_RESPONSE_BYTES,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -206,28 +235,147 @@ impl LinearSubscriptionConfig {
         if self.auth.is_empty() {
             return Err(LinearSyncError::MissingCredential("LINEAR_API_KEY"));
         }
-        validate_url_scheme(&self.http_url, &["http", "https"], "LINEAR_GRAPHQL_URL")?;
-        validate_url_scheme(&self.ws_url, &["ws", "wss"], "LINEAR_WS_URL")?;
+        validate_endpoint_url(&self.http_url, "https", "http", "LINEAR_GRAPHQL_URL")?;
+        validate_endpoint_url(&self.ws_url, "wss", "ws", "LINEAR_WS_URL")?;
+
+        validate_positive_duration(self.handshake_timeout, "handshake_timeout")?;
+        validate_positive_duration(self.keepalive_interval, "keepalive_interval")?;
+        validate_positive_duration(self.keepalive_timeout, "keepalive_timeout")?;
+        validate_positive_duration(self.http_timeout, "http_timeout")?;
+
+        if self.catchup_limit_per_resource == 0 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "catchup_limit_per_resource",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        if self.catchup_max_pages_per_resource == 0 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "catchup_max_pages_per_resource",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        if self.max_ws_message_bytes < 1024 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "max_ws_message_bytes",
+                reason: "must be at least 1024 bytes".to_string(),
+            });
+        }
+        if self.max_http_response_bytes < 1024 {
+            return Err(LinearSyncError::InvalidConfig {
+                field: "max_http_response_bytes",
+                reason: "must be at least 1024 bytes".to_string(),
+            });
+        }
+
         Ok(())
     }
 }
 
-fn validate_url_scheme(
+pub(crate) fn validate_positive_duration(
+    value: Duration,
+    field: &'static str,
+) -> Result<(), LinearSyncError> {
+    if value.is_zero() {
+        return Err(LinearSyncError::InvalidConfig {
+            field,
+            reason: "duration must be strictly greater than zero".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_endpoint_url(
     raw: &str,
-    allowed: &[&str],
+    secure_scheme: &str,
+    insecure_loopback_scheme: &str,
     field: &'static str,
 ) -> Result<(), LinearSyncError> {
     let parsed = Url::parse(raw).map_err(|_| LinearSyncError::InvalidEndpoint {
         field,
         reason: "malformed URL".to_string(),
     })?;
-    if !allowed.contains(&parsed.scheme()) || parsed.host_str().is_none() {
+    let Some(host) = parsed.host() else {
         return Err(LinearSyncError::InvalidEndpoint {
             field,
-            reason: format!("expected one of schemes {:?} with a host", allowed),
+            reason: "URL must include a host".to_string(),
+        });
+    };
+
+    let scheme = parsed.scheme();
+    if scheme == secure_scheme {
+        return Ok(());
+    }
+    if scheme == insecure_loopback_scheme {
+        if is_loopback_host(&host) {
+            return Ok(());
+        }
+        return Err(LinearSyncError::InvalidEndpoint {
+            field,
+            reason: format!(
+                "plaintext `{insecure_loopback_scheme}` is only permitted for loopback hosts (localhost, 127.0.0.1, ::1); use `{secure_scheme}` for remote endpoints"
+            ),
         });
     }
-    Ok(())
+
+    Err(LinearSyncError::InvalidEndpoint {
+        field,
+        reason: format!(
+            "expected `{secure_scheme}` (or `{insecure_loopback_scheme}` for loopback) with a host"
+        ),
+    })
+}
+
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+    }
+}
+
+/// Builds an `EnvFilter` that honors `raw_rust_log` (or `default_directives`) while unconditionally
+/// capping HTTP/WebSocket transport crates at `warn` so cleartext `Authorization` headers and
+/// credential-bearing `connection_init` frames can never leak via `tracing-log` even under
+/// `RUST_LOG=trace`.
+pub fn build_safe_env_filter(raw_rust_log: Option<&str>, default_directives: &str) -> EnvFilter {
+    let caps = PROTECTED_TRANSPORT_CRATES
+        .iter()
+        .map(|crate_name| format!("{crate_name}=warn"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let sanitize = |directives: &str| -> String {
+        let kept: Vec<&str> = directives
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && !targets_protected_transport_crate(part))
+            .collect();
+        if kept.is_empty() {
+            caps.clone()
+        } else {
+            format!("{},{caps}", kept.join(","))
+        }
+    };
+
+    if let Some(raw) = raw_rust_log.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(filter) = EnvFilter::try_new(sanitize(raw))
+    {
+        return filter;
+    }
+
+    EnvFilter::try_new(sanitize(default_directives)).unwrap_or_else(|_| EnvFilter::new(&caps))
+}
+
+fn targets_protected_transport_crate(directive: &str) -> bool {
+    let before_eq = directive.split('=').next().unwrap_or(directive).trim();
+    let target = before_eq.split('[').next().unwrap_or(before_eq).trim();
+    PROTECTED_TRANSPORT_CRATES.iter().any(|prefix| {
+        target == *prefix
+            || target
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with("::"))
+    })
 }
 
 /// Errors produced by the Linear subscription and catch-up client.
@@ -237,14 +385,30 @@ pub enum LinearSyncError {
     MissingCredential(&'static str),
     #[error("invalid endpoint for `{field}`: {reason}")]
     InvalidEndpoint { field: &'static str, reason: String },
+    #[error("invalid configuration for `{field}`: {reason}")]
+    InvalidConfig { field: &'static str, reason: String },
     #[error("HTTP request failed: {0}")]
     Http(String),
     #[error("GraphQL endpoint returned HTTP status {status}: {body_snippet}")]
     HttpStatus { status: u16, body_snippet: String },
+    #[error("HTTP response exceeded maximum allowed size of {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
     #[error("GraphQL response contained errors: {0}")]
     GraphQl(String),
     #[error("failed to parse GraphQL payload: {0}")]
     Decode(String),
+    #[error(
+        "catch-up pagination safety cap exceeded for {resource:?} after {pages_fetched} pages (max {max_pages})"
+    )]
+    CatchUpLimitExceeded {
+        resource: ResourceKind,
+        pages_fetched: usize,
+        max_pages: usize,
+    },
+    #[error("authentication rejected by Linear endpoint (code {code}): {reason}")]
+    AuthRejected { code: u16, reason: String },
+    #[error("fatal WebSocket protocol rejection (code {code}): {reason}")]
+    FatalProtocolRejection { code: u16, reason: String },
     #[error("WebSocket transport error: {0}")]
     WebSocket(String),
     #[error("graphql-transport-ws handshake timed out after {0:?}")]
@@ -356,6 +520,181 @@ impl WatermarkTracker {
             _ => ts,
         });
     }
+}
+
+/// Per-resource monotonic watermarks used to prevent cross-resource event skipping during
+/// catch-up and to preserve unrecovered disconnect floors across catch-up retries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceWatermarks {
+    pub issues: Option<DateTime<Utc>>,
+    pub comments: Option<DateTime<Utc>>,
+    pub projects: Option<DateTime<Utc>>,
+}
+
+impl ResourceWatermarks {
+    pub const fn uniform(ts: Option<DateTime<Utc>>) -> Self {
+        Self {
+            issues: ts,
+            comments: ts,
+            projects: ts,
+        }
+    }
+
+    pub fn observe(&mut self, resource: ResourceKind, ts: DateTime<Utc>) {
+        let slot = match resource {
+            ResourceKind::Issue => &mut self.issues,
+            ResourceKind::Comment => &mut self.comments,
+            ResourceKind::Project => &mut self.projects,
+            ResourceKind::Unknown => return,
+        };
+        *slot = Some(match *slot {
+            Some(existing) if existing > ts => existing,
+            _ => ts,
+        });
+    }
+
+    pub const fn get(&self, resource: ResourceKind) -> Option<DateTime<Utc>> {
+        match resource {
+            ResourceKind::Issue => self.issues,
+            ResourceKind::Comment => self.comments,
+            ResourceKind::Project => self.projects,
+            ResourceKind::Unknown => None,
+        }
+    }
+
+    pub fn overall_max(&self) -> Option<DateTime<Utc>> {
+        [self.issues, self.comments, self.projects]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+
+    pub fn overall_min(&self) -> Option<DateTime<Utc>> {
+        [self.issues, self.comments, self.projects]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Returns this resource's own watermark, or falls back to the minimum observed watermark
+    /// across sibling resources so resources that have not yet seen a live event are still
+    /// queried during gap recovery.
+    pub fn effective_for(&self, resource: ResourceKind) -> Option<DateTime<Utc>> {
+        self.get(resource).or_else(|| self.overall_min())
+    }
+
+    /// Records any newly observed live watermarks into this pending recovery floor without
+    /// advancing or overwriting an older unrecovered floor.
+    pub fn merge_floor(&mut self, live: &Self) {
+        if self.issues.is_none() {
+            self.issues = live.effective_for(ResourceKind::Issue);
+        }
+        if self.comments.is_none() {
+            self.comments = live.effective_for(ResourceKind::Comment);
+        }
+        if self.projects.is_none() {
+            self.projects = live.effective_for(ResourceKind::Project);
+        }
+    }
+
+    /// Returns a copy shifted earlier by `overlap` (bounded overlap lookback backed by
+    /// `DedupeCache`) for catch-up queries.
+    pub fn with_overlap(&self, overlap: Duration) -> Self {
+        let delta = ChronoDuration::from_std(overlap).unwrap_or_else(|_| ChronoDuration::zero());
+        Self {
+            issues: self.issues.map(|ts| ts - delta),
+            comments: self.comments.map(|ts| ts - delta),
+            projects: self.projects.map(|ts| ts - delta),
+        }
+    }
+
+    /// Clears slots whose stored recovery floor still matches `completed`.
+    pub fn clear_matching(&mut self, completed: &Self) {
+        if self.issues == completed.issues {
+            self.issues = None;
+        }
+        if self.comments == completed.comments {
+            self.comments = None;
+        }
+        if self.projects == completed.projects {
+            self.projects = None;
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.issues.is_none() && self.comments.is_none() && self.projects.is_none()
+    }
+}
+
+/// Evaluates whether the combined schema, WebSocket, and HTTP catch-up probes satisfy the
+/// private outbound GraphQL subscription capability gate.
+pub fn evaluate_private_subscription_gate(
+    schema: &SchemaIntrospectionReport,
+    websocket: &WebSocketProbeResult,
+    catchup: &CatchUpProbeResult,
+) -> (bool, Option<String>) {
+    let mut gaps = Vec::new();
+    if !schema.viewer_authenticated {
+        gaps.push("Personal API key failed viewer authentication".to_string());
+    }
+    let schema_has_subscriptions =
+        schema.subscription_type_name.is_some() && !schema.subscription_fields.is_empty();
+    if !schema_has_subscriptions {
+        gaps.push(
+            "GraphQL schema exposes no root subscriptionType / subscription fields".to_string(),
+        );
+    }
+    if !websocket.upgrade_succeeded || !websocket.connection_ack_received {
+        let detail = websocket
+            .error
+            .clone()
+            .unwrap_or_else(|| "WebSocket handshake did not complete".to_string());
+        gaps.push(format!(
+            "Outbound graphql-transport-ws connection failed: {detail}"
+        ));
+    } else {
+        if websocket.negotiated_subprotocol.as_deref() != Some(GRAPHQL_TRANSPORT_WS_PROTOCOL) {
+            gaps.push(format!(
+                "WebSocket negotiated subprotocol {:?} does not match expected `{GRAPHQL_TRANSPORT_WS_PROTOCOL}`",
+                websocket.negotiated_subprotocol
+            ));
+        }
+        if !websocket.keepalive_pong_received {
+            let detail = websocket
+                .error
+                .clone()
+                .unwrap_or_else(|| "no pong received".to_string());
+            gaps.push(format!(
+                "WebSocket keepalive ping/pong verification failed: {detail}"
+            ));
+        }
+        if websocket.subscribe_accepted == Some(false) {
+            let detail = websocket
+                .subscribe_error
+                .clone()
+                .unwrap_or_else(|| "subscription operation rejected by server".to_string());
+            gaps.push(format!(
+                "Representative GraphQL subscribe operation rejected: {detail}"
+            ));
+        } else if schema_has_subscriptions && websocket.subscribe_accepted != Some(true) {
+            gaps.push("Representative GraphQL subscribe operation was not verified".to_string());
+        }
+    }
+    if !catchup.succeeded {
+        let detail = catchup
+            .error
+            .clone()
+            .unwrap_or_else(|| "unknown catch-up error".to_string());
+        gaps.push(format!("HTTP GraphQL catch-up query failed: {detail}"));
+    }
+
+    let passes = gaps.is_empty();
+    let summary = if gaps.is_empty() {
+        None
+    } else {
+        Some(gaps.join("; "))
+    };
+    (passes, summary)
 }
 
 /// Combined redacted evidence report from running the live capability probe against Linear.
@@ -474,5 +813,149 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn rejects_plaintext_remote_urls_but_allows_loopback() {
+        let mut cfg =
+            LinearSubscriptionConfig::new(LinearAuth::personal_api_key("lin_api_test")).unwrap();
+
+        cfg.http_url = "http://api.linear.app/graphql".into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(LinearSyncError::InvalidEndpoint {
+                field: "LINEAR_GRAPHQL_URL",
+                ..
+            })
+        ));
+
+        cfg.http_url = DEFAULT_LINEAR_HTTP_URL.into();
+        cfg.ws_url = "ws://api.linear.app/graphql".into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(LinearSyncError::InvalidEndpoint {
+                field: "LINEAR_WS_URL",
+                ..
+            })
+        ));
+
+        for (http_url, ws_url) in [
+            (
+                "http://127.0.0.1:8080/graphql",
+                "ws://127.0.0.1:8080/graphql",
+            ),
+            (
+                "http://localhost:8080/graphql",
+                "ws://localhost:8080/graphql",
+            ),
+            ("http://[::1]:8080/graphql", "ws://[::1]:8080/graphql"),
+        ] {
+            cfg.http_url = http_url.into();
+            cfg.ws_url = ws_url.into();
+            cfg.validate().expect("loopback plaintext URLs are allowed");
+        }
+    }
+
+    #[test]
+    fn rejects_zero_durations_in_config_validation() {
+        let base =
+            LinearSubscriptionConfig::new(LinearAuth::personal_api_key("lin_api_test")).unwrap();
+
+        let mut c1 = base.clone();
+        c1.handshake_timeout = Duration::ZERO;
+        assert!(matches!(
+            c1.validate(),
+            Err(LinearSyncError::InvalidConfig {
+                field: "handshake_timeout",
+                ..
+            })
+        ));
+
+        let mut c2 = base.clone();
+        c2.keepalive_interval = Duration::ZERO;
+        assert!(matches!(
+            c2.validate(),
+            Err(LinearSyncError::InvalidConfig {
+                field: "keepalive_interval",
+                ..
+            })
+        ));
+
+        let mut c3 = base.clone();
+        c3.keepalive_timeout = Duration::ZERO;
+        assert!(matches!(
+            c3.validate(),
+            Err(LinearSyncError::InvalidConfig {
+                field: "keepalive_timeout",
+                ..
+            })
+        ));
+
+        let mut c4 = base;
+        c4.http_timeout = Duration::ZERO;
+        assert!(matches!(
+            c4.validate(),
+            Err(LinearSyncError::InvalidConfig {
+                field: "http_timeout",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn safe_env_filter_caps_transport_crates_even_under_trace() {
+        let filter = build_safe_env_filter(
+            Some("trace,tungstenite=trace,tokio_tungstenite::tls=debug,reqwest=trace,hyper=debug"),
+            "info",
+        );
+        let rendered = filter.to_string();
+        assert!(rendered.contains("tungstenite=warn"), "filter: {rendered}");
+        assert!(
+            rendered.contains("tokio_tungstenite=warn"),
+            "filter: {rendered}"
+        );
+        assert!(rendered.contains("reqwest=warn"), "filter: {rendered}");
+        assert!(rendered.contains("hyper=warn"), "filter: {rendered}");
+        assert!(
+            !rendered.contains("tungstenite=trace"),
+            "filter: {rendered}"
+        );
+        assert!(
+            !rendered.contains("tokio_tungstenite::tls=debug"),
+            "filter: {rendered}"
+        );
+        assert!(!rendered.contains("reqwest=trace"), "filter: {rendered}");
+    }
+
+    #[test]
+    fn resource_watermarks_preserve_floor_and_prevent_cross_resource_skip() {
+        let t1 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-06-01T10:01:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t3 = DateTime::parse_from_rfc3339("2026-06-01T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut live = ResourceWatermarks::default();
+        live.observe(ResourceKind::Comment, t2);
+        live.observe(ResourceKind::Issue, t3);
+
+        assert_eq!(live.effective_for(ResourceKind::Issue), Some(t3));
+        assert_eq!(live.effective_for(ResourceKind::Comment), Some(t2));
+        // Unseen resource falls back to minimum observed across siblings.
+        assert_eq!(live.effective_for(ResourceKind::Project), Some(t2));
+
+        let mut pending = ResourceWatermarks {
+            issues: Some(t1),
+            ..Default::default()
+        };
+        pending.merge_floor(&live);
+        // Existing unrecovered floor t1 for issues is NOT overwritten by newer t3.
+        assert_eq!(pending.issues, Some(t1));
+        assert_eq!(pending.comments, Some(t2));
+        assert_eq!(pending.projects, Some(t2));
     }
 }
