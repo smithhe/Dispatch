@@ -25,11 +25,12 @@ use url::{Host, Url};
 
 pub use backoff::{BackoffPolicy, BackoffState};
 pub use catchup::{
-    CatchUpProbeResult, IntrospectedField, LinearHttpClient, SchemaIntrospectionReport,
+    CatchUpBatchOutcome, CatchUpProbeResult, IntrospectedField, LinearHttpClient,
+    SchemaIntrospectionReport,
 };
 pub use client::{
     LinearSubscriptionClient, SessionCommand, SessionMetrics, SubscriptionOperation,
-    WebSocketProbeResult, default_linear_subscriptions,
+    WebSocketProbeResult, default_linear_subscription_for_field, default_linear_subscriptions,
 };
 pub use dedupe::DedupeCache;
 pub use protocol::{
@@ -370,12 +371,9 @@ pub fn build_safe_env_filter(raw_rust_log: Option<&str>, default_directives: &st
 fn targets_protected_transport_crate(directive: &str) -> bool {
     let before_eq = directive.split('=').next().unwrap_or(directive).trim();
     let target = before_eq.split('[').next().unwrap_or(before_eq).trim();
-    PROTECTED_TRANSPORT_CRATES.iter().any(|prefix| {
-        target == *prefix
-            || target
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with("::"))
-    })
+    PROTECTED_TRANSPORT_CRATES
+        .iter()
+        .any(|prefix| target.starts_with(prefix))
 }
 
 /// Errors produced by the Linear subscription and catch-up client.
@@ -608,16 +606,52 @@ impl ResourceWatermarks {
         }
     }
 
-    /// Clears slots whose stored recovery floor still matches `completed`.
+    /// Returns the per-resource minimum across `self` and `other`, so exporting a checkpoint
+    /// preserves any older unrecovered floor in `pending_catchup` alongside `live_watermarks`.
+    pub fn min_with(&self, other: &Self) -> Self {
+        let pick_min = |a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        Self {
+            issues: pick_min(self.issues, other.issues),
+            comments: pick_min(self.comments, other.comments),
+            projects: pick_min(self.projects, other.projects),
+        }
+    }
+
+    /// Clears slots whose stored recovery floor still matches a non-None slot in `completed`.
     pub fn clear_matching(&mut self, completed: &Self) {
-        if self.issues == completed.issues {
+        if completed.issues.is_some() && self.issues == completed.issues {
             self.issues = None;
         }
-        if self.comments == completed.comments {
+        if completed.comments.is_some() && self.comments == completed.comments {
             self.comments = None;
         }
-        if self.projects == completed.projects {
+        if completed.projects.is_some() && self.projects == completed.projects {
             self.projects = None;
+        }
+    }
+
+    /// Returns a subset containing only the slots whose resource appears in `resources`.
+    pub fn select_resources(&self, resources: &[ResourceKind]) -> Self {
+        Self {
+            issues: if resources.contains(&ResourceKind::Issue) {
+                self.issues
+            } else {
+                None
+            },
+            comments: if resources.contains(&ResourceKind::Comment) {
+                self.comments
+            } else {
+                None
+            },
+            projects: if resources.contains(&ResourceKind::Project) {
+                self.projects
+            } else {
+                None
+            },
         }
     }
 
@@ -904,27 +938,75 @@ mod tests {
 
     #[test]
     fn safe_env_filter_caps_transport_crates_even_under_trace() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct CaptureLayer(Arc<Mutex<Vec<(String, tracing::Level)>>>);
+
+        impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let meta = event.metadata();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((meta.target().to_string(), *meta.level()));
+            }
+        }
+
         let filter = build_safe_env_filter(
-            Some("trace,tungstenite=trace,tokio_tungstenite::tls=debug,reqwest=trace,hyper=debug"),
+            Some(
+                "trace,tungstenite=trace,tungstenite:=trace,tokio_tungstenite::tls=debug,reqwest=trace,hyper=debug",
+            ),
             "info",
         );
         let rendered = filter.to_string();
         assert!(rendered.contains("tungstenite=warn"), "filter: {rendered}");
         assert!(
-            rendered.contains("tokio_tungstenite=warn"),
+            !rendered.contains("tungstenite:=trace"),
             "filter: {rendered}"
         );
-        assert!(rendered.contains("reqwest=warn"), "filter: {rendered}");
-        assert!(rendered.contains("hyper=warn"), "filter: {rendered}");
+
+        let captured = CaptureLayer::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(filter)
+            .with(captured.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "tungstenite::protocol", "redacted handshake");
+            tracing::debug!(target: "tokio_tungstenite::tls", "redacted tls");
+            tracing::info!(target: "reqwest::connect", "redacted http");
+            tracing::warn!(target: "tungstenite::protocol", "real warning");
+            tracing::trace!(target: "dispatch_server::test", "app trace");
+        });
+
+        let events = captured.0.lock().unwrap();
         assert!(
-            !rendered.contains("tungstenite=trace"),
-            "filter: {rendered}"
+            !events
+                .iter()
+                .any(|(t, lvl)| t == "tungstenite::protocol" && *lvl > tracing::Level::WARN),
+            "unexpected transport trace/debug/info event: {events:?}"
         );
         assert!(
-            !rendered.contains("tokio_tungstenite::tls=debug"),
-            "filter: {rendered}"
+            !events
+                .iter()
+                .any(|(t, _)| t == "tokio_tungstenite::tls" || t == "reqwest::connect"),
+            "unexpected transport event: {events:?}"
         );
-        assert!(!rendered.contains("reqwest=trace"), "filter: {rendered}");
+        assert!(
+            events
+                .iter()
+                .any(|(t, lvl)| t == "tungstenite::protocol" && *lvl == tracing::Level::WARN)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(t, lvl)| t == "dispatch_server::test" && *lvl == tracing::Level::TRACE)
+        );
     }
 
     #[test]

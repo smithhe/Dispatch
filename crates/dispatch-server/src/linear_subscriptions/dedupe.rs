@@ -60,22 +60,25 @@ impl DedupeCache {
 
         if primary_seen || alias_seen {
             self.suppressed_count = self.suppressed_count.saturating_add(1);
-            // Backfill the complementary key so subsequent lookups by either key also hit.
-            if !primary_seen {
-                self.insert_key(primary, now);
-            }
-            if let Some(alias_key) = alias
+            // Backfill complementary keys while ensuring `primary` always outlives `alias_key`.
+            if self.max_entries >= 2
+                && let Some(alias_key) = alias
                 && !alias_seen
             {
                 self.insert_key(alias_key, now);
             }
+            if !primary_seen {
+                self.insert_key(primary, now);
+            }
             return false;
         }
 
-        self.insert_key(primary, now);
-        if let Some(alias_key) = alias {
+        if self.max_entries >= 2
+            && let Some(alias_key) = alias
+        {
             self.insert_key(alias_key, now);
         }
+        self.insert_key(primary, now);
         true
     }
 
@@ -166,5 +169,24 @@ mod tests {
         assert!(!cache.contains_at("evt-1", start + Duration::from_secs(2)));
         assert!(cache.contains_at("evt-2", start + Duration::from_secs(2)));
         assert!(cache.contains_at("evt-3", start + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn canonical_primary_key_outlives_secondary_alias_under_capacity_pressure() {
+        let start = Instant::now();
+
+        // Capacity 1: alias must be skipped so primary is never evicted by its own alias.
+        let mut tiny = DedupeCache::new(1, Duration::from_secs(300));
+        assert!(tiny.record_with_alias_at("issue:1:t1", Some("event_id:a1".into()), start));
+        assert!(tiny.contains_at("issue:1:t1", start));
+        assert!(!tiny.contains_at("event_id:a1", start));
+
+        // Capacity 2: inserting another key evicts the alias first, preserving canonical primary.
+        let mut pair = DedupeCache::new(2, Duration::from_secs(300));
+        assert!(pair.record_with_alias_at("issue:1:t1", Some("event_id:a1".into()), start));
+        assert!(pair.record_at("issue:2:t2", start + Duration::from_secs(1)));
+        assert!(!pair.contains_at("event_id:a1", start + Duration::from_secs(1)));
+        assert!(pair.contains_at("issue:1:t1", start + Duration::from_secs(1)));
+        assert!(pair.contains_at("issue:2:t2", start + Duration::from_secs(1)));
     }
 }
