@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, DATE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -186,9 +186,9 @@ pub struct CatchUpBatchOutcome {
     pub events: Vec<NormalizedLinearEvent>,
     pub succeeded_resources: Vec<ResourceKind>,
     pub failed_resources: Vec<(ResourceKind, LinearSyncError)>,
-    /// Earliest server-reported timestamp parsed from HTTP `Date` response headers during the
-    /// sweep, used to advance unseen-resource floors without relying on local host clock.
-    pub server_time: Option<DateTime<Utc>>,
+    /// Per-resource lower-bound server timestamps parsed from each resource's own HTTP `Date`
+    /// response headers (adjusted by request elapsed duration + 1s HTTP `Date` truncation margin).
+    pub resource_server_times: ResourceWatermarks,
 }
 
 /// Secret-safe HTTP GraphQL client for schema introspection and missed-event gap recovery.
@@ -394,7 +394,7 @@ impl LinearHttpClient {
         let mut events = Vec::new();
         let mut succeeded_resources = Vec::new();
         let mut failed_resources = Vec::new();
-        let mut earliest_server_time: Option<DateTime<Utc>> = None;
+        let mut resource_server_times = ResourceWatermarks::default();
 
         for (resource, query, connection_key, since_opt) in [
             (
@@ -434,12 +434,7 @@ impl LinearHttpClient {
                 .await
             {
                 Ok(resource_server_time) => {
-                    if let Some(ts) = resource_server_time {
-                        earliest_server_time = Some(match earliest_server_time {
-                            Some(existing) => existing.min(ts),
-                            None => ts,
-                        });
-                    }
+                    resource_server_times.set(resource, resource_server_time);
                     events.extend(resource_events);
                     succeeded_resources.push(resource);
                 }
@@ -459,7 +454,7 @@ impl LinearHttpClient {
             events,
             succeeded_resources,
             failed_resources,
-            server_time: earliest_server_time,
+            resource_server_times,
         })
     }
 
@@ -487,11 +482,18 @@ impl LinearHttpClient {
                 "first": page_size,
                 "after": after,
             });
+            let request_started = Instant::now();
             let (_status, server_date, body) = self.post_graphql(query, variables).await?;
             if let Some(ts) = server_date {
+                // Subtract local request duration plus 1s for HTTP Date 1-second truncation so
+                // this lower bound precedes when the server executed the query snapshot.
+                let adjustment =
+                    ChronoDuration::from_std(request_started.elapsed() + Duration::from_secs(1))
+                        .unwrap_or_else(|_| ChronoDuration::seconds(1));
+                let lower_bound = ts - adjustment;
                 earliest_server_time = Some(match earliest_server_time {
-                    Some(existing) => existing.min(ts),
-                    None => ts,
+                    Some(existing) => existing.min(lower_bound),
+                    None => lower_bound,
                 });
             }
 

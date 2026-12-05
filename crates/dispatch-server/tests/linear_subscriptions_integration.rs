@@ -29,6 +29,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 type RecordedSinceLog = Arc<Mutex<Vec<(String, String)>>>;
 type RetryCatchupState = (Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>);
+type DateHeaderSweepState = (Arc<AtomicUsize>, Arc<Mutex<Vec<DateTime<Utc>>>>);
 
 const TEST_API_KEY: &str = "lin_api_offline_integration_secret_98765";
 
@@ -3470,7 +3471,7 @@ async fn clean_shutdown_exports_unseen_resource_floors_for_stop_and_resume() {
 
 #[tokio::test]
 async fn catchup_anchors_unseen_floor_to_server_http_date_header_under_host_clock_skew() {
-    // Simulate a server whose clock is 10 minutes BEHIND the host clock.
+    // Simulate a server whose clock is far behind the host clock.
     let server_clock = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -3479,40 +3480,61 @@ async fn catchup_anchors_unseen_floor_to_server_http_date_header_under_host_cloc
     let http_date_header = server_clock_after
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string();
-    let http_hits = Arc::new(AtomicUsize::new(0));
-    let http_hits_clone = Arc::clone(&http_hits);
+    let seen_issue_sinces = Arc::new(Mutex::new(Vec::<DateTime<Utc>>::new()));
+    let project_sweeps = Arc::new(AtomicUsize::new(0));
+    let http_state: DateHeaderSweepState =
+        (Arc::clone(&project_sweeps), Arc::clone(&seen_issue_sinces));
 
     let http_router = Router::new()
         .route(
             "/graphql",
             post(
-                move |State(hits): State<Arc<AtomicUsize>>, Json(body): Json<Value>| {
+                move |State((proj_calls, issue_sinces)): State<DateHeaderSweepState>,
+                      Json(body): Json<Value>| {
                     let date_val = http_date_header.clone();
                     async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
                         let query = body
                             .get("query")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
+                        let since_str = body
+                            .pointer("/variables/since")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         let payload = if query.contains("DispatchCatchUpIssues") {
+                            issue_sinces.lock().await.push(parse_rfc3339(since_str));
                             json!({ "data": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } })
                         } else if query.contains("DispatchCatchUpComments") {
                             json!({ "data": { "comments": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } })
                         } else {
-                            json!({ "data": { "projects": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } })
+                            // Emit one marker project per sweep so the test synchronizes
+                            // deterministically on client-side batch completion without sleeps.
+                            let sweep = proj_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let ts = (server_clock + chrono::Duration::seconds(sweep as i64))
+                                .to_rfc3339();
+                            json!({
+                                "data": {
+                                    "projects": {
+                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                        "nodes": [
+                                            { "id": format!("prj-marker-{sweep}"), "createdAt": ts, "updatedAt": ts }
+                                        ]
+                                    }
+                                }
+                            })
                         };
                         ([(axum::http::header::DATE, date_val)], Json(payload))
                     }
                 },
             ),
         )
-        .with_state(http_hits_clone);
+        .with_state(http_state);
     let http_base = spawn_http_mock(http_router).await;
 
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
     let ws_addr = ws_listener.local_addr().expect("addr");
     let ws_server = tokio::spawn(async move {
-        for conn in 1..=2 {
+        for conn in 1..=3 {
             let (stream, _) = ws_listener.accept().await.expect("accept");
             let ws_date = ws_date_header.clone();
             let mut ws = accept_hdr_async(stream, move |_req: &WsRequest, mut resp: WsResponse| {
@@ -3551,6 +3573,7 @@ async fn catchup_anchors_unseen_floor_to_server_http_date_header_under_host_cloc
         LinearSubscriptionConfig::new(LinearAuth::personal_api_key(TEST_API_KEY)).expect("cfg");
     cfg.http_url = format!("{http_base}/graphql");
     cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.catchup_overlap = Duration::ZERO;
     cfg.backoff = BackoffPolicy {
         initial: Duration::from_millis(15),
         max: Duration::from_millis(40),
@@ -3564,7 +3587,7 @@ async fn catchup_anchors_unseen_floor_to_server_http_date_header_under_host_cloc
     )
     .expect("http");
     let ws_client = LinearSubscriptionClient::new(cfg).expect("ws");
-    let (event_tx, _event_rx) = mpsc::channel(4);
+    let (event_tx, mut event_rx) = mpsc::channel(4);
     let (cmd_tx, cmd_rx) = mpsc::channel(4);
 
     let runner = tokio::spawn(async move {
@@ -3578,33 +3601,113 @@ async fn catchup_anchors_unseen_floor_to_server_http_date_header_under_host_cloc
                 cmd_rx,
                 None,
                 Some(http_client),
-                Some(2),
+                Some(3),
             )
             .await
             .expect("runner")
     });
 
-    // Wait for all 3 empty catch-up queries on connection #2 to complete.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while http_hits.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(http_hits.load(Ordering::SeqCst), 3);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Receiving marker #1 proves sweep #1 completed on the client and applied unseen floor advance.
+    let m1 = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("sweep #1 marker")
+        .expect("event");
+    assert_eq!(m1.entity_id, "prj-marker-1");
+
+    // Trigger a second disconnect to prove sweep #2 queries `issues` from the server-anchored
+    // HTTP Date lower bound (NOT local host clock `Utc::now()`).
+    cmd_tx
+        .send(SessionCommand::SimulateDisconnect)
+        .await
+        .unwrap();
+    let m2 = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("sweep #2 marker")
+        .expect("event");
+    assert_eq!(m2.entity_id, "prj-marker-2");
 
     cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
     let metrics = runner.await.expect("join runner");
     ws_server.await.expect("join server");
 
-    // Exported unseen floors must advance strictly to the server's HTTP Date (10:00:30Z),
-    // never ratcheting ahead to local host Utc::now().
-    assert_eq!(metrics.resource_watermarks.issues, Some(server_clock_after));
-    assert_eq!(
-        metrics.resource_watermarks.comments,
-        Some(server_clock_after)
+    let sinces = seen_issue_sinces.lock().await;
+    assert_eq!(sinces.len(), 2);
+    assert_eq!(sinces[0], server_clock - chrono::Duration::seconds(1));
+    assert!(
+        sinces[1] >= server_clock && sinces[1] <= server_clock_after,
+        "sweep #2 since ({}) must stay anchored to server HTTP Date window [{}, {}]",
+        sinces[1],
+        server_clock,
+        server_clock_after
     );
-    assert_eq!(
-        metrics.resource_watermarks.projects,
-        Some(server_clock_after)
+    assert!(metrics.resource_watermarks.issues.unwrap() <= server_clock_after);
+    assert!(metrics.resource_watermarks.comments.unwrap() <= server_clock_after);
+}
+
+#[tokio::test]
+async fn subscribe_probe_times_out_when_outer_probe_timeout_precedes_observation_window() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+
+    let srv = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_API_KEY))
+            .await
+            .expect("upgrade");
+        let _ = ws.next().await;
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ping = ws.next().await.expect("ping").expect("frame");
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Pong { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        let _sub = ws.next().await.expect("sub").expect("frame");
+        let _barrier = ws.next().await.expect("barrier").expect("frame");
+        // Reply with uncorrelated empty pong; with keepalive_timeout = 200ms (< 500ms
+        // uncorrelated observation window), outer probe_timeout must fail instead of accepting.
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Pong { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::personal_api_key(TEST_API_KEY)).expect("cfg");
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.http_url = "http://127.0.0.1:1/graphql".into();
+    cfg.keepalive_timeout = Duration::from_millis(200);
+    let client = LinearSubscriptionClient::new(cfg).expect("client");
+    let op = SubscriptionOperation::new("probe-sub", "subscription { issueUpdated { id } }");
+
+    let res = client
+        .probe_websocket_endpoint_with_subscription(Some(&op))
+        .await;
+    srv.await.expect("server join");
+
+    assert_eq!(res.subscribe_accepted, Some(false));
+    assert!(
+        res.subscribe_error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")),
+        "expected timeout error, got {:?}",
+        res.subscribe_error
     );
 }
