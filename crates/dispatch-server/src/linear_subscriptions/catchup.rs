@@ -179,6 +179,15 @@ pub struct CatchUpProbeResult {
     pub error: Option<String>,
 }
 
+/// Per-resource catch-up outcome allowing successful resources to deliver events and clear their
+/// recovery floors independently of any sibling resource that failed or hit its page cap.
+#[derive(Debug)]
+pub struct CatchUpBatchOutcome {
+    pub events: Vec<NormalizedLinearEvent>,
+    pub succeeded_resources: Vec<ResourceKind>,
+    pub failed_resources: Vec<(ResourceKind, LinearSyncError)>,
+}
+
 /// Secret-safe HTTP GraphQL client for schema introspection and missed-event gap recovery.
 #[derive(Clone)]
 pub struct LinearHttpClient {
@@ -213,6 +222,7 @@ impl LinearHttpClient {
 
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("dispatch-linear-spike/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| LinearSyncError::Http(err.to_string()))?;
@@ -345,14 +355,31 @@ impl LinearHttpClient {
     }
 
     /// Queries each resource with its own watermark window, paginating via `pageInfo` + `after`
-    /// cursors until `hasNextPage == false` and failing explicitly if `max_pages_per_resource`
-    /// is exceeded so callers never advance a watermark over a truncated gap.
+    /// cursors until `hasNextPage == false` and failing explicitly if any resource fails or
+    /// exceeds `max_pages_per_resource`.
     pub async fn fetch_catchup_by_resource(
         &self,
         windows: &ResourceWatermarks,
         limit_per_resource: usize,
         max_pages_per_resource: usize,
     ) -> Result<Vec<NormalizedLinearEvent>, LinearSyncError> {
+        let outcome = self
+            .fetch_catchup_by_resource_partial(windows, limit_per_resource, max_pages_per_resource)
+            .await?;
+        if let Some((_resource, err)) = outcome.failed_resources.into_iter().next() {
+            return Err(err);
+        }
+        Ok(outcome.events)
+    }
+
+    /// Queries each resource independently so a failure or page-cap hit on one resource does not
+    /// starve or discard recovered pages from sibling resources.
+    pub async fn fetch_catchup_by_resource_partial(
+        &self,
+        windows: &ResourceWatermarks,
+        limit_per_resource: usize,
+        max_pages_per_resource: usize,
+    ) -> Result<CatchUpBatchOutcome, LinearSyncError> {
         if max_pages_per_resource == 0 {
             return Err(LinearSyncError::InvalidConfig {
                 field: "catchup_max_pages_per_resource",
@@ -362,6 +389,8 @@ impl LinearHttpClient {
         let page_size = limit_per_resource.clamp(1, 250);
         let observed_at = Utc::now();
         let mut events = Vec::new();
+        let mut succeeded_resources = Vec::new();
+        let mut failed_resources = Vec::new();
 
         for (resource, query, connection_key, since_opt) in [
             (
@@ -386,17 +415,28 @@ impl LinearHttpClient {
             let Some(since) = since_opt else {
                 continue;
             };
-            self.fetch_resource_pages(
-                resource,
-                query,
-                connection_key,
-                since,
-                page_size,
-                max_pages_per_resource,
-                observed_at,
-                &mut events,
-            )
-            .await?;
+            let mut resource_events = Vec::new();
+            match self
+                .fetch_resource_pages(
+                    resource,
+                    query,
+                    connection_key,
+                    since,
+                    page_size,
+                    max_pages_per_resource,
+                    observed_at,
+                    &mut resource_events,
+                )
+                .await
+            {
+                Ok(()) => {
+                    events.extend(resource_events);
+                    succeeded_resources.push(resource);
+                }
+                Err(err) => {
+                    failed_resources.push((resource, err));
+                }
+            }
         }
 
         events.sort_by(|a, b| {
@@ -405,7 +445,11 @@ impl LinearHttpClient {
                 .then_with(|| a.dedupe_key.cmp(&b.dedupe_key))
         });
 
-        Ok(events)
+        Ok(CatchUpBatchOutcome {
+            events,
+            succeeded_resources,
+            failed_resources,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -447,7 +491,7 @@ impl LinearHttpClient {
                 ))
             })?;
 
-            collect_resource_nodes(connection, resource, observed_at, out);
+            collect_resource_nodes(connection, connection_key, resource, observed_at, out)?;
 
             let page_info = connection.get("pageInfo").ok_or_else(|| {
                 LinearSyncError::Decode(format!(
@@ -654,25 +698,46 @@ async fn read_bounded_body_truncating(
 
 fn collect_resource_nodes(
     connection: &Value,
+    connection_key: &str,
     resource: ResourceKind,
     observed_at: DateTime<Utc>,
     out: &mut Vec<NormalizedLinearEvent>,
-) {
-    let Some(nodes) = connection.get("nodes").and_then(Value::as_array) else {
-        return;
-    };
+) -> Result<(), LinearSyncError> {
+    let nodes = connection
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            LinearSyncError::Decode(format!(
+                "catch-up `{connection_key}` connection missing array `nodes`"
+            ))
+        })?;
 
-    for node in nodes {
-        let Some(entity_id) = node.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(updated_raw) = node.get("updatedAt").and_then(Value::as_str) else {
-            continue;
-        };
-        let Ok(updated_at) = DateTime::parse_from_rfc3339(updated_raw) else {
-            continue;
-        };
-        let updated_at = updated_at.with_timezone(&Utc);
+    for (idx, node) in nodes.iter().enumerate() {
+        let entity_id = node
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}.nodes[{idx}]` missing non-empty `id`"
+                ))
+            })?;
+        let updated_raw = node
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}.nodes[{idx}]` missing `updatedAt`"
+                ))
+            })?;
+        let updated_at = DateTime::parse_from_rfc3339(updated_raw)
+            .map_err(|_| {
+                LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}.nodes[{idx}]` has invalid RFC3339 `updatedAt`"
+                ))
+            })?
+            .with_timezone(&Utc);
         let created_raw = node.get("createdAt").and_then(Value::as_str);
         let action = if created_raw == Some(updated_raw) {
             "create"
@@ -691,6 +756,8 @@ fn collect_resource_nodes(
             field_shape: json_field_shape(node),
         });
     }
+
+    Ok(())
 }
 
 fn parse_introspected_field(field: &Value) -> Option<IntrospectedField> {

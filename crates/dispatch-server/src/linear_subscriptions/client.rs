@@ -18,16 +18,17 @@ use tokio_tungstenite::tungstenite::error::ProtocolError as WsProtocolError;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 use super::{
-    BackoffState, ClientMessage, DedupeCache, EventSource, GRAPHQL_TRANSPORT_WS_PROTOCOL,
-    LinearHttpClient, LinearSubscriptionConfig, LinearSyncError, NormalizedLinearEvent,
-    ResourceKind, ResourceWatermarks, ServerMessage, SubscribePayload, json_field_shape,
-    redact_secret_occurrences,
+    BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache, EventSource,
+    GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig, LinearSyncError,
+    NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage, SubscribePayload,
+    json_field_shape, redact_secret_occurrences,
 };
 
 const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
 const MAX_SUBSCRIPTION_ERROR_CHARS: usize = 512;
 const MAX_IN_SESSION_RESUBSCRIBES: u32 = 1;
 const MAX_PENDING_LIVE_DELIVERY: usize = 1_024;
+const SUBSCRIBE_PROBE_GRACE_WINDOW: Duration = Duration::from_millis(150);
 
 /// A GraphQL subscription operation to register after `connection_ack`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,34 +46,58 @@ impl SubscriptionOperation {
     }
 }
 
+/// Core Linear GraphQL subscription operations covering issues, comments, and projects,
+/// paired with their exact root GraphQL subscription field names.
+const DEFAULT_LINEAR_SUBSCRIPTION_SPECS: &[(&str, &str, &str)] = &[
+    (
+        "issueCreated",
+        "issue-created",
+        "subscription DispatchIssueCreated { issueCreated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
+    ),
+    (
+        "issueUpdated",
+        "issue-updated",
+        "subscription DispatchIssueUpdated { issueUpdated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
+    ),
+    (
+        "commentCreated",
+        "comment-created",
+        "subscription DispatchCommentCreated { commentCreated { id createdAt updatedAt issue { id } } }",
+    ),
+    (
+        "commentUpdated",
+        "comment-updated",
+        "subscription DispatchCommentUpdated { commentUpdated { id createdAt updatedAt issue { id } } }",
+    ),
+    (
+        "projectCreated",
+        "project-created",
+        "subscription DispatchProjectCreated { projectCreated { id createdAt updatedAt status { id name type } } }",
+    ),
+    (
+        "projectUpdated",
+        "project-updated",
+        "subscription DispatchProjectUpdated { projectUpdated { id createdAt updatedAt status { id name type } } }",
+    ),
+];
+
 /// Core Linear GraphQL subscription operations covering issues, comments, and projects.
 pub fn default_linear_subscriptions() -> Vec<SubscriptionOperation> {
-    vec![
-        SubscriptionOperation::new(
-            "issue-created",
-            "subscription DispatchIssueCreated { issueCreated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
-        ),
-        SubscriptionOperation::new(
-            "issue-updated",
-            "subscription DispatchIssueUpdated { issueUpdated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
-        ),
-        SubscriptionOperation::new(
-            "comment-created",
-            "subscription DispatchCommentCreated { commentCreated { id createdAt updatedAt issue { id } } }",
-        ),
-        SubscriptionOperation::new(
-            "comment-updated",
-            "subscription DispatchCommentUpdated { commentUpdated { id createdAt updatedAt issue { id } } }",
-        ),
-        SubscriptionOperation::new(
-            "project-created",
-            "subscription DispatchProjectCreated { projectCreated { id createdAt updatedAt status { id name type } } }",
-        ),
-        SubscriptionOperation::new(
-            "project-updated",
-            "subscription DispatchProjectUpdated { projectUpdated { id createdAt updatedAt status { id name type } } }",
-        ),
-    ]
+    DEFAULT_LINEAR_SUBSCRIPTION_SPECS
+        .iter()
+        .map(|(_root_field, id, query)| SubscriptionOperation::new(*id, *query))
+        .collect()
+}
+
+/// Returns the default subscription operation whose root GraphQL subscription field matches
+/// `root_field_name` exactly (avoiding substring collisions against nested selection fields).
+pub fn default_linear_subscription_for_field(
+    root_field_name: &str,
+) -> Option<SubscriptionOperation> {
+    DEFAULT_LINEAR_SUBSCRIPTION_SPECS
+        .iter()
+        .find(|(root_field, _, _)| *root_field == root_field_name)
+        .map(|(_, id, query)| SubscriptionOperation::new(*id, *query))
 }
 
 /// External control signals for testing and graceful shutdown.
@@ -125,9 +150,16 @@ type CatchUpFuture = BoxFuture<
     'static,
     (
         ResourceWatermarks,
-        Result<Vec<NormalizedLinearEvent>, LinearSyncError>,
+        Result<CatchUpBatchOutcome, LinearSyncError>,
     ),
 >;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResubscribeOutcome {
+    Ignored,
+    Resubscribed,
+    Reconnect,
+}
 
 struct PendingDeliveryItem {
     event: NormalizedLinearEvent,
@@ -445,6 +477,9 @@ impl LinearSubscriptionClient {
         let mut dedupe = DedupeCache::new(self.config.dedupe_capacity, self.config.dedupe_ttl);
         let mut live_watermarks = ResourceWatermarks::uniform(initial_watermark);
         let mut pending_catchup = ResourceWatermarks::uniform(initial_watermark);
+        // Fallback disconnect floor captured on first connect when `initial_watermark` is None,
+        // used only if a disconnect/resubscribe occurs before any server-timestamped event arrives.
+        let mut session_disconnect_floor: Option<DateTime<Utc>> = None;
 
         let op_map: HashMap<String, SubscriptionOperation> = operations
             .iter()
@@ -585,6 +620,9 @@ impl LinearSubscriptionClient {
             }
 
             metrics.connections_established = metrics.connections_established.saturating_add(1);
+            if initial_watermark.is_none() && session_disconnect_floor.is_none() {
+                session_disconnect_floor = Some(Utc::now());
+            }
             let session_started_at = Instant::now();
             let mut backoff_reset_for_session = false;
             let mut resubscribe_attempts: HashMap<String, u32> = HashMap::new();
@@ -646,18 +684,24 @@ impl LinearSubscriptionClient {
                     cmd = control_rx.recv() => {
                         match cmd {
                             Some(SessionCommand::Shutdown) | None => {
-                                for id in &active_subscriptions {
-                                    if let Ok(frame) = ClientMessage::complete(id.clone()).to_json() {
-                                        let _ = send_ws_timed(
-                                            &mut ws_stream,
-                                            Message::Text(frame.into()),
-                                            io_timeout,
-                                            raw_secret,
-                                        )
-                                        .await;
+                                // Enforce a single total timeout budget across all `complete`
+                                // frames and the closing handshake so an unresponsive socket
+                                // cannot multiply `io_timeout` per subscription.
+                                let _ = timeout(io_timeout, async {
+                                    for id in &active_subscriptions {
+                                        if let Ok(frame) =
+                                            ClientMessage::complete(id.clone()).to_json()
+                                            && ws_stream
+                                                .send(Message::Text(frame.into()))
+                                                .await
+                                                .is_err()
+                                        {
+                                            return;
+                                        }
                                     }
-                                }
-                                close_ws_gracefully(&mut ws_stream, io_timeout).await;
+                                    let _ = ws_stream.close(None).await;
+                                })
+                                .await;
                                 shutdown_requested = true;
                                 break;
                             }
@@ -677,23 +721,45 @@ impl LinearSubscriptionClient {
                         catchup_fut = None;
                         let (completed_floor, result) = catchup_res;
                         match result {
-                            Ok(recovered) => {
-                                if recovered.is_empty() {
-                                    pending_catchup.clear_matching(&completed_floor);
+                            Ok(outcome) => {
+                                let succeeded_floor =
+                                    completed_floor.select_resources(&outcome.succeeded_resources);
+                                if !outcome.succeeded_resources.is_empty() {
+                                    if outcome.events.is_empty() {
+                                        pending_catchup.clear_matching(&succeeded_floor);
+                                    } else {
+                                        next_catchup_batch_id =
+                                            next_catchup_batch_id.saturating_add(1);
+                                        let batch_id = next_catchup_batch_id;
+                                        in_flight_catchup_batches
+                                            .insert(batch_id, (outcome.events.len(), succeeded_floor));
+                                        for event in outcome.events {
+                                            pending_delivery.push_back(PendingDeliveryItem {
+                                                event,
+                                                has_server_timestamp: true,
+                                                secondary_dedupe_key: None,
+                                                catchup_batch_id: Some(batch_id),
+                                            });
+                                        }
+                                    }
+                                }
+
+                                if outcome.failed_resources.is_empty() {
                                     catchup_backoff.reset();
                                 } else {
-                                    next_catchup_batch_id = next_catchup_batch_id.saturating_add(1);
-                                    let batch_id = next_catchup_batch_id;
-                                    in_flight_catchup_batches
-                                        .insert(batch_id, (recovered.len(), completed_floor));
-                                    for event in recovered {
-                                        pending_delivery.push_back(PendingDeliveryItem {
-                                            event,
-                                            has_server_timestamp: true,
-                                            secondary_dedupe_key: None,
-                                            catchup_batch_id: Some(batch_id),
-                                        });
+                                    let delay = catchup_backoff.next_delay();
+                                    for (resource, err) in outcome.failed_resources {
+                                        metrics.catchup_failures =
+                                            metrics.catchup_failures.saturating_add(1);
+                                        tracing::warn!(
+                                            resource = ?resource,
+                                            error = %redact_secret_occurrences(&err.to_string(), raw_secret),
+                                            catchup_failures = metrics.catchup_failures,
+                                            retry_delay_ms = delay.as_millis(),
+                                            "missed-event catch-up failed for resource; retaining its recovery floor and scheduling retry"
+                                        );
                                     }
+                                    catchup_retry_sleep = Some(Box::pin(sleep(delay)));
                                 }
                             }
                             Err(err) => {
@@ -768,7 +834,9 @@ impl LinearSubscriptionClient {
                                     };
                                     if let Some(floor) = finished_floor {
                                         pending_catchup.clear_matching(&floor);
-                                        catchup_backoff.reset();
+                                        if pending_catchup.is_empty() {
+                                            catchup_backoff.reset();
+                                        }
                                     }
                                 }
                             }
@@ -900,7 +968,7 @@ impl LinearSubscriptionClient {
                                             "subscription terminated with server error"
                                         );
                                         active_subscriptions.remove(&id);
-                                        if !try_resubscribe_or_disconnect(
+                                        match try_resubscribe_or_disconnect(
                                             &id,
                                             &op_map,
                                             &mut active_subscriptions,
@@ -911,8 +979,20 @@ impl LinearSubscriptionClient {
                                         )
                                         .await?
                                         {
-                                            close_ws_gracefully(&mut ws_stream, io_timeout).await;
-                                            break;
+                                            ResubscribeOutcome::Ignored => {}
+                                            ResubscribeOutcome::Resubscribed => {
+                                                record_disconnect_floor(
+                                                    &mut pending_catchup,
+                                                    &live_watermarks,
+                                                    session_disconnect_floor,
+                                                );
+                                                catchup_retry_sleep = None;
+                                            }
+                                            ResubscribeOutcome::Reconnect => {
+                                                close_ws_gracefully(&mut ws_stream, io_timeout)
+                                                    .await;
+                                                break;
+                                            }
                                         }
                                     }
                                     Ok(ServerMessage::Complete { id }) => {
@@ -921,7 +1001,7 @@ impl LinearSubscriptionClient {
                                             "server unexpectedly completed active subscription"
                                         );
                                         active_subscriptions.remove(&id);
-                                        if !try_resubscribe_or_disconnect(
+                                        match try_resubscribe_or_disconnect(
                                             &id,
                                             &op_map,
                                             &mut active_subscriptions,
@@ -932,8 +1012,20 @@ impl LinearSubscriptionClient {
                                         )
                                         .await?
                                         {
-                                            close_ws_gracefully(&mut ws_stream, io_timeout).await;
-                                            break;
+                                            ResubscribeOutcome::Ignored => {}
+                                            ResubscribeOutcome::Resubscribed => {
+                                                record_disconnect_floor(
+                                                    &mut pending_catchup,
+                                                    &live_watermarks,
+                                                    session_disconnect_floor,
+                                                );
+                                                catchup_retry_sleep = None;
+                                            }
+                                            ResubscribeOutcome::Reconnect => {
+                                                close_ws_gracefully(&mut ws_stream, io_timeout)
+                                                    .await;
+                                                break;
+                                            }
                                         }
                                     }
                                     Ok(ServerMessage::ConnectionAck { .. }) => {
@@ -992,8 +1084,12 @@ impl LinearSubscriptionClient {
             }
 
             // Preserve any older unrecovered floor while capturing the latest live watermarks
-            // for resources that had no pending floor.
-            pending_catchup.merge_floor(&live_watermarks);
+            // (or session-start fallback floor if no timestamped event arrived yet).
+            record_disconnect_floor(
+                &mut pending_catchup,
+                &live_watermarks,
+                session_disconnect_floor,
+            );
 
             if !self
                 .wait_for_reconnect(&mut backoff, &mut metrics, &mut control_rx, max_reconnects)
@@ -1003,9 +1099,10 @@ impl LinearSubscriptionClient {
             }
         }
 
+        let safe_checkpoint = live_watermarks.min_with(&pending_catchup);
         metrics.duplicates_suppressed = dedupe.suppressed_count();
-        metrics.last_watermark = live_watermarks.overall_max();
-        metrics.resource_watermarks = live_watermarks;
+        metrics.last_watermark = safe_checkpoint.overall_max();
+        metrics.resource_watermarks = safe_checkpoint;
         Ok(metrics)
     }
 
@@ -1060,6 +1157,19 @@ impl LinearSubscriptionClient {
     }
 }
 
+fn record_disconnect_floor(
+    pending_catchup: &mut ResourceWatermarks,
+    live_watermarks: &ResourceWatermarks,
+    session_disconnect_floor: Option<DateTime<Utc>>,
+) {
+    pending_catchup.merge_floor(live_watermarks);
+    if live_watermarks.is_empty()
+        && let Some(floor) = session_disconnect_floor
+    {
+        pending_catchup.merge_floor(&ResourceWatermarks::uniform(Some(floor)));
+    }
+}
+
 fn spawn_catchup_future(
     http_client: &LinearHttpClient,
     floor_snapshot: ResourceWatermarks,
@@ -1071,7 +1181,11 @@ fn spawn_catchup_future(
     let query_windows = floor_snapshot.with_overlap(overlap);
     Box::pin(async move {
         let result = client
-            .fetch_catchup_by_resource(&query_windows, limit_per_resource, max_pages_per_resource)
+            .fetch_catchup_by_resource_partial(
+                &query_windows,
+                limit_per_resource,
+                max_pages_per_resource,
+            )
             .await;
         (floor_snapshot, result)
     })
@@ -1086,13 +1200,17 @@ async fn try_resubscribe_or_disconnect<S>(
     ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
     io_timeout: Duration,
     raw_secret: &str,
-) -> Result<bool, LinearSyncError>
+) -> Result<ResubscribeOutcome, LinearSyncError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let Some(op) = op_map.get(id) else {
         // Unknown/untracked operation ID: keep session alive if configured subscriptions remain.
-        return Ok(op_map.is_empty() || !active_subscriptions.is_empty());
+        return if op_map.is_empty() || !active_subscriptions.is_empty() {
+            Ok(ResubscribeOutcome::Ignored)
+        } else {
+            Ok(ResubscribeOutcome::Reconnect)
+        };
     };
 
     let attempts = resubscribe_attempts.entry(op.id.clone()).or_insert(0);
@@ -1102,7 +1220,7 @@ where
             attempts = *attempts,
             "in-session resubscribe retries exhausted; reconnecting"
         );
-        return Ok(false);
+        return Ok(ResubscribeOutcome::Reconnect);
     }
 
     *attempts = attempts.saturating_add(1);
@@ -1120,7 +1238,7 @@ where
             error = %redact_secret_occurrences(&err.to_string(), raw_secret),
             "in-session resubscribe send failed; reconnecting"
         );
-        return Ok(false);
+        return Ok(ResubscribeOutcome::Reconnect);
     }
 
     active_subscriptions.insert(op.id.clone());
@@ -1129,7 +1247,7 @@ where
         attempt = *attempts,
         "resubscribed terminated operation in-session"
     );
-    Ok(true)
+    Ok(ResubscribeOutcome::Resubscribed)
 }
 
 async fn send_ws_timed<S>(
@@ -1218,7 +1336,9 @@ fn classify_ws_close(frame: Option<&CloseFrame>, raw_secret: &str) -> Option<Lin
     };
     match code {
         4401 | 4403 => Some(LinearSyncError::AuthRejected { code, reason }),
-        4400 | 4406 | 4429 => Some(LinearSyncError::FatalProtocolRejection { code, reason }),
+        4400 | 4406 => Some(LinearSyncError::FatalProtocolRejection { code, reason }),
+        // Note: 4429 (`Too many initialisation requests`, also used by some servers/proxies for
+        // transient rate limiting) falls through so exponential backoff retries safely.
         _ => None,
     }
 }
@@ -1368,6 +1488,7 @@ where
     .await
     .map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
 
+    let mut barrier_pong_seen = false;
     let result = timeout(probe_timeout, async {
         while let Some(frame) = ws_stream.next().await {
             let frame =
@@ -1384,10 +1505,17 @@ where
                         ));
                     }
                     Ok(ServerMessage::Next { id, .. }) if id == operation.id => {
-                        return Ok(());
+                        return Ok(true);
                     }
-                    Ok(ServerMessage::Pong { .. }) => {
-                        return Ok(());
+                    Ok(ServerMessage::Pong { payload })
+                        if payload
+                            .as_ref()
+                            .and_then(|p| p.get("subscribe_probe"))
+                            .and_then(Value::as_bool)
+                            == Some(true) =>
+                    {
+                        barrier_pong_seen = true;
+                        return Ok(false);
                     }
                     Ok(ServerMessage::Ping { payload }) => {
                         if let Ok(pong) = ClientMessage::pong(payload).to_json() {
@@ -1413,9 +1541,58 @@ where
     .await
     .map_err(|_| format!("subscribe probe timed out after {probe_timeout:?}"))?;
 
-    if result.is_ok()
-        && let Ok(complete_frame) = ClientMessage::complete(operation.id.clone()).to_json()
-    {
+    let confirmed_next = result?;
+    if !confirmed_next && barrier_pong_seen {
+        // After the matching barrier pong, observe a brief grace window to catch delayed
+        // asynchronous `error`/`complete`/close rejections before declaring acceptance.
+        let grace = probe_timeout.min(SUBSCRIBE_PROBE_GRACE_WINDOW);
+        let grace_res = timeout(grace, async {
+            while let Some(frame) = ws_stream.next().await {
+                let frame =
+                    frame.map_err(|err| redact_secret_occurrences(&err.to_string(), raw_secret))?;
+                match frame {
+                    Message::Text(text) => match ServerMessage::from_json(text.as_ref()) {
+                        Ok(ServerMessage::Error { id, payload }) if id == operation.id => {
+                            let msg = redact_secret_occurrences(&payload.to_string(), raw_secret);
+                            return Err(truncate_snippet(&msg, MAX_SUBSCRIPTION_ERROR_CHARS));
+                        }
+                        Ok(ServerMessage::Complete { id }) if id == operation.id => {
+                            return Err(format!(
+                                "server completed probe subscription `{id}` during post-pong grace window"
+                            ));
+                        }
+                        Ok(ServerMessage::Next { id, .. }) if id == operation.id => {
+                            return Ok(());
+                        }
+                        Ok(ServerMessage::Ping { payload }) => {
+                            if let Ok(pong) = ClientMessage::pong(payload).to_json() {
+                                let _ = ws_stream.send(Message::Text(pong.into())).await;
+                            }
+                        }
+                        _ => {}
+                    },
+                    Message::Ping(bytes) => {
+                        let _ = ws_stream.send(Message::Pong(bytes)).await;
+                    }
+                    Message::Close(frame) => {
+                        return Err(redact_secret_occurrences(
+                            &format!("server closed connection during subscribe grace window: {frame:?}"),
+                            raw_secret,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Err("WebSocket closed during subscribe grace window".to_string())
+        })
+        .await;
+
+        if let Ok(inner) = grace_res {
+            inner?;
+        }
+    }
+
+    if let Ok(complete_frame) = ClientMessage::complete(operation.id.clone()).to_json() {
         let _ = send_ws_timed(
             ws_stream,
             Message::Text(complete_frame.into()),
@@ -1425,7 +1602,7 @@ where
         .await;
     }
 
-    result
+    Ok(())
 }
 
 /// Normalizes a `graphql-transport-ws` `next` payload into one or more [`NormalizedLinearEvent`]s.
@@ -1475,8 +1652,8 @@ fn extract_subscription_events_detailed(
         let server_timestamp = entity
             .get("updatedAt")
             .and_then(Value::as_str)
-            .or_else(|| entity.get("createdAt").and_then(Value::as_str))
             .or_else(|| obj.get("updatedAt").and_then(Value::as_str))
+            .or_else(|| entity.get("createdAt").and_then(Value::as_str))
             .or_else(|| obj.get("createdAt").and_then(Value::as_str))
             .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
             .map(|dt| dt.with_timezone(&Utc));
@@ -1715,5 +1892,41 @@ mod tests {
         assert_eq!(extracted_no_ts.len(), 1);
         assert!(!extracted_no_ts[0].has_server_timestamp);
         assert_eq!(extracted_no_ts[0].event.updated_at, observed);
+
+        // Envelope-level `updatedAt` must win over immutable `entity.createdAt`.
+        let envelope_updated = DateTime::parse_from_rfc3339("2026-06-01T11:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let update_envelope = json!({
+            "data": {
+                "issueUpdated": {
+                    "eventId": "evt-2",
+                    "action": "update",
+                    "type": "Issue",
+                    "updatedAt": "2026-06-01T11:30:00Z",
+                    "data": {
+                        "id": "iss-55",
+                        "createdAt": "2026-06-01T10:00:00Z"
+                    }
+                }
+            }
+        });
+        let extracted_upd =
+            extract_subscription_events_detailed("issue-updated", &update_envelope, observed);
+        assert_eq!(extracted_upd.len(), 1);
+        assert_eq!(extracted_upd[0].event.updated_at, envelope_updated);
+        assert_eq!(
+            extracted_upd[0].event.dedupe_key,
+            NormalizedLinearEvent::build_dedupe_key(
+                ResourceKind::Issue,
+                "iss-55",
+                envelope_updated
+            )
+        );
+
+        // Exact root field lookup must not match nested field names like `id` or `team`.
+        assert!(default_linear_subscription_for_field("issueUpdated").is_some());
+        assert!(default_linear_subscription_for_field("id").is_none());
+        assert!(default_linear_subscription_for_field("team").is_none());
     }
 }

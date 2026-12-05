@@ -14,7 +14,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_server::linear_subscriptions::{
     DEFAULT_LINEAR_HTTP_URL, DEFAULT_LINEAR_WS_URL, LinearAuth, LinearHttpClient,
     LinearSubscriptionClient, LinearSubscriptionConfig, LiveProbeReport, NormalizedLinearEvent,
-    SessionCommand, SubscriptionOperation, build_safe_env_filter, default_linear_subscriptions,
+    SessionCommand, SubscriptionOperation, build_safe_env_filter,
+    default_linear_subscription_for_field, default_linear_subscriptions,
     evaluate_private_subscription_gate,
 };
 use tokio::sync::mpsc;
@@ -239,14 +240,10 @@ async fn run_probe(
         .context("failed to introspect Linear GraphQL schema")?;
     let probe_operation =
         if schema.subscription_type_name.is_some() && !schema.subscription_fields.is_empty() {
-            default_linear_subscriptions()
-                .into_iter()
-                .find(|op| {
-                    schema
-                        .subscription_fields
-                        .iter()
-                        .any(|f| op.payload.query.contains(&f.name))
-                })
+            schema
+                .subscription_fields
+                .iter()
+                .find_map(|f| default_linear_subscription_for_field(&f.name))
                 .or_else(|| {
                     schema.subscription_fields.first().map(|f| {
                         SubscriptionOperation::new(
