@@ -18,7 +18,7 @@ use dispatch_server::linear_subscriptions::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -2264,7 +2264,7 @@ async fn probe_with_subscription_and_gate_evaluation_verify_all_requirements() {
             match mode {
                 0 => {
                     // Spec-compliant graphql-transport-ws server replying `{"type":"pong"}`
-                    // without echoing `ping.payload` must succeed after the grace window.
+                    // without echoing `ping.payload` must succeed after the observation window.
                     ws.send(Message::Text(
                         serde_json::to_string(&ServerMessage::Pong { payload: None })
                             .unwrap()
@@ -2290,6 +2290,8 @@ async fn probe_with_subscription_and_gate_evaluation_verify_all_requirements() {
                     .unwrap();
                 }
                 _ => {
+                    // Unsolicited empty pong must NOT shorten observation to 150ms: an async
+                    // Error arriving 220ms later (> 150ms correlated grace) must still be caught.
                     ws.send(Message::Text(
                         serde_json::to_string(&ServerMessage::Pong { payload: None })
                             .unwrap()
@@ -2297,7 +2299,7 @@ async fn probe_with_subscription_and_gate_evaluation_verify_all_requirements() {
                     ))
                     .await
                     .unwrap();
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    tokio::time::sleep(Duration::from_millis(220)).await;
                     ws.send(Message::Text(
                         serde_json::to_string(&ServerMessage::Error {
                             id: sub_id,
@@ -2999,13 +3001,24 @@ async fn stale_in_flight_catchup_does_not_clear_floor_after_in_session_resubscri
     let t0 = parse_rfc3339("2026-06-01T10:00:00Z");
     let t_missed = "2026-06-01T10:02:00Z";
     let issue_calls = Arc::new(AtomicUsize::new(0));
-    let issue_calls_clone = Arc::clone(&issue_calls);
+    let call0_started = Arc::new(Notify::new());
+    let resub_received = Arc::new(Notify::new());
 
+    let http_state = (
+        Arc::clone(&issue_calls),
+        Arc::clone(&call0_started),
+        Arc::clone(&resub_received),
+    );
     let http_router = Router::new()
         .route(
             "/graphql",
             post(
-                move |State(calls): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
+                move |State((calls, started_tx, release_rx)): State<(
+                    Arc<AtomicUsize>,
+                    Arc<Notify>,
+                    Arc<Notify>,
+                )>,
+                      Json(body): Json<Value>| async move {
                     let query = body
                         .get("query")
                         .and_then(Value::as_str)
@@ -3013,8 +3026,10 @@ async fn stale_in_flight_catchup_does_not_clear_floor_after_in_session_resubscri
                     if query.contains("DispatchCatchUpIssues") {
                         let call = calls.fetch_add(1, Ordering::SeqCst);
                         if call == 0 {
-                            // Slow initial catch-up that finishes AFTER the in-session resubscribe.
-                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            // Signal that generation 0 catch-up is in flight, then hold its response
+                            // until after the WS mock receives the in-session resubscribe frame.
+                            started_tx.notify_one();
+                            release_rx.notified().await;
                             Json(json!({
                                 "data": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } }
                             }))
@@ -3039,7 +3054,7 @@ async fn stale_in_flight_catchup_does_not_clear_floor_after_in_session_resubscri
                 },
             ),
         )
-        .with_state(issue_calls_clone);
+        .with_state(http_state);
     let http_base = spawn_http_mock(http_router).await;
 
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
@@ -3059,8 +3074,8 @@ async fn stale_in_flight_catchup_does_not_clear_floor_after_in_session_resubscri
         .unwrap();
         let _ = ws.next().await;
 
-        // Wait briefly so initial catch-up #0 is in flight, then terminate sub-1.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Wait deterministically until generation 0 HTTP catch-up is in flight, then send Complete.
+        call0_started.notified().await;
         ws.send(Message::Text(
             serde_json::to_string(&ServerMessage::Complete { id: "sub-1".into() })
                 .unwrap()
@@ -3072,6 +3087,9 @@ async fn stale_in_flight_catchup_does_not_clear_floor_after_in_session_resubscri
         let resub = ws.next().await.expect("resub").expect("frame");
         let resub_val: Value = serde_json::from_str(resub.to_text().unwrap()).unwrap();
         assert_eq!(resub_val["type"], "subscribe");
+
+        // Now release generation 0 HTTP response so it completes strictly AFTER generation bumped.
+        resub_received.notify_one();
 
         while let Some(Ok(msg)) = ws.next().await {
             if matches!(msg, Message::Close(_)) {
@@ -3284,5 +3302,309 @@ async fn unseen_sibling_resource_uses_pre_subscribe_floor_after_other_resource_a
         "comments catch-up must use pre-subscribe floor (< {}), got {}",
         t_sibling_comment,
         sinces[0]
+    );
+}
+
+#[tokio::test]
+async fn clean_shutdown_exports_unseen_resource_floors_for_stop_and_resume() {
+    let t_start = Utc::now();
+    let t_issue_ahead = t_start + chrono::Duration::seconds(60);
+    let t_comment_during_stop = t_start + chrono::Duration::seconds(15);
+
+    let http_router = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| async move {
+            let query = body
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if query.contains("DispatchCatchUpComments") {
+                Json(json!({
+                    "data": {
+                        "comments": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                {
+                                    "id": "cmt-during-stop-window",
+                                    "createdAt": t_comment_during_stop.to_rfc3339(),
+                                    "updatedAt": t_comment_during_stop.to_rfc3339()
+                                }
+                            ]
+                        }
+                    }
+                }))
+            } else if query.contains("DispatchCatchUpIssues") {
+                Json(json!({ "data": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } }))
+            } else {
+                Json(json!({ "data": { "projects": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } }))
+            }
+        }),
+    );
+    let http_base = spawn_http_mock(http_router).await;
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+    let ws_server = tokio::spawn(async move {
+        for session in 1..=2 {
+            let (stream, _) = ws_listener.accept().await.expect("accept");
+            let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_API_KEY))
+                .await
+                .expect("upgrade");
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+
+            if session == 1 {
+                ws.send(Message::Text(
+                    serde_json::to_string(&ServerMessage::Next {
+                        id: "sub-1".into(),
+                        payload: json!({
+                            "data": {
+                                "issueUpdated": {
+                                    "id": "iss-session-1",
+                                    "updatedAt": t_issue_ahead.to_rfc3339()
+                                }
+                            }
+                        }),
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::personal_api_key(TEST_API_KEY)).expect("cfg");
+    cfg.http_url = format!("{http_base}/graphql");
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.catchup_overlap = Duration::ZERO;
+    let http_client = LinearHttpClient::new(
+        cfg.http_url.clone(),
+        cfg.auth.clone(),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let ws_client = LinearSubscriptionClient::new(cfg).expect("ws");
+
+    // Session 1: starts with `None`, sees only an Issue at `t_start + 60s`, then shuts down cleanly.
+    let (event_tx1, mut event_rx1) = mpsc::channel(8);
+    let (cmd_tx1, cmd_rx1) = mpsc::channel(8);
+    let ws_client1 = ws_client.clone();
+    let http_client1 = http_client.clone();
+    let runner1 = tokio::spawn(async move {
+        ws_client1
+            .run_with_reconnect(
+                vec![SubscriptionOperation::new(
+                    "sub-1",
+                    "subscription { issueUpdated { id updatedAt } }",
+                )],
+                event_tx1,
+                cmd_rx1,
+                None,
+                Some(http_client1),
+                Some(0),
+            )
+            .await
+            .expect("session 1")
+    });
+
+    let evt1 = tokio::time::timeout(Duration::from_secs(5), event_rx1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evt1.entity_id, "iss-session-1");
+    cmd_tx1.send(SessionCommand::Shutdown).await.unwrap();
+    let metrics1 = runner1.await.expect("join session 1");
+
+    // Exported checkpoint must include unseen floors for comments/projects and conservative safe_resume_watermark.
+    assert!(metrics1.resource_watermarks.comments.is_some());
+    assert!(metrics1.resource_watermarks.projects.is_some());
+    assert!(metrics1.resource_watermarks.comments.unwrap() < t_comment_during_stop);
+    assert!(metrics1.safe_resume_watermark.unwrap() < t_issue_ahead);
+
+    // Session 2: resumes directly from `metrics1.resource_watermarks` and recovers the comment updated while stopped.
+    let (event_tx2, mut event_rx2) = mpsc::channel(8);
+    let (cmd_tx2, cmd_rx2) = mpsc::channel(8);
+    let runner2 = tokio::spawn(async move {
+        ws_client
+            .run_with_reconnect_watermarks(
+                vec![SubscriptionOperation::new(
+                    "sub-1",
+                    "subscription { issueUpdated { id updatedAt } }",
+                )],
+                event_tx2,
+                cmd_rx2,
+                metrics1.resource_watermarks,
+                Some(http_client),
+                Some(0),
+            )
+            .await
+            .expect("session 2")
+    });
+
+    let recovered = tokio::time::timeout(Duration::from_secs(5), event_rx2.recv())
+        .await
+        .expect("resumed session must recover comment from unseen floor")
+        .expect("event");
+    assert_eq!(recovered.entity_id, "cmt-during-stop-window");
+    assert_eq!(recovered.source, EventSource::CatchUpQuery);
+
+    cmd_tx2.send(SessionCommand::Shutdown).await.unwrap();
+    let _metrics2 = runner2.await.expect("join session 2");
+    ws_server.await.expect("join server");
+}
+
+#[tokio::test]
+async fn catchup_anchors_unseen_floor_to_server_http_date_header_under_host_clock_skew() {
+    // Simulate a server whose clock is 10 minutes BEHIND the host clock.
+    let server_clock = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let server_clock_after = server_clock + chrono::Duration::seconds(30);
+    let ws_date_header = server_clock.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let http_date_header = server_clock_after
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let http_hits_clone = Arc::clone(&http_hits);
+
+    let http_router = Router::new()
+        .route(
+            "/graphql",
+            post(
+                move |State(hits): State<Arc<AtomicUsize>>, Json(body): Json<Value>| {
+                    let date_val = http_date_header.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let query = body
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let payload = if query.contains("DispatchCatchUpIssues") {
+                            json!({ "data": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } })
+                        } else if query.contains("DispatchCatchUpComments") {
+                            json!({ "data": { "comments": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } })
+                        } else {
+                            json!({ "data": { "projects": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } })
+                        };
+                        ([(axum::http::header::DATE, date_val)], Json(payload))
+                    }
+                },
+            ),
+        )
+        .with_state(http_hits_clone);
+    let http_base = spawn_http_mock(http_router).await;
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+    let ws_server = tokio::spawn(async move {
+        for conn in 1..=2 {
+            let (stream, _) = ws_listener.accept().await.expect("accept");
+            let ws_date = ws_date_header.clone();
+            let mut ws = accept_hdr_async(stream, move |_req: &WsRequest, mut resp: WsResponse| {
+                resp.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    GRAPHQL_TRANSPORT_WS_PROTOCOL.parse().expect("header"),
+                );
+                resp.headers_mut()
+                    .insert("date", ws_date.parse().expect("date header"));
+                Ok(resp)
+            })
+            .await
+            .expect("upgrade");
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+            if conn == 1 {
+                let _ = ws.close(None).await;
+            } else {
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::personal_api_key(TEST_API_KEY)).expect("cfg");
+    cfg.http_url = format!("{http_base}/graphql");
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.backoff = BackoffPolicy {
+        initial: Duration::from_millis(15),
+        max: Duration::from_millis(40),
+        multiplier: 2.0,
+        jitter_ratio: 0.0,
+    };
+    let http_client = LinearHttpClient::new(
+        cfg.http_url.clone(),
+        cfg.auth.clone(),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let ws_client = LinearSubscriptionClient::new(cfg).expect("ws");
+    let (event_tx, _event_rx) = mpsc::channel(4);
+    let (cmd_tx, cmd_rx) = mpsc::channel(4);
+
+    let runner = tokio::spawn(async move {
+        ws_client
+            .run_with_reconnect(
+                vec![SubscriptionOperation::new(
+                    "sub-1",
+                    "subscription { issueUpdated { id updatedAt } }",
+                )],
+                event_tx,
+                cmd_rx,
+                None,
+                Some(http_client),
+                Some(2),
+            )
+            .await
+            .expect("runner")
+    });
+
+    // Wait for all 3 empty catch-up queries on connection #2 to complete.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while http_hits.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(http_hits.load(Ordering::SeqCst), 3);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    let metrics = runner.await.expect("join runner");
+    ws_server.await.expect("join server");
+
+    // Exported unseen floors must advance strictly to the server's HTTP Date (10:00:30Z),
+    // never ratcheting ahead to local host Utc::now().
+    assert_eq!(metrics.resource_watermarks.issues, Some(server_clock_after));
+    assert_eq!(
+        metrics.resource_watermarks.comments,
+        Some(server_clock_after)
+    );
+    assert_eq!(
+        metrics.resource_watermarks.projects,
+        Some(server_clock_after)
     );
 }
