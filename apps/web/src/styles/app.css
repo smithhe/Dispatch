@@ -68,6 +68,13 @@ body,
   color: var(--text-muted);
 }
 
+.search-input:focus-visible,
+.btn:focus-visible,
+.nav-item:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
 .topbar-actions {
   display: flex;
   align-items: center;
@@ -277,9 +284,10 @@ body,
   max-width: 720px;
 }
 
-.placeholder-card h3 {
+.placeholder-card h1 {
   margin: 0 0 6px;
-  font-size: 14px;
+  font-size: 16px;
+  font-weight: 700;
 }
 
 .placeholder-card p {
@@ -295,8 +303,14 @@ body,
   flex-shrink: 0;
 }
 
-.ai-resizer:hover {
+.ai-resizer:hover,
+.ai-resizer:focus-visible {
   background: var(--accent-primary);
+}
+
+.ai-resizer:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -1px;
 }
 
 .ai-drawer {

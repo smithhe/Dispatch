@@ -40,11 +40,15 @@ impl McpServer {
     }
 
     pub fn from_env() -> Self {
-        let server_url = std::env::var("DISPATCH_SERVER_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-        Self::new(server_url)
+        let raw = std::env::var("DISPATCH_SERVER_URL").ok();
+        Self::new(Self::resolve_server_url(raw.as_deref()))
+    }
+
+    fn resolve_server_url(raw: Option<&str>) -> String {
+        raw.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("http://127.0.0.1:8080")
+            .to_string()
     }
 
     /// Processes a single JSON-RPC 2.0 request line. Returns `None` only for valid notifications
@@ -74,16 +78,17 @@ impl McpServer {
             ));
         };
 
-        // Per MCP 2024-11-05 (`RequestId = string | number`), absent `id` indicates a
-        // notification, while explicit `null` or non-string/number IDs are invalid requests.
+        // Per MCP 2024-11-05 (`RequestId = string | integer`), absent `id` indicates a
+        // notification, while explicit `null`, floats, or other types are invalid requests.
         let id_field = match obj.get("id") {
             None => None,
-            Some(id @ (Value::Number(_) | Value::String(_))) => Some(id.clone()),
+            Some(id @ Value::String(_)) => Some(id.clone()),
+            Some(id @ Value::Number(n)) if n.is_i64() || n.is_u64() => Some(id.clone()),
             Some(_) => {
                 return Some(JsonRpcResponse::error(
                     Value::Null,
                     -32600,
-                    "invalid request: id must be a string or number".to_string(),
+                    "invalid request: id must be a string or integer".to_string(),
                 ));
             }
         };
@@ -275,14 +280,34 @@ mod tests {
     }
 
     #[test]
-    fn explicit_null_id_is_rejected_with_invalid_request_not_dropped() {
+    fn explicit_null_and_float_ids_are_rejected_with_invalid_request() {
         let server = McpServer::new("http://127.0.0.1:8080");
-        let resp = server
+        let null_resp = server
             .handle_line(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
             .expect("explicit null id must receive -32600 response");
-        assert_eq!(resp.id, Value::Null);
-        assert!(resp.result.is_none());
-        assert_eq!(resp.error.expect("error").code, -32600);
+        assert_eq!(null_resp.id, Value::Null);
+        assert!(null_resp.result.is_none());
+        assert_eq!(null_resp.error.expect("error").code, -32600);
+
+        let float_resp = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#)
+            .expect("float id must receive -32600 response");
+        assert_eq!(float_resp.id, Value::Null);
+        assert!(float_resp.result.is_none());
+        assert_eq!(float_resp.error.expect("error").code, -32600);
+    }
+
+    #[test]
+    fn resolve_server_url_trims_whitespace_and_falls_back_on_blank() {
+        assert_eq!(
+            McpServer::resolve_server_url(Some("  http://localhost:9000 \n")),
+            "http://localhost:9000"
+        );
+        assert_eq!(
+            McpServer::resolve_server_url(Some("   ")),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(McpServer::resolve_server_url(None), "http://127.0.0.1:8080");
     }
 
     #[test]

@@ -1,5 +1,17 @@
-import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
-import { BOARD_COLUMNS, type NavSection, type ServerMeta } from "./types";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  BOARD_COLUMNS,
+  type NavSection,
+  type RuntimeKind,
+  type ServerMeta,
+  type TicketStage,
+} from "./types";
 
 const NAV_ITEMS: readonly { id: NavSection; label: string }[] = [
   { id: "dashboard", label: "Dashboard" },
@@ -13,7 +25,83 @@ const NAV_ITEMS: readonly { id: NavSection; label: string }[] = [
 
 const MIN_AI_WIDTH = 320;
 const MAX_AI_WIDTH = 560;
+const AI_RESIZE_KEY_STEP = 16;
+const AI_RESIZE_KEY_FAST_STEP = 40;
 const DEFAULT_DESKTOP_API_BASE_URL = "http://127.0.0.1:8080";
+
+const VALID_STAGES: ReadonlySet<string> = new Set<TicketStage>([
+  "backlog",
+  "ready",
+  "in_progress",
+  "blocked",
+  "in_review",
+  "done",
+]);
+
+const VALID_RUNTIMES: ReadonlySet<string> = new Set<RuntimeKind>([
+  "codex",
+  "hermes",
+  "cursor_cloud",
+  "antigravity",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isServerMeta(value: unknown): value is ServerMeta {
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (
+    value.service !== "dispatch-server" ||
+    typeof value.version !== "string" ||
+    typeof value.oidc_configured !== "boolean" ||
+    !isFiniteNumber(value.log_retention_days)
+  ) {
+    return false;
+  }
+  if (
+    value.object_store_backend !== "memory" &&
+    value.object_store_backend !== "local" &&
+    value.object_store_backend !== "s3"
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(value.stages) ||
+    !value.stages.every(
+      (stage) => typeof stage === "string" && VALID_STAGES.has(stage),
+    )
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(value.runtimes) ||
+    !value.runtimes.every(
+      (runtime) => typeof runtime === "string" && VALID_RUNTIMES.has(runtime),
+    )
+  ) {
+    return false;
+  }
+  if (!isRecord(value.execution_guardrails) || !isRecord(value.goal_guardrails)) {
+    return false;
+  }
+  const exec = value.execution_guardrails;
+  const goal = value.goal_guardrails;
+  return (
+    isFiniteNumber(exec.stall_timeout_secs) &&
+    isFiniteNumber(exec.soft_checkpoint_secs) &&
+    isFiniteNumber(exec.hard_ceiling_secs) &&
+    isFiniteNumber(goal.max_active_secs) &&
+    isFiniteNumber(goal.max_attempts) &&
+    isFiniteNumber(goal.max_review_rounds)
+  );
+}
 
 function isPackagedTauriWebview(): boolean {
   if (typeof window === "undefined") {
@@ -27,6 +115,9 @@ function isPackagedTauriWebview(): boolean {
 }
 
 function resolveApiBaseUrl(): string {
+  if (import.meta.env.DEV) {
+    return "";
+  }
   const configured = import.meta.env.VITE_API_BASE_URL?.trim();
   if (configured) {
     return configured.replace(/\/+$/, "");
@@ -53,9 +144,9 @@ export function App() {
     const apiBaseUrl = resolveApiBaseUrl();
 
     fetch(`${apiBaseUrl}/api/v1/meta`, { signal: controller.signal })
-      .then((res) => (res.ok ? (res.json() as Promise<ServerMeta>) : null))
+      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
       .then((data) => {
-        if (data) {
+        if (isServerMeta(data)) {
           setServerMeta(data);
         }
       })
@@ -105,6 +196,23 @@ export function App() {
     }
   }
 
+  function handleResizeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const step = event.shiftKey ? AI_RESIZE_KEY_FAST_STEP : AI_RESIZE_KEY_STEP;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setAiWidth((width) => Math.min(MAX_AI_WIDTH, width + step));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setAiWidth((width) => Math.max(MIN_AI_WIDTH, width - step));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setAiWidth(MIN_AI_WIDTH);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setAiWidth(MAX_AI_WIDTH);
+    }
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -149,6 +257,7 @@ export function App() {
                 key={item.id}
                 type="button"
                 className={`nav-item${activeNav === item.id ? " active" : ""}`}
+                aria-current={activeNav === item.id ? "page" : undefined}
                 onClick={() => setActiveNav(item.id)}
               >
                 <span>{item.label}</span>
@@ -219,7 +328,7 @@ export function App() {
             </>
           ) : (
             <section className="placeholder-card">
-              <h3>{NAV_ITEMS.find((item) => item.id === activeNav)?.label}</h3>
+              <h1>{NAV_ITEMS.find((item) => item.id === activeNav)?.label}</h1>
               <p>
                 Workspace scaffold initialized. Integration sync, persistence,
                 Decision Inbox cards, and runtime sessions will be wired in
@@ -234,13 +343,18 @@ export function App() {
             <div
               className="ai-resizer"
               role="separator"
+              tabIndex={0}
               aria-orientation="vertical"
               aria-label="Resize AI panel"
+              aria-valuemin={MIN_AI_WIDTH}
+              aria-valuemax={MAX_AI_WIDTH}
+              aria-valuenow={aiWidth}
               onPointerDown={handleResizePointerDown}
               onPointerMove={handleResizePointerMove}
               onPointerUp={handleResizePointerEnd}
               onPointerCancel={handleResizePointerEnd}
               onLostPointerCapture={handleResizePointerEnd}
+              onKeyDown={handleResizeKeyDown}
             />
             <aside
               className="ai-drawer"

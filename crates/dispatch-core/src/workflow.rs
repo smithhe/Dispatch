@@ -77,6 +77,8 @@ pub enum WorkflowError {
     IncompleteBlockerMetadata,
     #[error("code tickets require merged PR and verification before marking Done")]
     CompletionRequirementsUnmet,
+    #[error("cannot complete ticket from stage {0:?}; expected InProgress or InReview")]
+    InvalidCompletionStage(TicketStage),
 }
 
 #[derive(Deserialize)]
@@ -177,13 +179,17 @@ impl TicketWorkflow {
         Ok(self.stage)
     }
 
-    /// Marks a ticket `Done` only when merge and verification requirements have been satisfied.
+    /// Marks a ticket `Done` only from `InProgress` or `InReview` when merge and verification
+    /// requirements have been satisfied.
     pub fn complete(&mut self, pr_merged: bool, verified: bool) -> Result<(), WorkflowError> {
+        if !matches!(self.stage, TicketStage::InProgress | TicketStage::InReview) {
+            return Err(WorkflowError::InvalidCompletionStage(self.stage));
+        }
         if !pr_merged || !verified {
             return Err(WorkflowError::CompletionRequirementsUnmet);
         }
+        debug_assert!(self.blocker.is_none());
         self.stage = TicketStage::Done;
-        self.blocker = None;
         Ok(())
     }
 }
@@ -287,5 +293,35 @@ mod tests {
         wf.complete(true, true)
             .expect("complete after merge and verification");
         assert_eq!(wf.stage(), TicketStage::Done);
+
+        let mut in_progress = TicketWorkflow::new(TicketStage::InProgress).expect("valid stage");
+        in_progress
+            .complete(true, true)
+            .expect("complete directly from InProgress when verified");
+        assert_eq!(in_progress.stage(), TicketStage::Done);
+    }
+
+    #[test]
+    fn complete_rejects_blocked_and_non_active_stages() {
+        let mut blocked = TicketWorkflow::new(TicketStage::InProgress).expect("valid stage");
+        blocked
+            .block("Waiting on approval", "owner", "Approve PR")
+            .expect("block ticket");
+
+        assert_eq!(
+            blocked.complete(true, true),
+            Err(WorkflowError::InvalidCompletionStage(TicketStage::Blocked))
+        );
+        assert_eq!(blocked.stage(), TicketStage::Blocked);
+        assert!(blocked.blocker().is_some());
+
+        for stage in [TicketStage::Backlog, TicketStage::Ready, TicketStage::Done] {
+            let mut wf = TicketWorkflow::new(stage).expect("valid stage");
+            assert_eq!(
+                wf.complete(true, true),
+                Err(WorkflowError::InvalidCompletionStage(stage))
+            );
+            assert_eq!(wf.stage(), stage);
+        }
     }
 }

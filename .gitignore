@@ -2,8 +2,10 @@
 .env
 .env.*
 !.env.example
+.envrc
 
-# Local untracked planning docs
+# Local runtime data & untracked planning docs
+/.data/
 docs/product-definition.*
 docs/build-plan.html
 docs/local/
@@ -13,17 +15,24 @@ docs/local/
 **/target/
 **/*.rs.bk
 
-# Node / pnpm / Vite
+# Node / pnpm / Vite / test reports
 node_modules/
 **/node_modules/
 dist/
 **/dist/
 .pnpm-store/
 *.tsbuildinfo
+playwright-report/
+test-results/
+coverage/
 
-# Tauri
+# Tauri & mobile signing/build artifacts
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/
+*.apk
+*.aab
+*.keystore
+*.jks
 
 # OS & editor files
 .DS_Store

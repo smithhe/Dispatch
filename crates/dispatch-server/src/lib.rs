@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::{HeaderValue, Method};
+use axum::http::{HeaderValue, Method, header};
 use axum::routing::get;
 use axum::{Json, Router};
 use dispatch_core::config::canonicalize_strict_origin;
@@ -16,7 +16,7 @@ use dispatch_core::{
     ServerConfig, TicketStage,
 };
 use serde::Serialize;
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
@@ -84,7 +84,7 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers(Any);
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT]);
 
     Ok(Router::new()
         .route("/healthz", get(healthz))
@@ -223,6 +223,39 @@ mod tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_returns_explicit_header_allowlist() {
+        let app = test_router();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/meta")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization, content-type",
+                    )
+                    .body(Body::empty())
+                    .expect("build preflight request"),
+            )
+            .await
+            .expect("serve preflight request");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let allowed_headers = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .expect("allow-headers header")
+            .to_ascii_lowercase();
+        assert_ne!(allowed_headers, "*");
+        assert!(allowed_headers.contains("authorization"));
+        assert!(allowed_headers.contains("content-type"));
+        assert!(allowed_headers.contains("accept"));
     }
 
     #[test]
