@@ -7,7 +7,8 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +28,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 const MAX_CONCURRENT_ACK_REQUESTS: usize = 8;
+const MAX_SECRET_FILE_BYTES: u64 = 16 * 1024;
+const MAX_CATCHUP_LOOKBACK_MINS: i64 = 525_600;
 
 fn is_live_agent_session_creation(event: &NormalizedLinearEvent) -> bool {
     event.resource == ResourceKind::AgentSession
@@ -80,7 +83,15 @@ struct CliArgs {
 
 impl CliArgs {
     fn parse() -> anyhow::Result<Self> {
-        let mut args = std::env::args().skip(1);
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    fn parse_from<I, S>(iter: I) -> anyhow::Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut args = iter.into_iter().map(Into::into);
         let mut command = Command::Probe;
         let mut auth_mode = AuthModeArg::Auto;
         let mut api_key_file = None;
@@ -92,6 +103,7 @@ impl CliArgs {
         let mut report_path = None;
         let mut subscription_query = None;
         let mut profile = SubscriptionProfile::Core;
+        let mut profile_explicit = false;
         let mut agent_session_probe = false;
         let mut ack_thought = false;
         let mut enable_agent_catchup = false;
@@ -138,6 +150,7 @@ impl CliArgs {
                             bail!("invalid --profile `{other}` (expected core|agent-session|all)")
                         }
                     };
+                    profile_explicit = true;
                 }
                 "--agent-session" => agent_session_probe = true,
                 "--ack-thought" => ack_thought = true,
@@ -201,8 +214,8 @@ impl CliArgs {
                            --api-key-file <path>                   Read Linear Personal API key from file (fallback: LINEAR_API_KEY env)\n\
                            --oauth-token-file <path>               Read Linear OAuth Bearer token from file (fallback: LINEAR_OAUTH_TOKEN env)\n\
                            --agent-session                         Include AgentSession/AgentActivity schema & subscription probe\n\
-                           --profile <core|agent-session|all>      Subscription set for `watch` (default: core)\n\
-                           --ack-thought                           Send immediate ephemeral AgentActivity thought ack on AgentSession events\n\
+                           --profile <core|agent-session|all>      Subscription set for `watch` (default: core, or agent-session with --ack-thought)\n\
+                           --ack-thought                           Send immediate ephemeral AgentActivity thought ack on live AgentSession creation events\n\
                            --enable-agent-catchup                  Include agentSessions in HTTP watermark catch-up\n\
                            --http-url <url>                        GraphQL HTTP endpoint (default: {DEFAULT_LINEAR_HTTP_URL})\n\
                            --ws-url <url>                          GraphQL WS endpoint (default: {DEFAULT_LINEAR_WS_URL})\n\
@@ -211,7 +224,7 @@ impl CliArgs {
                            --duration-secs <secs>                  Watch duration before graceful shutdown (default: 60)\n\
                            --keepalive-interval-secs <secs>        Client keepalive ping interval in seconds (default: 25)\n\
                            --simulate-disconnect-after-secs <secs> Trigger a simulated disconnect during `watch`\n\
-                           --catchup-lookback-mins <mins>          Lookback window for HTTP catch-up probe (default: 60)"
+                           --catchup-lookback-mins <mins>          Lookback window for HTTP catch-up probe (1..={MAX_CATCHUP_LOOKBACK_MINS}, default: 60)"
                     );
                     std::process::exit(0);
                 }
@@ -221,6 +234,18 @@ impl CliArgs {
 
         if api_key_file.is_some() && oauth_token_file.is_some() {
             bail!("cannot pass both --api-key-file and --oauth-token-file");
+        }
+        if !(1..=MAX_CATCHUP_LOOKBACK_MINS).contains(&catchup_lookback_mins) {
+            bail!("--catchup-lookback-mins must be between 1 and {MAX_CATCHUP_LOOKBACK_MINS}");
+        }
+        if ack_thought && subscription_query.is_none() {
+            if !profile_explicit {
+                profile = SubscriptionProfile::AgentSession;
+            } else if profile == SubscriptionProfile::Core {
+                bail!(
+                    "--ack-thought cannot be used with --profile core unless --subscription-query is provided (use --profile agent-session or --profile all)"
+                );
+            }
         }
 
         Ok(Self {
@@ -245,9 +270,21 @@ impl CliArgs {
     }
 }
 
-fn read_secret_file(path: &PathBuf, label: &str) -> anyhow::Result<String> {
-    let raw = fs::read_to_string(path)
+fn read_secret_file(path: &Path, label: &str) -> anyhow::Result<String> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open {label} file {}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
         .with_context(|| format!("failed to read {label} file {}", path.display()))?;
+    if buf.len() as u64 > MAX_SECRET_FILE_BYTES {
+        bail!(
+            "{label} file {} exceeds maximum allowed size of {MAX_SECRET_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
+    let raw = String::from_utf8(buf)
+        .with_context(|| format!("{label} file {} is not valid UTF-8", path.display()))?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
         bail!("{label} file {} is empty", path.display());
@@ -442,6 +479,7 @@ async fn run_probe(
     let (
         agent_session_schema,
         agent_subscription_probes,
+        agent_session_prompted_probe_accepted,
         passes_agent_session_gate,
         agent_session_gap_summary,
     ) = if include_agent_probe {
@@ -449,8 +487,7 @@ async fn run_probe(
             .introspect_agent_session_schema(&schema)
             .await
             .context("failed to introspect AgentSession/AgentActivity GraphQL schema")?;
-        let candidate_ops =
-            build_agent_subscription_probe_operations(&agent_schema.agent_subscription_fields);
+        let candidate_ops = build_agent_subscription_probe_operations(&agent_schema);
         let probes = if websocket.upgrade_succeeded && websocket.connection_ack_received {
             ws_client
                 .probe_subscription_operations(&candidate_ops)
@@ -458,11 +495,26 @@ async fn run_probe(
         } else {
             Vec::new()
         };
-        let (passes, summary) =
-            evaluate_agent_session_gate(&schema, &agent_schema, &websocket, &probes);
-        (Some(agent_schema), probes, Some(passes), summary)
+        let prompted_probe_accepted = probes
+            .iter()
+            .find(|p| p.field_name == "agentSessionPrompted")
+            .map(|p| p.accepted);
+        let (passes, summary) = evaluate_agent_session_gate(
+            &schema,
+            &agent_schema,
+            &websocket,
+            &probes,
+            agent_session_catchup.as_ref(),
+        );
+        (
+            Some(agent_schema),
+            probes,
+            prompted_probe_accepted,
+            Some(passes),
+            summary,
+        )
     } else {
-        (None, Vec::new(), None, None)
+        (None, Vec::new(), None, None, None)
     };
 
     let report = LiveProbeReport {
@@ -478,6 +530,7 @@ async fn run_probe(
         agent_session_schema,
         agent_session_catchup,
         agent_subscription_probes,
+        agent_session_prompted_probe_accepted,
         passes_agent_session_gate,
         agent_session_gap_summary,
     };
@@ -529,26 +582,40 @@ async fn run_watch(
         ack_timeout,
     ));
 
-    if let Some(after_secs) = simulate_disconnect_after_secs {
+    let disconnect_task = simulate_disconnect_after_secs.map(|after_secs| {
         let tx = cmd_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(after_secs)).await;
             let _ = tx.send(SessionCommand::SimulateDisconnect).await;
-        });
-    }
+        })
+    });
 
     let shutdown_tx = cmd_tx.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+    let shutdown_task = tokio::spawn(async move {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(duration_secs)) => {}
+            res = tokio::signal::ctrl_c() => {
+                match res {
+                    Ok(()) => tracing::info!("received Ctrl-C; initiating graceful watch shutdown"),
+                    Err(err) => tracing::warn!(error = %err, "failed to listen for Ctrl-C"),
+                }
+            }
+        }
         let _ = shutdown_tx.send(SessionCommand::Shutdown).await;
     });
 
     let metrics = ws_client
         .run_with_reconnect(operations, event_tx, cmd_rx, None, Some(http_client), None)
         .await?;
+    shutdown_task.abort();
+    if let Some(task) = disconnect_task {
+        task.abort();
+    }
     // Drop `ws_client` so its `suppressed_live_observer` sender closes before awaiting collector.
     drop(ws_client);
-    let (events, agent_measurements) = collector.await.unwrap_or_default();
+    let (events, agent_measurements) = collector
+        .await
+        .context("watch event collector task failed")?;
 
     let sla_summary = summarize_agent_session_sla(
         &agent_measurements,
@@ -588,6 +655,10 @@ fn summarize_agent_session_sla(
         .iter()
         .filter(|m| m.is_live_agent_session_creation())
         .collect();
+    let live_prompted: Vec<&AgentSessionLatencyMeasurement> = agent_measurements
+        .iter()
+        .filter(|m| m.is_live_agent_session_prompted())
+        .collect();
     let max_delivery_latency_ms = live_creations
         .iter()
         .filter(|m| m.has_authoritative_timestamp)
@@ -600,11 +671,25 @@ fn summarize_agent_session_sla(
     } else {
         Some(live_creations.iter().all(|m| m.within_10s_sla))
     };
-    let max_end_to_end_ack_ms = live_creations
+    let max_prompted_delivery_latency_ms = live_prompted
         .iter()
         .filter(|m| m.has_authoritative_timestamp)
+        .map(|m| m.delivery_latency_ms)
+        .max();
+    let all_prompted_within_10s_sla = if live_prompted.is_empty() {
+        None
+    } else {
+        Some(live_prompted.iter().all(|m| m.within_10s_sla))
+    };
+    let max_end_to_end_ack_ms = live_creations
+        .iter()
+        .filter(|m| m.has_authoritative_timestamp && m.ack_succeeded == Some(true))
         .filter_map(|m| m.end_to_end_ack_ms)
         .max();
+    let clock_skew_negative_count = live_creations
+        .iter()
+        .filter(|m| m.delivery_clock_skew_negative || m.ack_clock_skew_negative)
+        .count();
     let acked_measurements: Vec<&AgentSessionLatencyMeasurement> = live_creations
         .iter()
         .copied()
@@ -636,9 +721,13 @@ fn summarize_agent_session_sla(
     serde_json::json!({
         "observed_count": agent_measurements.len(),
         "live_creations_observed": live_creations.len(),
+        "live_prompted_observed": live_prompted.len(),
         "suppressed_observer_dropped": suppressed_observer_dropped,
+        "clock_skew_negative_count": clock_skew_negative_count,
         "max_delivery_latency_ms": max_delivery_latency_ms,
         "all_within_10s_sla": all_within_10s_sla,
+        "max_prompted_delivery_latency_ms": max_prompted_delivery_latency_ms,
+        "all_prompted_within_10s_sla": all_prompted_within_10s_sla,
         "acks_attempted": acked_measurements.len(),
         "max_end_to_end_ack_ms": max_end_to_end_ack_ms,
         "all_acks_within_2s_target": all_acks_within_2s_target,
@@ -647,12 +736,36 @@ fn summarize_agent_session_sla(
 }
 
 async fn collect_watch_events(
+    event_rx: mpsc::Receiver<NormalizedLinearEvent>,
+    suppressed_live_rx: mpsc::Receiver<NormalizedLinearEvent>,
+    ack_http_client: LinearHttpClient,
+    raw_secret: String,
+    ack_thought: bool,
+    ack_timeout: Duration,
+) -> (
+    Vec<dispatch_server::linear_subscriptions::RedactedEventSummary>,
+    Vec<AgentSessionLatencyMeasurement>,
+) {
+    collect_watch_events_with_drain_timeout(
+        event_rx,
+        suppressed_live_rx,
+        ack_http_client,
+        raw_secret,
+        ack_thought,
+        ack_timeout,
+        ack_timeout,
+    )
+    .await
+}
+
+async fn collect_watch_events_with_drain_timeout(
     mut event_rx: mpsc::Receiver<NormalizedLinearEvent>,
     mut suppressed_live_rx: mpsc::Receiver<NormalizedLinearEvent>,
     ack_http_client: LinearHttpClient,
     raw_secret: String,
     ack_thought: bool,
     ack_timeout: Duration,
+    shutdown_drain_timeout: Duration,
 ) -> (
     Vec<dispatch_server::linear_subscriptions::RedactedEventSummary>,
     Vec<AgentSessionLatencyMeasurement>,
@@ -750,7 +863,7 @@ async fn collect_watch_events(
     }
 
     if !ack_tasks.is_empty() {
-        let drain_completed = tokio::time::timeout(ack_timeout, async {
+        let drain_completed = tokio::time::timeout(shutdown_drain_timeout, async {
             while let Some(joined) = ack_tasks.join_next().await {
                 apply_ack_join_result(joined, &mut agent_measurements, &mut pending_ack_indices);
             }
@@ -760,7 +873,7 @@ async fn collect_watch_events(
         if !drain_completed {
             tracing::warn!(
                 remaining = ack_tasks.len(),
-                timeout = ?ack_timeout,
+                timeout = ?shutdown_drain_timeout,
                 "timed out draining pending AgentActivity thought acks at watch shutdown; aborting remaining tasks"
             );
             ack_tasks.abort_all();
@@ -773,7 +886,7 @@ async fn collect_watch_events(
     for idx in pending_ack_indices {
         if let Some(measurement) = agent_measurements.get_mut(idx) {
             measurement.record_ack_failure(format!(
-                "thought acknowledgement did not complete before shutdown drain timeout ({ack_timeout:?})"
+                "thought acknowledgement did not complete before shutdown drain timeout ({shutdown_drain_timeout:?})"
             ));
         }
     }
@@ -1224,9 +1337,10 @@ mod tests {
         assert_eq!(ack_calls.load(Ordering::SeqCst), calls_before_race + 1);
         assert_eq!(measurements3.len(), 1);
 
-        // When a slow ack is aborted by the shutdown drain timeout, the measurement must record
-        // `ack_attempted: true`, `ack_succeeded: Some(false)`, and fail the SLA summary rather
-        // than being silently omitted.
+        // When a slow ack is aborted by the shutdown drain timeout (shorter than the per-task
+        // `ack_timeout`), `ack_tasks.abort_all()` + `pending_ack_indices` must record
+        // `ack_attempted: true`, `ack_succeeded: Some(false)`, a shutdown-drain `ack_error`,
+        // and fail the SLA summary rather than being silently omitted.
         let (tx4, rx4) = mpsc::channel(4);
         let (sup_tx4, sup_rx4) = mpsc::channel(4);
         tx4.send(sample_event(
@@ -1240,20 +1354,99 @@ mod tests {
         drop(tx4);
         drop(sup_tx4);
 
-        let (_summaries4, measurements4) = collect_watch_events(
+        let (_summaries4, measurements4) = collect_watch_events_with_drain_timeout(
             rx4,
             sup_rx4,
             http_client,
             "lin_oauth_test_token".into(),
             true,
+            Duration::from_secs(5),
             Duration::from_millis(50),
         )
         .await;
         assert_eq!(measurements4.len(), 1);
         assert!(measurements4[0].ack_attempted);
         assert_eq!(measurements4[0].ack_succeeded, Some(false));
+        assert!(
+            measurements4[0]
+                .ack_error
+                .as_deref()
+                .is_some_and(|err| err.contains("shutdown drain timeout")),
+            "expected shutdown drain abort error, got {:?}",
+            measurements4[0].ack_error
+        );
         let sla4 = summarize_agent_session_sla(&measurements4, 0, true);
         assert_eq!(sla4["acks_attempted"], 1);
         assert_eq!(sla4["all_acks_within_10s_sla"], false);
+        assert!(sla4["max_end_to_end_ack_ms"].is_null());
+    }
+
+    #[test]
+    fn cli_args_validate_ack_thought_profile_lookback_and_secret_file_cap() {
+        // `--ack-thought` without explicit `--profile` defaults to `agent-session`.
+        let auto_agent = CliArgs::parse_from(["watch", "--ack-thought"]).expect("parse");
+        assert_eq!(auto_agent.profile, SubscriptionProfile::AgentSession);
+
+        // Explicit `--profile core --ack-thought` without `--subscription-query` fails fast.
+        assert!(CliArgs::parse_from(["watch", "--profile", "core", "--ack-thought"]).is_err());
+
+        // Custom `--subscription-query` overrides `--profile core`.
+        let custom = CliArgs::parse_from([
+            "watch",
+            "--profile",
+            "core",
+            "--ack-thought",
+            "--subscription-query",
+            "subscription { agentSessionCreated { id createdAt } }",
+        ])
+        .expect("custom query allowed");
+        assert!(custom.ack_thought);
+
+        // `--catchup-lookback-mins` is bounded to `1..=525_600`.
+        assert!(CliArgs::parse_from(["probe", "--catchup-lookback-mins", "0"]).is_err());
+        assert!(CliArgs::parse_from(["probe", "--catchup-lookback-mins", "525601"]).is_err());
+        assert!(CliArgs::parse_from(["probe", "--catchup-lookback-mins", "525600"]).is_ok());
+
+        // `read_secret_file` enforces the 16 KiB size cap.
+        let oversized = std::env::temp_dir().join(format!(
+            "dispatch-oversized-secret-{}.txt",
+            std::process::id()
+        ));
+        fs::write(&oversized, vec![b'a'; (MAX_SECRET_FILE_BYTES as usize) + 1]).expect("write");
+        let err = read_secret_file(&oversized, "OAuth token").unwrap_err();
+        let _ = fs::remove_file(&oversized);
+        assert!(err.to_string().contains("exceeds maximum allowed size"));
+
+        // `success: false` ack populates `ack_error` and is excluded from `max_end_to_end_ack_ms`,
+        // while live `prompted` events are surfaced in the SLA summary.
+        let evt = sample_event(
+            ResourceKind::AgentSession,
+            "as-failed-ack",
+            "create",
+            EventSource::Subscription,
+        );
+        let mut failed_ack = AgentSessionLatencyMeasurement::from_event(&evt);
+        failed_ack.record_ack_success(
+            &dispatch_server::linear_subscriptions::AgentActivityAckResult {
+                success: false,
+                rpc_latency_ms: 40,
+                completed_at: evt.observed_at + chrono::Duration::milliseconds(40),
+                created_at: Some(evt.observed_at + chrono::Duration::milliseconds(30)),
+            },
+        );
+        assert!(failed_ack.ack_error.is_some());
+        let prompted_evt = sample_event(
+            ResourceKind::AgentSession,
+            "as-prompted-1",
+            "prompted",
+            EventSource::Subscription,
+        );
+        let prompted_measurement = AgentSessionLatencyMeasurement::from_event(&prompted_evt);
+        let sla = summarize_agent_session_sla(&[failed_ack, prompted_measurement], 0, true);
+        assert_eq!(sla["live_creations_observed"], 1);
+        assert_eq!(sla["live_prompted_observed"], 1);
+        assert_eq!(sla["all_prompted_within_10s_sla"], true);
+        assert!(sla["max_end_to_end_ack_ms"].is_null());
+        assert_eq!(sla["all_acks_within_10s_sla"], false);
     }
 }

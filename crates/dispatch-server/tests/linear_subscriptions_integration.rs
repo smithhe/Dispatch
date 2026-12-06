@@ -3926,6 +3926,46 @@ async fn oauth_bearer_agent_session_probe_ack_and_catchup_work_end_to_end() {
                         Json(json!({
                             "data": { "viewer": { "id": "app-usr-1", "app": true } }
                         }))
+                    } else if query.contains("DispatchRootTypeSlimFieldsProbe") {
+                        assert!(
+                            !query.contains("description") && !query.contains("args"),
+                            "Query/Mutation introspection must stay slim to avoid complexity caps: {query}"
+                        );
+                        let type_name = body
+                            .pointer("/variables/typeName")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match type_name {
+                            "Query" => Json(json!({
+                                "data": {
+                                    "__type": {
+                                        "kind": "OBJECT",
+                                        "name": "Query",
+                                        "fields": [
+                                            {
+                                                "name": "agentSessions",
+                                                "type": { "name": "AgentSessionConnection", "kind": "OBJECT" }
+                                            }
+                                        ]
+                                    }
+                                }
+                            })),
+                            "Mutation" => Json(json!({
+                                "data": {
+                                    "__type": {
+                                        "kind": "OBJECT",
+                                        "name": "Mutation",
+                                        "fields": [
+                                            {
+                                                "name": "agentActivityCreate",
+                                                "type": { "name": "AgentActivityPayload", "kind": "OBJECT" }
+                                            }
+                                        ]
+                                    }
+                                }
+                            })),
+                            _ => Json(json!({ "data": { "__type": null } })),
+                        }
                     } else if query.contains("DispatchTypeFieldsProbe") {
                         let type_name = body
                             .pointer("/variables/typeName")
@@ -3955,42 +3995,6 @@ async fn oauth_bearer_agent_session_probe_ack_and_catchup_work_end_to_end() {
                                                 "description": null,
                                                 "args": [],
                                                 "type": { "name": "AgentSession", "kind": "OBJECT" }
-                                            }
-                                        ]
-                                    }
-                                }
-                            })),
-                            "Query" => Json(json!({
-                                "data": {
-                                    "__type": {
-                                        "kind": "OBJECT",
-                                        "name": "Query",
-                                        "fields": [
-                                            {
-                                                "name": "agentSessions",
-                                                "description": null,
-                                                "args": [
-                                                    { "name": "first" },
-                                                    { "name": "after" },
-                                                    { "name": "orderBy" }
-                                                ],
-                                                "type": { "name": "AgentSessionConnection", "kind": "OBJECT" }
-                                            }
-                                        ]
-                                    }
-                                }
-                            })),
-                            "Mutation" => Json(json!({
-                                "data": {
-                                    "__type": {
-                                        "kind": "OBJECT",
-                                        "name": "Mutation",
-                                        "fields": [
-                                            {
-                                                "name": "agentActivityCreate",
-                                                "description": null,
-                                                "args": [{ "name": "input" }],
-                                                "type": { "name": "AgentActivityPayload", "kind": "OBJECT" }
                                             }
                                         ]
                                     }
@@ -4282,8 +4286,7 @@ async fn oauth_bearer_agent_session_probe_ack_and_catchup_work_end_to_end() {
     assert_eq!(agent_schema.agent_query_fields.len(), 1);
     assert_eq!(agent_schema.agent_mutation_fields.len(), 1);
 
-    let candidate_ops =
-        build_agent_subscription_probe_operations(&agent_schema.agent_subscription_fields);
+    let candidate_ops = build_agent_subscription_probe_operations(&agent_schema);
     let ws_probe = ws_client
         .probe_websocket_endpoint_with_subscription(Some(&candidate_ops[0].1))
         .await;
@@ -4305,7 +4308,7 @@ async fn oauth_bearer_agent_session_probe_ack_and_catchup_work_end_to_end() {
     assert!(agent_probes[2].accepted);
 
     let (passes_agent_gate, agent_gap) =
-        evaluate_agent_session_gate(&base_schema, &agent_schema, &ws_probe, &agent_probes);
+        evaluate_agent_session_gate(&base_schema, &agent_schema, &ws_probe, &agent_probes, None);
     assert!(passes_agent_gate, "unexpected gap: {agent_gap:?}");
 
     // Exercise live AgentSession delivery, immediate <2s thought ack, simulated disconnect,
@@ -5661,4 +5664,291 @@ async fn early_closed_observer_counts_all_subsequent_distinct_suppressed_creatio
         metrics.suppressed_observer_dropped, 3,
         "all 3 distinct catch-up-first creations after early observer close must be counted once each"
     );
+}
+
+#[tokio::test]
+async fn descending_catchup_monotonicity_guard_rejects_ascending_and_out_of_order_pages() {
+    let since = parse_rfc3339("2026-06-01T10:00:00Z");
+    let older = "2026-06-01T09:00:00Z";
+    let newer = "2026-06-01T10:05:00Z";
+    let mid = "2026-06-01T10:02:00Z";
+
+    // Case 1: Ascending page `[older < since, newer >= since]` must return Decode error rather
+    // than silently breaking at index 0 and returning 0 events.
+    let asc_router = Router::new().route(
+        "/graphql",
+        post(move || async move {
+            Json(json!({
+                "data": {
+                    "agentSessions": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                            { "id": "as-old", "createdAt": older, "updatedAt": older },
+                            { "id": "as-new", "createdAt": newer, "updatedAt": newer }
+                        ]
+                    }
+                }
+            }))
+        }),
+    );
+    let asc_base = spawn_http_mock(asc_router).await;
+    let asc_client = LinearHttpClient::new(
+        format!("{asc_base}/graphql"),
+        LinearAuth::oauth_bearer(TEST_OAUTH_TOKEN),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let windows = ResourceWatermarks {
+        agent_sessions: Some(since),
+        ..Default::default()
+    };
+    let err = asc_client
+        .fetch_catchup_by_resource(&windows, 10, 5)
+        .await
+        .expect_err("ascending agentSessions page must fail closed with Decode error");
+    assert!(
+        matches!(err, LinearSyncError::Decode(ref msg) if msg.contains("violated descending")),
+        "expected descending monotonicity Decode error, got {err:?}"
+    );
+
+    // Case 2: Cross-page violation (page 1 ends at `mid`, page 2 starts at `newer > mid`).
+    let cross_router = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| async move {
+            let after = body.pointer("/variables/after").and_then(Value::as_str);
+            if after.is_none() {
+                Json(json!({
+                    "data": {
+                        "agentSessions": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "page-2" },
+                            "nodes": [
+                                { "id": "as-mid", "createdAt": mid, "updatedAt": mid }
+                            ]
+                        }
+                    }
+                }))
+            } else {
+                Json(json!({
+                    "data": {
+                        "agentSessions": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "id": "as-newer-on-p2", "createdAt": newer, "updatedAt": newer }
+                            ]
+                        }
+                    }
+                }))
+            }
+        }),
+    );
+    let cross_base = spawn_http_mock(cross_router).await;
+    let cross_client = LinearHttpClient::new(
+        format!("{cross_base}/graphql"),
+        LinearAuth::oauth_bearer(TEST_OAUTH_TOKEN),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let err2 = cross_client
+        .fetch_catchup_by_resource(&windows, 10, 5)
+        .await
+        .expect_err("cross-page increasing timestamp must fail closed with Decode error");
+    assert!(
+        matches!(err2, LinearSyncError::Decode(ref msg) if msg.contains("violated descending")),
+        "expected cross-page monotonicity Decode error, got {err2:?}"
+    );
+}
+
+#[tokio::test]
+async fn single_rejected_subscription_is_isolated_without_tearing_down_healthy_siblings() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+    let ws_server = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_OAUTH_HEADER))
+            .await
+            .expect("upgrade");
+        let _init = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        // Expect both subscriptions (`agent-session-created` and `agent-activity-created`).
+        let _sub1 = ws.next().await.unwrap().unwrap();
+        let _sub2 = ws.next().await.unwrap().unwrap();
+
+        // Reject `agent-activity-created` with ServerMessage::Error while `agent-session-created`
+        // remains healthy on the same WebSocket connection.
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Error {
+                id: "agent-activity-created".into(),
+                payload: json!([{ "message": "Cannot query field on AgentActivity" }]),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        // Deliver a live event on the surviving sibling subscription without any reconnect.
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Next {
+                id: "agent-session-created".into(),
+                payload: json!({
+                    "data": {
+                        "agentSessionCreated": {
+                            "id": "as-sibling-survived",
+                            "createdAt": "2026-06-01T12:00:00Z",
+                            "updatedAt": "2026-06-01T12:00:00Z",
+                            "status": "pending"
+                        }
+                    }
+                }),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::oauth_bearer(TEST_OAUTH_TOKEN)).expect("cfg");
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.http_url = "http://127.0.0.1:1/graphql".into();
+    let client = LinearSubscriptionClient::new(cfg).expect("client");
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let runner = tokio::spawn(async move {
+        client
+            .run_with_reconnect(
+                vec![
+                    SubscriptionOperation::new(
+                        "agent-session-created",
+                        "subscription { agentSessionCreated { id createdAt updatedAt status } }",
+                    ),
+                    SubscriptionOperation::new(
+                        "agent-activity-created",
+                        "subscription { agentActivityCreated { id createdAt ephemeral } }",
+                    ),
+                ],
+                event_tx,
+                cmd_rx,
+                None,
+                None,
+                Some(3),
+            )
+            .await
+            .expect("runner")
+    });
+
+    let evt = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("surviving sibling event")
+        .expect("event");
+    assert_eq!(evt.entity_id, "as-sibling-survived");
+
+    cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    let metrics = runner.await.expect("runner join");
+    ws_server.await.expect("server join");
+
+    assert_eq!(metrics.connections_established, 1);
+    assert_eq!(metrics.reconnect_attempts, 0);
+    assert_eq!(metrics.subscription_error_count, 1);
+}
+
+#[tokio::test]
+async fn opaque_bearer_token_is_redacted_end_to_end_across_http_and_ws_errors() {
+    const OPAQUE_TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.opaque_payload_42.sig_xyz/plus+eq=";
+    let expected_header = format!("Bearer {OPAQUE_TOKEN}");
+
+    let http_router = Router::new().route(
+        "/graphql",
+        post(move || async move {
+            (
+                StatusCode::UNAUTHORIZED,
+                format!("rejected header Bearer\t{OPAQUE_TOKEN} and Bearer {OPAQUE_TOKEN}"),
+            )
+        }),
+    );
+    let http_base = spawn_http_mock(http_router).await;
+    let http_client = LinearHttpClient::new(
+        format!("{http_base}/graphql"),
+        LinearAuth::oauth_bearer(OPAQUE_TOKEN),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let http_err = http_client
+        .introspect_schema()
+        .await
+        .expect_err("expected 401");
+    let http_err_str = http_err.to_string();
+    assert!(!http_err_str.contains(OPAQUE_TOKEN));
+    assert!(!http_err_str.contains("opaque_payload_42"));
+    assert!(!http_err_str.contains("sig_xyz"));
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+    let expected_header_ws = expected_header.clone();
+    let ws_server = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(
+            stream,
+            accept_graphql_ws_callback(Box::leak(expected_header_ws.into_boxed_str())),
+        )
+        .await
+        .expect("upgrade");
+        let _init = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _sub = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Error {
+                id: "agent-session-created".into(),
+                payload: json!([{ "message": format!("denied Bearer\t{OPAQUE_TOKEN}") }]),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.close(None).await;
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::oauth_bearer(OPAQUE_TOKEN)).expect("cfg");
+    cfg.http_url = format!("{http_base}/graphql");
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    let ws_client = LinearSubscriptionClient::new(cfg).expect("ws");
+    let probes = ws_client
+        .probe_subscription_operations(&[(
+            "agentSessionCreated".into(),
+            SubscriptionOperation::new(
+                "agent-session-created",
+                "subscription { agentSessionCreated { id } }",
+            ),
+        )])
+        .await;
+    ws_server.await.expect("server join");
+
+    assert_eq!(probes.len(), 1);
+    assert!(!probes[0].accepted);
+    let probe_err = probes[0].error.as_deref().unwrap_or_default();
+    assert!(!probe_err.contains(OPAQUE_TOKEN));
+    assert!(!probe_err.contains("opaque_payload_42"));
+    assert!(probe_err.contains("[REDACTED]"));
 }
