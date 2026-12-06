@@ -917,14 +917,36 @@ impl LinearHttpClient {
         Ok(earliest_server_time)
     }
 
-    /// Runs a diagnostic catch-up probe and returns redacted summaries.
+    /// Runs a diagnostic catch-up probe for issues, comments, and projects and returns redacted summaries.
     pub async fn probe_catchup(
         &self,
         since: DateTime<Utc>,
         limit_per_resource: usize,
     ) -> CatchUpProbeResult {
+        self.probe_catchup_windows(
+            &ResourceWatermarks::uniform(Some(since)),
+            limit_per_resource,
+        )
+        .await
+    }
+
+    /// Runs a diagnostic catch-up probe for the configured per-resource watermark windows
+    /// (allowing callers to include `agent_sessions` when opted in) and returns redacted summaries.
+    pub async fn probe_catchup_windows(
+        &self,
+        windows: &ResourceWatermarks,
+        limit_per_resource: usize,
+    ) -> CatchUpProbeResult {
         let started = Instant::now();
-        match self.fetch_catchup_since(since, limit_per_resource).await {
+        let since = windows.overall_min().unwrap_or_else(Utc::now);
+        match self
+            .fetch_catchup_by_resource(
+                windows,
+                limit_per_resource,
+                DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE,
+            )
+            .await
+        {
             Ok(events) => {
                 let sample_shapes = events
                     .iter()

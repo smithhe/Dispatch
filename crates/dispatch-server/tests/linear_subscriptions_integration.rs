@@ -4834,3 +4834,252 @@ async fn stale_disabled_agent_session_checkpoint_does_not_drag_core_fallback_min
         Some(stale_agent_ts)
     );
 }
+
+#[tokio::test]
+async fn scalar_run_with_reconnect_includes_agent_sessions_when_catchup_enabled() {
+    let initial_watermark = Utc::now() - chrono::Duration::seconds(30);
+    let recovered_ts = (initial_watermark + chrono::Duration::seconds(5)).to_rfc3339();
+    let recovered_ts_http = recovered_ts.clone();
+    let agent_queries = Arc::new(AtomicUsize::new(0));
+    let agent_queries_http = Arc::clone(&agent_queries);
+
+    let http_router = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| {
+            let r_ts = recovered_ts_http.clone();
+            let aq = Arc::clone(&agent_queries_http);
+            async move {
+                let query = body
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if query.contains("DispatchCatchUpAgentSessions") {
+                    aq.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "data": {
+                            "agentSessions": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [{
+                                    "id": "as-scalar-resume-1",
+                                    "createdAt": r_ts,
+                                    "updatedAt": r_ts,
+                                    "status": "pending",
+                                    "issue": { "id": "iss-scalar-1" }
+                                }]
+                            }
+                        }
+                    }))
+                } else if query.contains("DispatchCatchUpIssues") {
+                    Json(json!({
+                        "data": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } }
+                    }))
+                } else if query.contains("DispatchCatchUpComments") {
+                    Json(json!({
+                        "data": { "comments": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } }
+                    }))
+                } else {
+                    Json(json!({
+                        "data": { "projects": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } }
+                    }))
+                }
+            }
+        }),
+    );
+    let http_base = spawn_http_mock(http_router).await;
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+    let ws_server = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_OAUTH_HEADER))
+            .await
+            .expect("upgrade");
+        let _ = ws.next().await;
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::oauth_bearer(TEST_OAUTH_TOKEN)).expect("cfg");
+    cfg.http_url = format!("{http_base}/graphql");
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.enable_agent_session_catchup = true;
+
+    let http_client = LinearHttpClient::new(
+        cfg.http_url.clone(),
+        cfg.auth.clone(),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let ws_client = LinearSubscriptionClient::new(cfg).expect("ws");
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let runner = tokio::spawn(async move {
+        ws_client
+            .run_with_reconnect(
+                vec![SubscriptionOperation::new(
+                    "agent-session-created",
+                    "subscription { agentSessionCreated { id createdAt updatedAt status } }",
+                )],
+                event_tx,
+                cmd_rx,
+                Some(initial_watermark),
+                Some(http_client),
+                Some(1),
+            )
+            .await
+            .expect("runner")
+    });
+
+    let recovered = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("initial scalar resume must recover AgentSession")
+        .expect("event");
+    assert_eq!(recovered.resource, ResourceKind::AgentSession);
+    assert_eq!(recovered.entity_id, "as-scalar-resume-1");
+    assert_eq!(recovered.source, EventSource::CatchUpQuery);
+
+    cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    let metrics = runner.await.expect("join runner");
+    ws_server.await.expect("join server");
+    assert_eq!(agent_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(metrics.catchup_events_delivered, 1);
+}
+
+#[tokio::test]
+async fn stalled_suppressed_creation_observer_sheds_without_disconnecting_primary_streams() {
+    let base_ts = Utc::now().to_rfc3339();
+    let base_ts_ws = base_ts.clone();
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+    let ws_server = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_OAUTH_HEADER))
+            .await
+            .expect("upgrade");
+        let _ = ws.next().await;
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+
+        // First send one unique live AgentSession creation, then flood 1030 duplicate replays of
+        // that creation to overflow the 1024-slot observer forwarder while the observer is never
+        // drained, followed by a healthy unrelated Issue event that must still arrive without any
+        // WebSocket disconnect.
+        for _ in 0..1_031 {
+            ws.send(Message::Text(
+                serde_json::to_string(&ServerMessage::Next {
+                    id: "agent-session-created".into(),
+                    payload: json!({
+                        "data": {
+                            "agentSessionCreated": {
+                                "id": "as-flood-1",
+                                "createdAt": base_ts_ws,
+                                "updatedAt": base_ts_ws,
+                                "status": "pending"
+                            }
+                        }
+                    }),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        }
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Next {
+                id: "issue-updated".into(),
+                payload: json!({
+                    "data": {
+                        "issueUpdated": {
+                            "id": "iss-healthy-after-overflow",
+                            "updatedAt": base_ts_ws
+                        }
+                    }
+                }),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::oauth_bearer(TEST_OAUTH_TOKEN)).expect("cfg");
+    cfg.http_url = "http://127.0.0.1:1/graphql".to_string();
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.handshake_timeout = Duration::from_millis(200);
+    cfg.keepalive_timeout = Duration::from_millis(200);
+
+    // Observer receiver is intentionally kept open and never polled to simulate a stalled observer.
+    let (observer_tx, _stalled_observer_rx) = mpsc::channel(1);
+    let ws_client = LinearSubscriptionClient::new(cfg)
+        .expect("ws")
+        .with_suppressed_live_creation_observer(observer_tx);
+    let (event_tx, mut event_rx) = mpsc::channel(16);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let runner = tokio::spawn(async move {
+        ws_client
+            .run_with_reconnect(
+                vec![SubscriptionOperation::new(
+                    "agent-session-created",
+                    "subscription { agentSessionCreated { id createdAt updatedAt status } }",
+                )],
+                event_tx,
+                cmd_rx,
+                None,
+                None,
+                Some(1),
+            )
+            .await
+            .expect("runner")
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("first agent session")
+        .expect("event");
+    assert_eq!(first.entity_id, "as-flood-1");
+
+    let healthy_issue = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("healthy primary issue event must arrive without disconnect")
+        .expect("event");
+    assert_eq!(healthy_issue.entity_id, "iss-healthy-after-overflow");
+
+    cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    let metrics = runner.await.expect("join runner");
+    ws_server.await.expect("join server");
+    assert_eq!(metrics.connections_established, 1);
+    assert_eq!(metrics.reconnect_attempts, 0);
+    assert!(
+        metrics.suppressed_observer_dropped > 0,
+        "expected overflowed observer notifications to be shed and counted"
+    );
+}
