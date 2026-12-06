@@ -937,8 +937,21 @@ impl LinearHttpClient {
         windows: &ResourceWatermarks,
         limit_per_resource: usize,
     ) -> CatchUpProbeResult {
+        if windows.is_empty() {
+            return CatchUpProbeResult {
+                succeeded: false,
+                latency_ms: 0,
+                since: Utc::now(),
+                recovered_count: 0,
+                sample_shapes: Vec::new(),
+                error: Some(
+                    "catch-up probe requires at least one configured resource watermark"
+                        .to_string(),
+                ),
+            };
+        }
         let started = Instant::now();
-        let since = windows.overall_min().unwrap_or_else(Utc::now);
+        let since = windows.overall_min().expect("checked non-empty windows");
         match self
             .fetch_catchup_by_resource(
                 windows,

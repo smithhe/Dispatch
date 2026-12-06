@@ -332,6 +332,22 @@ struct ExtractedEvent {
     secondary_dedupe_key: Option<String>,
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Outbound `tokio-tungstenite` client speaking `graphql-transport-ws` with reconnect + catch-up.
 #[derive(Debug, Clone)]
 pub struct LinearSubscriptionClient {
@@ -831,9 +847,15 @@ impl LinearSubscriptionClient {
             .collect();
         let io_timeout = self.control_io_timeout();
         let raw_secret = self.config.auth.raw_secret();
+        // Tracks `AgentSession` entity IDs whose live creation was already delivered on `event_tx`
+        // or forwarded to `suppressed_fwd_tx` so same-source duplicate replays cannot flood the
+        // observer queue and displace genuinely distinct catch-up-first sessions.
+        let mut live_creations_notified =
+            DedupeCache::new(self.config.dedupe_capacity, self.config.dedupe_ttl);
         // Forward suppressed live `AgentSession` creations on an independent task so queued
         // notifications keep draining to the observer even during reconnect backoff or handshakes.
-        let (mut suppressed_fwd_tx, mut suppressed_fwd_handle) = if let Some(observer) =
+        // Wrapped in `AbortOnDrop` so early error returns or future cancellation never detach it.
+        let (mut suppressed_fwd_tx, mut suppressed_fwd_guard) = if let Some(observer) =
             self.suppressed_live_creation_observer.clone()
         {
             let (tx, mut rx) = mpsc::channel::<NormalizedLinearEvent>(MAX_PENDING_LIVE_DELIVERY);
@@ -844,9 +866,9 @@ impl LinearSubscriptionClient {
                     }
                 }
             });
-            (Some(tx), Some(handle))
+            (Some(tx), AbortOnDrop(Some(handle)))
         } else {
-            (None, None)
+            (None, AbortOnDrop(None))
         };
 
         loop {
@@ -1252,12 +1274,21 @@ impl LinearSubscriptionClient {
                                                 metrics.catchup_events_delivered.saturating_add(1);
                                         }
                                     }
+                                    if item.event.source == EventSource::Subscription
+                                        && item.event.resource == ResourceKind::AgentSession
+                                        && is_create_action(&item.event.action)
+                                    {
+                                        live_creations_notified
+                                            .record(item.event.entity_id.clone());
+                                    }
                                     permit.send(item.event);
                                 } else {
                                     drop(permit);
                                     if item.event.source == EventSource::Subscription
                                         && item.event.resource == ResourceKind::AgentSession
                                         && is_create_action(&item.event.action)
+                                        && live_creations_notified
+                                            .record(item.event.entity_id.clone())
                                         && let Some(fwd_tx) = suppressed_fwd_tx.as_ref()
                                     {
                                         match fwd_tx.try_send(item.event) {
@@ -1584,7 +1615,7 @@ impl LinearSubscriptionClient {
         }
 
         drop(suppressed_fwd_tx);
-        if let Some(mut handle) = suppressed_fwd_handle.take() {
+        if let Some(mut handle) = suppressed_fwd_guard.take() {
             tokio::select! {
                 _ = &mut handle => {}
                 () = sleep(io_timeout) => {
@@ -2316,10 +2347,17 @@ fn extract_subscription_events_detailed(
         };
 
         // Support both direct entity objects (`{ id, updatedAt, ... }`) and envelope objects
-        // (`{ action, type, data: { id, updatedAt, ... } }`).
-        let entity = obj.get("data").and_then(Value::as_object).unwrap_or(obj);
+        // (`{ action, type, data: { id, updatedAt, ... } }`). Only treat `obj.type` as an
+        // explicit resource type when `obj` is an envelope so entity fields like Linear's
+        // `AgentSession.type` (`"commentThread"`) never misclassify the resource.
+        let envelope_data = obj.get("data").and_then(Value::as_object);
+        let entity = envelope_data.unwrap_or(obj);
+        let explicit_type = envelope_data
+            .is_some()
+            .then(|| obj.get("type").and_then(Value::as_str))
+            .flatten();
 
-        let resource = infer_resource_kind(obj.get("type").and_then(Value::as_str), root_field);
+        let resource = infer_resource_kind(explicit_type, root_field);
         let action = obj
             .get("action")
             .and_then(Value::as_str)
@@ -2379,7 +2417,17 @@ fn extract_subscription_events_detailed(
 }
 
 fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> ResourceKind {
-    let candidate = explicit_type.unwrap_or(root_field).to_ascii_lowercase();
+    if let Some(kind) = explicit_type
+        .map(classify_resource_name)
+        .filter(|kind| *kind != ResourceKind::Unknown)
+    {
+        return kind;
+    }
+    classify_resource_name(root_field)
+}
+
+fn classify_resource_name(raw: &str) -> ResourceKind {
+    let candidate = raw.to_ascii_lowercase();
     if candidate.contains("agentactivity") || candidate.contains("agent_activity") {
         ResourceKind::AgentActivity
     } else if candidate.contains("agentsession") || candidate.contains("agent_session") {
@@ -3288,5 +3336,24 @@ mod tests {
         assert_eq!(env_events[0].resource, ResourceKind::AgentSession);
         assert_eq!(env_events[0].action, "create");
         assert!(is_create_action(&env_events[0].action));
+
+        // Direct `AgentSession` payloads selecting Linear's `type: "commentThread"` must stay
+        // classified as `AgentSession` rather than being misclassified as `Comment`.
+        let direct_with_type = json!({
+            "data": {
+                "agentSessionCreated": {
+                    "id": "as-typed-1",
+                    "type": "commentThread",
+                    "createdAt": "2026-06-01T10:00:06.000Z",
+                    "updatedAt": "2026-06-01T10:00:06.000Z",
+                    "status": "pending"
+                }
+            }
+        });
+        let typed_events =
+            extract_subscription_events("agent-session-created", &direct_with_type, observed);
+        assert_eq!(typed_events.len(), 1);
+        assert_eq!(typed_events[0].resource, ResourceKind::AgentSession);
+        assert_eq!(typed_events[0].action, "create");
     }
 }
