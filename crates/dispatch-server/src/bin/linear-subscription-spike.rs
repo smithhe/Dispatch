@@ -2,23 +2,41 @@
 //! (`graphql-transport-ws` over `tokio-tungstenite`) and watermark catch-up (`reqwest`).
 //!
 //! Usage:
-//!   cargo run -p dispatch-server --bin linear-subscription-spike -- probe [--api-key-file PATH] [--report PATH]
-//!   cargo run -p dispatch-server --bin linear-subscription-spike -- watch --subscription-query "subscription { ... }" [--duration-secs 60] [--simulate-disconnect-after-secs 20]
+//!   cargo run -p dispatch-server --bin linear-subscription-spike -- probe [--api-key-file PATH | --oauth-token-file PATH] [--agent-session] [--report PATH]
+//!   cargo run -p dispatch-server --bin linear-subscription-spike -- watch [--oauth-token-file PATH] [--profile core|agent-session|all] [--ack-thought] [--duration-secs 60] [--simulate-disconnect-after-secs 20]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_server::linear_subscriptions::{
-    DEFAULT_LINEAR_HTTP_URL, DEFAULT_LINEAR_WS_URL, LinearAuth, LinearHttpClient,
-    LinearSubscriptionClient, LinearSubscriptionConfig, LiveProbeReport, NormalizedLinearEvent,
-    SessionCommand, SubscriptionOperation, build_safe_env_filter,
-    default_linear_subscription_for_field, default_linear_subscriptions,
-    evaluate_private_subscription_gate,
+    AgentSessionLatencyMeasurement, DEFAULT_LINEAR_HTTP_URL, DEFAULT_LINEAR_WS_URL, EventSource,
+    LINEAR_AGENT_SESSION_SLA_MS, LinearAuth, LinearHttpClient, LinearSubscriptionClient,
+    LinearSubscriptionConfig, LiveProbeReport, NormalizedLinearEvent, ResourceKind,
+    ResourceWatermarks, SessionCommand, SubscriptionOperation, TARGET_IMMEDIATE_ACK_MS,
+    build_agent_subscription_probe_operations, build_safe_env_filter,
+    default_agent_session_subscriptions, default_linear_subscription_for_field,
+    default_linear_subscriptions, evaluate_agent_session_gate, evaluate_private_subscription_gate,
+    is_create_action, redact_secret_occurrences,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+
+const MAX_CONCURRENT_ACK_REQUESTS: usize = 8;
+
+fn is_live_agent_session_creation(event: &NormalizedLinearEvent) -> bool {
+    event.resource == ResourceKind::AgentSession
+        && event.source == EventSource::Subscription
+        && is_create_action(&event.action)
+}
+
+fn should_send_immediate_thought_ack(event: &NormalizedLinearEvent, ack_thought: bool) -> bool {
+    ack_thought && is_live_agent_session_creation(event)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -26,13 +44,33 @@ enum Command {
     Watch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthModeArg {
+    Auto,
+    ApiKey,
+    OAuth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionProfile {
+    Core,
+    AgentSession,
+    All,
+}
+
 struct CliArgs {
     command: Command,
+    auth_mode: AuthModeArg,
     api_key_file: Option<PathBuf>,
+    oauth_token_file: Option<PathBuf>,
     http_url: String,
     ws_url: String,
     report_path: Option<PathBuf>,
     subscription_query: Option<String>,
+    profile: SubscriptionProfile,
+    agent_session_probe: bool,
+    ack_thought: bool,
+    enable_agent_catchup: bool,
     duration_secs: u64,
     keepalive_interval_secs: Option<u64>,
     reconnect_backoff_ms: Option<u64>,
@@ -44,13 +82,19 @@ impl CliArgs {
     fn parse() -> anyhow::Result<Self> {
         let mut args = std::env::args().skip(1);
         let mut command = Command::Probe;
+        let mut auth_mode = AuthModeArg::Auto;
         let mut api_key_file = None;
+        let mut oauth_token_file = None;
         let mut http_url =
             std::env::var("LINEAR_GRAPHQL_URL").unwrap_or_else(|_| DEFAULT_LINEAR_HTTP_URL.into());
         let mut ws_url =
             std::env::var("LINEAR_WS_URL").unwrap_or_else(|_| DEFAULT_LINEAR_WS_URL.into());
         let mut report_path = None;
         let mut subscription_query = None;
+        let mut profile = SubscriptionProfile::Core;
+        let mut agent_session_probe = false;
+        let mut ack_thought = false;
+        let mut enable_agent_catchup = false;
         let mut duration_secs = 60_u64;
         let mut keepalive_interval_secs = None;
         let mut reconnect_backoff_ms = None;
@@ -61,10 +105,43 @@ impl CliArgs {
             match arg.as_str() {
                 "probe" => command = Command::Probe,
                 "watch" => command = Command::Watch,
+                "--auth-mode" => {
+                    let raw = args
+                        .next()
+                        .context("--auth-mode requires auto, api-key, or oauth")?;
+                    auth_mode = match raw.as_str() {
+                        "auto" => AuthModeArg::Auto,
+                        "api-key" => AuthModeArg::ApiKey,
+                        "oauth" => AuthModeArg::OAuth,
+                        other => {
+                            bail!("invalid --auth-mode `{other}` (expected auto|api-key|oauth)")
+                        }
+                    };
+                }
                 "--api-key-file" => {
                     let val = args.next().context("--api-key-file requires a path")?;
                     api_key_file = Some(PathBuf::from(val));
                 }
+                "--oauth-token-file" => {
+                    let val = args.next().context("--oauth-token-file requires a path")?;
+                    oauth_token_file = Some(PathBuf::from(val));
+                }
+                "--profile" => {
+                    let raw = args
+                        .next()
+                        .context("--profile requires core, agent-session, or all")?;
+                    profile = match raw.as_str() {
+                        "core" => SubscriptionProfile::Core,
+                        "agent-session" => SubscriptionProfile::AgentSession,
+                        "all" => SubscriptionProfile::All,
+                        other => {
+                            bail!("invalid --profile `{other}` (expected core|agent-session|all)")
+                        }
+                    };
+                }
+                "--agent-session" => agent_session_probe = true,
+                "--ack-thought" => ack_thought = true,
+                "--enable-agent-catchup" => enable_agent_catchup = true,
                 "--http-url" => {
                     http_url = args.next().context("--http-url requires a URL")?;
                 }
@@ -120,11 +197,17 @@ impl CliArgs {
                         "linear-subscription-spike <probe|watch> [options]\n\
                          \n\
                          Options:\n\
+                           --auth-mode <auto|api-key|oauth>        Credential mode (default: auto)\n\
                            --api-key-file <path>                   Read Linear Personal API key from file (fallback: LINEAR_API_KEY env)\n\
+                           --oauth-token-file <path>               Read Linear OAuth Bearer token from file (fallback: LINEAR_OAUTH_TOKEN env)\n\
+                           --agent-session                         Include AgentSession/AgentActivity schema & subscription probe\n\
+                           --profile <core|agent-session|all>      Subscription set for `watch` (default: core)\n\
+                           --ack-thought                           Send immediate ephemeral AgentActivity thought ack on AgentSession events\n\
+                           --enable-agent-catchup                  Include agentSessions in HTTP watermark catch-up\n\
                            --http-url <url>                        GraphQL HTTP endpoint (default: {DEFAULT_LINEAR_HTTP_URL})\n\
                            --ws-url <url>                          GraphQL WS endpoint (default: {DEFAULT_LINEAR_WS_URL})\n\
                            --report <path>                         Write redacted JSON report to file\n\
-                           --subscription-query <graphql>          Custom GraphQL subscription query (defaults to issue/comment/project subscriptions)\n\
+                           --subscription-query <graphql>          Custom GraphQL subscription query (overrides --profile)\n\
                            --duration-secs <secs>                  Watch duration before graceful shutdown (default: 60)\n\
                            --keepalive-interval-secs <secs>        Client keepalive ping interval in seconds (default: 25)\n\
                            --simulate-disconnect-after-secs <secs> Trigger a simulated disconnect during `watch`\n\
@@ -136,13 +219,23 @@ impl CliArgs {
             }
         }
 
+        if api_key_file.is_some() && oauth_token_file.is_some() {
+            bail!("cannot pass both --api-key-file and --oauth-token-file");
+        }
+
         Ok(Self {
             command,
+            auth_mode,
             api_key_file,
+            oauth_token_file,
             http_url,
             ws_url,
             report_path,
             subscription_query,
+            profile,
+            agent_session_probe,
+            ack_thought,
+            enable_agent_catchup,
             duration_secs,
             keepalive_interval_secs,
             reconnect_backoff_ms,
@@ -152,24 +245,71 @@ impl CliArgs {
     }
 }
 
-fn load_api_key(file: Option<&PathBuf>) -> anyhow::Result<String> {
-    if let Some(path) = file {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read API key file {}", path.display()))?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            bail!("API key file {} is empty", path.display());
-        }
-        return Ok(trimmed);
-    }
-
-    let raw = std::env::var("LINEAR_API_KEY")
-        .context("LINEAR_API_KEY is not set and --api-key-file was not provided")?;
+fn read_secret_file(path: &PathBuf, label: &str) -> anyhow::Result<String> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {label} file {}", path.display()))?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
-        bail!("LINEAR_API_KEY is empty");
+        bail!("{label} file {} is empty", path.display());
     }
     Ok(trimmed)
+}
+
+fn load_auth(cli: &CliArgs) -> anyhow::Result<LinearAuth> {
+    if let Some(path) = cli.oauth_token_file.as_ref() {
+        if cli.auth_mode == AuthModeArg::ApiKey {
+            bail!("--oauth-token-file conflicts with --auth-mode api-key");
+        }
+        return Ok(LinearAuth::oauth_bearer(read_secret_file(
+            path,
+            "OAuth token",
+        )?));
+    }
+    if let Some(path) = cli.api_key_file.as_ref() {
+        if cli.auth_mode == AuthModeArg::OAuth {
+            bail!("--api-key-file conflicts with --auth-mode oauth");
+        }
+        return Ok(LinearAuth::personal_api_key(read_secret_file(
+            path, "API key",
+        )?));
+    }
+
+    match cli.auth_mode {
+        AuthModeArg::OAuth => {
+            let raw = std::env::var("LINEAR_OAUTH_TOKEN")
+                .context("LINEAR_OAUTH_TOKEN is not set and --oauth-token-file was not provided")?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("LINEAR_OAUTH_TOKEN is empty");
+            }
+            Ok(LinearAuth::oauth_bearer(trimmed))
+        }
+        AuthModeArg::ApiKey => {
+            let raw = std::env::var("LINEAR_API_KEY")
+                .context("LINEAR_API_KEY is not set and --api-key-file was not provided")?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("LINEAR_API_KEY is empty");
+            }
+            Ok(LinearAuth::personal_api_key(trimmed))
+        }
+        AuthModeArg::Auto => {
+            if let Ok(raw) = std::env::var("LINEAR_OAUTH_TOKEN") {
+                let trimmed = raw.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Ok(LinearAuth::oauth_bearer(trimmed));
+                }
+            }
+            let raw = std::env::var("LINEAR_API_KEY").context(
+                "neither LINEAR_OAUTH_TOKEN nor LINEAR_API_KEY is set and no credential file was provided",
+            )?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("LINEAR_API_KEY is empty");
+            }
+            Ok(LinearAuth::personal_api_key(trimmed))
+        }
+    }
 }
 
 #[tokio::main]
@@ -185,11 +325,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = CliArgs::parse()?;
-    let api_key = load_api_key(cli.api_key_file.as_ref())?;
+    let auth = load_auth(&cli)?;
+    let include_agent_probe = cli.agent_session_probe || matches!(auth, LinearAuth::OAuthBearer(_));
 
-    let mut config = LinearSubscriptionConfig::new(LinearAuth::personal_api_key(api_key))?;
+    let mut config = LinearSubscriptionConfig::new(auth)?;
     config.http_url = cli.http_url;
     config.ws_url = cli.ws_url;
+    config.enable_agent_session_catchup = cli.enable_agent_catchup;
     if let Some(interval_secs) = cli.keepalive_interval_secs {
         config.keepalive_interval = Duration::from_secs(interval_secs.max(1));
     }
@@ -203,17 +345,34 @@ async fn main() -> anyhow::Result<()> {
     config.validate()?;
 
     match cli.command {
-        Command::Probe => run_probe(config, cli.catchup_lookback_mins, cli.report_path).await,
+        Command::Probe => {
+            run_probe(
+                config,
+                cli.catchup_lookback_mins,
+                include_agent_probe,
+                cli.report_path,
+            )
+            .await
+        }
         Command::Watch => {
             let operations = match cli.subscription_query {
                 Some(query) => vec![SubscriptionOperation::new("sub-1", query)],
-                None => default_linear_subscriptions(),
+                None => match cli.profile {
+                    SubscriptionProfile::Core => default_linear_subscriptions(),
+                    SubscriptionProfile::AgentSession => default_agent_session_subscriptions(),
+                    SubscriptionProfile::All => {
+                        let mut ops = default_linear_subscriptions();
+                        ops.extend(default_agent_session_subscriptions());
+                        ops
+                    }
+                },
             };
             run_watch(
                 config,
                 operations,
                 cli.duration_secs,
                 cli.simulate_disconnect_after_secs,
+                cli.ack_thought,
                 cli.report_path,
             )
             .await
@@ -224,6 +383,7 @@ async fn main() -> anyhow::Result<()> {
 async fn run_probe(
     config: LinearSubscriptionConfig,
     catchup_lookback_mins: i64,
+    include_agent_probe: bool,
     report_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let http_client = LinearHttpClient::new(
@@ -262,12 +422,52 @@ async fn run_probe(
     let catchup = http_client
         .probe_catchup(since, config.catchup_limit_per_resource)
         .await;
+    let agent_session_catchup = if config.enable_agent_session_catchup {
+        let agent_windows = ResourceWatermarks {
+            agent_sessions: Some(since),
+            ..Default::default()
+        };
+        Some(
+            http_client
+                .probe_catchup_windows(&agent_windows, config.catchup_limit_per_resource)
+                .await,
+        )
+    } else {
+        None
+    };
 
     let (passes_private_subscription_gate, gap_summary) =
         evaluate_private_subscription_gate(&schema, &websocket, &catchup);
 
+    let (
+        agent_session_schema,
+        agent_subscription_probes,
+        passes_agent_session_gate,
+        agent_session_gap_summary,
+    ) = if include_agent_probe {
+        let agent_schema = http_client
+            .introspect_agent_session_schema(&schema)
+            .await
+            .context("failed to introspect AgentSession/AgentActivity GraphQL schema")?;
+        let candidate_ops =
+            build_agent_subscription_probe_operations(&agent_schema.agent_subscription_fields);
+        let probes = if websocket.upgrade_succeeded && websocket.connection_ack_received {
+            ws_client
+                .probe_subscription_operations(&candidate_ops)
+                .await
+        } else {
+            Vec::new()
+        };
+        let (passes, summary) =
+            evaluate_agent_session_gate(&schema, &agent_schema, &websocket, &probes);
+        (Some(agent_schema), probes, Some(passes), summary)
+    } else {
+        (None, Vec::new(), None, None)
+    };
+
     let report = LiveProbeReport {
         probed_at: Utc::now(),
+        auth_mode: config.auth.auth_mode().to_string(),
         http_url: config.http_url,
         ws_url: config.ws_url,
         schema,
@@ -275,6 +475,11 @@ async fn run_probe(
         catchup,
         passes_private_subscription_gate,
         gap_summary,
+        agent_session_schema,
+        agent_session_catchup,
+        agent_subscription_probes,
+        passes_agent_session_gate,
+        agent_session_gap_summary,
     };
 
     let rendered = serde_json::to_string_pretty(&report)?;
@@ -296,34 +501,33 @@ async fn run_watch(
     operations: Vec<SubscriptionOperation>,
     duration_secs: u64,
     simulate_disconnect_after_secs: Option<u64>,
+    ack_thought: bool,
     report_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let auth_mode = config.auth.auth_mode().to_string();
+    let raw_secret = config.auth.raw_secret().to_string();
     let http_client = LinearHttpClient::new(
         config.http_url.clone(),
         config.auth.clone(),
         config.http_timeout,
     )?
     .with_max_response_bytes(config.max_http_response_bytes)?;
-    let ws_client = LinearSubscriptionClient::new(config)?;
-    let (event_tx, mut event_rx) = mpsc::channel::<NormalizedLinearEvent>(256);
+    let ack_http_client = http_client.clone();
+    let ack_timeout = config.http_timeout;
+    let (event_tx, event_rx) = mpsc::channel::<NormalizedLinearEvent>(256);
+    let (suppressed_live_tx, suppressed_live_rx) = mpsc::channel::<NormalizedLinearEvent>(256);
+    let ws_client = LinearSubscriptionClient::new(config)?
+        .with_suppressed_live_creation_observer(suppressed_live_tx);
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
 
-    let collector = tokio::spawn(async move {
-        let mut summaries = Vec::new();
-        while let Some(event) = event_rx.recv().await {
-            let summary = event.redacted_summary();
-            tracing::info!(
-                resource = ?summary.resource,
-                action = %summary.action,
-                source = ?summary.source,
-                latency_ms = summary.delivery_latency_ms,
-                field_count = summary.field_shape.len(),
-                "observed redacted Linear event"
-            );
-            summaries.push(summary);
-        }
-        summaries
-    });
+    let collector = tokio::spawn(collect_watch_events(
+        event_rx,
+        suppressed_live_rx,
+        ack_http_client,
+        raw_secret,
+        ack_thought,
+        ack_timeout,
+    ));
 
     if let Some(after_secs) = simulate_disconnect_after_secs {
         let tx = cmd_tx.clone();
@@ -342,12 +546,25 @@ async fn run_watch(
     let metrics = ws_client
         .run_with_reconnect(operations, event_tx, cmd_rx, None, Some(http_client), None)
         .await?;
-    let events = collector.await.unwrap_or_default();
+    // Drop `ws_client` so its `suppressed_live_observer` sender closes before awaiting collector.
+    drop(ws_client);
+    let (events, agent_measurements) = collector.await.unwrap_or_default();
+
+    let sla_summary = summarize_agent_session_sla(
+        &agent_measurements,
+        metrics.suppressed_observer_dropped,
+        ack_thought,
+    );
 
     let output = serde_json::json!({
         "watched_at": Utc::now(),
+        "auth_mode": auth_mode,
         "metrics": metrics,
         "redacted_events": events,
+        "agent_session_sla_ms": LINEAR_AGENT_SESSION_SLA_MS,
+        "immediate_ack_target_ms": TARGET_IMMEDIATE_ACK_MS,
+        "agent_session_measurements": agent_measurements,
+        "agent_session_sla_summary": sla_summary,
     });
     let rendered = serde_json::to_string_pretty(&output)?;
     if let Some(path) = report_path {
@@ -360,4 +577,683 @@ async fn run_watch(
     }
     println!("{rendered}");
     Ok(())
+}
+
+fn summarize_agent_session_sla(
+    agent_measurements: &[AgentSessionLatencyMeasurement],
+    suppressed_observer_dropped: u64,
+    ack_thought: bool,
+) -> serde_json::Value {
+    let live_creations: Vec<&AgentSessionLatencyMeasurement> = agent_measurements
+        .iter()
+        .filter(|m| m.is_live_agent_session_creation())
+        .collect();
+    let max_delivery_latency_ms = live_creations
+        .iter()
+        .filter(|m| m.has_authoritative_timestamp)
+        .map(|m| m.delivery_latency_ms)
+        .max();
+    let all_within_10s_sla = if suppressed_observer_dropped > 0 {
+        Some(false)
+    } else if live_creations.is_empty() {
+        None
+    } else {
+        Some(live_creations.iter().all(|m| m.within_10s_sla))
+    };
+    let max_end_to_end_ack_ms = live_creations
+        .iter()
+        .filter(|m| m.has_authoritative_timestamp)
+        .filter_map(|m| m.end_to_end_ack_ms)
+        .max();
+    let acked_measurements: Vec<&AgentSessionLatencyMeasurement> = live_creations
+        .iter()
+        .copied()
+        .filter(|m| m.ack_attempted)
+        .collect();
+    let all_acks_within_2s_target = if ack_thought && suppressed_observer_dropped > 0 {
+        Some(false)
+    } else if acked_measurements.is_empty() {
+        None
+    } else {
+        Some(
+            acked_measurements
+                .iter()
+                .all(|m| m.ack_within_2s_target == Some(true)),
+        )
+    };
+    let all_acks_within_10s_sla = if ack_thought && suppressed_observer_dropped > 0 {
+        Some(false)
+    } else if acked_measurements.is_empty() {
+        None
+    } else {
+        Some(
+            acked_measurements
+                .iter()
+                .all(|m| m.ack_within_10s_sla == Some(true)),
+        )
+    };
+
+    serde_json::json!({
+        "observed_count": agent_measurements.len(),
+        "live_creations_observed": live_creations.len(),
+        "suppressed_observer_dropped": suppressed_observer_dropped,
+        "max_delivery_latency_ms": max_delivery_latency_ms,
+        "all_within_10s_sla": all_within_10s_sla,
+        "acks_attempted": acked_measurements.len(),
+        "max_end_to_end_ack_ms": max_end_to_end_ack_ms,
+        "all_acks_within_2s_target": all_acks_within_2s_target,
+        "all_acks_within_10s_sla": all_acks_within_10s_sla,
+    })
+}
+
+async fn collect_watch_events(
+    mut event_rx: mpsc::Receiver<NormalizedLinearEvent>,
+    mut suppressed_live_rx: mpsc::Receiver<NormalizedLinearEvent>,
+    ack_http_client: LinearHttpClient,
+    raw_secret: String,
+    ack_thought: bool,
+    ack_timeout: Duration,
+) -> (
+    Vec<dispatch_server::linear_subscriptions::RedactedEventSummary>,
+    Vec<AgentSessionLatencyMeasurement>,
+) {
+    let mut summaries = Vec::new();
+    let mut agent_measurements = Vec::new();
+    let mut observed_live_creations = HashSet::new();
+    let mut acked_sessions = HashSet::new();
+    let mut pending_ack_indices = HashSet::new();
+    let ack_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_ACK_REQUESTS));
+    let mut ack_tasks = JoinSet::new();
+    let mut event_closed = false;
+    let mut suppressed_closed = false;
+
+    while !(event_closed && suppressed_closed) {
+        tokio::select! {
+            maybe_event = event_rx.recv(), if !event_closed => {
+                match maybe_event {
+                    Some(event) => {
+                        let summary = event.redacted_summary();
+                        tracing::info!(
+                            resource = ?summary.resource,
+                            action = %summary.action,
+                            source = ?summary.source,
+                            latency_ms = summary.delivery_latency_ms,
+                            field_count = summary.field_shape.len(),
+                            "observed redacted Linear event"
+                        );
+                        summaries.push(summary);
+
+                        if matches!(
+                            event.resource,
+                            ResourceKind::AgentSession | ResourceKind::AgentActivity
+                        ) {
+                            let is_live_session_create = is_live_agent_session_creation(&event);
+                            if !is_live_session_create
+                                || observed_live_creations.insert(event.entity_id.clone())
+                            {
+                                let measurement_idx = agent_measurements.len();
+                                agent_measurements
+                                    .push(AgentSessionLatencyMeasurement::from_event(&event));
+                                maybe_spawn_thought_ack(
+                                    &event,
+                                    measurement_idx,
+                                    ack_thought,
+                                    ack_timeout,
+                                    &mut agent_measurements,
+                                    &mut acked_sessions,
+                                    &mut pending_ack_indices,
+                                    &ack_http_client,
+                                    &raw_secret,
+                                    &ack_semaphore,
+                                    &mut ack_tasks,
+                                );
+                            }
+                        }
+                    }
+                    None => event_closed = true,
+                }
+            }
+            maybe_suppressed = suppressed_live_rx.recv(), if !suppressed_closed => {
+                match maybe_suppressed {
+                    Some(event) => {
+                        // Record live `AgentSession` creation delivery latency once even if HTTP
+                        // catch-up arrived first and deduplicated the normal stream, regardless of
+                        // whether `--ack-thought` is enabled; gate only the mutation on `ack_thought`.
+                        if is_live_agent_session_creation(&event)
+                            && observed_live_creations.insert(event.entity_id.clone())
+                        {
+                            let measurement_idx = agent_measurements.len();
+                            agent_measurements
+                                .push(AgentSessionLatencyMeasurement::from_event(&event));
+                            maybe_spawn_thought_ack(
+                                &event,
+                                measurement_idx,
+                                ack_thought,
+                                ack_timeout,
+                                &mut agent_measurements,
+                                &mut acked_sessions,
+                                &mut pending_ack_indices,
+                                &ack_http_client,
+                                &raw_secret,
+                                &ack_semaphore,
+                                &mut ack_tasks,
+                            );
+                        }
+                    }
+                    None => suppressed_closed = true,
+                }
+            }
+            Some(joined) = ack_tasks.join_next(), if !ack_tasks.is_empty() => {
+                apply_ack_join_result(joined, &mut agent_measurements, &mut pending_ack_indices);
+            }
+        }
+    }
+
+    if !ack_tasks.is_empty() {
+        let drain_completed = tokio::time::timeout(ack_timeout, async {
+            while let Some(joined) = ack_tasks.join_next().await {
+                apply_ack_join_result(joined, &mut agent_measurements, &mut pending_ack_indices);
+            }
+        })
+        .await
+        .is_ok();
+        if !drain_completed {
+            tracing::warn!(
+                remaining = ack_tasks.len(),
+                timeout = ?ack_timeout,
+                "timed out draining pending AgentActivity thought acks at watch shutdown; aborting remaining tasks"
+            );
+            ack_tasks.abort_all();
+            while let Some(joined) = ack_tasks.try_join_next() {
+                apply_ack_join_result(joined, &mut agent_measurements, &mut pending_ack_indices);
+            }
+        }
+    }
+
+    for idx in pending_ack_indices {
+        if let Some(measurement) = agent_measurements.get_mut(idx) {
+            measurement.record_ack_failure(format!(
+                "thought acknowledgement did not complete before shutdown drain timeout ({ack_timeout:?})"
+            ));
+        }
+    }
+
+    (summaries, agent_measurements)
+}
+
+fn apply_ack_join_result(
+    joined: Result<
+        (
+            usize,
+            Result<dispatch_server::linear_subscriptions::AgentActivityAckResult, String>,
+        ),
+        tokio::task::JoinError,
+    >,
+    agent_measurements: &mut [AgentSessionLatencyMeasurement],
+    pending_ack_indices: &mut HashSet<usize>,
+) {
+    match joined {
+        Ok((idx, outcome)) => {
+            pending_ack_indices.remove(&idx);
+            if let Some(measurement) = agent_measurements.get_mut(idx) {
+                match outcome {
+                    Ok(ack) => {
+                        measurement.record_ack_success(&ack);
+                        if ack.success {
+                            tracing::info!(
+                                action = %measurement.action,
+                                success = ack.success,
+                                delivery_latency_ms = measurement.delivery_latency_ms,
+                                ack_rpc_latency_ms = ack.rpc_latency_ms,
+                                end_to_end_ack_ms = measurement.end_to_end_ack_ms,
+                                within_2s_target = measurement.ack_within_2s_target,
+                                within_10s_sla = measurement.ack_within_10s_sla,
+                                "sent ephemeral AgentActivity thought ack"
+                            );
+                        } else {
+                            tracing::warn!(
+                                action = %measurement.action,
+                                success = ack.success,
+                                ack_rpc_latency_ms = ack.rpc_latency_ms,
+                                "agentActivityCreate returned success=false for thought ack"
+                            );
+                        }
+                    }
+                    Err(redacted) => {
+                        tracing::warn!(
+                            error = %redacted,
+                            "failed to send ephemeral AgentActivity thought ack"
+                        );
+                        measurement.record_ack_failure(redacted);
+                    }
+                }
+            }
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                error = %join_err,
+                "AgentActivity thought ack task terminated abnormally"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_thought_ack(
+    event: &NormalizedLinearEvent,
+    measurement_idx: usize,
+    ack_thought: bool,
+    ack_timeout: Duration,
+    agent_measurements: &mut [AgentSessionLatencyMeasurement],
+    acked_sessions: &mut HashSet<String>,
+    pending_ack_indices: &mut HashSet<usize>,
+    ack_http_client: &LinearHttpClient,
+    raw_secret: &str,
+    ack_semaphore: &Arc<Semaphore>,
+    ack_tasks: &mut JoinSet<(
+        usize,
+        Result<dispatch_server::linear_subscriptions::AgentActivityAckResult, String>,
+    )>,
+) {
+    if should_send_immediate_thought_ack(event, ack_thought)
+        && acked_sessions.insert(event.entity_id.clone())
+    {
+        if let Some(measurement) = agent_measurements.get_mut(measurement_idx) {
+            measurement.ack_attempted = true;
+        }
+        pending_ack_indices.insert(measurement_idx);
+        let client = ack_http_client.clone();
+        let session_id = event.entity_id.clone();
+        let secret = raw_secret.to_string();
+        let sem = Arc::clone(ack_semaphore);
+        let deadline = tokio::time::Instant::now() + ack_timeout;
+        ack_tasks.spawn(async move {
+            let result = match tokio::time::timeout_at(deadline, async {
+                let permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "ack concurrency limiter closed".to_string())?;
+                let res = client
+                    .create_agent_thought_activity(
+                        &session_id,
+                        "Dispatch received the AgentSession event over outbound GraphQL subscriptions.",
+                        true,
+                    )
+                    .await
+                    .map_err(|err| redact_secret_occurrences(&err.to_string(), &secret));
+                drop(permit);
+                res
+            })
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(format!(
+                    "thought acknowledgement exceeded shared deadline ({ack_timeout:?})"
+                )),
+            };
+            (measurement_idx, result)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    fn sample_event(
+        resource: ResourceKind,
+        entity_id: &str,
+        action: &str,
+        source: EventSource,
+    ) -> NormalizedLinearEvent {
+        let now = Utc::now();
+        NormalizedLinearEvent {
+            dedupe_key: NormalizedLinearEvent::build_dedupe_key(resource, entity_id, now),
+            resource,
+            action: action.to_string(),
+            entity_id: entity_id.to_string(),
+            created_at: Some(now),
+            updated_at: now,
+            has_server_timestamp: true,
+            observed_at: now,
+            source,
+            field_shape: vec!["id".to_string()],
+        }
+    }
+
+    #[tokio::test]
+    async fn collector_acks_only_live_creations_and_runs_acks_concurrently() {
+        let ack_calls = Arc::new(AtomicUsize::new(0));
+        let ack_calls_router = Arc::clone(&ack_calls);
+        let reversed_ack_seen = Arc::new(Notify::new());
+        let reversed_ack_seen_router = Arc::clone(&reversed_ack_seen);
+        let router = Router::new().route(
+            "/graphql",
+            post(move |Json(body): Json<Value>| {
+                let calls = Arc::clone(&ack_calls_router);
+                let reversed_notify = Arc::clone(&reversed_ack_seen_router);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let session_id = body
+                        .pointer("/variables/input/agentSessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if session_id == "as-reversed-order" {
+                        reversed_notify.notify_one();
+                    }
+                    if session_id == "as-slow-1" {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Json(json!({
+                        "data": {
+                            "agentActivityCreate": {
+                                "success": true,
+                                "agentActivity": {
+                                    "id": format!("aa-{session_id}"),
+                                    "createdAt": Utc::now().to_rfc3339(),
+                                    "ephemeral": true
+                                }
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let http_client = LinearHttpClient::new(
+            format!("http://{addr}/graphql"),
+            LinearAuth::oauth_bearer("lin_oauth_test_token"),
+            Duration::from_secs(5),
+        )
+        .expect("http");
+
+        let (tx, rx) = mpsc::channel(8);
+        let (suppressed_tx, suppressed_rx) = mpsc::channel(8);
+        // Live update and historical catch-up create must NOT trigger ack mutations.
+        tx.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-update-only",
+            "update",
+            EventSource::Subscription,
+        ))
+        .await
+        .unwrap();
+        tx.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-historical",
+            "create",
+            EventSource::CatchUpQuery,
+        ))
+        .await
+        .unwrap();
+        // Two live creations: slow first ack must not block the fast second ack.
+        tx.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-slow-1",
+            "create",
+            EventSource::Subscription,
+        ))
+        .await
+        .unwrap();
+        tx.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-fast-2",
+            "create",
+            EventSource::Subscription,
+        ))
+        .await
+        .unwrap();
+        // Catch-up-first ordering: catch-up delivered `as-catchup-first`, then the matching live
+        // creation arrives via the suppressed observer and must still trigger exactly one ack.
+        tx.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-catchup-first",
+            "create",
+            EventSource::CatchUpQuery,
+        ))
+        .await
+        .unwrap();
+        suppressed_tx
+            .send(sample_event(
+                ResourceKind::AgentSession,
+                "as-catchup-first",
+                "create",
+                EventSource::Subscription,
+            ))
+            .await
+            .unwrap();
+        // Duplicate suppressed live creation for the same session must NOT trigger a second ack.
+        suppressed_tx
+            .send(sample_event(
+                ResourceKind::AgentSession,
+                "as-catchup-first",
+                "create",
+                EventSource::Subscription,
+            ))
+            .await
+            .unwrap();
+        drop(tx);
+        drop(suppressed_tx);
+
+        let (_summaries, measurements) = collect_watch_events(
+            rx,
+            suppressed_rx,
+            http_client.clone(),
+            "lin_oauth_test_token".into(),
+            true,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert_eq!(ack_calls.load(Ordering::SeqCst), 3);
+        let acked_count = measurements
+            .iter()
+            .filter(|m| m.ack_succeeded == Some(true))
+            .count();
+        assert_eq!(acked_count, 3);
+        let slow_ack = measurements
+            .iter()
+            .find(|m| m.ack_succeeded == Some(true) && m.ack_rpc_latency_ms.unwrap_or(0) >= 200)
+            .expect("slow ack measurement");
+        let fast_ack = measurements
+            .iter()
+            .find(|m| {
+                m.ack_succeeded == Some(true) && m.ack_rpc_latency_ms.unwrap_or(u64::MAX) < 200
+            })
+            .expect("fast ack measurement");
+        assert!(
+            fast_ack.end_to_end_ack_ms.unwrap_or(i64::MAX)
+                < slow_ack.end_to_end_ack_ms.unwrap_or(0),
+            "fast session ack should complete concurrently before the slow ack: {:?}",
+            (slow_ack, fast_ack)
+        );
+
+        // With `ack_thought = false`, suppressed live creation latency is still recorded once
+        // without issuing any `agentActivityCreate` mutation.
+        let calls_before = ack_calls.load(Ordering::SeqCst);
+        let (tx2, rx2) = mpsc::channel(8);
+        let (sup_tx2, sup_rx2) = mpsc::channel(8);
+        tx2.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-observe-only",
+            "create",
+            EventSource::CatchUpQuery,
+        ))
+        .await
+        .unwrap();
+        sup_tx2
+            .send(sample_event(
+                ResourceKind::AgentSession,
+                "as-observe-only",
+                "create",
+                EventSource::Subscription,
+            ))
+            .await
+            .unwrap();
+        sup_tx2
+            .send(sample_event(
+                ResourceKind::AgentSession,
+                "as-observe-only",
+                "create",
+                EventSource::Subscription,
+            ))
+            .await
+            .unwrap();
+        drop(tx2);
+        drop(sup_tx2);
+
+        let (_summaries2, mut measurements2) = collect_watch_events(
+            rx2,
+            sup_rx2,
+            http_client.clone(),
+            "lin_oauth_test_token".into(),
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(ack_calls.load(Ordering::SeqCst), calls_before);
+        // 1 catch-up measurement + 1 live creation measurement (duplicate suppressed live ignored).
+        assert_eq!(measurements2.len(), 2);
+        assert!(measurements2.iter().all(|m| !m.ack_attempted));
+        // Even if the historical catch-up row is 60s old (> 10s SLA), SLA summary evaluates only
+        // live `AgentSession` creation deliveries.
+        for m in &mut measurements2 {
+            if m.source == EventSource::CatchUpQuery {
+                m.delivery_latency_ms = 60_000;
+                m.within_10s_sla = false;
+            }
+        }
+        let sla2 = summarize_agent_session_sla(&measurements2, 0, false);
+        assert_eq!(sla2["observed_count"], 2);
+        assert_eq!(sla2["live_creations_observed"], 1);
+        assert_eq!(sla2["all_within_10s_sla"], true);
+        assert!(sla2["max_delivery_latency_ms"].as_i64().unwrap() < 10_000);
+
+        // Dropped suppressed-live observer notifications must fail closed on delivery SLA
+        // (and on ack SLAs when `--ack-thought` is enabled), even if all observed rows passed
+        // or no live creations were recorded.
+        let sla2_dropped_no_ack = summarize_agent_session_sla(&measurements2, 2, false);
+        assert_eq!(sla2_dropped_no_ack["suppressed_observer_dropped"], 2);
+        assert_eq!(sla2_dropped_no_ack["all_within_10s_sla"], false);
+        assert!(sla2_dropped_no_ack["all_acks_within_2s_target"].is_null());
+        assert!(sla2_dropped_no_ack["all_acks_within_10s_sla"].is_null());
+
+        let sla_dropped_empty_ack = summarize_agent_session_sla(&[], 1, true);
+        assert_eq!(sla_dropped_empty_ack["all_within_10s_sla"], false);
+        assert_eq!(sla_dropped_empty_ack["all_acks_within_2s_target"], false);
+        assert_eq!(sla_dropped_empty_ack["all_acks_within_10s_sla"], false);
+
+        // Live creations missing `created_at` fail closed on SLA booleans and are excluded from
+        // `max_delivery_latency_ms` / `max_end_to_end_ack_ms` so maxima reflect server timestamps.
+        let mut unanchored_evt = sample_event(
+            ResourceKind::AgentSession,
+            "as-no-created-at",
+            "create",
+            EventSource::Subscription,
+        );
+        unanchored_evt.created_at = None;
+        let mut unanchored_measurement =
+            AgentSessionLatencyMeasurement::from_event(&unanchored_evt);
+        unanchored_measurement.record_ack_success(
+            &dispatch_server::linear_subscriptions::AgentActivityAckResult {
+                success: true,
+                rpc_latency_ms: 25,
+                completed_at: unanchored_evt.observed_at + chrono::Duration::milliseconds(25),
+                created_at: None,
+            },
+        );
+        let sla_unanchored = summarize_agent_session_sla(&[unanchored_measurement], 0, true);
+        assert!(sla_unanchored["max_delivery_latency_ms"].is_null());
+        assert!(sla_unanchored["max_end_to_end_ack_ms"].is_null());
+        assert_eq!(sla_unanchored["all_within_10s_sla"], false);
+        assert_eq!(sla_unanchored["all_acks_within_2s_target"], false);
+        assert_eq!(sla_unanchored["all_acks_within_10s_sla"], false);
+
+        // If a suppressed replay arrives on `suppressed_live_rx` before the original live creation
+        // on `event_rx`, wait until the suppressed ack request hits the server before sending the
+        // normal event so the reversed arrival order is deterministic, and verify only one
+        // measurement and one ack are recorded.
+        let calls_before_race = ack_calls.load(Ordering::SeqCst);
+        let (tx3, rx3) = mpsc::channel(8);
+        let (sup_tx3, sup_rx3) = mpsc::channel(8);
+        let collector3 = tokio::spawn(collect_watch_events(
+            rx3,
+            sup_rx3,
+            http_client.clone(),
+            "lin_oauth_test_token".into(),
+            true,
+            Duration::from_secs(5),
+        ));
+        sup_tx3
+            .send(sample_event(
+                ResourceKind::AgentSession,
+                "as-reversed-order",
+                "create",
+                EventSource::Subscription,
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), reversed_ack_seen.notified())
+            .await
+            .expect("suppressed creation ack observed before sending normal event");
+        tx3.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-reversed-order",
+            "create",
+            EventSource::Subscription,
+        ))
+        .await
+        .unwrap();
+        drop(tx3);
+        drop(sup_tx3);
+
+        let (_summaries3, measurements3) = collector3.await.expect("collector3 joined");
+        assert_eq!(ack_calls.load(Ordering::SeqCst), calls_before_race + 1);
+        assert_eq!(measurements3.len(), 1);
+
+        // When a slow ack is aborted by the shutdown drain timeout, the measurement must record
+        // `ack_attempted: true`, `ack_succeeded: Some(false)`, and fail the SLA summary rather
+        // than being silently omitted.
+        let (tx4, rx4) = mpsc::channel(4);
+        let (sup_tx4, sup_rx4) = mpsc::channel(4);
+        tx4.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-slow-1",
+            "create",
+            EventSource::Subscription,
+        ))
+        .await
+        .unwrap();
+        drop(tx4);
+        drop(sup_tx4);
+
+        let (_summaries4, measurements4) = collect_watch_events(
+            rx4,
+            sup_rx4,
+            http_client,
+            "lin_oauth_test_token".into(),
+            true,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(measurements4.len(), 1);
+        assert!(measurements4[0].ack_attempted);
+        assert_eq!(measurements4[0].ack_succeeded, Some(false));
+        let sla4 = summarize_agent_session_sla(&measurements4, 0, true);
+        assert_eq!(sla4["acks_attempted"], 1);
+        assert_eq!(sla4["all_acks_within_10s_sla"], false);
+    }
 }

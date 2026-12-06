@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -20,9 +22,9 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use super::catchup::{ResourceInstants, parse_http_date_header};
 use super::{
     BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache, EventSource,
-    GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig, LinearSyncError,
-    NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage, SubscribePayload,
-    json_field_shape, redact_secret_occurrences,
+    GRAPHQL_TRANSPORT_WS_PROTOCOL, IntrospectedField, LinearHttpClient, LinearSubscriptionConfig,
+    LinearSyncError, NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage,
+    SubscribePayload, is_create_action, json_field_shape, redact_secret_occurrences,
 };
 
 const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
@@ -104,6 +106,78 @@ pub fn default_linear_subscription_for_field(
         .map(|(_, id, query)| SubscriptionOperation::new(*id, *query))
 }
 
+/// Default Linear GraphQL subscription operations for `AgentSession` and `AgentActivity` events.
+const DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS: &[(&str, &str, &str)] = &[
+    (
+        "agentSessionCreated",
+        "agent-session-created",
+        "subscription DispatchAgentSessionCreated { agentSessionCreated { id createdAt updatedAt status issue { id } appUser { id } creator { id } } }",
+    ),
+    (
+        "agentSessionUpdated",
+        "agent-session-updated",
+        "subscription DispatchAgentSessionUpdated { agentSessionUpdated { id createdAt updatedAt status issue { id } appUser { id } creator { id } } }",
+    ),
+    (
+        "agentActivityCreated",
+        "agent-activity-created",
+        "subscription DispatchAgentActivityCreated { agentActivityCreated { id createdAt updatedAt ephemeral agentSession { id } } }",
+    ),
+];
+
+/// Default GraphQL subscription operations covering `AgentSession` and `AgentActivity` streams.
+pub fn default_agent_session_subscriptions() -> Vec<SubscriptionOperation> {
+    DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS
+        .iter()
+        .map(|(_root_field, id, query)| SubscriptionOperation::new(*id, *query))
+        .collect()
+}
+
+/// Returns the default `AgentSession` / `AgentActivity` subscription operation matching
+/// `root_field_name` exactly.
+pub fn default_agent_session_subscription_for_field(
+    root_field_name: &str,
+) -> Option<SubscriptionOperation> {
+    DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS
+        .iter()
+        .find(|(root_field, _, _)| *root_field == root_field_name)
+        .map(|(_, id, query)| SubscriptionOperation::new(*id, *query))
+}
+
+/// Builds probe subscription operations for all introspected `agent*` root subscription fields,
+/// preferring known rich selection sets and falling back to a minimal `{ id }` selection for any
+/// additional discovered fields.
+pub fn build_agent_subscription_probe_operations(
+    agent_fields: &[IntrospectedField],
+) -> Vec<(String, SubscriptionOperation)> {
+    agent_fields
+        .iter()
+        .enumerate()
+        .map(|(idx, field)| {
+            let op =
+                default_agent_session_subscription_for_field(&field.name).unwrap_or_else(|| {
+                    SubscriptionOperation::new(
+                        format!("agent-probe-{idx}"),
+                        format!(
+                            "subscription DispatchAgentProbe{idx} {{ {} {{ id }} }}",
+                            field.name
+                        ),
+                    )
+                });
+            (field.name.clone(), op)
+        })
+        .collect()
+}
+
+/// Outcome of probing a single `agent*` GraphQL subscription field on `graphql-transport-ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSubscriptionProbeResult {
+    pub field_name: String,
+    pub operation_id: String,
+    pub accepted: bool,
+    pub error: Option<String>,
+}
+
 /// External control signals for testing and graceful shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCommand {
@@ -125,6 +199,8 @@ pub struct SessionMetrics {
     pub catchup_events_delivered: u64,
     pub catchup_failures: u64,
     pub duplicates_suppressed: u64,
+    #[serde(default)]
+    pub suppressed_observer_dropped: u64,
     pub subscription_error_count: u64,
     pub subscription_errors: Vec<String>,
     /// High-water mark across resources when no catch-up floor is pending, or clamped to the
@@ -200,6 +276,7 @@ struct UnseenResourceFloors {
     issues: Option<UnseenFloor>,
     comments: Option<UnseenFloor>,
     projects: Option<UnseenFloor>,
+    agent_sessions: Option<UnseenFloor>,
 }
 
 impl UnseenResourceFloors {
@@ -208,7 +285,8 @@ impl UnseenResourceFloors {
             ResourceKind::Issue => self.issues,
             ResourceKind::Comment => self.comments,
             ResourceKind::Project => self.projects,
-            ResourceKind::Unknown => None,
+            ResourceKind::AgentSession => self.agent_sessions,
+            ResourceKind::AgentActivity | ResourceKind::Unknown => None,
         }
     }
 
@@ -217,10 +295,24 @@ impl UnseenResourceFloors {
             ResourceKind::Issue => self.issues = value,
             ResourceKind::Comment => self.comments = value,
             ResourceKind::Project => self.projects = value,
-            ResourceKind::Unknown => {}
+            ResourceKind::AgentSession => self.agent_sessions = value,
+            ResourceKind::AgentActivity | ResourceKind::Unknown => {}
         }
     }
 }
+
+const CORE_CATCHUP_RESOURCES: &[ResourceKind] = &[
+    ResourceKind::Issue,
+    ResourceKind::Comment,
+    ResourceKind::Project,
+];
+
+const AGENT_SESSION_CATCHUP_RESOURCES: &[ResourceKind] = &[
+    ResourceKind::Issue,
+    ResourceKind::Comment,
+    ResourceKind::Project,
+    ResourceKind::AgentSession,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResubscribeOutcome {
@@ -242,16 +334,45 @@ struct ExtractedEvent {
     secondary_dedupe_key: Option<String>,
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Outbound `tokio-tungstenite` client speaking `graphql-transport-ws` with reconnect + catch-up.
 #[derive(Debug, Clone)]
 pub struct LinearSubscriptionClient {
     config: LinearSubscriptionConfig,
+    suppressed_live_creation_observer: Option<mpsc::Sender<NormalizedLinearEvent>>,
 }
 
 impl LinearSubscriptionClient {
     pub fn new(config: LinearSubscriptionConfig) -> Result<Self, LinearSyncError> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            suppressed_live_creation_observer: None,
+        })
+    }
+
+    /// Registers an observer channel that receives live `AgentSession` creation events suppressed
+    /// by cross-source deduplication (e.g., when HTTP catch-up delivers a newly created session
+    /// before its matching live `agentSessionCreated` frame arrives). Events are forwarded via a
+    /// bounded independent background task so notifications keep draining across reconnects without
+    /// blocking primary delivery or keepalive pings; if the observer stalls and overflows the
+    /// bounded forwarder queue, excess observer notifications are shed and counted in
+    /// [`SessionMetrics::suppressed_observer_dropped`] without disconnecting primary subscriptions.
+    pub fn with_suppressed_live_creation_observer(
+        mut self,
+        observer: mpsc::Sender<NormalizedLinearEvent>,
+    ) -> Self {
+        self.suppressed_live_creation_observer = Some(observer);
+        self
     }
 
     pub fn config(&self) -> &LinearSubscriptionConfig {
@@ -524,6 +645,134 @@ impl LinearSubscriptionClient {
         }
     }
 
+    /// Probes each candidate GraphQL subscription operation on its own fresh `graphql-transport-ws`
+    /// connection so a server error/close on one field never poisons subsequent probes and any
+    /// per-field connection/handshake error is retained as a redacted result.
+    pub async fn probe_subscription_operations(
+        &self,
+        operations: &[(String, SubscriptionOperation)],
+    ) -> Vec<AgentSubscriptionProbeResult> {
+        let mut results = Vec::with_capacity(operations.len());
+        let io_timeout = self.control_io_timeout();
+        let raw_secret = self.config.auth.raw_secret();
+
+        for (field_name, op) in operations {
+            let request = match self.build_ws_request() {
+                Ok(req) => req,
+                Err(err) => {
+                    results.push(AgentSubscriptionProbeResult {
+                        field_name: field_name.clone(),
+                        operation_id: op.id.clone(),
+                        accepted: false,
+                        error: Some(redact_secret_occurrences(&err.to_string(), raw_secret)),
+                    });
+                    continue;
+                }
+            };
+
+            let (mut stream, response) = match timeout(
+                self.config.handshake_timeout,
+                connect_async_with_config(request, Some(self.ws_config()), false),
+            )
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let classified = classify_ws_connect_error(&err, raw_secret).map_or_else(
+                        || redact_secret_occurrences(&err.to_string(), raw_secret),
+                        |e| e.to_string(),
+                    );
+                    results.push(AgentSubscriptionProbeResult {
+                        field_name: field_name.clone(),
+                        operation_id: op.id.clone(),
+                        accepted: false,
+                        error: Some(classified),
+                    });
+                    continue;
+                }
+                Err(_) => {
+                    results.push(AgentSubscriptionProbeResult {
+                        field_name: field_name.clone(),
+                        operation_id: op.id.clone(),
+                        accepted: false,
+                        error: Some(format!(
+                            "WebSocket connect timed out after {:?}",
+                            self.config.handshake_timeout
+                        )),
+                    });
+                    continue;
+                }
+            };
+
+            let negotiated = response
+                .headers()
+                .get(SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim);
+            if negotiated != Some(GRAPHQL_TRANSPORT_WS_PROTOCOL) {
+                drop(stream);
+                results.push(AgentSubscriptionProbeResult {
+                    field_name: field_name.clone(),
+                    operation_id: op.id.clone(),
+                    accepted: false,
+                    error: Some(format!(
+                        "server negotiated WebSocket subprotocol {negotiated:?}, expected `{GRAPHQL_TRANSPORT_WS_PROTOCOL}`"
+                    )),
+                });
+                continue;
+            }
+
+            if let Err(err) = perform_handshake(
+                &mut stream,
+                &self.config.auth.authorization_header_value(),
+                self.config.handshake_timeout,
+                raw_secret,
+            )
+            .await
+            {
+                drop(stream);
+                results.push(AgentSubscriptionProbeResult {
+                    field_name: field_name.clone(),
+                    operation_id: op.id.clone(),
+                    accepted: false,
+                    error: Some(redact_secret_occurrences(&err.to_string(), raw_secret)),
+                });
+                continue;
+            }
+
+            match probe_subscribe_operation(
+                &mut stream,
+                op,
+                self.config.keepalive_timeout,
+                io_timeout,
+                raw_secret,
+            )
+            .await
+            {
+                Ok(()) => {
+                    close_ws_gracefully(&mut stream, io_timeout).await;
+                    results.push(AgentSubscriptionProbeResult {
+                        field_name: field_name.clone(),
+                        operation_id: op.id.clone(),
+                        accepted: true,
+                        error: None,
+                    });
+                }
+                Err(reason) => {
+                    drop(stream);
+                    results.push(AgentSubscriptionProbeResult {
+                        field_name: field_name.clone(),
+                        operation_id: op.id.clone(),
+                        accepted: false,
+                        error: Some(reason),
+                    });
+                }
+            }
+        }
+
+        results
+    }
+
     /// Runs the resilient outbound subscription loop with bounded exponential backoff + jitter,
     /// keepalive monitoring, duplicate suppression, and per-resource watermark catch-up.
     ///
@@ -539,11 +788,16 @@ impl LinearSubscriptionClient {
         catchup_client: Option<LinearHttpClient>,
         max_reconnects: Option<u32>,
     ) -> Result<SessionMetrics, LinearSyncError> {
+        let initial_watermarks = if self.config.enable_agent_session_catchup {
+            ResourceWatermarks::uniform_with_agent_sessions(initial_watermark)
+        } else {
+            ResourceWatermarks::uniform(initial_watermark)
+        };
         self.run_with_reconnect_watermarks(
             operations,
             event_tx,
             control_rx,
-            ResourceWatermarks::uniform(initial_watermark),
+            initial_watermarks,
             catchup_client,
             max_reconnects,
         )
@@ -566,9 +820,14 @@ impl LinearSubscriptionClient {
         let mut catchup_backoff = BackoffState::new(self.config.backoff);
         let mut dedupe = DedupeCache::new(self.config.dedupe_capacity, self.config.dedupe_ttl);
         let catchup_enabled = catchup_client.is_some();
+        let tracked_resources = if self.config.enable_agent_session_catchup {
+            AGENT_SESSION_CATCHUP_RESOURCES
+        } else {
+            CORE_CATCHUP_RESOURCES
+        };
         let mut live_watermarks = initial_watermarks.clone();
         let mut pending_catchup = if catchup_enabled {
-            initial_watermarks
+            initial_watermarks.select_resources(tracked_resources)
         } else {
             ResourceWatermarks::default()
         };
@@ -584,6 +843,44 @@ impl LinearSubscriptionClient {
             .collect();
         let io_timeout = self.control_io_timeout();
         let raw_secret = self.config.auth.raw_secret();
+        // Tracks `AgentSession` entity IDs whose live creation was already delivered on `event_tx`,
+        // forwarded to `suppressed_fwd_tx`, or accounted as dropped so same-source duplicate replays
+        // cannot flood the observer queue or double-count shed/closed drops.
+        let observer_configured = self.suppressed_live_creation_observer.is_some();
+        let mut live_creations_notified =
+            DedupeCache::new(self.config.dedupe_capacity, self.config.dedupe_ttl);
+        // Forward suppressed live `AgentSession` creations on an independent task so queued
+        // notifications keep draining to the observer even during reconnect backoff or handshakes.
+        // Wrapped in `AbortOnDrop` so early error returns or future cancellation never detach it.
+        let suppressed_fwd_delivered = Arc::new(AtomicU64::new(0));
+        let mut suppressed_fwd_enqueued: u64 = 0;
+        let (mut suppressed_fwd_tx, mut suppressed_fwd_guard) = if let Some(observer) =
+            self.suppressed_live_creation_observer.clone()
+        {
+            let (tx, mut rx) = mpsc::channel::<NormalizedLinearEvent>(MAX_PENDING_LIVE_DELIVERY);
+            let delivered = Arc::clone(&suppressed_fwd_delivered);
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = observer.closed() => break,
+                        maybe_event = rx.recv() => {
+                            let Some(event) = maybe_event else {
+                                break;
+                            };
+                            if observer.send(event).await.is_ok() {
+                                delivered.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(tx), AbortOnDrop(Some(handle)))
+        } else {
+            (None, AbortOnDrop(None))
+        };
 
         loop {
             let request = self.build_ws_request()?;
@@ -735,11 +1032,7 @@ impl LinearSubscriptionClient {
             }
 
             if catchup_enabled && !unseen_floors_initialized {
-                for resource in [
-                    ResourceKind::Issue,
-                    ResourceKind::Comment,
-                    ResourceKind::Project,
-                ] {
+                for &resource in tracked_resources {
                     if live_watermarks.get(resource).is_none()
                         && pending_catchup.get(resource).is_none()
                     {
@@ -864,6 +1157,7 @@ impl LinearSubscriptionClient {
                                                 &succeeded_floor,
                                                 &outcome.resource_server_times,
                                                 &outcome.resource_server_instants,
+                                                tracked_resources,
                                                 self.config.catchup_overlap,
                                                 started_instant,
                                             );
@@ -991,9 +1285,61 @@ impl LinearSubscriptionClient {
                                                 metrics.catchup_events_delivered.saturating_add(1);
                                         }
                                     }
+                                    if observer_configured
+                                        && item.event.source == EventSource::Subscription
+                                        && item.event.resource == ResourceKind::AgentSession
+                                        && is_create_action(&item.event.action)
+                                    {
+                                        live_creations_notified
+                                            .record(item.event.entity_id.clone());
+                                    }
                                     permit.send(item.event);
                                 } else {
                                     drop(permit);
+                                    if observer_configured
+                                        && item.event.source == EventSource::Subscription
+                                        && item.event.resource == ResourceKind::AgentSession
+                                        && is_create_action(&item.event.action)
+                                        && live_creations_notified
+                                            .record(item.event.entity_id.clone())
+                                    {
+                                        match suppressed_fwd_tx.as_ref() {
+                                            Some(fwd_tx) => match fwd_tx.try_send(item.event) {
+                                                Ok(()) => {
+                                                    suppressed_fwd_enqueued =
+                                                        suppressed_fwd_enqueued.saturating_add(1);
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    suppressed_fwd_tx = None;
+                                                    metrics.suppressed_observer_dropped = metrics
+                                                        .suppressed_observer_dropped
+                                                        .saturating_add(1);
+                                                    tracing::warn!(
+                                                        dropped = metrics.suppressed_observer_dropped,
+                                                        "suppressed live AgentSession creation observer closed; counting undelivered notification as dropped"
+                                                    );
+                                                }
+                                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                                    metrics.suppressed_observer_dropped = metrics
+                                                        .suppressed_observer_dropped
+                                                        .saturating_add(1);
+                                                    tracing::warn!(
+                                                        dropped = metrics.suppressed_observer_dropped,
+                                                        "suppressed live AgentSession creation forwarder queue full; shedding observer notification without disconnecting primary subscriptions"
+                                                    );
+                                                }
+                                            },
+                                            None => {
+                                                metrics.suppressed_observer_dropped = metrics
+                                                    .suppressed_observer_dropped
+                                                    .saturating_add(1);
+                                                tracing::warn!(
+                                                    dropped = metrics.suppressed_observer_dropped,
+                                                    "suppressed live AgentSession creation observer already closed; counting undelivered notification as dropped"
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
 
                                 if let Some(batch_id) = item.catchup_batch_id {
@@ -1019,6 +1365,7 @@ impl LinearSubscriptionClient {
                                             &batch.succeeded_floor,
                                             &batch.resource_server_times,
                                             &batch.resource_server_instants,
+                                            tracked_resources,
                                             self.config.catchup_overlap,
                                             batch.started_instant,
                                         );
@@ -1176,6 +1523,7 @@ impl LinearSubscriptionClient {
                                                         &mut pending_catchup,
                                                         &live_watermarks,
                                                         &unseen_resource_floors,
+                                                        tracked_resources,
                                                     );
                                                     catchup_retry_sleep = None;
                                                 }
@@ -1213,6 +1561,7 @@ impl LinearSubscriptionClient {
                                                         &mut pending_catchup,
                                                         &live_watermarks,
                                                         &unseen_resource_floors,
+                                                        tracked_resources,
                                                     );
                                                     catchup_retry_sleep = None;
                                                 }
@@ -1286,6 +1635,7 @@ impl LinearSubscriptionClient {
                     &mut pending_catchup,
                     &live_watermarks,
                     &unseen_resource_floors,
+                    tracked_resources,
                 );
             }
 
@@ -1294,6 +1644,38 @@ impl LinearSubscriptionClient {
                 .await
             {
                 break;
+            }
+        }
+
+        drop(suppressed_fwd_tx);
+        if suppressed_fwd_guard.0.is_some() {
+            let timed_out = {
+                let handle = suppressed_fwd_guard
+                    .0
+                    .as_mut()
+                    .expect("forwarder handle checked Some");
+                tokio::select! {
+                    _ = &mut *handle => false,
+                    () = sleep(io_timeout) => {
+                        handle.abort();
+                        let _ = (&mut *handle).await;
+                        true
+                    }
+                }
+            };
+            suppressed_fwd_guard.0 = None;
+            let delivered = suppressed_fwd_delivered.load(Ordering::Acquire);
+            let undelivered = suppressed_fwd_enqueued.saturating_sub(delivered);
+            if undelivered > 0 {
+                metrics.suppressed_observer_dropped = metrics
+                    .suppressed_observer_dropped
+                    .saturating_add(undelivered);
+                tracing::warn!(
+                    timed_out,
+                    undelivered,
+                    dropped = metrics.suppressed_observer_dropped,
+                    "suppressed live AgentSession creation forwarder exited with undelivered notifications"
+                );
             }
         }
 
@@ -1306,12 +1688,10 @@ impl LinearSubscriptionClient {
             // Preserve unseen-resource fallback floors on graceful shutdown / consumer drop so
             // stop-and-resume callers never skip events for quiet resources, without fabricating
             // checkpoints for unsubscribed resources or pulling server-anchored floors backward.
-            let live_min = live_watermarks.overall_min();
-            for resource in [
-                ResourceKind::Issue,
-                ResourceKind::Comment,
-                ResourceKind::Project,
-            ] {
+            let live_min = live_watermarks
+                .select_resources(tracked_resources)
+                .overall_min();
+            for &resource in tracked_resources {
                 if safe_checkpoint.get(resource).is_none()
                     && let Some(unseen) = unseen_resource_floors.get(resource)
                 {
@@ -1374,7 +1754,7 @@ impl LinearSubscriptionClient {
         );
         let auth_value = HeaderValue::from_str(&self.config.auth.authorization_header_value())
             .map_err(|_| LinearSyncError::InvalidEndpoint {
-                field: "LINEAR_API_KEY",
+                field: self.config.auth.credential_env_key(),
                 reason: "authorization header contains invalid characters".to_string(),
             })?;
         request.headers_mut().insert(AUTHORIZATION, auth_value);
@@ -1401,13 +1781,12 @@ fn record_disconnect_floor(
     pending_catchup: &mut ResourceWatermarks,
     live_watermarks: &ResourceWatermarks,
     unseen_resource_floors: &UnseenResourceFloors,
+    tracked_resources: &[ResourceKind],
 ) {
-    let live_min = live_watermarks.overall_min();
-    for resource in [
-        ResourceKind::Issue,
-        ResourceKind::Comment,
-        ResourceKind::Project,
-    ] {
+    let live_min = live_watermarks
+        .select_resources(tracked_resources)
+        .overall_min();
+    for &resource in tracked_resources {
         if pending_catchup.get(resource).is_some() {
             continue;
         }
@@ -1436,6 +1815,7 @@ fn apply_catchup_completion(
     succeeded_floor: &ResourceWatermarks,
     resource_server_times: &ResourceWatermarks,
     resource_server_instants: &ResourceInstants,
+    tracked_resources: &[ResourceKind],
     catchup_overlap: Duration,
     catchup_started_instant: Instant,
 ) {
@@ -1444,11 +1824,7 @@ fn apply_catchup_completion(
     let upgrade_tolerance = ChronoDuration::from_std(UPGRADE_DATE_CALIBRATION_TOLERANCE)
         .unwrap_or_else(|_| ChronoDuration::seconds(1));
 
-    for resource in [
-        ResourceKind::Issue,
-        ResourceKind::Comment,
-        ResourceKind::Project,
-    ] {
+    for &resource in tracked_resources {
         let Some(queried_floor) = succeeded_floor.get(resource) else {
             continue;
         };
@@ -2026,14 +2402,21 @@ fn extract_subscription_events_detailed(
         };
 
         // Support both direct entity objects (`{ id, updatedAt, ... }`) and envelope objects
-        // (`{ action, type, data: { id, updatedAt, ... } }`).
-        let entity = obj.get("data").and_then(Value::as_object).unwrap_or(obj);
+        // (`{ action, type, data: { id, updatedAt, ... } }`). Only treat `obj.type` as an
+        // explicit resource type when `obj` is an envelope so entity fields like Linear's
+        // `AgentSession.type` (`"commentThread"`) never misclassify the resource.
+        let envelope_data = obj.get("data").and_then(Value::as_object);
+        let entity = envelope_data.unwrap_or(obj);
+        let explicit_type = envelope_data
+            .is_some()
+            .then(|| obj.get("type").and_then(Value::as_str))
+            .flatten();
 
-        let resource = infer_resource_kind(obj.get("type").and_then(Value::as_str), root_field);
+        let resource = infer_resource_kind(explicit_type, root_field);
         let action = obj
             .get("action")
             .and_then(Value::as_str)
-            .map(str::to_string)
+            .map(normalize_action)
             .unwrap_or_else(|| infer_action(root_field).to_string());
         let entity_id = entity
             .get("id")
@@ -2042,14 +2425,20 @@ fn extract_subscription_events_detailed(
             .unwrap_or(operation_id)
             .to_string();
 
+        let created_at = entity
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("createdAt").and_then(Value::as_str))
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
         let server_timestamp = entity
             .get("updatedAt")
             .and_then(Value::as_str)
             .or_else(|| obj.get("updatedAt").and_then(Value::as_str))
-            .or_else(|| entity.get("createdAt").and_then(Value::as_str))
-            .or_else(|| obj.get("createdAt").and_then(Value::as_str))
             .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+            .map(|dt| dt.with_timezone(&Utc))
+            .or(created_at);
 
         let has_server_timestamp = server_timestamp.is_some();
         let updated_at = server_timestamp.unwrap_or(observed_at);
@@ -2075,7 +2464,9 @@ fn extract_subscription_events_detailed(
                 resource,
                 action,
                 entity_id,
+                created_at,
                 updated_at,
+                has_server_timestamp,
                 observed_at,
                 source: EventSource::Subscription,
                 field_shape: json_field_shape(&shape_value),
@@ -2089,8 +2480,22 @@ fn extract_subscription_events_detailed(
 }
 
 fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> ResourceKind {
-    let candidate = explicit_type.unwrap_or(root_field).to_ascii_lowercase();
-    if candidate.contains("comment") {
+    if let Some(kind) = explicit_type
+        .map(classify_resource_name)
+        .filter(|kind| *kind != ResourceKind::Unknown)
+    {
+        return kind;
+    }
+    classify_resource_name(root_field)
+}
+
+fn classify_resource_name(raw: &str) -> ResourceKind {
+    let candidate = raw.to_ascii_lowercase();
+    if candidate.contains("agentactivity") || candidate.contains("agent_activity") {
+        ResourceKind::AgentActivity
+    } else if candidate.contains("agentsession") || candidate.contains("agent_session") {
+        ResourceKind::AgentSession
+    } else if candidate.contains("comment") {
         ResourceKind::Comment
     } else if candidate.contains("project") {
         ResourceKind::Project
@@ -2101,10 +2506,21 @@ fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> Resourc
     }
 }
 
+fn normalize_action(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_create_action(trimmed) {
+        "create".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn infer_action(root_field: &str) -> &'static str {
     let lower = root_field.to_ascii_lowercase();
     if lower.ends_with("created") {
         "create"
+    } else if lower.ends_with("prompted") {
+        "prompted"
     } else if lower.ends_with("unarchived") {
         "unarchive"
     } else if lower.ends_with("archived") {
@@ -2377,6 +2793,7 @@ mod tests {
             &succeeded,
             &server_times,
             &server_instants,
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_40s,
         );
@@ -2400,6 +2817,7 @@ mod tests {
             &calibrated_succeeded,
             &server_times,
             &server_instants,
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_40s,
         );
@@ -2450,6 +2868,7 @@ mod tests {
                 issues: Some(t_after_600s),
                 ..Default::default()
             },
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_600s,
         );
@@ -2471,6 +2890,7 @@ mod tests {
             },
             &no_date,
             &no_instants,
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_600s,
         );
@@ -2510,6 +2930,7 @@ mod tests {
             },
             &no_date,
             &no_instants,
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_40s,
         );
@@ -2540,6 +2961,7 @@ mod tests {
                 issues: Some(t_after_600s),
                 ..Default::default()
             },
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_600s,
         );
@@ -2583,6 +3005,7 @@ mod tests {
                 comments: Some(t_after_40s),
                 ..Default::default()
             },
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_40s,
         );
@@ -2628,6 +3051,7 @@ mod tests {
                 comments: Some(t_after_40s),
                 ..Default::default()
             },
+            CORE_CATCHUP_RESOURCES,
             Duration::from_secs(5),
             t_after_40s,
         );
@@ -2674,6 +3098,7 @@ mod tests {
                 projects: Some(t_after_40s),
                 ..Default::default()
             },
+            CORE_CATCHUP_RESOURCES,
             Duration::ZERO,
             t_after_40s,
         );
@@ -2889,5 +3314,109 @@ mod tests {
 
         let probe_result = probe_task.await.expect("join probe task");
         assert_eq!(probe_result, Ok(()));
+    }
+
+    #[test]
+    fn extracts_agent_session_and_agent_activity_subscription_events() {
+        let observed = Utc::now();
+        let created_payload = json!({
+            "data": {
+                "agentSessionCreated": {
+                    "id": "as-100",
+                    "createdAt": "2026-06-01T10:00:00.000Z",
+                    "updatedAt": "2026-06-01T10:00:00.000Z",
+                    "status": "pending",
+                    "issue": { "id": "iss-9" },
+                    "appUser": { "id": "app-1" },
+                    "creator": { "id": "usr-1" }
+                }
+            }
+        });
+        let created_events =
+            extract_subscription_events("agent-session-created", &created_payload, observed);
+        assert_eq!(created_events.len(), 1);
+        assert_eq!(created_events[0].resource, ResourceKind::AgentSession);
+        assert_eq!(created_events[0].action, "create");
+        assert_eq!(created_events[0].entity_id, "as-100");
+        assert!(created_events[0].field_shape.contains(&"status".into()));
+
+        let prompted_payload = json!({
+            "data": {
+                "agentSessionPrompted": {
+                    "id": "as-100",
+                    "updatedAt": "2026-06-01T10:00:02.000Z",
+                    "status": "active"
+                }
+            }
+        });
+        let prompted_events =
+            extract_subscription_events("agent-session-prompted", &prompted_payload, observed);
+        assert_eq!(prompted_events.len(), 1);
+        assert_eq!(prompted_events[0].resource, ResourceKind::AgentSession);
+        assert_eq!(prompted_events[0].action, "prompted");
+
+        let activity_payload = json!({
+            "data": {
+                "agentActivityCreated": {
+                    "id": "aa-200",
+                    "createdAt": "2026-06-01T10:00:03.000Z",
+                    "updatedAt": "2026-06-01T10:00:03.000Z",
+                    "ephemeral": true,
+                    "agentSession": { "id": "as-100" }
+                }
+            }
+        });
+        let activity_events =
+            extract_subscription_events("agent-activity-created", &activity_payload, observed);
+        assert_eq!(activity_events.len(), 1);
+        assert_eq!(activity_events[0].resource, ResourceKind::AgentActivity);
+        assert_eq!(activity_events[0].action, "create");
+        assert_eq!(activity_events[0].entity_id, "aa-200");
+
+        let defaults = default_agent_session_subscriptions();
+        assert_eq!(defaults.len(), 3);
+        assert!(default_agent_session_subscription_for_field("agentSessionCreated").is_some());
+        assert!(default_agent_session_subscription_for_field("agentActivityCreated").is_some());
+
+        // Envelope payloads using Linear's `"created"` action normalize to `"create"`.
+        let envelope_created = json!({
+            "data": {
+                "agentSessionEvent": {
+                    "action": "created",
+                    "type": "AgentSession",
+                    "data": {
+                        "id": "as-env-1",
+                        "createdAt": "2026-06-01T10:00:05.000Z",
+                        "updatedAt": "2026-06-01T10:00:05.000Z",
+                        "status": "pending"
+                    }
+                }
+            }
+        });
+        let env_events =
+            extract_subscription_events("agent-session-event", &envelope_created, observed);
+        assert_eq!(env_events.len(), 1);
+        assert_eq!(env_events[0].resource, ResourceKind::AgentSession);
+        assert_eq!(env_events[0].action, "create");
+        assert!(is_create_action(&env_events[0].action));
+
+        // Direct `AgentSession` payloads selecting Linear's `type: "commentThread"` must stay
+        // classified as `AgentSession` rather than being misclassified as `Comment`.
+        let direct_with_type = json!({
+            "data": {
+                "agentSessionCreated": {
+                    "id": "as-typed-1",
+                    "type": "commentThread",
+                    "createdAt": "2026-06-01T10:00:06.000Z",
+                    "updatedAt": "2026-06-01T10:00:06.000Z",
+                    "status": "pending"
+                }
+            }
+        });
+        let typed_events =
+            extract_subscription_events("agent-session-created", &direct_with_type, observed);
+        assert_eq!(typed_events.len(), 1);
+        assert_eq!(typed_events[0].resource, ResourceKind::AgentSession);
+        assert_eq!(typed_events[0].action, "create");
     }
 }
