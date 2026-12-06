@@ -926,12 +926,19 @@ pub fn evaluate_agent_session_gate(
     (passes, summary)
 }
 
+/// Returns `true` if a normalized or envelope action represents resource creation
+/// (matching both `"create"` and Linear's `"created"` event action).
+pub fn is_create_action(action: &str) -> bool {
+    action.eq_ignore_ascii_case("create") || action.eq_ignore_ascii_case("created")
+}
+
 /// Redacted latency and immediate-acknowledgement measurement for a single `AgentSession` /
 /// `AgentActivity` event evaluated against Linear's 10-second responsiveness requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionLatencyMeasurement {
     pub resource: ResourceKind,
     pub action: String,
+    pub source: EventSource,
     pub event_timestamp: DateTime<Utc>,
     pub observed_at: DateTime<Utc>,
     pub delivery_latency_ms: i64,
@@ -952,6 +959,7 @@ impl AgentSessionLatencyMeasurement {
         Self {
             resource: event.resource,
             action: event.action.clone(),
+            source: event.source,
             event_timestamp: event.updated_at,
             observed_at: event.observed_at,
             delivery_latency_ms,
@@ -965,6 +973,12 @@ impl AgentSessionLatencyMeasurement {
             ack_error: None,
             field_shape: event.field_shape.clone(),
         }
+    }
+
+    pub fn is_live_agent_session_creation(&self) -> bool {
+        self.resource == ResourceKind::AgentSession
+            && self.source == EventSource::Subscription
+            && is_create_action(&self.action)
     }
 
     pub fn record_ack_success(&mut self, ack: &AgentActivityAckResult) {

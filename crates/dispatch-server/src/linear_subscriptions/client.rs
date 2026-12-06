@@ -22,7 +22,7 @@ use super::{
     BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache, EventSource,
     GRAPHQL_TRANSPORT_WS_PROTOCOL, IntrospectedField, LinearHttpClient, LinearSubscriptionConfig,
     LinearSyncError, NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage,
-    SubscribePayload, json_field_shape, redact_secret_occurrences,
+    SubscribePayload, is_create_action, json_field_shape, redact_secret_occurrences,
 };
 
 const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
@@ -197,6 +197,8 @@ pub struct SessionMetrics {
     pub catchup_events_delivered: u64,
     pub catchup_failures: u64,
     pub duplicates_suppressed: u64,
+    #[serde(default)]
+    pub suppressed_observer_dropped: u64,
     pub subscription_error_count: u64,
     pub subscription_errors: Vec<String>,
     /// High-water mark across resources when no catch-up floor is pending, or clamped to the
@@ -348,8 +350,11 @@ impl LinearSubscriptionClient {
 
     /// Registers an observer channel that receives live `AgentSession` creation events suppressed
     /// by cross-source deduplication (e.g., when HTTP catch-up delivers a newly created session
-    /// before its matching live `agentSessionCreated` frame arrives). Delivery uses cooperative
-    /// `reserve()` backpressure so live creations are preserved without blocking keepalive pings.
+    /// before its matching live `agentSessionCreated` frame arrives). Events are forwarded via a
+    /// bounded independent background task so notifications keep draining across reconnects without
+    /// blocking primary delivery or keepalive pings; if the observer stalls and overflows the
+    /// bounded forwarder queue, excess observer notifications are shed and counted in
+    /// [`SessionMetrics::suppressed_observer_dropped`] without disconnecting primary subscriptions.
     pub fn with_suppressed_live_creation_observer(
         mut self,
         observer: mpsc::Sender<NormalizedLinearEvent>,
@@ -771,11 +776,16 @@ impl LinearSubscriptionClient {
         catchup_client: Option<LinearHttpClient>,
         max_reconnects: Option<u32>,
     ) -> Result<SessionMetrics, LinearSyncError> {
+        let initial_watermarks = if self.config.enable_agent_session_catchup {
+            ResourceWatermarks::uniform_with_agent_sessions(initial_watermark)
+        } else {
+            ResourceWatermarks::uniform(initial_watermark)
+        };
         self.run_with_reconnect_watermarks(
             operations,
             event_tx,
             control_rx,
-            ResourceWatermarks::uniform(initial_watermark),
+            initial_watermarks,
             catchup_client,
             max_reconnects,
         )
@@ -1247,7 +1257,7 @@ impl LinearSubscriptionClient {
                                     drop(permit);
                                     if item.event.source == EventSource::Subscription
                                         && item.event.resource == ResourceKind::AgentSession
-                                        && item.event.action == "create"
+                                        && is_create_action(&item.event.action)
                                         && let Some(fwd_tx) = suppressed_fwd_tx.as_ref()
                                     {
                                         match fwd_tx.try_send(item.event) {
@@ -1256,8 +1266,12 @@ impl LinearSubscriptionClient {
                                                 suppressed_fwd_tx = None;
                                             }
                                             Err(mpsc::error::TrySendError::Full(_)) => {
+                                                metrics.suppressed_observer_dropped = metrics
+                                                    .suppressed_observer_dropped
+                                                    .saturating_add(1);
                                                 tracing::warn!(
-                                                    "suppressed live AgentSession creation forwarder queue full"
+                                                    dropped = metrics.suppressed_observer_dropped,
+                                                    "suppressed live AgentSession creation forwarder queue full; shedding observer notification without disconnecting primary subscriptions"
                                                 );
                                             }
                                         }
@@ -1384,18 +1398,11 @@ impl LinearSubscriptionClient {
                                             &payload,
                                             observed_at,
                                         );
-                                        let observer_backlog = suppressed_fwd_tx
-                                            .as_ref()
-                                            .map_or(0, |tx| {
-                                                tx.max_capacity().saturating_sub(tx.capacity())
-                                            });
-                                        let combined_pending =
-                                            live_pending_count.saturating_add(observer_backlog);
-                                        if combined_pending.saturating_add(extracted.len())
+                                        if live_pending_count.saturating_add(extracted.len())
                                             > MAX_PENDING_LIVE_DELIVERY
                                         {
                                             tracing::warn!(
-                                                pending = combined_pending,
+                                                pending = live_pending_count,
                                                 limit = MAX_PENDING_LIVE_DELIVERY,
                                                 "consumer backpressure buffer exceeded; reconnecting with watermark recovery"
                                             );
@@ -2316,7 +2323,7 @@ fn extract_subscription_events_detailed(
         let action = obj
             .get("action")
             .and_then(Value::as_str)
-            .map(str::to_string)
+            .map(normalize_action)
             .unwrap_or_else(|| infer_action(root_field).to_string());
         let entity_id = entity
             .get("id")
@@ -2385,6 +2392,15 @@ fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> Resourc
         ResourceKind::Issue
     } else {
         ResourceKind::Unknown
+    }
+}
+
+fn normalize_action(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_create_action(trimmed) {
+        "create".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -3250,5 +3266,27 @@ mod tests {
         assert_eq!(defaults.len(), 3);
         assert!(default_agent_session_subscription_for_field("agentSessionCreated").is_some());
         assert!(default_agent_session_subscription_for_field("agentActivityCreated").is_some());
+
+        // Envelope payloads using Linear's `"created"` action normalize to `"create"`.
+        let envelope_created = json!({
+            "data": {
+                "agentSessionEvent": {
+                    "action": "created",
+                    "type": "AgentSession",
+                    "data": {
+                        "id": "as-env-1",
+                        "createdAt": "2026-06-01T10:00:05.000Z",
+                        "updatedAt": "2026-06-01T10:00:05.000Z",
+                        "status": "pending"
+                    }
+                }
+            }
+        });
+        let env_events =
+            extract_subscription_events("agent-session-event", &envelope_created, observed);
+        assert_eq!(env_events.len(), 1);
+        assert_eq!(env_events[0].resource, ResourceKind::AgentSession);
+        assert_eq!(env_events[0].action, "create");
+        assert!(is_create_action(&env_events[0].action));
     }
 }
