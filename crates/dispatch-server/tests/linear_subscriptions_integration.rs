@@ -5531,13 +5531,18 @@ async fn early_closed_observer_counts_all_subsequent_distinct_suppressed_creatio
 
         release_live_ws.notified().await;
         // Send 3 distinct catch-up-first live creations plus 2 duplicate replays after observer
-        // closure; all 3 distinct creations must be counted once in `suppressed_observer_dropped`.
+        // closure (hitting `TrySendError::Closed` then `None`), plus a live-first creation and 2
+        // same-source replays after closure (exercising `observer_configured` on the `is_new`
+        // branch so replays are never miscounted as dropped).
         for id in [
             "as-closed-0",
             "as-closed-1",
             "as-closed-1",
             "as-closed-2",
             "as-closed-2",
+            "as-live-after-close",
+            "as-live-after-close",
+            "as-live-after-close",
         ] {
             ws.send(Message::Text(
                 serde_json::to_string(&ServerMessage::Next {
@@ -5629,9 +5634,19 @@ async fn early_closed_observer_counts_all_subsequent_distinct_suppressed_creatio
         assert_eq!(evt.source, EventSource::CatchUpQuery);
     }
 
-    // Close the observer receiver early before releasing live creations.
+    // Close the observer receiver early and give the forwarder a moment to exit via
+    // `observer.closed()` so the first post-close catch-up-first event deterministically hits
+    // `TrySendError::Closed` and subsequent ones hit the `None` arm.
     drop(observer_rx);
+    tokio::time::sleep(Duration::from_millis(20)).await;
     release_live.notify_one();
+
+    let live_after_close = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("live_after_close")
+        .expect("event");
+    assert_eq!(live_after_close.entity_id, "as-live-after-close");
+    assert_eq!(live_after_close.source, EventSource::Subscription);
 
     let sentinel = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
         .await

@@ -1185,6 +1185,7 @@ fn collect_resource_nodes(
             entity_id: entity_id.to_string(),
             created_at,
             updated_at,
+            has_server_timestamp: true,
             observed_at,
             source: EventSource::CatchUpQuery,
             field_shape: json_field_shape(node),
