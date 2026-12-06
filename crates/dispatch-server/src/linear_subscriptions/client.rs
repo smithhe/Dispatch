@@ -843,9 +843,10 @@ impl LinearSubscriptionClient {
             .collect();
         let io_timeout = self.control_io_timeout();
         let raw_secret = self.config.auth.raw_secret();
-        // Tracks `AgentSession` entity IDs whose live creation was already delivered on `event_tx`
-        // or forwarded to `suppressed_fwd_tx` so same-source duplicate replays cannot flood the
-        // observer queue and displace genuinely distinct catch-up-first sessions.
+        // Tracks `AgentSession` entity IDs whose live creation was already delivered on `event_tx`,
+        // forwarded to `suppressed_fwd_tx`, or accounted as dropped so same-source duplicate replays
+        // cannot flood the observer queue or double-count shed/closed drops.
+        let observer_configured = self.suppressed_live_creation_observer.is_some();
         let mut live_creations_notified =
             DedupeCache::new(self.config.dedupe_capacity, self.config.dedupe_ttl);
         // Forward suppressed live `AgentSession` creations on an independent task so queued
@@ -1275,7 +1276,7 @@ impl LinearSubscriptionClient {
                                                 metrics.catchup_events_delivered.saturating_add(1);
                                         }
                                     }
-                                    if suppressed_fwd_tx.is_some()
+                                    if observer_configured
                                         && item.event.source == EventSource::Subscription
                                         && item.event.resource == ResourceKind::AgentSession
                                         && is_create_action(&item.event.action)
@@ -1286,30 +1287,46 @@ impl LinearSubscriptionClient {
                                     permit.send(item.event);
                                 } else {
                                     drop(permit);
-                                    if let Some(fwd_tx) = suppressed_fwd_tx.as_ref()
+                                    if observer_configured
                                         && item.event.source == EventSource::Subscription
                                         && item.event.resource == ResourceKind::AgentSession
                                         && is_create_action(&item.event.action)
-                                        && !live_creations_notified
-                                            .contains_at(&item.event.entity_id, Instant::now())
+                                        && live_creations_notified
+                                            .record(item.event.entity_id.clone())
                                     {
-                                        let entity_id = item.event.entity_id.clone();
-                                        match fwd_tx.try_send(item.event) {
-                                            Ok(()) => {
-                                                live_creations_notified.record(entity_id);
-                                                suppressed_fwd_enqueued =
-                                                    suppressed_fwd_enqueued.saturating_add(1);
-                                            }
-                                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                                suppressed_fwd_tx = None;
-                                            }
-                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                        match suppressed_fwd_tx.as_ref() {
+                                            Some(fwd_tx) => match fwd_tx.try_send(item.event) {
+                                                Ok(()) => {
+                                                    suppressed_fwd_enqueued =
+                                                        suppressed_fwd_enqueued.saturating_add(1);
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    suppressed_fwd_tx = None;
+                                                    metrics.suppressed_observer_dropped = metrics
+                                                        .suppressed_observer_dropped
+                                                        .saturating_add(1);
+                                                    tracing::warn!(
+                                                        dropped = metrics.suppressed_observer_dropped,
+                                                        "suppressed live AgentSession creation observer closed; counting undelivered notification as dropped"
+                                                    );
+                                                }
+                                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                                    metrics.suppressed_observer_dropped = metrics
+                                                        .suppressed_observer_dropped
+                                                        .saturating_add(1);
+                                                    tracing::warn!(
+                                                        dropped = metrics.suppressed_observer_dropped,
+                                                        "suppressed live AgentSession creation forwarder queue full; shedding observer notification without disconnecting primary subscriptions"
+                                                    );
+                                                }
+                                            },
+                                            None => {
                                                 metrics.suppressed_observer_dropped = metrics
                                                     .suppressed_observer_dropped
                                                     .saturating_add(1);
                                                 tracing::warn!(
                                                     dropped = metrics.suppressed_observer_dropped,
-                                                    "suppressed live AgentSession creation forwarder queue full; shedding observer notification without disconnecting primary subscriptions"
+                                                    "suppressed live AgentSession creation observer already closed; counting undelivered notification as dropped"
                                                 );
                                             }
                                         }

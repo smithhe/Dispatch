@@ -934,6 +934,10 @@ pub fn is_create_action(action: &str) -> bool {
     action.eq_ignore_ascii_case("create") || action.eq_ignore_ascii_case("created")
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Redacted latency and immediate-acknowledgement measurement for a single `AgentSession` /
 /// `AgentActivity` event evaluated against Linear's 10-second responsiveness requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -942,6 +946,8 @@ pub struct AgentSessionLatencyMeasurement {
     pub action: String,
     pub source: EventSource,
     pub event_timestamp: DateTime<Utc>,
+    #[serde(default = "default_true")]
+    pub has_authoritative_timestamp: bool,
     pub observed_at: DateTime<Utc>,
     pub delivery_latency_ms: i64,
     pub within_10s_sla: bool,
@@ -957,10 +963,14 @@ pub struct AgentSessionLatencyMeasurement {
 
 impl AgentSessionLatencyMeasurement {
     pub fn from_event(event: &NormalizedLinearEvent) -> Self {
-        let event_timestamp = if is_create_action(&event.action) {
-            event.created_at.unwrap_or(event.updated_at)
+        let is_creation = is_create_action(&event.action);
+        let (event_timestamp, has_authoritative_timestamp) = if is_creation {
+            match event.created_at {
+                Some(created_at) => (created_at, true),
+                None => (event.updated_at, false),
+            }
         } else {
-            event.updated_at
+            (event.updated_at, true)
         };
         let delivery_latency_ms = (event.observed_at - event_timestamp).num_milliseconds();
         Self {
@@ -968,9 +978,11 @@ impl AgentSessionLatencyMeasurement {
             action: event.action.clone(),
             source: event.source,
             event_timestamp,
+            has_authoritative_timestamp,
             observed_at: event.observed_at,
             delivery_latency_ms,
-            within_10s_sla: delivery_latency_ms <= LINEAR_AGENT_SESSION_SLA_MS,
+            within_10s_sla: has_authoritative_timestamp
+                && delivery_latency_ms <= LINEAR_AGENT_SESSION_SLA_MS,
             ack_attempted: false,
             ack_succeeded: None,
             ack_rpc_latency_ms: None,
@@ -994,10 +1006,16 @@ impl AgentSessionLatencyMeasurement {
         self.ack_succeeded = Some(ack.success);
         self.ack_rpc_latency_ms = Some(ack.rpc_latency_ms);
         self.end_to_end_ack_ms = Some(end_to_end_ack_ms);
-        self.ack_within_2s_target =
-            Some(ack.success && end_to_end_ack_ms <= TARGET_IMMEDIATE_ACK_MS);
-        self.ack_within_10s_sla =
-            Some(ack.success && end_to_end_ack_ms <= LINEAR_AGENT_SESSION_SLA_MS);
+        self.ack_within_2s_target = Some(
+            self.has_authoritative_timestamp
+                && ack.success
+                && end_to_end_ack_ms <= TARGET_IMMEDIATE_ACK_MS,
+        );
+        self.ack_within_10s_sla = Some(
+            self.has_authoritative_timestamp
+                && ack.success
+                && end_to_end_ack_ms <= LINEAR_AGENT_SESSION_SLA_MS,
+        );
         self.ack_error = None;
     }
 
@@ -1556,10 +1574,31 @@ mod tests {
         assert_eq!(measurement.ack_within_2s_target, Some(true));
         assert_eq!(measurement.ack_within_10s_sla, Some(true));
 
-        let mut update_event = event;
+        let mut update_event = event.clone();
         update_event.action = "update".into();
         let update_measurement = AgentSessionLatencyMeasurement::from_event(&update_event);
+        assert!(update_measurement.has_authoritative_timestamp);
         assert_eq!(update_measurement.event_timestamp, updated);
         assert_eq!(update_measurement.delivery_latency_ms, 45);
+
+        // A creation event missing `created_at` (e.g. from a custom subscription query omitting
+        // `createdAt`) must fail closed on creation SLA booleans even if ack succeeds quickly.
+        let mut missing_created = event;
+        missing_created.created_at = None;
+        missing_created.updated_at = observed;
+        let mut unanchored = AgentSessionLatencyMeasurement::from_event(&missing_created);
+        assert!(!unanchored.has_authoritative_timestamp);
+        assert_eq!(unanchored.delivery_latency_ms, 0);
+        assert!(!unanchored.within_10s_sla);
+        unanchored.record_ack_success(&AgentActivityAckResult {
+            success: true,
+            rpc_latency_ms: 50,
+            completed_at: observed + ChronoDuration::milliseconds(50),
+            created_at: None,
+        });
+        assert_eq!(unanchored.ack_succeeded, Some(true));
+        assert_eq!(unanchored.ack_rpc_latency_ms, Some(50));
+        assert_eq!(unanchored.ack_within_2s_target, Some(false));
+        assert_eq!(unanchored.ack_within_10s_sla, Some(false));
     }
 }
