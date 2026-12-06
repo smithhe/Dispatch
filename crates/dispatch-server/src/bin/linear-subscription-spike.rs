@@ -550,8 +550,11 @@ async fn run_watch(
     drop(ws_client);
     let (events, agent_measurements) = collector.await.unwrap_or_default();
 
-    let sla_summary =
-        summarize_agent_session_sla(&agent_measurements, metrics.suppressed_observer_dropped);
+    let sla_summary = summarize_agent_session_sla(
+        &agent_measurements,
+        metrics.suppressed_observer_dropped,
+        ack_thought,
+    );
 
     let output = serde_json::json!({
         "watched_at": Utc::now(),
@@ -579,13 +582,16 @@ async fn run_watch(
 fn summarize_agent_session_sla(
     agent_measurements: &[AgentSessionLatencyMeasurement],
     suppressed_observer_dropped: u64,
+    ack_thought: bool,
 ) -> serde_json::Value {
     let live_creations: Vec<&AgentSessionLatencyMeasurement> = agent_measurements
         .iter()
         .filter(|m| m.is_live_agent_session_creation())
         .collect();
     let max_delivery_latency_ms = live_creations.iter().map(|m| m.delivery_latency_ms).max();
-    let all_within_10s_sla = if live_creations.is_empty() {
+    let all_within_10s_sla = if suppressed_observer_dropped > 0 {
+        Some(false)
+    } else if live_creations.is_empty() {
         None
     } else {
         Some(live_creations.iter().all(|m| m.within_10s_sla))
@@ -599,7 +605,9 @@ fn summarize_agent_session_sla(
         .copied()
         .filter(|m| m.ack_attempted)
         .collect();
-    let all_acks_within_2s_target = if acked_measurements.is_empty() {
+    let all_acks_within_2s_target = if ack_thought && suppressed_observer_dropped > 0 {
+        Some(false)
+    } else if acked_measurements.is_empty() {
         None
     } else {
         Some(
@@ -608,7 +616,9 @@ fn summarize_agent_session_sla(
                 .all(|m| m.ack_within_2s_target == Some(true)),
         )
     };
-    let all_acks_within_10s_sla = if acked_measurements.is_empty() {
+    let all_acks_within_10s_sla = if ack_thought && suppressed_observer_dropped > 0 {
+        Some(false)
+    } else if acked_measurements.is_empty() {
         None
     } else {
         Some(
@@ -905,6 +915,7 @@ mod tests {
             resource,
             action: action.to_string(),
             entity_id: entity_id.to_string(),
+            created_at: Some(now),
             updated_at: now,
             observed_at: now,
             source,
@@ -1119,11 +1130,25 @@ mod tests {
                 m.within_10s_sla = false;
             }
         }
-        let sla2 = summarize_agent_session_sla(&measurements2, 0);
+        let sla2 = summarize_agent_session_sla(&measurements2, 0, false);
         assert_eq!(sla2["observed_count"], 2);
         assert_eq!(sla2["live_creations_observed"], 1);
         assert_eq!(sla2["all_within_10s_sla"], true);
         assert!(sla2["max_delivery_latency_ms"].as_i64().unwrap() < 10_000);
+
+        // Dropped suppressed-live observer notifications must fail closed on delivery SLA
+        // (and on ack SLAs when `--ack-thought` is enabled), even if all observed rows passed
+        // or no live creations were recorded.
+        let sla2_dropped_no_ack = summarize_agent_session_sla(&measurements2, 2, false);
+        assert_eq!(sla2_dropped_no_ack["suppressed_observer_dropped"], 2);
+        assert_eq!(sla2_dropped_no_ack["all_within_10s_sla"], false);
+        assert!(sla2_dropped_no_ack["all_acks_within_2s_target"].is_null());
+        assert!(sla2_dropped_no_ack["all_acks_within_10s_sla"].is_null());
+
+        let sla_dropped_empty_ack = summarize_agent_session_sla(&[], 1, true);
+        assert_eq!(sla_dropped_empty_ack["all_within_10s_sla"], false);
+        assert_eq!(sla_dropped_empty_ack["all_acks_within_2s_target"], false);
+        assert_eq!(sla_dropped_empty_ack["all_acks_within_10s_sla"], false);
 
         // If a suppressed replay arrives on `suppressed_live_rx` before the original live creation
         // on `event_rx`, wait until the suppressed ack request hits the server before sending the
@@ -1195,7 +1220,7 @@ mod tests {
         assert_eq!(measurements4.len(), 1);
         assert!(measurements4[0].ack_attempted);
         assert_eq!(measurements4[0].ack_succeeded, Some(false));
-        let sla4 = summarize_agent_session_sla(&measurements4, 0);
+        let sla4 = summarize_agent_session_sla(&measurements4, 0, true);
         assert_eq!(sla4["acks_attempted"], 1);
         assert_eq!(sla4["all_acks_within_10s_sla"], false);
     }

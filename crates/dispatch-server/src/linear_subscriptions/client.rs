@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -333,12 +335,6 @@ struct ExtractedEvent {
 }
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        self.0.take()
-    }
-}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -855,13 +851,18 @@ impl LinearSubscriptionClient {
         // Forward suppressed live `AgentSession` creations on an independent task so queued
         // notifications keep draining to the observer even during reconnect backoff or handshakes.
         // Wrapped in `AbortOnDrop` so early error returns or future cancellation never detach it.
+        let suppressed_fwd_delivered = Arc::new(AtomicU64::new(0));
+        let mut suppressed_fwd_enqueued: u64 = 0;
         let (mut suppressed_fwd_tx, mut suppressed_fwd_guard) = if let Some(observer) =
             self.suppressed_live_creation_observer.clone()
         {
             let (tx, mut rx) = mpsc::channel::<NormalizedLinearEvent>(MAX_PENDING_LIVE_DELIVERY);
+            let delivered = Arc::clone(&suppressed_fwd_delivered);
             let handle = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
-                    if observer.send(event).await.is_err() {
+                    if observer.send(event).await.is_ok() {
+                        delivered.fetch_add(1, Ordering::AcqRel);
+                    } else {
                         break;
                     }
                 }
@@ -1274,7 +1275,8 @@ impl LinearSubscriptionClient {
                                                 metrics.catchup_events_delivered.saturating_add(1);
                                         }
                                     }
-                                    if item.event.source == EventSource::Subscription
+                                    if suppressed_fwd_tx.is_some()
+                                        && item.event.source == EventSource::Subscription
                                         && item.event.resource == ResourceKind::AgentSession
                                         && is_create_action(&item.event.action)
                                     {
@@ -1284,15 +1286,20 @@ impl LinearSubscriptionClient {
                                     permit.send(item.event);
                                 } else {
                                     drop(permit);
-                                    if item.event.source == EventSource::Subscription
+                                    if let Some(fwd_tx) = suppressed_fwd_tx.as_ref()
+                                        && item.event.source == EventSource::Subscription
                                         && item.event.resource == ResourceKind::AgentSession
                                         && is_create_action(&item.event.action)
-                                        && live_creations_notified
-                                            .record(item.event.entity_id.clone())
-                                        && let Some(fwd_tx) = suppressed_fwd_tx.as_ref()
+                                        && !live_creations_notified
+                                            .contains_at(&item.event.entity_id, Instant::now())
                                     {
+                                        let entity_id = item.event.entity_id.clone();
                                         match fwd_tx.try_send(item.event) {
-                                            Ok(()) => {}
+                                            Ok(()) => {
+                                                live_creations_notified.record(entity_id);
+                                                suppressed_fwd_enqueued =
+                                                    suppressed_fwd_enqueued.saturating_add(1);
+                                            }
                                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                                 suppressed_fwd_tx = None;
                                             }
@@ -1615,12 +1622,34 @@ impl LinearSubscriptionClient {
         }
 
         drop(suppressed_fwd_tx);
-        if let Some(mut handle) = suppressed_fwd_guard.take() {
-            tokio::select! {
-                _ = &mut handle => {}
-                () = sleep(io_timeout) => {
-                    handle.abort();
+        if suppressed_fwd_guard.0.is_some() {
+            let timed_out = {
+                let handle = suppressed_fwd_guard
+                    .0
+                    .as_mut()
+                    .expect("forwarder handle checked Some");
+                tokio::select! {
+                    _ = &mut *handle => false,
+                    () = sleep(io_timeout) => {
+                        handle.abort();
+                        let _ = (&mut *handle).await;
+                        true
+                    }
                 }
+            };
+            suppressed_fwd_guard.0 = None;
+            let delivered = suppressed_fwd_delivered.load(Ordering::Acquire);
+            let undelivered = suppressed_fwd_enqueued.saturating_sub(delivered);
+            if undelivered > 0 {
+                metrics.suppressed_observer_dropped = metrics
+                    .suppressed_observer_dropped
+                    .saturating_add(undelivered);
+                tracing::warn!(
+                    timed_out,
+                    undelivered,
+                    dropped = metrics.suppressed_observer_dropped,
+                    "suppressed live AgentSession creation forwarder exited with undelivered notifications"
+                );
             }
         }
 
@@ -2370,14 +2399,20 @@ fn extract_subscription_events_detailed(
             .unwrap_or(operation_id)
             .to_string();
 
+        let created_at = entity
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("createdAt").and_then(Value::as_str))
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
         let server_timestamp = entity
             .get("updatedAt")
             .and_then(Value::as_str)
             .or_else(|| obj.get("updatedAt").and_then(Value::as_str))
-            .or_else(|| entity.get("createdAt").and_then(Value::as_str))
-            .or_else(|| obj.get("createdAt").and_then(Value::as_str))
             .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+            .map(|dt| dt.with_timezone(&Utc))
+            .or(created_at);
 
         let has_server_timestamp = server_timestamp.is_some();
         let updated_at = server_timestamp.unwrap_or(observed_at);
@@ -2403,6 +2438,7 @@ fn extract_subscription_events_detailed(
                 resource,
                 action,
                 entity_id,
+                created_at,
                 updated_at,
                 observed_at,
                 source: EventSource::Subscription,
