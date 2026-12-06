@@ -860,11 +860,20 @@ impl LinearSubscriptionClient {
             let (tx, mut rx) = mpsc::channel::<NormalizedLinearEvent>(MAX_PENDING_LIVE_DELIVERY);
             let delivered = Arc::clone(&suppressed_fwd_delivered);
             let handle = tokio::spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    if observer.send(event).await.is_ok() {
-                        delivered.fetch_add(1, Ordering::AcqRel);
-                    } else {
-                        break;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = observer.closed() => break,
+                        maybe_event = rx.recv() => {
+                            let Some(event) = maybe_event else {
+                                break;
+                            };
+                            if observer.send(event).await.is_ok() {
+                                delivered.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                break;
+                            }
+                        }
                     }
                 }
             });
@@ -2457,6 +2466,7 @@ fn extract_subscription_events_detailed(
                 entity_id,
                 created_at,
                 updated_at,
+                has_server_timestamp,
                 observed_at,
                 source: EventSource::Subscription,
                 field_shape: json_field_shape(&shape_value),

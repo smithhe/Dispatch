@@ -523,6 +523,8 @@ pub struct NormalizedLinearEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default = "default_true")]
+    pub has_server_timestamp: bool,
     pub observed_at: DateTime<Utc>,
     pub source: EventSource,
     /// Sorted top-level JSON field names captured for schema coverage verification without PII.
@@ -970,7 +972,7 @@ impl AgentSessionLatencyMeasurement {
                 None => (event.updated_at, false),
             }
         } else {
-            (event.updated_at, true)
+            (event.updated_at, event.has_server_timestamp)
         };
         let delivery_latency_ms = (event.observed_at - event_timestamp).num_milliseconds();
         Self {
@@ -1555,6 +1557,7 @@ mod tests {
             entity_id: "as-1".into(),
             created_at: Some(created),
             updated_at: updated,
+            has_server_timestamp: true,
             observed_at: observed,
             source: EventSource::Subscription,
             field_shape: vec!["createdAt".into(), "id".into(), "status".into()],
@@ -1580,6 +1583,14 @@ mod tests {
         assert!(update_measurement.has_authoritative_timestamp);
         assert_eq!(update_measurement.event_timestamp, updated);
         assert_eq!(update_measurement.delivery_latency_ms, 45);
+
+        let mut unanchored_update = update_event;
+        unanchored_update.has_server_timestamp = false;
+        unanchored_update.updated_at = observed;
+        let unanchored_update_measurement =
+            AgentSessionLatencyMeasurement::from_event(&unanchored_update);
+        assert!(!unanchored_update_measurement.has_authoritative_timestamp);
+        assert!(!unanchored_update_measurement.within_10s_sla);
 
         // A creation event missing `created_at` (e.g. from a custom subscription query omitting
         // `createdAt`) must fail closed on creation SLA booleans even if ack succeeds quickly.

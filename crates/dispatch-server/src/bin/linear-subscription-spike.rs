@@ -588,7 +588,11 @@ fn summarize_agent_session_sla(
         .iter()
         .filter(|m| m.is_live_agent_session_creation())
         .collect();
-    let max_delivery_latency_ms = live_creations.iter().map(|m| m.delivery_latency_ms).max();
+    let max_delivery_latency_ms = live_creations
+        .iter()
+        .filter(|m| m.has_authoritative_timestamp)
+        .map(|m| m.delivery_latency_ms)
+        .max();
     let all_within_10s_sla = if suppressed_observer_dropped > 0 {
         Some(false)
     } else if live_creations.is_empty() {
@@ -598,6 +602,7 @@ fn summarize_agent_session_sla(
     };
     let max_end_to_end_ack_ms = live_creations
         .iter()
+        .filter(|m| m.has_authoritative_timestamp)
         .filter_map(|m| m.end_to_end_ack_ms)
         .max();
     let acked_measurements: Vec<&AgentSessionLatencyMeasurement> = live_creations
@@ -917,6 +922,7 @@ mod tests {
             entity_id: entity_id.to_string(),
             created_at: Some(now),
             updated_at: now,
+            has_server_timestamp: true,
             observed_at: now,
             source,
             field_shape: vec!["id".to_string()],
@@ -1149,6 +1155,32 @@ mod tests {
         assert_eq!(sla_dropped_empty_ack["all_within_10s_sla"], false);
         assert_eq!(sla_dropped_empty_ack["all_acks_within_2s_target"], false);
         assert_eq!(sla_dropped_empty_ack["all_acks_within_10s_sla"], false);
+
+        // Live creations missing `created_at` fail closed on SLA booleans and are excluded from
+        // `max_delivery_latency_ms` / `max_end_to_end_ack_ms` so maxima reflect server timestamps.
+        let mut unanchored_evt = sample_event(
+            ResourceKind::AgentSession,
+            "as-no-created-at",
+            "create",
+            EventSource::Subscription,
+        );
+        unanchored_evt.created_at = None;
+        let mut unanchored_measurement =
+            AgentSessionLatencyMeasurement::from_event(&unanchored_evt);
+        unanchored_measurement.record_ack_success(
+            &dispatch_server::linear_subscriptions::AgentActivityAckResult {
+                success: true,
+                rpc_latency_ms: 25,
+                completed_at: unanchored_evt.observed_at + chrono::Duration::milliseconds(25),
+                created_at: None,
+            },
+        );
+        let sla_unanchored = summarize_agent_session_sla(&[unanchored_measurement], 0, true);
+        assert!(sla_unanchored["max_delivery_latency_ms"].is_null());
+        assert!(sla_unanchored["max_end_to_end_ack_ms"].is_null());
+        assert_eq!(sla_unanchored["all_within_10s_sla"], false);
+        assert_eq!(sla_unanchored["all_acks_within_2s_target"], false);
+        assert_eq!(sla_unanchored["all_acks_within_10s_sla"], false);
 
         // If a suppressed replay arrives on `suppressed_live_rx` before the original live creation
         // on `event_rx`, wait until the suppressed ack request hits the server before sending the
