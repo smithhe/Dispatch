@@ -21,8 +21,8 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 use super::catchup::{ResourceInstants, parse_http_date_header};
 use super::{
-    BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache, EventSource,
-    GRAPHQL_TRANSPORT_WS_PROTOCOL, IntrospectedField, LinearHttpClient, LinearSubscriptionConfig,
+    AgentSessionSchemaReport, BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache,
+    EventSource, GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig,
     LinearSyncError, NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage,
     SubscribePayload, is_create_action, json_field_shape, redact_secret_occurrences,
 };
@@ -111,17 +111,22 @@ const DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS: &[(&str, &str, &str)] = &[
     (
         "agentSessionCreated",
         "agent-session-created",
-        "subscription DispatchAgentSessionCreated { agentSessionCreated { id createdAt updatedAt status issue { id } appUser { id } creator { id } } }",
+        "subscription DispatchAgentSessionCreated { agentSessionCreated { id createdAt updatedAt status issue { id } } }",
     ),
     (
         "agentSessionUpdated",
         "agent-session-updated",
-        "subscription DispatchAgentSessionUpdated { agentSessionUpdated { id createdAt updatedAt status issue { id } appUser { id } creator { id } } }",
+        "subscription DispatchAgentSessionUpdated { agentSessionUpdated { id createdAt updatedAt status issue { id } } }",
+    ),
+    (
+        "agentSessionPrompted",
+        "agent-session-prompted",
+        "subscription DispatchAgentSessionPrompted { agentSessionPrompted { id createdAt updatedAt status issue { id } } }",
     ),
     (
         "agentActivityCreated",
         "agent-activity-created",
-        "subscription DispatchAgentActivityCreated { agentActivityCreated { id createdAt updatedAt ephemeral agentSession { id } } }",
+        "subscription DispatchAgentActivityCreated { agentActivityCreated { id createdAt ephemeral agentSession { id } } }",
     ),
 ];
 
@@ -144,26 +149,64 @@ pub fn default_agent_session_subscription_for_field(
         .map(|(_, id, query)| SubscriptionOperation::new(*id, *query))
 }
 
+fn unwrap_graphql_type_name(raw: &str) -> &str {
+    raw.trim_matches(|c| c == '!' || c == '[' || c == ']')
+}
+
+fn validated_scalar_selection(preferred: &[&str], available: &[String]) -> String {
+    let selected: Vec<&str> = preferred
+        .iter()
+        .copied()
+        .filter(|field| available.iter().any(|candidate| candidate == field))
+        .collect();
+    if selected.is_empty() {
+        "id".to_string()
+    } else {
+        selected.join(" ")
+    }
+}
+
 /// Builds probe subscription operations for all introspected `agent*` root subscription fields,
-/// preferring known rich selection sets and falling back to a minimal `{ id }` selection for any
-/// additional discovered fields.
+/// validating scalar selections against the introspected `AgentSession` / `AgentActivity` object
+/// fields and falling back to a minimal `{ id }` selection for envelope or unknown return types
+/// to avoid false-negative rejections from speculative fields.
 pub fn build_agent_subscription_probe_operations(
-    agent_fields: &[IntrospectedField],
+    agent_schema: &AgentSessionSchemaReport,
 ) -> Vec<(String, SubscriptionOperation)> {
-    agent_fields
+    agent_schema
+        .agent_subscription_fields
         .iter()
         .enumerate()
         .map(|(idx, field)| {
-            let op =
-                default_agent_session_subscription_for_field(&field.name).unwrap_or_else(|| {
-                    SubscriptionOperation::new(
-                        format!("agent-probe-{idx}"),
-                        format!(
-                            "subscription DispatchAgentProbe{idx} {{ {} {{ id }} }}",
-                            field.name
-                        ),
+            let op_id = DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS
+                .iter()
+                .find(|(root_field, _, _)| *root_field == field.name)
+                .map(|(_, id, _)| (*id).to_string())
+                .unwrap_or_else(|| format!("agent-probe-{idx}"));
+
+            let selection = match unwrap_graphql_type_name(&field.return_type) {
+                "AgentSession" if !agent_schema.agent_session_type_fields.is_empty() => {
+                    validated_scalar_selection(
+                        &["id", "createdAt", "updatedAt", "status"],
+                        &agent_schema.agent_session_type_fields,
                     )
-                });
+                }
+                "AgentActivity" if !agent_schema.agent_activity_type_fields.is_empty() => {
+                    validated_scalar_selection(
+                        &["id", "createdAt", "ephemeral", "updatedAt"],
+                        &agent_schema.agent_activity_type_fields,
+                    )
+                }
+                _ => "id".to_string(),
+            };
+
+            let op = SubscriptionOperation::new(
+                op_id,
+                format!(
+                    "subscription DispatchAgentProbe{idx} {{ {} {{ {selection} }} }}",
+                    field.name
+                ),
+            );
             (field.name.clone(), op)
         })
         .collect()
@@ -1503,35 +1546,43 @@ impl LinearSubscriptionClient {
                                             "subscription terminated with server error"
                                         );
                                         active_subscriptions.remove(&id);
-                                        match try_resubscribe_or_disconnect(
-                                            &id,
-                                            &op_map,
-                                            &mut active_subscriptions,
-                                            &mut resubscribe_attempts,
-                                            &mut ws_stream,
-                                            io_timeout,
-                                            raw_secret,
-                                        )
-                                        .await?
-                                        {
-                                            ResubscribeOutcome::Ignored => {}
-                                            ResubscribeOutcome::Resubscribed => {
-                                                if catchup_enabled {
-                                                    catchup_generation =
-                                                        catchup_generation.saturating_add(1);
-                                                    record_disconnect_floor(
-                                                        &mut pending_catchup,
-                                                        &live_watermarks,
-                                                        &unseen_resource_floors,
-                                                        tracked_resources,
-                                                    );
-                                                    catchup_retry_sleep = None;
+                                        if !active_subscriptions.is_empty() {
+                                            tracing::warn!(
+                                                operation_id = %id,
+                                                active_remaining = active_subscriptions.len(),
+                                                "marking rejected subscription inactive while sibling subscriptions remain active"
+                                            );
+                                        } else {
+                                            match try_resubscribe_or_disconnect(
+                                                &id,
+                                                &op_map,
+                                                &mut active_subscriptions,
+                                                &mut resubscribe_attempts,
+                                                &mut ws_stream,
+                                                io_timeout,
+                                                raw_secret,
+                                            )
+                                            .await?
+                                            {
+                                                ResubscribeOutcome::Ignored => {}
+                                                ResubscribeOutcome::Resubscribed => {
+                                                    if catchup_enabled {
+                                                        catchup_generation =
+                                                            catchup_generation.saturating_add(1);
+                                                        record_disconnect_floor(
+                                                            &mut pending_catchup,
+                                                            &live_watermarks,
+                                                            &unseen_resource_floors,
+                                                            tracked_resources,
+                                                        );
+                                                        catchup_retry_sleep = None;
+                                                    }
                                                 }
-                                            }
-                                            ResubscribeOutcome::Reconnect => {
-                                                close_ws_gracefully(&mut ws_stream, io_timeout)
-                                                    .await;
-                                                break;
+                                                ResubscribeOutcome::Reconnect => {
+                                                    close_ws_gracefully(&mut ws_stream, io_timeout)
+                                                        .await;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -1541,35 +1592,43 @@ impl LinearSubscriptionClient {
                                             "server unexpectedly completed active subscription"
                                         );
                                         active_subscriptions.remove(&id);
-                                        match try_resubscribe_or_disconnect(
-                                            &id,
-                                            &op_map,
-                                            &mut active_subscriptions,
-                                            &mut resubscribe_attempts,
-                                            &mut ws_stream,
-                                            io_timeout,
-                                            raw_secret,
-                                        )
-                                        .await?
-                                        {
-                                            ResubscribeOutcome::Ignored => {}
-                                            ResubscribeOutcome::Resubscribed => {
-                                                if catchup_enabled {
-                                                    catchup_generation =
-                                                        catchup_generation.saturating_add(1);
-                                                    record_disconnect_floor(
-                                                        &mut pending_catchup,
-                                                        &live_watermarks,
-                                                        &unseen_resource_floors,
-                                                        tracked_resources,
-                                                    );
-                                                    catchup_retry_sleep = None;
+                                        if !active_subscriptions.is_empty() {
+                                            tracing::warn!(
+                                                operation_id = %id,
+                                                active_remaining = active_subscriptions.len(),
+                                                "marking rejected subscription inactive while sibling subscriptions remain active"
+                                            );
+                                        } else {
+                                            match try_resubscribe_or_disconnect(
+                                                &id,
+                                                &op_map,
+                                                &mut active_subscriptions,
+                                                &mut resubscribe_attempts,
+                                                &mut ws_stream,
+                                                io_timeout,
+                                                raw_secret,
+                                            )
+                                            .await?
+                                            {
+                                                ResubscribeOutcome::Ignored => {}
+                                                ResubscribeOutcome::Resubscribed => {
+                                                    if catchup_enabled {
+                                                        catchup_generation =
+                                                            catchup_generation.saturating_add(1);
+                                                        record_disconnect_floor(
+                                                            &mut pending_catchup,
+                                                            &live_watermarks,
+                                                            &unseen_resource_floors,
+                                                            tracked_resources,
+                                                        );
+                                                        catchup_retry_sleep = None;
+                                                    }
                                                 }
-                                            }
-                                            ResubscribeOutcome::Reconnect => {
-                                                close_ws_gracefully(&mut ws_stream, io_timeout)
-                                                    .await;
-                                                break;
+                                                ResubscribeOutcome::Reconnect => {
+                                                    close_ws_gracefully(&mut ws_stream, io_timeout)
+                                                        .await;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -1577,7 +1636,13 @@ impl LinearSubscriptionClient {
                                         tracing::debug!("ignoring duplicate connection_ack");
                                     }
                                     Err(err) => {
-                                        tracing::warn!(error = %err, "ignoring malformed graphql-transport-ws frame");
+                                        tracing::warn!(
+                                            error = %redact_secret_occurrences(
+                                                &err.to_string(),
+                                                raw_secret,
+                                            ),
+                                            "ignoring malformed graphql-transport-ws frame"
+                                        );
                                     }
                                 }
                             }
@@ -1968,10 +2033,19 @@ where
 
     let attempts = resubscribe_attempts.entry(op.id.clone()).or_insert(0);
     if *attempts >= MAX_IN_SESSION_RESUBSCRIBES {
+        if !active_subscriptions.is_empty() {
+            tracing::warn!(
+                operation_id = %op.id,
+                attempts = *attempts,
+                active_remaining = active_subscriptions.len(),
+                "in-session resubscribe retries exhausted; isolating terminated subscription while sibling subscriptions remain active"
+            );
+            return Ok(ResubscribeOutcome::Ignored);
+        }
         tracing::warn!(
             operation_id = %op.id,
             attempts = *attempts,
-            "in-session resubscribe retries exhausted; reconnecting"
+            "in-session resubscribe retries exhausted and no active subscriptions remain; reconnecting"
         );
         return Ok(ResubscribeOutcome::Reconnect);
     }
@@ -3374,9 +3448,61 @@ mod tests {
         assert_eq!(activity_events[0].entity_id, "aa-200");
 
         let defaults = default_agent_session_subscriptions();
-        assert_eq!(defaults.len(), 3);
+        assert_eq!(defaults.len(), 4);
         assert!(default_agent_session_subscription_for_field("agentSessionCreated").is_some());
+        assert!(default_agent_session_subscription_for_field("agentSessionPrompted").is_some());
         assert!(default_agent_session_subscription_for_field("agentActivityCreated").is_some());
+
+        // `build_agent_subscription_probe_operations` validates selections against introspected
+        // fields (omitting speculative `updatedAt` on append-only `AgentActivity` and falling
+        // back to minimal `{ id }` for envelope return types).
+        let probe_schema = AgentSessionSchemaReport {
+            viewer_is_app: Some(true),
+            agent_subscription_fields: vec![
+                crate::linear_subscriptions::IntrospectedField {
+                    name: "agentSessionCreated".into(),
+                    description: None,
+                    return_type: "AgentSession!".into(),
+                    arg_names: vec![],
+                },
+                crate::linear_subscriptions::IntrospectedField {
+                    name: "agentActivityCreated".into(),
+                    description: None,
+                    return_type: "AgentActivity!".into(),
+                    arg_names: vec![],
+                },
+                crate::linear_subscriptions::IntrospectedField {
+                    name: "agentSessionEvent".into(),
+                    description: None,
+                    return_type: "AgentSessionEventPayload!".into(),
+                    arg_names: vec![],
+                },
+            ],
+            agent_query_fields: vec![],
+            agent_mutation_fields: vec![],
+            agent_session_type_fields: vec!["id".into(), "createdAt".into(), "status".into()],
+            agent_activity_type_fields: vec!["id".into(), "createdAt".into(), "ephemeral".into()],
+            graphql_errors: vec![],
+        };
+        let probe_ops = build_agent_subscription_probe_operations(&probe_schema);
+        assert_eq!(probe_ops.len(), 3);
+        assert!(
+            probe_ops[0]
+                .1
+                .payload
+                .query
+                .contains("{ id createdAt status }")
+        );
+        assert!(!probe_ops[0].1.payload.query.contains("updatedAt"));
+        assert!(
+            probe_ops[1]
+                .1
+                .payload
+                .query
+                .contains("{ id createdAt ephemeral }")
+        );
+        assert!(!probe_ops[1].1.payload.query.contains("updatedAt"));
+        assert!(probe_ops[2].1.payload.query.contains("{ id }"));
 
         // Envelope payloads using Linear's `"created"` action normalize to `"create"`.
         let envelope_created = json!({

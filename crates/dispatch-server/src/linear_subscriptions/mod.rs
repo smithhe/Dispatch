@@ -301,6 +301,12 @@ impl LinearSubscriptionConfig {
                 self.auth.credential_env_key(),
             ));
         }
+        if http::header::HeaderValue::from_str(&self.auth.authorization_header_value()).is_err() {
+            return Err(LinearSyncError::InvalidConfig {
+                field: self.auth.credential_env_key(),
+                reason: "credential contains invalid HTTP header characters".to_string(),
+            });
+        }
         validate_endpoint_url(&self.http_url, "https", "http", "LINEAR_GRAPHQL_URL")?;
         validate_endpoint_url(&self.ws_url, "wss", "ws", "LINEAR_WS_URL")?;
 
@@ -854,17 +860,31 @@ pub fn evaluate_private_subscription_gate(
     (passes, summary)
 }
 
-/// Evaluates whether the schema, OAuth WebSocket probe, and `agentSession*` subscription probes
-/// satisfy the outbound `AgentSession` GraphQL subscription capability gate.
+/// Evaluates whether the schema, OAuth WebSocket probe, `agentSession*` subscription probes,
+/// and optional `AgentSession` catch-up probe satisfy the outbound `AgentSession` GraphQL
+/// subscription capability gate.
 pub fn evaluate_agent_session_gate(
     schema: &SchemaIntrospectionReport,
     agent_schema: &AgentSessionSchemaReport,
     websocket: &WebSocketProbeResult,
     agent_probes: &[AgentSubscriptionProbeResult],
+    agent_session_catchup: Option<&CatchUpProbeResult>,
 ) -> (bool, Option<String>) {
     let mut gaps = Vec::new();
     if !schema.viewer_authenticated {
         gaps.push("OAuth credential failed viewer authentication".to_string());
+    }
+    if agent_schema.viewer_is_app != Some(true) {
+        gaps.push(format!(
+            "Authenticated Linear viewer is not confirmed as an `actor=app` OAuth application (`viewer.app` = {:?})",
+            agent_schema.viewer_is_app
+        ));
+    }
+    if !agent_schema.graphql_errors.is_empty() {
+        gaps.push(format!(
+            "AgentSession schema introspection returned GraphQL errors: {}",
+            agent_schema.graphql_errors.join("; ")
+        ));
     }
     if !websocket.upgrade_succeeded || !websocket.connection_ack_received {
         let detail = websocket
@@ -921,6 +941,69 @@ pub fn evaluate_agent_session_gate(
         }
     }
 
+    // Verify follow-up `prompted` coverage: require `agentSessionPrompted` if exposed by the
+    // schema, or fall back to confirming `agentSessionUpdated` is exposed and accepted.
+    let has_agent_session_prompted = agent_schema
+        .agent_subscription_fields
+        .iter()
+        .any(|f| f.name == "agentSessionPrompted");
+    let has_agent_session_updated = agent_schema
+        .agent_subscription_fields
+        .iter()
+        .any(|f| f.name == "agentSessionUpdated");
+    if has_agent_session_prompted {
+        match agent_probes
+            .iter()
+            .find(|p| p.field_name == "agentSessionPrompted")
+        {
+            None => gaps
+                .push("`agentSessionPrompted` subscription operation was not probed".to_string()),
+            Some(probe) if !probe.accepted => {
+                let reason = probe
+                    .error
+                    .as_deref()
+                    .unwrap_or("subscription rejected by server");
+                gaps.push(format!(
+                    "`agentSessionPrompted` GraphQL subscription was rejected: {reason}"
+                ));
+            }
+            Some(_) => {}
+        }
+    } else if has_agent_session_updated {
+        match agent_probes
+            .iter()
+            .find(|p| p.field_name == "agentSessionUpdated")
+        {
+            None => gaps.push(
+                "`agentSessionUpdated` follow-up subscription operation was not probed".to_string(),
+            ),
+            Some(probe) if !probe.accepted => {
+                let reason = probe
+                    .error
+                    .as_deref()
+                    .unwrap_or("subscription rejected by server");
+                gaps.push(format!(
+                    "`agentSessionUpdated` follow-up GraphQL subscription was rejected: {reason}"
+                ));
+            }
+            Some(_) => {}
+        }
+    } else {
+        gaps.push(
+            "GraphQL root subscriptionType exposes neither `agentSessionPrompted` nor `agentSessionUpdated` for follow-up events".to_string(),
+        );
+    }
+
+    if let Some(catchup) = agent_session_catchup
+        && !catchup.succeeded
+    {
+        let detail = catchup
+            .error
+            .clone()
+            .unwrap_or_else(|| "unknown catch-up error".to_string());
+        gaps.push(format!("AgentSession HTTP catch-up probe failed: {detail}"));
+    }
+
     let passes = gaps.is_empty();
     let summary = if gaps.is_empty() {
         None
@@ -934,6 +1017,11 @@ pub fn evaluate_agent_session_gate(
 /// (matching both `"create"` and Linear's `"created"` event action).
 pub fn is_create_action(action: &str) -> bool {
     action.eq_ignore_ascii_case("create") || action.eq_ignore_ascii_case("created")
+}
+
+/// Returns `true` if a normalized or envelope action represents a follow-up user prompt.
+pub fn is_prompted_action(action: &str) -> bool {
+    action.eq_ignore_ascii_case("prompted")
 }
 
 const fn default_true() -> bool {
@@ -952,11 +1040,19 @@ pub struct AgentSessionLatencyMeasurement {
     pub has_authoritative_timestamp: bool,
     pub observed_at: DateTime<Utc>,
     pub delivery_latency_ms: i64,
+    #[serde(default)]
+    pub delivery_clock_skew_negative: bool,
     pub within_10s_sla: bool,
     pub ack_attempted: bool,
     pub ack_succeeded: Option<bool>,
     pub ack_rpc_latency_ms: Option<u64>,
     pub end_to_end_ack_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_end_to_end_ack_ms: Option<i64>,
+    #[serde(default)]
+    pub ack_latency_server_anchored: bool,
+    #[serde(default)]
+    pub ack_clock_skew_negative: bool,
     pub ack_within_2s_target: Option<bool>,
     pub ack_within_10s_sla: Option<bool>,
     pub ack_error: Option<String>,
@@ -975,6 +1071,7 @@ impl AgentSessionLatencyMeasurement {
             (event.updated_at, event.has_server_timestamp)
         };
         let delivery_latency_ms = (event.observed_at - event_timestamp).num_milliseconds();
+        let delivery_clock_skew_negative = delivery_latency_ms < 0;
         Self {
             resource: event.resource,
             action: event.action.clone(),
@@ -983,12 +1080,17 @@ impl AgentSessionLatencyMeasurement {
             has_authoritative_timestamp,
             observed_at: event.observed_at,
             delivery_latency_ms,
+            delivery_clock_skew_negative,
             within_10s_sla: has_authoritative_timestamp
+                && !delivery_clock_skew_negative
                 && delivery_latency_ms <= LINEAR_AGENT_SESSION_SLA_MS,
             ack_attempted: false,
             ack_succeeded: None,
             ack_rpc_latency_ms: None,
             end_to_end_ack_ms: None,
+            local_end_to_end_ack_ms: None,
+            ack_latency_server_anchored: false,
+            ack_clock_skew_negative: false,
             ack_within_2s_target: None,
             ack_within_10s_sla: None,
             ack_error: None,
@@ -1002,23 +1104,39 @@ impl AgentSessionLatencyMeasurement {
             && is_create_action(&self.action)
     }
 
+    pub fn is_live_agent_session_prompted(&self) -> bool {
+        self.resource == ResourceKind::AgentSession
+            && self.source == EventSource::Subscription
+            && is_prompted_action(&self.action)
+    }
+
     pub fn record_ack_success(&mut self, ack: &AgentActivityAckResult) {
-        let end_to_end_ack_ms = (ack.completed_at - self.event_timestamp).num_milliseconds();
+        let local_end_to_end_ack_ms = (ack.completed_at - self.event_timestamp).num_milliseconds();
+        let server_end_to_end_ack_ms = ack
+            .created_at
+            .map(|ack_created| (ack_created - self.event_timestamp).num_milliseconds());
+        let end_to_end_ack_ms = server_end_to_end_ack_ms.unwrap_or(local_end_to_end_ack_ms);
+        let ack_latency_server_anchored = server_end_to_end_ack_ms.is_some();
+        let ack_clock_skew_negative = end_to_end_ack_ms < 0 || local_end_to_end_ack_ms < 0;
+        let sla_delta_valid = self.has_authoritative_timestamp && end_to_end_ack_ms >= 0;
+
         self.ack_attempted = true;
         self.ack_succeeded = Some(ack.success);
         self.ack_rpc_latency_ms = Some(ack.rpc_latency_ms);
         self.end_to_end_ack_ms = Some(end_to_end_ack_ms);
-        self.ack_within_2s_target = Some(
-            self.has_authoritative_timestamp
-                && ack.success
-                && end_to_end_ack_ms <= TARGET_IMMEDIATE_ACK_MS,
-        );
+        self.local_end_to_end_ack_ms = Some(local_end_to_end_ack_ms);
+        self.ack_latency_server_anchored = ack_latency_server_anchored;
+        self.ack_clock_skew_negative = ack_clock_skew_negative;
+        self.ack_within_2s_target =
+            Some(ack.success && sla_delta_valid && end_to_end_ack_ms <= TARGET_IMMEDIATE_ACK_MS);
         self.ack_within_10s_sla = Some(
-            self.has_authoritative_timestamp
-                && ack.success
-                && end_to_end_ack_ms <= LINEAR_AGENT_SESSION_SLA_MS,
+            ack.success && sla_delta_valid && end_to_end_ack_ms <= LINEAR_AGENT_SESSION_SLA_MS,
         );
-        self.ack_error = None;
+        self.ack_error = if ack.success {
+            None
+        } else {
+            Some("agentActivityCreate returned success=false".to_string())
+        };
     }
 
     pub fn record_ack_failure(&mut self, error: String) {
@@ -1050,6 +1168,8 @@ pub struct LiveProbeReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_subscription_probes: Vec<AgentSubscriptionProbeResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_prompted_probe_accepted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passes_agent_session_gate: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_gap_summary: Option<String>,
@@ -1074,21 +1194,9 @@ pub fn redact_secret_occurrences(input: &str, secret: &str) -> String {
 fn redact_bearer_tokens(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(idx) = find_ascii_case_insensitive(rest, "bearer ") {
-        result.push_str(&rest[..idx]);
-        result.push_str(&rest[idx..idx + 7]);
-        let after_prefix = &rest[idx + 7..];
-        let trimmed_ws_len = after_prefix
-            .bytes()
-            .take_while(|b| b.is_ascii_whitespace())
-            .count();
-        result.push_str(&after_prefix[..trimmed_ws_len]);
-        let token_start = &after_prefix[trimmed_ws_len..];
-        if let Some(stripped) = token_start.strip_prefix("[REDACTED]") {
-            result.push_str("[REDACTED]");
-            rest = stripped;
-            continue;
-        }
+    while let Some((start, token_offset)) = find_bearer_prefix(rest) {
+        result.push_str(&rest[..token_offset]);
+        let token_start = &rest[token_offset..];
         let token_len = token_start
             .bytes()
             .take_while(|b| {
@@ -1105,6 +1213,7 @@ fn redact_bearer_tokens(input: &str) -> String {
             result.push_str("[REDACTED]");
             rest = &token_start[token_len..];
         } else {
+            let _ = start;
             rest = token_start;
         }
     }
@@ -1112,15 +1221,23 @@ fn redact_bearer_tokens(input: &str) -> String {
     result
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let needle = needle_lower.as_bytes();
+/// Finds the next ASCII case-insensitive `"bearer"` followed by RFC 9110 optional horizontal
+/// whitespace (`' '` or `'\t'`), returning `(start_of_bearer, start_of_token)`.
+fn find_bearer_prefix(haystack: &str) -> Option<(usize, usize)> {
+    const BEARER: &[u8] = b"bearer";
     let bytes = haystack.as_bytes();
-    if needle.is_empty() || bytes.len() < needle.len() {
+    if bytes.len() <= BEARER.len() {
         return None;
     }
-    for i in 0..=(bytes.len() - needle.len()) {
-        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(i);
+    for i in 0..(bytes.len() - BEARER.len()) {
+        if bytes[i..i + BEARER.len()].eq_ignore_ascii_case(BEARER)
+            && matches!(bytes[i + BEARER.len()], b' ' | b'\t')
+        {
+            let mut end = i + BEARER.len();
+            while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+                end += 1;
+            }
+            return Some((i, end));
         }
     }
     None
@@ -1452,10 +1569,34 @@ mod tests {
             "upstream rejected Authorization: Bearer [REDACTED] and Bearer [REDACTED]"
         );
 
+        // RFC 9110 tab OWS and dotted/suffixed `lin_oauth_` tokens must be redacted completely.
+        let tab_and_dotted = redact_secret_occurrences(
+            "headers: Bearer\topaque_tab_secret.999 and Bearer lin_oauth_abc.def.ghi and Bearer lin_oauth_foo/bar+baz=123",
+            "",
+        );
+        assert!(!tab_and_dotted.contains("opaque_tab_secret"));
+        assert!(!tab_and_dotted.contains(".def.ghi"));
+        assert!(!tab_and_dotted.contains("/bar+baz=123"));
+        assert_eq!(
+            tab_and_dotted,
+            "headers: Bearer\t[REDACTED] and Bearer [REDACTED] and Bearer [REDACTED]"
+        );
+
         let empty_oauth = LinearSubscriptionConfig::new(LinearAuth::oauth_bearer("Bearer   "));
         assert!(matches!(
             empty_oauth,
             Err(LinearSyncError::MissingCredential("LINEAR_OAUTH_TOKEN"))
+        ));
+
+        // Multi-line or header-invalid tokens fail fast in `LinearSubscriptionConfig::validate()`.
+        let multiline_oauth =
+            LinearSubscriptionConfig::new(LinearAuth::oauth_bearer("tok_line1\ntok_line2"));
+        assert!(matches!(
+            multiline_oauth,
+            Err(LinearSyncError::InvalidConfig {
+                field: "LINEAR_OAUTH_TOKEN",
+                ..
+            })
         ));
     }
 
@@ -1468,12 +1609,20 @@ mod tests {
             query_type_name: Some("Query".into()),
             mutation_type_name: Some("Mutation".into()),
             subscription_type_name: Some("Subscription".into()),
-            subscription_fields: vec![IntrospectedField {
-                name: "agentSessionCreated".into(),
-                description: None,
-                return_type: "AgentSession".into(),
-                arg_names: vec![],
-            }],
+            subscription_fields: vec![
+                IntrospectedField {
+                    name: "agentSessionCreated".into(),
+                    description: None,
+                    return_type: "AgentSession".into(),
+                    arg_names: vec![],
+                },
+                IntrospectedField {
+                    name: "agentSessionPrompted".into(),
+                    description: None,
+                    return_type: "AgentSession".into(),
+                    arg_names: vec![],
+                },
+            ],
             subscription_object_type_kind: Some("OBJECT".into()),
             subscription_object_field_names: vec![],
             graphql_errors: vec![],
@@ -1503,16 +1652,69 @@ mod tests {
             response_body_snippet: None,
             error: None,
         };
-        let accepted = vec![AgentSubscriptionProbeResult {
-            field_name: "agentSessionCreated".into(),
-            operation_id: "agent-session-created".into(),
-            accepted: true,
-            error: None,
-        }];
+        let accepted = vec![
+            AgentSubscriptionProbeResult {
+                field_name: "agentSessionCreated".into(),
+                operation_id: "agent-session-created".into(),
+                accepted: true,
+                error: None,
+            },
+            AgentSubscriptionProbeResult {
+                field_name: "agentSessionPrompted".into(),
+                operation_id: "agent-session-prompted".into(),
+                accepted: true,
+                error: None,
+            },
+        ];
         let (pass, summary) =
-            evaluate_agent_session_gate(&base_schema, &agent_schema, &ws_ok, &accepted);
+            evaluate_agent_session_gate(&base_schema, &agent_schema, &ws_ok, &accepted, None);
         assert!(pass, "expected pass, got {summary:?}");
         assert!(summary.is_none());
+
+        // Non-app viewers (Personal API key or `actor=user` OAuth) must fail the gate.
+        let mut user_schema = agent_schema.clone();
+        user_schema.viewer_is_app = Some(false);
+        let (pass, summary) =
+            evaluate_agent_session_gate(&base_schema, &user_schema, &ws_ok, &accepted, None);
+        assert!(!pass);
+        assert!(summary.as_deref().is_some_and(|s| s.contains("actor=app")));
+
+        // Non-empty `agent_schema.graphql_errors` must fail closed.
+        let mut errored_schema = agent_schema.clone();
+        errored_schema
+            .graphql_errors
+            .push("complexity limit exceeded".into());
+        let (pass, summary) =
+            evaluate_agent_session_gate(&base_schema, &errored_schema, &ws_ok, &accepted, None);
+        assert!(!pass);
+        assert!(
+            summary
+                .as_deref()
+                .is_some_and(|s| s.contains("complexity limit exceeded"))
+        );
+
+        // Failed optional `agent_session_catchup` must fail closed when requested.
+        let failed_catchup = CatchUpProbeResult {
+            succeeded: false,
+            latency_ms: 10,
+            since: Utc::now(),
+            recovered_count: 0,
+            sample_shapes: vec![],
+            error: Some("agentSessions forbidden".into()),
+        };
+        let (pass, summary) = evaluate_agent_session_gate(
+            &base_schema,
+            &agent_schema,
+            &ws_ok,
+            &accepted,
+            Some(&failed_catchup),
+        );
+        assert!(!pass);
+        assert!(
+            summary
+                .as_deref()
+                .is_some_and(|s| s.contains("agentSessions forbidden"))
+        );
 
         let rejected_created_only_updated_accepted = vec![
             AgentSubscriptionProbeResult {
@@ -1533,6 +1735,7 @@ mod tests {
             &agent_schema,
             &ws_ok,
             &rejected_created_only_updated_accepted,
+            None,
         );
         assert!(!pass);
         assert!(
@@ -1573,9 +1776,36 @@ mod tests {
             completed_at: observed + ChronoDuration::milliseconds(140),
             created_at: Some(observed + ChronoDuration::milliseconds(100)),
         });
-        assert_eq!(measurement.end_to_end_ack_ms, Some(225));
+        // Uses authoritative server-to-server `ack.created_at - event.created_at` (185 ms),
+        // keeping local `completed_at - event.created_at` (225 ms) as diagnostic.
+        assert_eq!(measurement.end_to_end_ack_ms, Some(185));
+        assert_eq!(measurement.local_end_to_end_ack_ms, Some(225));
+        assert!(measurement.ack_latency_server_anchored);
+        assert!(!measurement.ack_clock_skew_negative);
         assert_eq!(measurement.ack_within_2s_target, Some(true));
         assert_eq!(measurement.ack_within_10s_sla, Some(true));
+
+        // Lagging host clock (`completed_at < event.created_at`): without server `ack.created_at`,
+        // negative local latency fails closed instead of falsely passing the 2s/10s SLA.
+        let mut skewed = AgentSessionLatencyMeasurement::from_event(&event);
+        skewed.record_ack_success(&AgentActivityAckResult {
+            success: true,
+            rpc_latency_ms: 50,
+            completed_at: created - ChronoDuration::milliseconds(300),
+            created_at: None,
+        });
+        assert!(!skewed.ack_latency_server_anchored);
+        assert!(skewed.ack_clock_skew_negative);
+        assert_eq!(skewed.end_to_end_ack_ms, Some(-300));
+        assert_eq!(skewed.ack_within_2s_target, Some(false));
+        assert_eq!(skewed.ack_within_10s_sla, Some(false));
+
+        // Negative delivery clock skew (`observed_at < created_at`) also flags skew & fails closed.
+        let mut skewed_delivery_evt = event.clone();
+        skewed_delivery_evt.observed_at = created - ChronoDuration::milliseconds(200);
+        let skewed_delivery = AgentSessionLatencyMeasurement::from_event(&skewed_delivery_evt);
+        assert!(skewed_delivery.delivery_clock_skew_negative);
+        assert!(!skewed_delivery.within_10s_sla);
 
         let mut update_event = event.clone();
         update_event.action = "update".into();

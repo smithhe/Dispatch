@@ -59,6 +59,28 @@ query DispatchTypeFieldsProbe($typeName: String!) {
 }
 "#;
 
+/// Lightweight root `Query`/`Mutation` field introspection omitting `description` and nested
+/// `args` so large schemas stay well under Linear's 10,000-point GraphQL complexity limit.
+const ROOT_TYPE_SLIM_FIELDS_QUERY: &str = r#"
+query DispatchRootTypeSlimFieldsProbe($typeName: String!) {
+  __type(name: $typeName) {
+    kind
+    name
+    fields {
+      name
+      type {
+        name
+        kind
+        ofType {
+          name
+          kind
+        }
+      }
+    }
+  }
+}
+"#;
+
 const ISSUES_CATCHUP_QUERY: &str = r#"
 query DispatchCatchUpIssues($since: DateTimeOrDuration!, $first: Int!, $after: String) {
   issues(
@@ -488,7 +510,7 @@ impl LinearHttpClient {
         if let Some(ref query_type) = base_schema.query_type_name {
             match self
                 .post_graphql(
-                    TYPE_FIELDS_INTROSPECTION_QUERY,
+                    ROOT_TYPE_SLIM_FIELDS_QUERY,
                     json!({ "typeName": query_type }),
                 )
                 .await
@@ -517,7 +539,7 @@ impl LinearHttpClient {
         if let Some(ref mutation_type) = base_schema.mutation_type_name {
             match self
                 .post_graphql(
-                    TYPE_FIELDS_INTROSPECTION_QUERY,
+                    ROOT_TYPE_SLIM_FIELDS_QUERY,
                     json!({ "typeName": mutation_type }),
                 )
                 .await
@@ -811,6 +833,7 @@ impl LinearHttpClient {
         let mut pages_fetched = 0_usize;
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut earliest_server_time: Option<(DateTime<Utc>, Instant)> = None;
+        let mut prev_updated_at: Option<DateTime<Utc>> = None;
 
         loop {
             pages_fetched = pages_fetched.saturating_add(1);
@@ -864,6 +887,7 @@ impl LinearHttpClient {
                 resource,
                 observed_at,
                 local_since,
+                &mut prev_updated_at,
                 out,
             )?;
 
@@ -1116,14 +1140,16 @@ async fn read_bounded_body_truncating(
 
 /// Collects normalized events from a connection's `nodes` array.
 /// When `local_since` is `Some(watermark)` (for descending `orderBy: updatedAt` connections that
-/// do not expose a server-side `filter` argument), nodes older than `watermark` are skipped and
-/// the function returns `Ok(true)` once the watermark boundary is crossed.
+/// do not expose a server-side `filter` argument), verifies monotonic non-increasing `updatedAt`
+/// ordering across nodes and pages, skips nodes older than `watermark`, and returns `Ok(true)`
+/// once the watermark boundary is crossed.
 fn collect_resource_nodes(
     connection: &Value,
     connection_key: &str,
     resource: ResourceKind,
     observed_at: DateTime<Utc>,
     local_since: Option<DateTime<Utc>>,
+    prev_updated_at: &mut Option<DateTime<Utc>>,
     out: &mut Vec<NormalizedLinearEvent>,
 ) -> Result<bool, LinearSyncError> {
     let nodes = connection
@@ -1162,11 +1188,21 @@ fn collect_resource_nodes(
                 ))
             })?
             .with_timezone(&Utc);
-        if let Some(since) = local_since
-            && updated_at < since
-        {
-            crossed_watermark = true;
-            break;
+        if let Some(since) = local_since {
+            if let Some(prev) = *prev_updated_at
+                && updated_at > prev
+            {
+                return Err(LinearSyncError::Decode(format!(
+                    "catch-up `{connection_key}.nodes[{idx}]` violated descending `updatedAt` order ({updated_at} > {prev})"
+                )));
+            }
+            *prev_updated_at = Some(updated_at);
+            if updated_at < since {
+                crossed_watermark = true;
+            }
+            if crossed_watermark {
+                continue;
+            }
         }
         let created_raw = node.get("createdAt").and_then(Value::as_str);
         let created_at = created_raw
