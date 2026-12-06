@@ -4960,10 +4960,77 @@ async fn scalar_run_with_reconnect_includes_agent_sessions_when_catchup_enabled(
 
 #[tokio::test]
 async fn stalled_suppressed_creation_observer_sheds_without_disconnecting_primary_streams() {
-    let base_ts = Utc::now().to_rfc3339();
-    let base_ts_ws = base_ts.clone();
+    let base_ts = Utc::now();
+    let base_ts_str = base_ts.to_rfc3339();
+    let base_ts_http = base_ts_str.clone();
+    let base_ts_ws = base_ts_str.clone();
+
+    // Serve 1030 distinct AgentSessions over catch-up (5 pages of 250 + 1 page of 30? Keep it
+    // single-page via 1030 nodes returned from mock) so their subsequent live creations are
+    // genuinely distinct catch-up-first sessions rather than same-source replays.
+    let http_router = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| {
+            let ts = base_ts_http.clone();
+            async move {
+                let query = body
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if query.contains("DispatchCatchUpAgentSessions") {
+                    let nodes: Vec<Value> = (0..1_030)
+                        .map(|idx| {
+                            json!({
+                                "id": format!("as-distinct-{idx}"),
+                                "createdAt": ts,
+                                "updatedAt": ts,
+                                "status": "pending"
+                            })
+                        })
+                        .collect();
+                    Json(json!({
+                        "data": {
+                            "agentSessions": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": nodes
+                            }
+                        }
+                    }))
+                } else if query.contains("DispatchCatchUpIssues") {
+                    Json(json!({
+                        "data": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } }
+                    }))
+                } else if query.contains("DispatchCatchUpComments") {
+                    Json(json!({
+                        "data": { "comments": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } }
+                    }))
+                } else {
+                    Json(json!({
+                        "data": { "projects": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } }
+                    }))
+                }
+            }
+        }),
+    );
+    let http_base = spawn_http_mock(http_router).await;
+
+    // Also verify `probe_catchup_windows` fails closed on empty watermarks.
+    let probe_http = LinearHttpClient::new(
+        format!("{http_base}/graphql"),
+        LinearAuth::oauth_bearer(TEST_OAUTH_TOKEN),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let empty_probe = probe_http
+        .probe_catchup_windows(&ResourceWatermarks::default(), 10)
+        .await;
+    assert!(!empty_probe.succeeded);
+    assert!(empty_probe.error.is_some());
+
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
     let ws_addr = ws_listener.local_addr().expect("addr");
+    let release_live = Arc::new(Notify::new());
+    let release_live_ws = Arc::clone(&release_live);
     let ws_server = tokio::spawn(async move {
         let (stream, _) = ws_listener.accept().await.expect("accept");
         let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_OAUTH_HEADER))
@@ -4979,18 +5046,42 @@ async fn stalled_suppressed_creation_observer_sheds_without_disconnecting_primar
         .unwrap();
         let _ = ws.next().await;
 
-        // First send one unique live AgentSession creation, then flood 1030 duplicate replays of
-        // that creation to overflow the 1024-slot observer forwarder while the observer is never
-        // drained, followed by a healthy unrelated Issue event that must still arrive without any
-        // WebSocket disconnect.
-        for _ in 0..1_031 {
+        release_live_ws.notified().await;
+
+        // First send one unique live session + 50 same-source replays (must NOT enter observer).
+        for _ in 0..51 {
             ws.send(Message::Text(
                 serde_json::to_string(&ServerMessage::Next {
                     id: "agent-session-created".into(),
                     payload: json!({
                         "data": {
                             "agentSessionCreated": {
-                                "id": "as-flood-1",
+                                "id": "as-same-source-replay",
+                                "createdAt": base_ts_ws,
+                                "updatedAt": base_ts_ws,
+                                "status": "pending"
+                            }
+                        }
+                    }),
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        }
+
+        // Now send 1030 distinct catch-up-first live creations to overflow the 1024-slot
+        // observer forwarder while the observer is stalled, followed by a healthy Issue update
+        // that must still arrive on the same WebSocket connection.
+        for idx in 0..1_030 {
+            ws.send(Message::Text(
+                serde_json::to_string(&ServerMessage::Next {
+                    id: "agent-session-created".into(),
+                    payload: json!({
+                        "data": {
+                            "agentSessionCreated": {
+                                "id": format!("as-distinct-{idx}"),
                                 "createdAt": base_ts_ws,
                                 "updatedAt": base_ts_ws,
                                 "status": "pending"
@@ -5031,8 +5122,9 @@ async fn stalled_suppressed_creation_observer_sheds_without_disconnecting_primar
 
     let mut cfg =
         LinearSubscriptionConfig::new(LinearAuth::oauth_bearer(TEST_OAUTH_TOKEN)).expect("cfg");
-    cfg.http_url = "http://127.0.0.1:1/graphql".to_string();
+    cfg.http_url = format!("{http_base}/graphql");
     cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.enable_agent_session_catchup = true;
     cfg.handshake_timeout = Duration::from_millis(200);
     cfg.keepalive_timeout = Duration::from_millis(200);
 
@@ -5041,7 +5133,7 @@ async fn stalled_suppressed_creation_observer_sheds_without_disconnecting_primar
     let ws_client = LinearSubscriptionClient::new(cfg)
         .expect("ws")
         .with_suppressed_live_creation_observer(observer_tx);
-    let (event_tx, mut event_rx) = mpsc::channel(16);
+    let (event_tx, mut event_rx) = mpsc::channel(2_048);
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
 
     let runner = tokio::spawn(async move {
@@ -5053,19 +5145,29 @@ async fn stalled_suppressed_creation_observer_sheds_without_disconnecting_primar
                 )],
                 event_tx,
                 cmd_rx,
-                None,
-                None,
+                Some(base_ts - chrono::Duration::seconds(5)),
+                Some(probe_http),
                 Some(1),
             )
             .await
             .expect("runner")
     });
 
-    let first = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+    // Drain all 1030 catch-up AgentSessions before releasing live frames.
+    for _ in 0..1_030 {
+        let evt = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .expect("catchup agent session")
+            .expect("event");
+        assert_eq!(evt.source, EventSource::CatchUpQuery);
+    }
+    release_live.notify_one();
+
+    let first_live = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
         .await
-        .expect("first agent session")
+        .expect("unique live session")
         .expect("event");
-    assert_eq!(first.entity_id, "as-flood-1");
+    assert_eq!(first_live.entity_id, "as-same-source-replay");
 
     let healthy_issue = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
         .await
@@ -5080,6 +5182,6 @@ async fn stalled_suppressed_creation_observer_sheds_without_disconnecting_primar
     assert_eq!(metrics.reconnect_attempts, 0);
     assert!(
         metrics.suppressed_observer_dropped > 0,
-        "expected overflowed observer notifications to be shed and counted"
+        "expected distinct catch-up-first observer overflow notifications to be shed and counted"
     );
 }

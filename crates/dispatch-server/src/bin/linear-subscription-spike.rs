@@ -419,14 +419,22 @@ async fn run_probe(
         .probe_websocket_endpoint_with_subscription(probe_operation.as_ref())
         .await;
     let since = Utc::now() - ChronoDuration::minutes(catchup_lookback_mins.max(1));
-    let catchup_windows = if config.enable_agent_session_catchup {
-        ResourceWatermarks::uniform_with_agent_sessions(Some(since))
-    } else {
-        ResourceWatermarks::uniform(Some(since))
-    };
     let catchup = http_client
-        .probe_catchup_windows(&catchup_windows, config.catchup_limit_per_resource)
+        .probe_catchup(since, config.catchup_limit_per_resource)
         .await;
+    let agent_session_catchup = if config.enable_agent_session_catchup {
+        let agent_windows = ResourceWatermarks {
+            agent_sessions: Some(since),
+            ..Default::default()
+        };
+        Some(
+            http_client
+                .probe_catchup_windows(&agent_windows, config.catchup_limit_per_resource)
+                .await,
+        )
+    } else {
+        None
+    };
 
     let (passes_private_subscription_gate, gap_summary) =
         evaluate_private_subscription_gate(&schema, &websocket, &catchup);
@@ -468,6 +476,7 @@ async fn run_probe(
         passes_private_subscription_gate,
         gap_summary,
         agent_session_schema,
+        agent_session_catchup,
         agent_subscription_probes,
         passes_agent_session_gate,
         agent_session_gap_summary,
@@ -541,7 +550,8 @@ async fn run_watch(
     drop(ws_client);
     let (events, agent_measurements) = collector.await.unwrap_or_default();
 
-    let sla_summary = summarize_agent_session_sla(&agent_measurements);
+    let sla_summary =
+        summarize_agent_session_sla(&agent_measurements, metrics.suppressed_observer_dropped);
 
     let output = serde_json::json!({
         "watched_at": Utc::now(),
@@ -568,6 +578,7 @@ async fn run_watch(
 
 fn summarize_agent_session_sla(
     agent_measurements: &[AgentSessionLatencyMeasurement],
+    suppressed_observer_dropped: u64,
 ) -> serde_json::Value {
     let live_creations: Vec<&AgentSessionLatencyMeasurement> = agent_measurements
         .iter()
@@ -610,6 +621,7 @@ fn summarize_agent_session_sla(
     serde_json::json!({
         "observed_count": agent_measurements.len(),
         "live_creations_observed": live_creations.len(),
+        "suppressed_observer_dropped": suppressed_observer_dropped,
         "max_delivery_latency_ms": max_delivery_latency_ms,
         "all_within_10s_sla": all_within_10s_sla,
         "acks_attempted": acked_measurements.len(),
@@ -634,6 +646,7 @@ async fn collect_watch_events(
     let mut agent_measurements = Vec::new();
     let mut observed_live_creations = HashSet::new();
     let mut acked_sessions = HashSet::new();
+    let mut pending_ack_indices = HashSet::new();
     let ack_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_ACK_REQUESTS));
     let mut ack_tasks = JoinSet::new();
     let mut event_closed = false;
@@ -671,7 +684,9 @@ async fn collect_watch_events(
                                     measurement_idx,
                                     ack_thought,
                                     ack_timeout,
+                                    &mut agent_measurements,
                                     &mut acked_sessions,
+                                    &mut pending_ack_indices,
                                     &ack_http_client,
                                     &raw_secret,
                                     &ack_semaphore,
@@ -700,7 +715,9 @@ async fn collect_watch_events(
                                 measurement_idx,
                                 ack_thought,
                                 ack_timeout,
+                                &mut agent_measurements,
                                 &mut acked_sessions,
+                                &mut pending_ack_indices,
                                 &ack_http_client,
                                 &raw_secret,
                                 &ack_semaphore,
@@ -712,7 +729,7 @@ async fn collect_watch_events(
                 }
             }
             Some(joined) = ack_tasks.join_next(), if !ack_tasks.is_empty() => {
-                apply_ack_join_result(joined, &mut agent_measurements);
+                apply_ack_join_result(joined, &mut agent_measurements, &mut pending_ack_indices);
             }
         }
     }
@@ -720,7 +737,7 @@ async fn collect_watch_events(
     if !ack_tasks.is_empty() {
         let drain_completed = tokio::time::timeout(ack_timeout, async {
             while let Some(joined) = ack_tasks.join_next().await {
-                apply_ack_join_result(joined, &mut agent_measurements);
+                apply_ack_join_result(joined, &mut agent_measurements, &mut pending_ack_indices);
             }
         })
         .await
@@ -732,6 +749,17 @@ async fn collect_watch_events(
                 "timed out draining pending AgentActivity thought acks at watch shutdown; aborting remaining tasks"
             );
             ack_tasks.abort_all();
+            while let Some(joined) = ack_tasks.try_join_next() {
+                apply_ack_join_result(joined, &mut agent_measurements, &mut pending_ack_indices);
+            }
+        }
+    }
+
+    for idx in pending_ack_indices {
+        if let Some(measurement) = agent_measurements.get_mut(idx) {
+            measurement.record_ack_failure(format!(
+                "thought acknowledgement did not complete before shutdown drain timeout ({ack_timeout:?})"
+            ));
         }
     }
 
@@ -747,40 +775,50 @@ fn apply_ack_join_result(
         tokio::task::JoinError,
     >,
     agent_measurements: &mut [AgentSessionLatencyMeasurement],
+    pending_ack_indices: &mut HashSet<usize>,
 ) {
-    if let Ok((idx, outcome)) = joined
-        && let Some(measurement) = agent_measurements.get_mut(idx)
-    {
-        match outcome {
-            Ok(ack) => {
-                measurement.record_ack_success(&ack);
-                if ack.success {
-                    tracing::info!(
-                        action = %measurement.action,
-                        success = ack.success,
-                        delivery_latency_ms = measurement.delivery_latency_ms,
-                        ack_rpc_latency_ms = ack.rpc_latency_ms,
-                        end_to_end_ack_ms = measurement.end_to_end_ack_ms,
-                        within_2s_target = measurement.ack_within_2s_target,
-                        within_10s_sla = measurement.ack_within_10s_sla,
-                        "sent ephemeral AgentActivity thought ack"
-                    );
-                } else {
-                    tracing::warn!(
-                        action = %measurement.action,
-                        success = ack.success,
-                        ack_rpc_latency_ms = ack.rpc_latency_ms,
-                        "agentActivityCreate returned success=false for thought ack"
-                    );
+    match joined {
+        Ok((idx, outcome)) => {
+            pending_ack_indices.remove(&idx);
+            if let Some(measurement) = agent_measurements.get_mut(idx) {
+                match outcome {
+                    Ok(ack) => {
+                        measurement.record_ack_success(&ack);
+                        if ack.success {
+                            tracing::info!(
+                                action = %measurement.action,
+                                success = ack.success,
+                                delivery_latency_ms = measurement.delivery_latency_ms,
+                                ack_rpc_latency_ms = ack.rpc_latency_ms,
+                                end_to_end_ack_ms = measurement.end_to_end_ack_ms,
+                                within_2s_target = measurement.ack_within_2s_target,
+                                within_10s_sla = measurement.ack_within_10s_sla,
+                                "sent ephemeral AgentActivity thought ack"
+                            );
+                        } else {
+                            tracing::warn!(
+                                action = %measurement.action,
+                                success = ack.success,
+                                ack_rpc_latency_ms = ack.rpc_latency_ms,
+                                "agentActivityCreate returned success=false for thought ack"
+                            );
+                        }
+                    }
+                    Err(redacted) => {
+                        tracing::warn!(
+                            error = %redacted,
+                            "failed to send ephemeral AgentActivity thought ack"
+                        );
+                        measurement.record_ack_failure(redacted);
+                    }
                 }
             }
-            Err(redacted) => {
-                tracing::warn!(
-                    error = %redacted,
-                    "failed to send ephemeral AgentActivity thought ack"
-                );
-                measurement.record_ack_failure(redacted);
-            }
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                error = %join_err,
+                "AgentActivity thought ack task terminated abnormally"
+            );
         }
     }
 }
@@ -791,7 +829,9 @@ fn maybe_spawn_thought_ack(
     measurement_idx: usize,
     ack_thought: bool,
     ack_timeout: Duration,
+    agent_measurements: &mut [AgentSessionLatencyMeasurement],
     acked_sessions: &mut HashSet<String>,
+    pending_ack_indices: &mut HashSet<usize>,
     ack_http_client: &LinearHttpClient,
     raw_secret: &str,
     ack_semaphore: &Arc<Semaphore>,
@@ -803,37 +843,39 @@ fn maybe_spawn_thought_ack(
     if should_send_immediate_thought_ack(event, ack_thought)
         && acked_sessions.insert(event.entity_id.clone())
     {
+        if let Some(measurement) = agent_measurements.get_mut(measurement_idx) {
+            measurement.ack_attempted = true;
+        }
+        pending_ack_indices.insert(measurement_idx);
         let client = ack_http_client.clone();
         let session_id = event.entity_id.clone();
         let secret = raw_secret.to_string();
         let sem = Arc::clone(ack_semaphore);
+        let deadline = tokio::time::Instant::now() + ack_timeout;
         ack_tasks.spawn(async move {
-            let permit = match tokio::time::timeout(ack_timeout, sem.acquire_owned()).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => {
-                    return (
-                        measurement_idx,
-                        Err("ack concurrency limiter closed".to_string()),
-                    );
-                }
-                Err(_) => {
-                    return (
-                        measurement_idx,
-                        Err(format!(
-                            "timed out waiting for thought-ack concurrency slot after {ack_timeout:?}"
-                        )),
-                    );
-                }
+            let result = match tokio::time::timeout_at(deadline, async {
+                let permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "ack concurrency limiter closed".to_string())?;
+                let res = client
+                    .create_agent_thought_activity(
+                        &session_id,
+                        "Dispatch received the AgentSession event over outbound GraphQL subscriptions.",
+                        true,
+                    )
+                    .await
+                    .map_err(|err| redact_secret_occurrences(&err.to_string(), &secret));
+                drop(permit);
+                res
+            })
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(format!(
+                    "thought acknowledgement exceeded shared deadline ({ack_timeout:?})"
+                )),
             };
-            let result = client
-                .create_agent_thought_activity(
-                    &session_id,
-                    "Dispatch received the AgentSession event over outbound GraphQL subscriptions.",
-                    true,
-                )
-                .await
-                .map_err(|err| redact_secret_occurrences(&err.to_string(), &secret));
-            drop(permit);
             (measurement_idx, result)
         });
     }
@@ -1077,7 +1119,7 @@ mod tests {
                 m.within_10s_sla = false;
             }
         }
-        let sla2 = summarize_agent_session_sla(&measurements2);
+        let sla2 = summarize_agent_session_sla(&measurements2, 0);
         assert_eq!(sla2["observed_count"], 2);
         assert_eq!(sla2["live_creations_observed"], 1);
         assert_eq!(sla2["all_within_10s_sla"], true);
@@ -1093,7 +1135,7 @@ mod tests {
         let collector3 = tokio::spawn(collect_watch_events(
             rx3,
             sup_rx3,
-            http_client,
+            http_client.clone(),
             "lin_oauth_test_token".into(),
             true,
             Duration::from_secs(5),
@@ -1124,5 +1166,37 @@ mod tests {
         let (_summaries3, measurements3) = collector3.await.expect("collector3 joined");
         assert_eq!(ack_calls.load(Ordering::SeqCst), calls_before_race + 1);
         assert_eq!(measurements3.len(), 1);
+
+        // When a slow ack is aborted by the shutdown drain timeout, the measurement must record
+        // `ack_attempted: true`, `ack_succeeded: Some(false)`, and fail the SLA summary rather
+        // than being silently omitted.
+        let (tx4, rx4) = mpsc::channel(4);
+        let (sup_tx4, sup_rx4) = mpsc::channel(4);
+        tx4.send(sample_event(
+            ResourceKind::AgentSession,
+            "as-slow-1",
+            "create",
+            EventSource::Subscription,
+        ))
+        .await
+        .unwrap();
+        drop(tx4);
+        drop(sup_tx4);
+
+        let (_summaries4, measurements4) = collect_watch_events(
+            rx4,
+            sup_rx4,
+            http_client,
+            "lin_oauth_test_token".into(),
+            true,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(measurements4.len(), 1);
+        assert!(measurements4[0].ack_attempted);
+        assert_eq!(measurements4[0].ack_succeeded, Some(false));
+        let sla4 = summarize_agent_session_sla(&measurements4, 0);
+        assert_eq!(sla4["acks_attempted"], 1);
+        assert_eq!(sla4["all_acks_within_10s_sla"], false);
     }
 }

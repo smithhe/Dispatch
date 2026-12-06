@@ -1018,6 +1018,8 @@ pub struct LiveProbeReport {
     pub gap_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_schema: Option<AgentSessionSchemaReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_catchup: Option<CatchUpProbeResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_subscription_probes: Vec<AgentSubscriptionProbeResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
