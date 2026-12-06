@@ -520,6 +520,8 @@ pub struct NormalizedLinearEvent {
     pub resource: ResourceKind,
     pub action: String,
     pub entity_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
     pub observed_at: DateTime<Utc>,
     pub source: EventSource,
@@ -955,12 +957,17 @@ pub struct AgentSessionLatencyMeasurement {
 
 impl AgentSessionLatencyMeasurement {
     pub fn from_event(event: &NormalizedLinearEvent) -> Self {
-        let delivery_latency_ms = (event.observed_at - event.updated_at).num_milliseconds();
+        let event_timestamp = if is_create_action(&event.action) {
+            event.created_at.unwrap_or(event.updated_at)
+        } else {
+            event.updated_at
+        };
+        let delivery_latency_ms = (event.observed_at - event_timestamp).num_milliseconds();
         Self {
             resource: event.resource,
             action: event.action.clone(),
             source: event.source,
-            event_timestamp: event.updated_at,
+            event_timestamp,
             observed_at: event.observed_at,
             delivery_latency_ms,
             within_10s_sla: delivery_latency_ms <= LINEAR_AGENT_SESSION_SLA_MS,
@@ -1517,22 +1524,26 @@ mod tests {
         let created = DateTime::parse_from_rfc3339("2026-06-01T10:00:00.000Z")
             .unwrap()
             .with_timezone(&Utc);
+        let updated = created + ChronoDuration::milliseconds(40);
         let observed = created + ChronoDuration::milliseconds(85);
         let event = NormalizedLinearEvent {
             dedupe_key: NormalizedLinearEvent::build_dedupe_key(
                 ResourceKind::AgentSession,
                 "as-1",
-                created,
+                updated,
             ),
             resource: ResourceKind::AgentSession,
             action: "create".into(),
             entity_id: "as-1".into(),
-            updated_at: created,
+            created_at: Some(created),
+            updated_at: updated,
             observed_at: observed,
             source: EventSource::Subscription,
             field_shape: vec!["createdAt".into(), "id".into(), "status".into()],
         };
         let mut measurement = AgentSessionLatencyMeasurement::from_event(&event);
+        // Creation SLA measures elapsed time from `created_at` even when `updated_at` is later.
+        assert_eq!(measurement.event_timestamp, created);
         assert_eq!(measurement.delivery_latency_ms, 85);
         assert!(measurement.within_10s_sla);
         measurement.record_ack_success(&AgentActivityAckResult {
@@ -1544,5 +1555,11 @@ mod tests {
         assert_eq!(measurement.end_to_end_ack_ms, Some(225));
         assert_eq!(measurement.ack_within_2s_target, Some(true));
         assert_eq!(measurement.ack_within_10s_sla, Some(true));
+
+        let mut update_event = event;
+        update_event.action = "update".into();
+        let update_measurement = AgentSessionLatencyMeasurement::from_event(&update_event);
+        assert_eq!(update_measurement.event_timestamp, updated);
+        assert_eq!(update_measurement.delivery_latency_ms, 45);
     }
 }

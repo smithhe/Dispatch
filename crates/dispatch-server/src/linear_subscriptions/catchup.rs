@@ -1169,6 +1169,9 @@ fn collect_resource_nodes(
             break;
         }
         let created_raw = node.get("createdAt").and_then(Value::as_str);
+        let created_at = created_raw
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc));
         let action = if created_raw == Some(updated_raw) {
             "create"
         } else {
@@ -1180,6 +1183,7 @@ fn collect_resource_nodes(
             resource,
             action: action.to_string(),
             entity_id: entity_id.to_string(),
+            created_at,
             updated_at,
             observed_at,
             source: EventSource::CatchUpQuery,
