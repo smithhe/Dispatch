@@ -392,18 +392,8 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Command::Watch => {
-            let operations = match cli.subscription_query {
-                Some(query) => vec![SubscriptionOperation::new("sub-1", query)],
-                None => match cli.profile {
-                    SubscriptionProfile::Core => default_linear_subscriptions(),
-                    SubscriptionProfile::AgentSession => default_agent_session_subscriptions(),
-                    SubscriptionProfile::All => {
-                        let mut ops = default_linear_subscriptions();
-                        ops.extend(default_agent_session_subscriptions());
-                        ops
-                    }
-                },
-            };
+            let operations =
+                resolve_watch_operations(&config, cli.profile, cli.subscription_query).await?;
             run_watch(
                 config,
                 operations,
@@ -413,6 +403,73 @@ async fn main() -> anyhow::Result<()> {
                 cli.report_path,
             )
             .await
+        }
+    }
+}
+
+async fn resolve_watch_operations(
+    config: &LinearSubscriptionConfig,
+    profile: SubscriptionProfile,
+    subscription_query: Option<String>,
+) -> anyhow::Result<Vec<SubscriptionOperation>> {
+    if let Some(query) = subscription_query {
+        return Ok(vec![SubscriptionOperation::new("sub-1", query)]);
+    }
+    if profile == SubscriptionProfile::Core {
+        return Ok(default_linear_subscriptions());
+    }
+
+    // Derive `AgentSession` / `AgentActivity` watch subscriptions from the same schema-aware
+    // builder used by `probe` so `watch` executes the exact selections validated by the gate.
+    let agent_ops = async {
+        let http_client = LinearHttpClient::new(
+            config.http_url.clone(),
+            config.auth.clone(),
+            config.http_timeout,
+        )?
+        .with_max_response_bytes(config.max_http_response_bytes)?;
+        let base_schema = http_client.introspect_schema().await?;
+        let agent_schema = http_client
+            .introspect_agent_session_schema(&base_schema)
+            .await?;
+        let built = build_agent_subscription_probe_operations(&agent_schema);
+        let ops: Vec<SubscriptionOperation> = built
+            .into_iter()
+            .filter(|(field_name, _)| {
+                matches!(
+                    field_name.as_str(),
+                    "agentSessionCreated"
+                        | "agentSessionUpdated"
+                        | "agentSessionPrompted"
+                        | "agentActivityCreated"
+                )
+            })
+            .map(|(_, op)| op)
+            .collect();
+        Ok::<Vec<SubscriptionOperation>, anyhow::Error>(ops)
+    }
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(
+            error = %redact_secret_occurrences(&err.to_string(), config.auth.raw_secret()),
+            "schema introspection for watch profile failed; falling back to default AgentSession subscriptions"
+        );
+        Vec::new()
+    });
+
+    let agent_ops = if agent_ops.is_empty() {
+        default_agent_session_subscriptions()
+    } else {
+        agent_ops
+    };
+
+    match profile {
+        SubscriptionProfile::Core => Ok(default_linear_subscriptions()),
+        SubscriptionProfile::AgentSession => Ok(agent_ops),
+        SubscriptionProfile::All => {
+            let mut ops = default_linear_subscriptions();
+            ops.extend(agent_ops);
+            Ok(ops)
         }
     }
 }
@@ -592,12 +649,20 @@ async fn run_watch(
 
     let shutdown_tx = cmd_tx.clone();
     let shutdown_task = tokio::spawn(async move {
+        let timer = tokio::time::sleep(Duration::from_secs(duration_secs));
+        tokio::pin!(timer);
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(duration_secs)) => {}
+            () = &mut timer => {}
             res = tokio::signal::ctrl_c() => {
                 match res {
                     Ok(()) => tracing::info!("received Ctrl-C; initiating graceful watch shutdown"),
-                    Err(err) => tracing::warn!(error = %err, "failed to listen for Ctrl-C"),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to listen for Ctrl-C; continuing watch until duration elapses"
+                        );
+                        timer.await;
+                    }
                 }
             }
         }
@@ -688,6 +753,7 @@ fn summarize_agent_session_sla(
         .max();
     let clock_skew_negative_count = live_creations
         .iter()
+        .chain(live_prompted.iter())
         .filter(|m| m.delivery_clock_skew_negative || m.ack_clock_skew_negative)
         .count();
     let acked_measurements: Vec<&AgentSessionLatencyMeasurement> = live_creations
