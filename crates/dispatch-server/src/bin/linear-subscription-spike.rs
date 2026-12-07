@@ -20,9 +20,10 @@ use dispatch_server::linear_subscriptions::{
     LinearSubscriptionConfig, LiveProbeReport, NormalizedLinearEvent, ResourceKind,
     ResourceWatermarks, SessionCommand, SubscriptionOperation, TARGET_IMMEDIATE_ACK_MS,
     build_agent_subscription_probe_operations, build_safe_env_filter,
-    default_agent_session_subscriptions, default_linear_subscription_for_field,
-    default_linear_subscriptions, evaluate_agent_session_gate, evaluate_private_subscription_gate,
-    is_create_action, redact_secret_occurrences,
+    default_agent_session_subscription_for_field, default_agent_session_subscriptions,
+    default_linear_subscription_for_field, default_linear_subscriptions,
+    evaluate_agent_session_gate, evaluate_private_subscription_gate, is_create_action,
+    redact_secret_occurrences,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -420,42 +421,87 @@ async fn resolve_watch_operations(
     }
 
     // Derive `AgentSession` / `AgentActivity` watch subscriptions from the same schema-aware
-    // builder used by `probe` so `watch` executes the exact selections validated by the gate.
-    let agent_ops = async {
+    // builder used by `probe` under a single bounded `http_timeout` deadline. If object-field
+    // introspection failed partially (returning empty type fields or GraphQL errors), fall back
+    // per-field to the rich default query so `watch` never subscribes with timestamp-less `{ id }`.
+    let discovery_result = tokio::time::timeout(config.http_timeout, async {
         let http_client = LinearHttpClient::new(
             config.http_url.clone(),
             config.auth.clone(),
             config.http_timeout,
         )?
         .with_max_response_bytes(config.max_http_response_bytes)?;
-        let base_schema = http_client.introspect_schema().await?;
-        let agent_schema = http_client
-            .introspect_agent_session_schema(&base_schema)
-            .await?;
-        let built = build_agent_subscription_probe_operations(&agent_schema);
-        let ops: Vec<SubscriptionOperation> = built
-            .into_iter()
-            .filter(|(field_name, _)| {
-                matches!(
+        let agent_schema = http_client.introspect_agent_watch_schema().await?;
+        Ok::<_, anyhow::Error>(agent_schema)
+    })
+    .await;
+
+    let agent_ops = match discovery_result {
+        Ok(Ok(agent_schema)) => {
+            if !agent_schema.graphql_errors.is_empty() {
+                tracing::warn!(
+                    errors = %agent_schema.graphql_errors.join("; "),
+                    "partial GraphQL errors during watch schema discovery; using default selection fallback where object fields are missing"
+                );
+            }
+            let built = build_agent_subscription_probe_operations(&agent_schema);
+            let mut ops = Vec::new();
+            for (field_name, op) in built {
+                if !matches!(
                     field_name.as_str(),
                     "agentSessionCreated"
                         | "agentSessionUpdated"
                         | "agentSessionPrompted"
                         | "agentActivityCreated"
-                )
-            })
-            .map(|(_, op)| op)
-            .collect();
-        Ok::<Vec<SubscriptionOperation>, anyhow::Error>(ops)
-    }
-    .await
-    .unwrap_or_else(|err| {
-        tracing::warn!(
-            error = %redact_secret_occurrences(&err.to_string(), config.auth.raw_secret()),
-            "schema introspection for watch profile failed; falling back to default AgentSession subscriptions"
-        );
-        Vec::new()
-    });
+                ) {
+                    continue;
+                }
+                let return_type = agent_schema
+                    .agent_subscription_fields
+                    .iter()
+                    .find(|f| f.name == field_name)
+                    .map(|f| {
+                        f.return_type
+                            .trim_matches(|c| c == '!' || c == '[' || c == ']')
+                    });
+                let missing_object_fields = match return_type {
+                    Some("AgentSession") => agent_schema.agent_session_type_fields.is_empty(),
+                    Some("AgentActivity") => agent_schema.agent_activity_type_fields.is_empty(),
+                    _ => false,
+                };
+                if missing_object_fields {
+                    if let Some(default_op) =
+                        default_agent_session_subscription_for_field(&field_name)
+                    {
+                        tracing::warn!(
+                            field = %field_name,
+                            "watch schema discovery returned no object fields for subscription type; falling back to default selection"
+                        );
+                        ops.push(default_op);
+                    } else {
+                        ops.push(op);
+                    }
+                } else {
+                    ops.push(op);
+                }
+            }
+            ops
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %redact_secret_occurrences(&err.to_string(), config.auth.raw_secret()),
+                "schema introspection for watch profile failed; falling back to default AgentSession subscriptions"
+            );
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout = ?config.http_timeout,
+                "schema introspection for watch profile timed out; falling back to default AgentSession subscriptions"
+            );
+            Vec::new()
+        }
+    };
 
     let agent_ops = if agent_ops.is_empty() {
         default_agent_session_subscriptions()
@@ -1514,5 +1560,98 @@ mod tests {
         assert_eq!(sla["all_prompted_within_10s_sla"], true);
         assert!(sla["max_end_to_end_ack_ms"].is_null());
         assert_eq!(sla["all_acks_within_10s_sla"], false);
+    }
+
+    #[tokio::test]
+    async fn resolve_watch_operations_falls_back_per_field_when_object_fields_fail() {
+        let router = Router::new().route(
+            "/graphql",
+            post(|Json(body): Json<Value>| async move {
+                let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+                if query.contains("DispatchRootTypesProbe") {
+                    Json(json!({
+                        "data": {
+                            "viewer": { "id": "v-1" },
+                            "__schema": {
+                                "queryType": { "name": "Query" },
+                                "mutationType": { "name": "Mutation" },
+                                "subscriptionType": { "name": "Subscription" }
+                            }
+                        }
+                    }))
+                } else if query.contains("DispatchRootTypeSlimFieldsProbe") {
+                    Json(json!({
+                        "data": {
+                            "__type": {
+                                "kind": "OBJECT",
+                                "name": "Subscription",
+                                "fields": [
+                                    {
+                                        "name": "agentSessionCreated",
+                                        "type": { "name": "AgentSession", "kind": "OBJECT" }
+                                    },
+                                    {
+                                        "name": "agentActivityCreated",
+                                        "type": { "name": "AgentActivity", "kind": "OBJECT" }
+                                    }
+                                ]
+                            }
+                        }
+                    }))
+                } else {
+                    // Simulate transient type-field introspection failure on AgentSession while
+                    // AgentActivity succeeds.
+                    let type_name = body
+                        .pointer("/variables/typeName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if type_name == "AgentSession" {
+                        Json(json!({ "errors": [{ "message": "transient error" }], "data": { "__type": null } }))
+                    } else {
+                        Json(json!({
+                            "data": {
+                                "__type": {
+                                    "kind": "OBJECT",
+                                    "name": "AgentActivity",
+                                    "fields": [
+                                        { "name": "id" },
+                                        { "name": "createdAt" },
+                                        { "name": "ephemeral" }
+                                    ]
+                                }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut cfg =
+            LinearSubscriptionConfig::new(LinearAuth::oauth_bearer("lin_oauth_test")).expect("cfg");
+        cfg.http_url = format!("http://{addr}/graphql");
+        cfg.ws_url = "ws://127.0.0.1:1/graphql".into();
+        let ops = resolve_watch_operations(&cfg, SubscriptionProfile::AgentSession, None)
+            .await
+            .expect("resolve");
+        assert_eq!(ops.len(), 2);
+        // AgentSession fell back to rich default selection with `createdAt updatedAt` instead of `{ id }`.
+        let session_op = ops
+            .iter()
+            .find(|o| o.id == "agent-session-created")
+            .expect("session op");
+        assert!(session_op.payload.query.contains("createdAt"));
+        assert!(session_op.payload.query.contains("updatedAt"));
+        // AgentActivity kept its schema-validated selection.
+        let activity_op = ops
+            .iter()
+            .find(|o| o.id == "agent-activity-created")
+            .expect("activity op");
+        assert!(activity_op.payload.query.contains("ephemeral"));
+        assert!(!activity_op.payload.query.contains("updatedAt"));
     }
 }

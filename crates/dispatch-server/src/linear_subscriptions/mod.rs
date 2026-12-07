@@ -1194,7 +1194,7 @@ pub fn redact_secret_occurrences(input: &str, secret: &str) -> String {
 fn redact_bearer_tokens(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some((start, token_offset)) = find_bearer_prefix(rest) {
+    while let Some((_start, token_offset)) = find_bearer_prefix(rest) {
         result.push_str(&rest[..token_offset]);
         let token_start = &rest[token_offset..];
         let token_len = token_start
@@ -1210,10 +1210,23 @@ fn redact_bearer_tokens(input: &str) -> String {
             })
             .count();
         if token_len > 0 {
+            let candidate = &token_start[..token_len];
+            let after_candidate = &token_start[token_len..];
+            // If an empty `Bearer` marker was followed by another `Bearer <token>` (e.g.
+            // `Bearer \nBearer eyJ...`), leave the second `Bearer` intact so the next iteration
+            // redacts the actual credential instead of consuming the `Bearer` keyword.
+            if candidate.eq_ignore_ascii_case("bearer")
+                && after_candidate
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                rest = token_start;
+                continue;
+            }
             result.push_str("[REDACTED]");
-            rest = &token_start[token_len..];
+            rest = after_candidate;
         } else {
-            let _ = start;
             rest = token_start;
         }
     }
@@ -1221,9 +1234,9 @@ fn redact_bearer_tokens(input: &str) -> String {
     result
 }
 
-/// Finds the next ASCII case-insensitive `"bearer"` followed by RFC 9110 optional horizontal
-/// whitespace (`' '` or `'\t'`), then skips any further ASCII whitespace (including line wraps)
-/// and returns `(start_of_bearer, start_of_token)`.
+/// Finds the next ASCII case-insensitive `"bearer"` followed by ASCII whitespace (including
+/// spaces, RFC 9110 tabs, direct newlines, and HTTP `obs-fold` `CRLF` continuations), returning
+/// `(start_of_bearer, start_of_token)`.
 fn find_bearer_prefix(haystack: &str) -> Option<(usize, usize)> {
     const BEARER: &[u8] = b"bearer";
     let bytes = haystack.as_bytes();
@@ -1232,7 +1245,7 @@ fn find_bearer_prefix(haystack: &str) -> Option<(usize, usize)> {
     }
     for i in 0..(bytes.len() - BEARER.len()) {
         if bytes[i..i + BEARER.len()].eq_ignore_ascii_case(BEARER)
-            && matches!(bytes[i + BEARER.len()], b' ' | b'\t')
+            && bytes[i + BEARER.len()].is_ascii_whitespace()
         {
             let mut end = i + BEARER.len() + 1;
             while end < bytes.len() && bytes[end].is_ascii_whitespace() {
@@ -1570,19 +1583,21 @@ mod tests {
             "upstream rejected Authorization: Bearer [REDACTED] and Bearer [REDACTED]"
         );
 
-        // RFC 9110 tab OWS, line-wrapped Bearer values, and dotted/suffixed `lin_oauth_` tokens
-        // must all be redacted completely.
+        // RFC 9110 tab OWS, direct newlines, HTTP obs-fold (`CRLF` + space), consecutive empty
+        // `Bearer` markers, and dotted/suffixed `lin_oauth_` tokens must all redact completely.
         let tab_and_dotted = redact_secret_occurrences(
-            "headers: Bearer\topaque_tab_secret.999 and Bearer \nopaque_wrapped.jwt and Bearer lin_oauth_abc.def.ghi and Bearer lin_oauth_foo/bar+baz=123",
+            "headers: Bearer\topaque_tab_secret.999 and Bearer\nopaque_direct_nl.jwt and Bearer\r\n opaque_obs_fold.jwt and Bearer \nBearer eyJ.opaque_after_empty and Bearer lin_oauth_abc.def.ghi and Bearer lin_oauth_foo/bar+baz=123",
             "",
         );
         assert!(!tab_and_dotted.contains("opaque_tab_secret"));
-        assert!(!tab_and_dotted.contains("opaque_wrapped"));
+        assert!(!tab_and_dotted.contains("opaque_direct_nl"));
+        assert!(!tab_and_dotted.contains("opaque_obs_fold"));
+        assert!(!tab_and_dotted.contains("opaque_after_empty"));
         assert!(!tab_and_dotted.contains(".def.ghi"));
         assert!(!tab_and_dotted.contains("/bar+baz=123"));
         assert_eq!(
             tab_and_dotted,
-            "headers: Bearer\t[REDACTED] and Bearer \n[REDACTED] and Bearer [REDACTED] and Bearer [REDACTED]"
+            "headers: Bearer\t[REDACTED] and Bearer\n[REDACTED] and Bearer\r\n [REDACTED] and Bearer \nBearer [REDACTED] and Bearer [REDACTED] and Bearer [REDACTED]"
         );
 
         let empty_oauth = LinearSubscriptionConfig::new(LinearAuth::oauth_bearer("Bearer   "));

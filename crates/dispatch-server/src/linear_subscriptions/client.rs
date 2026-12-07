@@ -1577,15 +1577,21 @@ impl LinearSubscriptionClient {
                                             ResubscribeOutcome::Ignored => {}
                                             ResubscribeOutcome::Resubscribed => {
                                                 if catchup_enabled {
-                                                    catchup_generation =
-                                                        catchup_generation.saturating_add(1);
-                                                    record_disconnect_floor(
-                                                        &mut pending_catchup,
-                                                        &live_watermarks,
-                                                        &unseen_resource_floors,
+                                                    let affected = inferred_resubscribe_resources(
+                                                        op_map.get(&id),
                                                         tracked_resources,
                                                     );
-                                                    catchup_retry_sleep = None;
+                                                    if !affected.is_empty() {
+                                                        catchup_generation =
+                                                            catchup_generation.saturating_add(1);
+                                                        record_disconnect_floor(
+                                                            &mut pending_catchup,
+                                                            &live_watermarks,
+                                                            &unseen_resource_floors,
+                                                            &affected,
+                                                        );
+                                                        catchup_retry_sleep = None;
+                                                    }
                                                 }
                                             }
                                             ResubscribeOutcome::Reconnect => {
@@ -1615,15 +1621,21 @@ impl LinearSubscriptionClient {
                                             ResubscribeOutcome::Ignored => {}
                                             ResubscribeOutcome::Resubscribed => {
                                                 if catchup_enabled {
-                                                    catchup_generation =
-                                                        catchup_generation.saturating_add(1);
-                                                    record_disconnect_floor(
-                                                        &mut pending_catchup,
-                                                        &live_watermarks,
-                                                        &unseen_resource_floors,
+                                                    let affected = inferred_resubscribe_resources(
+                                                        op_map.get(&id),
                                                         tracked_resources,
                                                     );
-                                                    catchup_retry_sleep = None;
+                                                    if !affected.is_empty() {
+                                                        catchup_generation =
+                                                            catchup_generation.saturating_add(1);
+                                                        record_disconnect_floor(
+                                                            &mut pending_catchup,
+                                                            &live_watermarks,
+                                                            &unseen_resource_floors,
+                                                            &affected,
+                                                        );
+                                                        catchup_retry_sleep = None;
+                                                    }
                                                 }
                                             }
                                             ResubscribeOutcome::Reconnect => {
@@ -2520,21 +2532,26 @@ fn extract_subscription_events_detailed(
 
         // Always use the canonical cross-source dedupe key so live events with an envelope
         // `eventId` deduplicate cleanly against HTTP catch-up records, while distinguishing
-        // `prompted` events so a concurrent `agentSessionUpdated` / catch-up row with the same
-        // `updatedAt` never swallows the follow-up prompt.
-        let canonical_key =
-            NormalizedLinearEvent::build_dedupe_key(resource, &entity_id, updated_at);
-        let dedupe_key = if is_prompted_action(&action) {
-            format!("{canonical_key}:prompted")
-        } else {
-            canonical_key
-        };
-        let secondary_dedupe_key = obj
+        // `prompted` events (including distinct envelope `eventId`s sharing `updatedAt`) so
+        // neither `agentSessionUpdated` / catch-up nor same-second follow-up prompts collapse.
+        let envelope_event_id = obj
             .get("eventId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(|id| format!("event_id:{id}"));
+            .filter(|id| !id.is_empty());
+        let canonical_key =
+            NormalizedLinearEvent::build_dedupe_key(resource, &entity_id, updated_at);
+        let (dedupe_key, secondary_dedupe_key) = if is_prompted_action(&action) {
+            match envelope_event_id {
+                Some(event_id) => (format!("{canonical_key}:prompted:{event_id}"), None),
+                None => (format!("{canonical_key}:prompted"), None),
+            }
+        } else {
+            (
+                canonical_key,
+                envelope_event_id.map(|id| format!("event_id:{id}")),
+            )
+        };
 
         let mut shape_value = Value::Object(entity.clone());
         if shape_value.as_object().is_none_or(|m| m.is_empty()) {
@@ -2560,6 +2577,24 @@ fn extract_subscription_events_detailed(
     }
 
     events
+}
+
+fn inferred_resubscribe_resources(
+    op: Option<&SubscriptionOperation>,
+    tracked_resources: &[ResourceKind],
+) -> Vec<ResourceKind> {
+    let Some(op) = op else {
+        return Vec::new();
+    };
+    let kind = match classify_resource_name(&op.id) {
+        ResourceKind::Unknown => classify_resource_name(&op.payload.query),
+        known => known,
+    };
+    match kind {
+        ResourceKind::Unknown => tracked_resources.to_vec(),
+        specific if tracked_resources.contains(&specific) => vec![specific],
+        _ => Vec::new(),
+    }
 }
 
 fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> ResourceKind {
@@ -3478,6 +3513,60 @@ mod tests {
             extract_subscription_events("agent-session-updated", &update_same_ts, observed);
         assert_ne!(prompted_events[0].dedupe_key, update_events[0].dedupe_key);
         assert!(prompted_events[0].dedupe_key.ends_with(":prompted"));
+
+        // Two distinct `agentSessionPrompted` envelopes sharing `updatedAt` with different
+        // `eventId`s must produce distinct primary dedupe keys so neither suppresses the other.
+        let prompted_env_1 = json!({
+            "data": {
+                "agentSessionEvent": {
+                    "action": "prompted",
+                    "type": "AgentSession",
+                    "eventId": "evt-prompt-1",
+                    "data": {
+                        "id": "as-100",
+                        "createdAt": "2026-06-01T10:00:00.000Z",
+                        "updatedAt": "2026-06-01T10:00:02.000Z"
+                    }
+                }
+            }
+        });
+        let prompted_env_2 = json!({
+            "data": {
+                "agentSessionEvent": {
+                    "action": "prompted",
+                    "type": "AgentSession",
+                    "eventId": "evt-prompt-2",
+                    "data": {
+                        "id": "as-100",
+                        "createdAt": "2026-06-01T10:00:00.000Z",
+                        "updatedAt": "2026-06-01T10:00:02.000Z"
+                    }
+                }
+            }
+        });
+        let p1 = extract_subscription_events_detailed("sub", &prompted_env_1, observed);
+        let p2 = extract_subscription_events_detailed("sub", &prompted_env_2, observed);
+        assert_ne!(p1[0].event.dedupe_key, p2[0].event.dedupe_key);
+        assert!(p1[0].event.dedupe_key.ends_with(":prompted:evt-prompt-1"));
+        assert!(p2[0].event.dedupe_key.ends_with(":prompted:evt-prompt-2"));
+        assert!(p1[0].secondary_dedupe_key.is_none());
+        assert!(p2[0].secondary_dedupe_key.is_none());
+
+        // Untracked `AgentActivity` resubscribes must not invalidate tracked catch-up floors.
+        let activity_op = SubscriptionOperation::new(
+            "agent-activity-created",
+            "subscription { agentActivityCreated { id createdAt } }",
+        );
+        assert!(
+            inferred_resubscribe_resources(Some(&activity_op), AGENT_SESSION_CATCHUP_RESOURCES)
+                .is_empty()
+        );
+        let issue_op =
+            SubscriptionOperation::new("sub-1", "subscription { issueUpdated { id updatedAt } }");
+        assert_eq!(
+            inferred_resubscribe_resources(Some(&issue_op), CORE_CATCHUP_RESOURCES),
+            vec![ResourceKind::Issue]
+        );
 
         // `build_agent_subscription_probe_operations` validates selections against introspected
         // fields (including `{ id }` object fields when present, omitting speculative `updatedAt`
