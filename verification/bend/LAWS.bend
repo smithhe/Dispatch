@@ -35,6 +35,26 @@ law busy_shared_host_rejected:
   {Slot.is_acquired(Slot.try_acquire(slots, Slot.ActiveSlot{aid, Slot.SharedHost{hid}, eid}))
     == False{} : Bool}
 
+# Acquiring a slot with an already-active exec_id is rejected.
+law busy_exec_id_acquire_rejected:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +aid: Nat
+  for +host: Slot.HostProfile
+  for +eid: Nat
+  for busy: {Slot.has_exec_slot(slots, eid) == True{} : Bool}
+  {Slot.is_acquired(Slot.try_acquire(slots, Slot.ActiveSlot{aid, host, eid}))
+    == False{} : Bool}
+
+# Acquiring via RuntimeKind::Hermes enforces SharedHost serialization directly.
+law hermes_runtime_acquire_serialized:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +aid: Nat
+  for +hid: Nat
+  for +eid: Nat
+  for busy: {Slot.has_host_slot(slots, hid) == True{} : Bool}
+  {Slot.is_acquired(Slot.try_acquire_runtime(slots, aid, Slot.Hermes{}, hid, eid))
+    == False{} : Bool}
+
 # Acquiring a slot preserves the <= 1 active slot invariant for every agent.
 law acquire_preserves_single_agent_slot:
   for +slots: List<&2, Slot.ActiveSlot>
@@ -58,39 +78,53 @@ law acquire_preserves_shared_host_mutex:
 # Releasing a slot never increases any agent's active slot count.
 law release_never_increases_agent_slots:
   for +slots: List<&2, Slot.ActiveSlot>
+  for +rel_agent: Nat
   for +exec_id: Nat
   for +agent_id: Nat
   {Nat.is_le(
-    Slot.count_agent_slots(Slot.release_slot(slots, exec_id), agent_id),
+    Slot.count_agent_slots(Slot.release_slot(slots, rel_agent, exec_id), agent_id),
     Slot.count_agent_slots(slots, agent_id)) == True{} : Bool}
 
 # Releasing a slot never increases any shared host's active slot count.
 law release_never_increases_host_slots:
   for +slots: List<&2, Slot.ActiveSlot>
+  for +rel_agent: Nat
   for +exec_id: Nat
   for +host_id: Nat
   {Nat.is_le(
-    Slot.count_host_slots(Slot.release_slot(slots, exec_id), host_id),
+    Slot.count_host_slots(Slot.release_slot(slots, rel_agent, exec_id), host_id),
     Slot.count_host_slots(slots, host_id)) == True{} : Bool}
 
+# Release isolation: releasing a slot for rel_agent leaves every other agent's
+# active slot count untouched, even if exec_ids were equal.
+law release_preserves_other_agent_slots:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +rel_agent: Nat
+  for +exec_id: Nat
+  for +other_agent: Nat
+  for neq: {Nat.is_eq(other_agent, rel_agent) == False{} : Bool}
+  {Slot.count_agent_slots(Slot.release_slot(slots, rel_agent, exec_id), other_agent)
+    == Slot.count_agent_slots(slots, other_agent) : Nat}
+
 # Non-vacuity witness: distinct agents on Isolated hosts and distinct SharedHosts
-# run concurrently, while a second run on the same SharedHost is rejected.
+# run concurrently via try_acquire_runtime, while a second Hermes run on the same
+# host is rejected.
 law valid_isolated_and_distinct_host_runs:
   {Bool.and(
     Slot.is_acquired(
-      Slot.try_acquire(
+      Slot.try_acquire_runtime(
         Con{Slot.ActiveSlot{1n, Slot.Isolated{}, 10n}, Nil{}},
-        Slot.ActiveSlot{2n, Slot.Isolated{}, 11n})),
+        2n, Slot.Codex{}, 1n, 11n)),
     Bool.and(
       Slot.is_acquired(
-        Slot.try_acquire(
+        Slot.try_acquire_runtime(
           Con{Slot.ActiveSlot{1n, Slot.SharedHost{1n}, 20n}, Nil{}},
-          Slot.ActiveSlot{2n, Slot.SharedHost{2n}, 21n})),
+          2n, Slot.Hermes{}, 2n, 21n)),
       Bool.not(
         Slot.is_acquired(
-          Slot.try_acquire(
+          Slot.try_acquire_runtime(
             Con{Slot.ActiveSlot{1n, Slot.SharedHost{1n}, 20n}, Nil{}},
-            Slot.ActiveSlot{2n, Slot.SharedHost{1n}, 22n})))))
+            2n, Slot.Hermes{}, 1n, 22n)))))
     == True{} : Bool}
 
 
@@ -137,6 +171,34 @@ law unknown_hold_ignores_auto_replay:
     Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}},
     Hold.AttemptAutoReplay{})
     == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}} : Hold.SlotRecord}
+
+# Leaving Cancelling to Released ownership requires a confirmed terminal event.
+law cancelling_releases_only_on_confirm:
+  for +ev: Hold.ExecutionEvent
+  for rel: {Hold.ownership_is_released(
+    Hold.record_ownership(
+      Hold.step_execution(
+        Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
+        ev))) == True{} : Bool}
+  {Hold.is_confirmed_terminal_event(ev) == True{} : Bool}
+
+# Losing transport during Cancelling transitions to UnknownHold with Held ownership.
+law cancelling_transport_lost_holds_unknown:
+  {Hold.step_execution(
+    Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
+    Hold.TransportLost{})
+    == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}} : Hold.SlotRecord}
+
+# Once cancellation has been requested (Cancelling), no subsequent event followed
+# by AttemptAutoReplay can arm auto_replay (including ConfirmFailed).
+law cancel_request_prevents_auto_replay:
+  for ev: Hold.ExecutionEvent
+  {Hold.record_auto_replay(
+    Hold.step_execution(
+      Hold.step_execution(
+        Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
+        ev),
+      Hold.AttemptAutoReplay{})) == False{} : Bool}
 
 # Leaving UnknownHold to Released ownership requires an explicit reconciliation event.
 law unknown_hold_releases_only_on_reconcile:
@@ -267,67 +329,97 @@ law valid_narrowed_dispatch_allowed:
 # Missing review verdicts never satisfy the merge gate.
 law missing_verdicts_blocks_merge:
   for sha: Nat
+  for gen: Nat
   for +req: Nat
-  {Gate.merge_gate_satisfied(Gate.PrState{sha, Nil{}}, req) == False{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, gen, Nil{}}, req) == False{} : Bool}
 
 # Zero required approvals cannot bypass the merge gate.
 law zero_required_approvals_rejected:
   for pr: Gate.PrState
   {Gate.merge_gate_satisfied(pr, 0n) == False{} : Bool}
 
-# Approvals bound only to stale head SHAs never satisfy the current merge gate.
+# Approvals bound only to stale head SHAs (SHA != current_sha) never satisfy
+# the current merge gate, without assuming numeric ordering on Git commit SHAs.
 law stale_approvals_never_satisfy_gate:
   for +reviews: List<&2, Gate.ReviewRecord>
   for +sha: Nat
+  for +gen: Nat
   for +req: Nat
   for stale: {Gate.all_reviews_stale(reviews, sha) == True{} : Bool}
-  {Gate.merge_gate_satisfied(Gate.PrState{sha, reviews}, req) == False{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, gen, reviews}, req) == False{} : Bool}
 
 # Comment or RequestChanges verdicts alone (no Approve) never satisfy the merge gate.
 law no_approvals_never_satisfy_gate:
   for +reviews: List<&2, Gate.ReviewRecord>
   for +sha: Nat
+  for +gen: Nat
   for +req: Nat
   for none: {Gate.no_approvals_present(reviews) == True{} : Bool}
-  {Gate.merge_gate_satisfied(Gate.PrState{sha, reviews}, req) == False{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, gen, reviews}, req) == False{} : Bool}
 
-# A fresh RequestChanges on the current head SHA blocks merge even with approvals.
+# A fresh RequestChanges on the current (head_sha, head_gen) blocks merge even
+# when fresh approvals exist.
 law request_changes_blocks_merge:
   for +reviews: List<&2, Gate.ReviewRecord>
   for +sha: Nat
+  for +gen: Nat
   for +req: Nat
-  for blocked: {Gate.has_blocking_review(reviews, sha) == True{} : Bool}
-  {Gate.merge_gate_satisfied(Gate.PrState{sha, reviews}, req) == False{} : Bool}
+  for blocked: {Gate.has_blocking_review(reviews, sha, gen) == True{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, gen, reviews}, req) == False{} : Bool}
 
-# Pushing a strictly newer head SHA invalidates all prior-SHA approvals.
-law new_head_sha_invalidates_prior_approvals:
+# Repeated Approve records from the same reviewer on the same head cannot satisfy
+# a multi-reviewer quorum (required_approvals >= 2).
+law duplicate_reviewer_cannot_satisfy_quorum:
+  for +reviews: List<&2, Gate.ReviewRecord>
+  for +rid: Nat
+  for +sha: Nat
+  for +gen: Nat
+  for +extra: Nat
+  for same_reviewer: {Gate.all_reviews_by_reviewer(reviews, rid) == True{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, gen, reviews}, 2n+extra) == False{} : Bool}
+
+# Pushing a new head advances head_gen and invalidates all approvals recorded at
+# prior generations — even if new_sha reverts to a previously approved commit SHA.
+law new_head_push_invalidates_prior_approvals:
   for old_sha: Nat
+  for +gen: Nat
   for +reviews: List<&2, Gate.ReviewRecord>
   for +new_sha: Nat
   for +req: Nat
-  for older: {Gate.all_reviews_older_than(reviews, new_sha) == True{} : Bool}
+  for prior: {Gate.all_reviews_at_most_gen(reviews, gen) == True{} : Bool}
   {Gate.merge_gate_satisfied(
-    Gate.push_new_head(Gate.PrState{old_sha, reviews}, new_sha),
+    Gate.push_new_head(Gate.PrState{old_sha, gen, reviews}, new_sha),
     req) == False{} : Bool}
 
-# Non-vacuity witness: fresh Approve on SHA 10n opens gate; pushing SHA 11n
-# closes gate; fresh Approve on SHA 11n re-opens gate.
+# Non-vacuity witness: fresh Approve on (SHA 10n, gen 1n) opens gate; pushing
+# SHA 11n (gen 2n) closes gate; reverting back to SHA 10n (gen 3n) keeps gate
+# closed; fresh Approve on (SHA 10n, gen 3n) re-opens gate.
 law valid_fresh_approval_satisfies_then_push_invalidates:
   {Bool.and(
     Gate.merge_gate_satisfied(
-      Gate.PrState{10n, Con{Gate.ReviewRecord{1n, 10n, Gate.Approve{}}, Nil{}}},
+      Gate.PrState{10n, 1n, Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}},
       1n),
     Bool.and(
       Bool.not(
         Gate.merge_gate_satisfied(
           Gate.push_new_head(
-            Gate.PrState{10n, Con{Gate.ReviewRecord{1n, 10n, Gate.Approve{}}, Nil{}}},
+            Gate.PrState{10n, 1n, Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}},
             11n),
           1n)),
-      Gate.merge_gate_satisfied(
-        Gate.PrState{
-          11n,
-          Con{Gate.ReviewRecord{1n, 11n, Gate.Approve{}},
-            Con{Gate.ReviewRecord{1n, 10n, Gate.Approve{}}, Nil{}}}},
-        1n)))
+      Bool.and(
+        Bool.not(
+          Gate.merge_gate_satisfied(
+            Gate.push_new_head(
+              Gate.push_new_head(
+                Gate.PrState{10n, 1n, Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}},
+                11n),
+              10n),
+            1n)),
+        Gate.merge_gate_satisfied(
+          Gate.PrState{
+            10n,
+            3n,
+            Con{Gate.ReviewRecord{1n, 10n, 3n, Gate.Approve{}},
+              Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}}},
+          1n))))
     == True{} : Bool}

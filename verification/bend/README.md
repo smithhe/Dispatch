@@ -16,12 +16,12 @@ All files here are strictly isolated from `crates/` and `apps/`, and verificatio
   export BEND_NO_TELEMETRY=1
   bend version
   ```
-- **Observed check time:** `~0.31s` wall-clock for all 33 formal laws (`bend verification/bend/PROOF.bend --check-only`).
+- **Observed check time:** `~0.33s` wall-clock for all 40 formal laws (`bend verification/bend/PROOF.bend --check-only`).
 - **Lean-verified kernel (`--verdict`) note:** Bend `2.0.40` also supports `bend PROOF.bend --verdict` to cross-check proofs using its Lean-formalized `BendTT` kernel (`~/.bend/bend2/bendtt.lean`). The release tarball does **not** include a prebuilt `bendtt` kernel executable; running `--verdict` requires Lean `v4.34.0` (`elan` toolchain `leanprover/lean4:v4.34.0`) in `$PATH` or `$BENDTT` pointing to a prebuilt kernel binary. Exporting the kernel IR (`bend verification/bend/PROOF.bend -o /tmp/PROOF.bendtt`) works out of the box without Lean.
 
 ### Running Checks Locally
 
-Run the full verification suite (all 33 proofs + open-claim sanity check on `LAWS.bend` + 5 negative counterexample checks):
+Run the full verification suite (all 40 proofs + open-claim sanity check on `LAWS.bend` + 6 negative counterexample checks with exact diagnostic matching):
 
 ```bash
 ./verification/bend/check.sh
@@ -30,10 +30,10 @@ Run the full verification suite (all 33 proofs + open-claim sanity check on `LAW
 Or run individual commands directly:
 
 ```bash
-# Verify all 33 laws in LAWS.bend are mechanically proven by PROOF.bend
+# Verify all 40 laws in LAWS.bend are mechanically proven by PROOF.bend
 BEND_NO_TELEMETRY=1 bend verification/bend/PROOF.bend --check-only
 
-# Confirm LAWS.bend alone has 33 open claims (expected: SOME PROOFS FAIL)
+# Confirm LAWS.bend alone has 40 open claims (expected: SOME PROOFS FAIL)
 BEND_NO_TELEMETRY=1 bend verification/bend/LAWS.bend --check-only
 
 # Confirm an invalid claim is rejected (expected: SOME PROOFS FAIL, exit 1)
@@ -49,7 +49,7 @@ BEND_NO_TELEMETRY=1 bend verification/bend/counterexamples/bad_stale_sha_merge.b
 verification/bend/
 ├── README.md                                  # This document (usage, mapping, practicality verdict)
 ├── check.sh                                   # Opt-in local runner (proofs + negative counterexamples)
-├── LAWS.bend                                  # Canonical specification: 33 formal safety laws
+├── LAWS.bend                                  # Canonical specification: 40 formal safety laws
 ├── PROOF.bend                                 # Complete mechanical proofs discharging every law
 ├── model/
 │   ├── slot_mutex.bend                        # Invariant 1: Per-agent slot & shared-host mutex
@@ -61,7 +61,8 @@ verification/bend/
     ├── bad_unknown_release.bend               # Rejected: releasing UnknownHold on auto-replay
     ├── bad_stopped_dispatch.bend              # Rejected: dispatching child under Stopped goal
     ├── bad_widened_scope.bend                 # Rejected: child requesting unauthorized repository
-    └── bad_stale_sha_merge.bend               # Rejected: approving stale SHA after new push
+    ├── bad_stale_sha_merge.bend               # Rejected: approving stale SHA after new push
+    └── bad_duplicate_reviewer.bend            # Rejected: single reviewer satisfying 2-approval quorum
 ```
 
 The spike follows Bend 2's native **law-driven development** split:
@@ -73,28 +74,30 @@ The spike follows Bend 2's native **law-driven development** split:
 ### 1. Single Active Execution Slot per Agent & Shared-Host Mutex
 
 - **Model:** [`model/slot_mutex.bend`](model/slot_mutex.bend)
-- **Domain correspondence:** Mirrors `RuntimeKind` (`Codex`, `Hermes`, `CursorCloud`, `Antigravity`) from `crates/dispatch-core/src/domain.rs`. Models `HostProfile` (`Isolated` vs. `SharedHost{host_id}`), defaulting `Hermes` to `SharedHost{host_id}`, and tracks arbitrary lists of active slots (`ActiveSlot{agent_id, host, exec_id}`).
+- **Domain correspondence:** Mirrors `RuntimeKind` (`Codex`, `Hermes`, `CursorCloud`, `Antigravity`) from `crates/dispatch-core/src/domain.rs`. Models `HostProfile` (`Isolated` vs. `SharedHost{host_id}`), threads `RuntimeKind` through `try_acquire_runtime` via `default_host_profile` (mapping `Hermes` to `SharedHost{host_id}`), enforces unique active `exec_id`s, and keys slot release by `(agent_id, exec_id)`.
 - **Proven laws (`LAWS.bend`):**
   - `hermes_uses_shared_host`: `Hermes` maps to `SharedHost{host_id}`.
   - `busy_agent_acquire_rejected`: Any acquisition for an `agent_id` already holding an active slot is rejected (`is_acquired == False`).
-  - `busy_shared_host_rejected`: Any acquisition targeting a busy `SharedHost{hid}` is rejected, even for a different agent.
-  - `acquire_preserves_single_agent_slot`: Inductively preserves `count_agent_slots(slots, agent_id) <= 1` for all agents across arbitrary slot lists.
-  - `acquire_preserves_shared_host_mutex`: Inductively preserves `count_host_slots(slots, host_id) <= 1` for all shared hosts across arbitrary slot lists.
-  - `release_never_increases_agent_slots` & `release_never_increases_host_slots`: Slot release is monotonically non-increasing for every agent and every host.
-- **Valid transition witness:** `valid_isolated_and_distinct_host_runs` proves two distinct agents on `Isolated` hosts (and two distinct `Hermes` agents on distinct `SharedHost{1n}` vs. `SharedHost{2n}`) both acquire concurrently, while a second agent on `SharedHost{1n}` is rejected.
+  - `busy_shared_host_rejected` & `hermes_runtime_acquire_serialized`: Any acquisition targeting a busy `SharedHost{hid}` (including via `try_acquire_runtime(..., Hermes{}, hid, ...)`) is rejected, even for a different agent.
+  - `busy_exec_id_acquire_rejected`: Reusing an already-active `exec_id` is rejected.
+  - `acquire_preserves_single_agent_slot` & `acquire_preserves_shared_host_mutex`: Inductively preserve `count <= 1` for every agent and every shared host across arbitrary slot lists.
+  - `release_never_increases_agent_slots`, `release_never_increases_host_slots`, & `release_preserves_other_agent_slots`: Keyed slot release is monotonically non-increasing and leaves every other agent's active slot count untouched.
+- **Valid transition witness:** `valid_isolated_and_distinct_host_runs` proves distinct agents on `Codex` (`Isolated`) and distinct `Hermes` shared hosts acquire concurrently via `try_acquire_runtime`, while a second `Hermes` run on the same shared host is rejected.
 - **Rejected counterexample:** [`counterexamples/bad_double_slot.bend`](counterexamples/bad_double_slot.bend) attempts to prove a second concurrent run on `SharedHost{1n}` succeeds; Bend rejects it (`expected: False{}, observed: True{}`).
 
 ### 2. Unknown / Cancelling Execution Outcomes Remain Held
 
 - **Model:** [`model/outcome_hold.bend`](model/outcome_hold.bend)
-- **Domain correspondence:** Extends `ExecutionOutcome` (`Running`, `Completed`, `Cancelled`, `UnknownHold`) from `crates/dispatch-core/src/domain.rs` with explicit `Cancelling` and confirmed `Failed` states, paired with `OwnershipStatus` (`Held` / `Released`), `auto_replay: Bool`, and supervisor transition events (`RequestCancel`, `TransportLost`, `Confirm*`, `Reconcile*`, `AttemptAutoReplay`).
+- **Domain correspondence:** Extends `ExecutionOutcome` (`Running`, `Completed`, `Cancelled`, `UnknownHold`) from `crates/dispatch-core/src/domain.rs` with explicit `Cancelling` and confirmed `Failed` states, paired with `OwnershipStatus` (`Held` / `Released`), `auto_replay: Bool`, and supervisor transition events (`RequestCancel`, `TransportLost`, `Confirm*`, `Reconcile*`, `AttemptAutoReplay`). Operator-cancelled runs that terminate with a failure exit (`Cancelling + ConfirmFailed`) map to `Cancelled` (non-replayable).
 - **Proven laws (`LAWS.bend`):**
   - `cancelling_never_releases` & `unknown_hold_never_releases`: Neither state permits slot release.
   - `uncertain_states_never_auto_replay`: Neither `Cancelling` nor `UnknownHold` ever allows auto-replay.
   - `only_confirmed_terminals_release`: `allows_slot_release(s) == is_confirmed_terminal(s)` for every `ExecutionState` (`Completed`, `Failed`, `Cancelled` only).
   - `step_preserves_record_safety`: Exhaustive proof over all `SlotRecord × ExecutionEvent` pairs that every valid transition preserves slot ownership and auto-replay safety.
   - `cancelling_ignores_auto_replay` & `unknown_hold_ignores_auto_replay`: `AttemptAutoReplay` leaves both states unchanged with `Held` ownership and `auto_replay == False`.
-  - `unknown_hold_releases_only_on_reconcile`: Any transition out of `UnknownHold` to `Released` ownership must come from an explicit reconciliation event (`ReconcileCompleted`, `ReconcileFailed`, or `ReconcileCancelled`).
+  - `cancelling_releases_only_on_confirm` & `cancelling_transport_lost_holds_unknown`: Leaving `Cancelling` to `Released` requires a confirmed terminal event (`ConfirmCompleted`, `ConfirmFailed`, `ConfirmCancelled`), and `Cancelling + TransportLost` transitions to `UnknownHold` (`Held`).
+  - `cancel_request_prevents_auto_replay`: Once in `Cancelling`, no event followed by `AttemptAutoReplay` (including `ConfirmFailed`) can arm `auto_replay`.
+  - `unknown_hold_releases_only_on_reconcile`: Leaving `UnknownHold` to `Released` ownership requires an explicit reconciliation event (`ReconcileCompleted`, `ReconcileFailed`, or `ReconcileCancelled`).
 - **Valid transition witness:** `valid_reconcile_releases_ownership` proves `Running -> TransportLost -> UnknownHold (Held) -> ReconcileCancelled -> Cancelled (Released)`.
 - **Rejected counterexample:** [`counterexamples/bad_unknown_release.bend`](counterexamples/bad_unknown_release.bend) attempts to prove `AttemptAutoReplay` releases `UnknownHold`; Bend rejects it.
 
@@ -117,29 +120,32 @@ The spike follows Bend 2's native **law-driven development** split:
 ### 4. SHA-Bound Review-Gate Monotonicity
 
 - **Model:** [`model/review_gate.bend`](model/review_gate.bend)
-- **Domain correspondence:** Mirrors `ReviewVerdict` (`Approve`, `Comment`, `RequestChanges`) from `crates/dispatch-core/src/domain.rs`. Models SHA-bound `ReviewRecord{reviewer_id, head_sha, verdict}`, `PrState{current_sha, reviews}`, commit advancement (`push_new_head`), and `merge_gate_satisfied(pr, required_approvals)`.
+- **Domain correspondence:** Mirrors `ReviewVerdict` (`Approve`, `Comment`, `RequestChanges`) from `crates/dispatch-core/src/domain.rs`. Models `ReviewRecord{reviewer_id, head_sha, head_gen, verdict}` and `PrState{current_sha, head_gen, reviews}`. Because Git commit SHAs are unordered hashes, `push_new_head` increments a monotonic `head_gen` while preserving review history, and `count_fresh_approvals` deduplicates approvals by `reviewer_id` so one reviewer cannot double-count toward a multi-reviewer quorum.
 - **Proven laws (`LAWS.bend`):**
-  - `missing_verdicts_blocks_merge`: Empty review lists (`Nil{}`) never satisfy the merge gate for any SHA or required count.
+  - `missing_verdicts_blocks_merge`: Empty review lists (`Nil{}`) never satisfy the merge gate for any SHA, generation, or required count.
   - `zero_required_approvals_rejected`: Passing `required_approvals = 0n` cannot bypass the merge gate.
-  - `stale_approvals_never_satisfy_gate`: Structural induction over arbitrary review histories proving that if every review is bound to a SHA different from `current_sha`, `count_fresh_approvals == 0n` and the gate is `False`.
+  - `stale_approvals_never_satisfy_gate`: Structural induction over arbitrary review histories proving that if every review has `head_sha != current_sha` (pure SHA inequality), `count_fresh_approvals == 0n` and the gate is `False`.
   - `no_approvals_never_satisfy_gate`: Comment/RequestChanges-only histories yield zero fresh approvals and never open the gate.
-  - `request_changes_blocks_merge`: Any fresh `RequestChanges` on `current_sha` blocks merge regardless of approval count.
-  - `new_head_sha_invalidates_prior_approvals`: If all existing reviews have `head_sha < new_sha`, advancing the PR head via `push_new_head` monotonically closes the merge gate.
-- **Valid transition witness:** `valid_fresh_approval_satisfies_then_push_invalidates` proves a fresh `Approve` on SHA `10n` opens the gate (`True`), pushing SHA `11n` closes it (`False`), and a fresh `Approve` on SHA `11n` re-opens it (`True`).
-- **Rejected counterexample:** [`counterexamples/bad_stale_sha_merge.bend`](counterexamples/bad_stale_sha_merge.bend) attempts to prove an `Approve` on SHA `10n` still satisfies the gate after pushing SHA `11n`; rejected.
+  - `request_changes_blocks_merge`: Any fresh `RequestChanges` on `(current_sha, head_gen)` blocks merge regardless of approval count.
+  - `duplicate_reviewer_cannot_satisfy_quorum`: Structural induction proving that arbitrarily many `Approve` records from a single `reviewer_id` yield `count_fresh_approvals <= 1n` and never satisfy `required_approvals >= 2n`.
+  - `new_head_push_invalidates_prior_approvals`: Advancing the PR head via `push_new_head` increments `head_gen` and invalidates all prior-generation approvals—even if `new_sha` reverts or force-pushes back to a previously approved commit SHA.
+- **Valid transition witness:** `valid_fresh_approval_satisfies_then_push_invalidates` proves a fresh `Approve` on `(SHA 10n, gen 1n)` opens the gate (`True`), pushing `SHA 11n` (`gen 2n`) closes it (`False`), reverting back to `SHA 10n` (`gen 3n`) keeps it closed (`False`), and a fresh `Approve` on `(SHA 10n, gen 3n)` re-opens it (`True`).
+- **Rejected counterexamples:**
+  - [`counterexamples/bad_stale_sha_merge.bend`](counterexamples/bad_stale_sha_merge.bend) attempts to prove an `Approve` on `(SHA 10n, gen 1n)` satisfies the gate after pushing `SHA 11n`; rejected.
+  - [`counterexamples/bad_duplicate_reviewer.bend`](counterexamples/bad_duplicate_reviewer.bend) attempts to prove two `Approve` records from `reviewer_id = 1n` satisfy a 2-reviewer quorum; rejected.
 
 ## Practicality Verdict
 
 ### What Worked Well
 
-1. **Zero-friction user-space install and very fast checking:** Installing Bend `2.0.40` takes ~2 seconds with SHA-256 verification and no `sudo`. Checking all 33 laws and ~1,000 lines of inductive proofs runs in **~0.31 seconds** (`--check-only`), which is fast enough for tight local iteration.
-2. **Clean `LAWS.bend` / `PROOF.bend` separation:** Keeping specifications in `LAWS.bend` and proofs in `PROOF.bend` (enforced by the compiler) maps well onto safety-critical review workflows—reviewers can audit the ~260-line `LAWS.bend` specification independently from the proof plumbing.
+1. **Zero-friction user-space install and very fast checking:** Installing Bend `2.0.40` takes ~2 seconds with SHA-256 verification and no `sudo`. Checking all 40 laws and ~1,300 lines of inductive proofs runs in **~0.33 seconds** (`--check-only`), which is fast enough for tight local iteration.
+2. **Clean `LAWS.bend` / `PROOF.bend` separation:** Keeping specifications in `LAWS.bend` and proofs in `PROOF.bend` (enforced by the compiler) maps well onto safety-critical review workflows—reviewers can audit `LAWS.bend` independently from the proof plumbing.
 3. **Clear error diagnostics:** Type mismatches, affine reuse violations, and failed counterexamples report exact locations and `expected` vs. `observed` normalized terms.
 
 ### Friction Points & Limitations
 
-1. **High proof verbosity (no tactics, minimal inference):** Bend 2 intentionally omits proof tactics (`simp`, `omega`, `aesop`) and type inference to keep checking fast. Proving straightforward subset transitivity, `Bool.and` splitting, and equality rewrites required manual boilerplate helpers (`bool_and_elim`, `Equal.sym`/`Equal.trans`/`Equal.cong` calls, and explicit motive annotations `%e : P`).
-2. **Strict `match` and affine ergonomics:** Bend 2 forbids matching on computed expressions (including destructuring `let (a, b) = expr`), which forces continuation-passing helpers (`bool_and_elim`) or extra auxiliary definitions whenever case-splitting a derived boolean. Reusable values also require pervasive `+` annotations across function parameters and pattern bindings.
+1. **High proof verbosity (no tactics, minimal inference):** Bend 2 intentionally omits proof tactics (`simp`, `omega`, `aesop`) and type inference to keep checking fast. Proving straightforward subset transitivity, reviewer deduplication, `Bool.and` splitting, and equality rewrites required manual boilerplate helpers (`bool_and_elim`, `Equal.sym`/`Equal.trans`/`Equal.cong` calls, and explicit motive annotations `%e : P`).
+2. **Strict `match` and affine ergonomics:** Bend 2 forbids matching on computed expressions (including destructuring `let (a, b) = expr`), which forces continuation-passing helpers (`bool_and_elim`, `bool_or_false_elim`) or extra auxiliary definitions whenever case-splitting a derived boolean. Reusable values also require pervasive `+` annotations across function parameters and pattern bindings.
 3. **`--verdict` kernel requires a Lean `v4.34.0` toolchain:** While `--check-only` is self-contained, rechecking proofs with the Lean-formalized `BendTT` kernel (`--verdict`) fails unless Lean `v4.34.0` is installed to compile `bendtt.lean` (or a prebuilt kernel binary is supplied via `$BENDTT`). Adding a Lean toolchain solely for CI cross-checking would significantly increase CI setup time and maintenance burden.
 4. **Parallel specification gap with Rust:** These proofs verify the Bend 2 model under `verification/bend/model/`, not the production Rust code in `crates/dispatch-core` and `crates/dispatch-server`. Without mechanical extraction or shared conformance tests, the Rust implementation can drift from the verified model.
 

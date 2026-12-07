@@ -39,6 +39,19 @@ def bool_and_elim(
     case True{}:
       k({==}, e)
 
+def bool_or_false_elim(
+  -R: Type,
+  a: Bool,
+  b: Bool,
+  e: {Bool.or(a, b) == False{} : Bool},
+  k: {a == False{} : Bool} -> {b == False{} : Bool} -> R
+) -> R:
+  match a:
+    case True{}:
+      absurd(R, true_ne_false(e))
+    case False{}:
+      k({==}, e)
+
 def bool_and_false_r(a: Bool) -> {Bool.and(a, False{}) == False{} : Bool}:
   match a:
     case False{}:
@@ -68,6 +81,13 @@ def bool_not_true_is_false(b: Bool, e: {Bool.not(b) == True{} : Bool}) ->
     case True{}:
       absurd({True{} == False{} : Bool}, false_ne_true(e))
 
+def nat_eq_refl(a: Nat) -> {Nat.is_eq(a, a) == True{} : Bool}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+ap:
+      nat_eq_refl(ap)
+
 def nat_eq_sound(a: Nat, b: Nat, e: {Nat.is_eq(a, b) == True{} : Bool}) ->
   {a == b : Nat}:
   match a b:
@@ -90,20 +110,18 @@ def nat_le_succ_r(a: Nat, b: Nat, e: {Nat.is_le(a, b) == True{} : Bool}) ->
     case 1n+ap 1n+bp:
       nat_le_succ_r(ap, bp, e)
 
-def nat_lt_implies_eq_false(
+def nat_le_implies_eq_succ_false(
   a: Nat,
   b: Nat,
-  e: {Nat.is_lt(a, b) == True{} : Bool}
-) -> {Nat.is_eq(a, b) == False{} : Bool}:
+  e: {Nat.is_le(a, b) == True{} : Bool}
+) -> {Nat.is_eq(a, 1n+b) == False{} : Bool}:
   match a b:
-    case 0n 0n:
-      absurd({Nat.is_eq(0n, 0n) == False{} : Bool}, false_ne_true(e))
-    case 0n 1n+bp:
+    case 0n _:
       {==}
     case 1n+ap 0n:
-      absurd({Nat.is_eq(1n+ap, 0n) == False{} : Bool}, false_ne_true(e))
+      absurd({Nat.is_eq(1n+ap, 1n) == False{} : Bool}, false_ne_true(e))
     case 1n+ap 1n+bp:
-      nat_lt_implies_eq_false(ap, bp, e)
+      nat_le_implies_eq_succ_false(ap, bp, e)
 
 def is_nonzero_false_is_zero(
   n: Nat,
@@ -150,17 +168,18 @@ def Laws.hermes_uses_shared_host(host_id):
 def busy_agent_helper(
   agent_busy: Bool,
   host_busy: Bool,
+  exec_busy: Bool,
   slots: List<&2, Slot.ActiveSlot>,
   req: Slot.ActiveSlot,
   busy: {agent_busy == True{} : Bool}
-) -> {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, host_busy, slots, req))
+) -> {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, host_busy, exec_busy, slots, req))
   == False{} : Bool}:
-  match agent_busy host_busy:
-    case True{} _:
+  match agent_busy host_busy exec_busy:
+    case True{} _ _:
       {==}
-    case False{} _:
+    case False{} _ _:
       absurd(
-        {Slot.is_acquired(Slot.acquire_if_allowed(False{}, host_busy, slots, req))
+        {Slot.is_acquired(Slot.acquire_if_allowed(False{}, host_busy, exec_busy, slots, req))
           == False{} : Bool},
         false_ne_true(busy))
 
@@ -168,6 +187,7 @@ def Laws.busy_agent_acquire_rejected(slots, aid, host, eid, busy):
   busy_agent_helper(
     Slot.has_agent_slot(slots, aid),
     Slot.host_blocked(slots, host),
+    Slot.has_exec_slot(slots, eid),
     slots,
     Slot.ActiveSlot{aid, host, eid},
     busy)
@@ -175,19 +195,20 @@ def Laws.busy_agent_acquire_rejected(slots, aid, host, eid, busy):
 def busy_host_helper(
   agent_busy: Bool,
   host_busy: Bool,
+  exec_busy: Bool,
   slots: List<&2, Slot.ActiveSlot>,
   req: Slot.ActiveSlot,
   busy: {host_busy == True{} : Bool}
-) -> {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, host_busy, slots, req))
+) -> {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, host_busy, exec_busy, slots, req))
   == False{} : Bool}:
-  match agent_busy host_busy:
-    case False{} True{}:
+  match agent_busy host_busy exec_busy:
+    case False{} True{} _:
       {==}
-    case True{} True{}:
+    case True{} True{} _:
       {==}
-    case _ False{}:
+    case _ False{} _:
       absurd(
-        {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, False{}, slots, req))
+        {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, False{}, exec_busy, slots, req))
           == False{} : Bool},
         false_ne_true(busy))
 
@@ -195,9 +216,46 @@ def Laws.busy_shared_host_rejected(slots, aid, hid, eid, busy):
   busy_host_helper(
     Slot.has_agent_slot(slots, aid),
     Slot.has_host_slot(slots, hid),
+    Slot.has_exec_slot(slots, eid),
     slots,
     Slot.ActiveSlot{aid, Slot.SharedHost{hid}, eid},
     busy)
+
+def busy_exec_helper(
+  agent_busy: Bool,
+  host_busy: Bool,
+  exec_busy: Bool,
+  slots: List<&2, Slot.ActiveSlot>,
+  req: Slot.ActiveSlot,
+  busy: {exec_busy == True{} : Bool}
+) -> {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, host_busy, exec_busy, slots, req))
+  == False{} : Bool}:
+  match agent_busy host_busy exec_busy:
+    case False{} False{} True{}:
+      {==}
+    case False{} True{} True{}:
+      {==}
+    case True{} False{} True{}:
+      {==}
+    case True{} True{} True{}:
+      {==}
+    case _ _ False{}:
+      absurd(
+        {Slot.is_acquired(Slot.acquire_if_allowed(agent_busy, host_busy, False{}, slots, req))
+          == False{} : Bool},
+        false_ne_true(busy))
+
+def Laws.busy_exec_id_acquire_rejected(slots, aid, host, eid, busy):
+  busy_exec_helper(
+    Slot.has_agent_slot(slots, aid),
+    Slot.host_blocked(slots, host),
+    Slot.has_exec_slot(slots, eid),
+    slots,
+    Slot.ActiveSlot{aid, host, eid},
+    busy)
+
+def Laws.hermes_runtime_acquire_serialized(slots, aid, hid, eid, busy):
+  Laws.busy_shared_host_rejected(slots, aid, hid, eid, busy)
 
 def agent_add_when_zero(
   eq_b: Bool,
@@ -227,6 +285,7 @@ def agent_add_when_zero(
 def acquire_agent_case(
   agent_busy: Bool,
   host_busy: Bool,
+  exec_busy: Bool,
   +slots: List<&2, Slot.ActiveSlot>,
   +aid: Nat,
   +host: Slot.HostProfile,
@@ -237,11 +296,11 @@ def acquire_agent_case(
 ) -> {Nat.is_le(
   Slot.count_agent_slots(
     Slot.result_slots(
-      Slot.acquire_if_allowed(agent_busy, host_busy, slots, Slot.ActiveSlot{aid, host, eid})),
+      Slot.acquire_if_allowed(agent_busy, host_busy, exec_busy, slots, Slot.ActiveSlot{aid, host, eid})),
     agent_id),
   1n) == True{} : Bool}:
-  match agent_busy host_busy:
-    case False{} False{}:
+  match agent_busy host_busy exec_busy:
+    case False{} False{} False{}:
       zero_aid = is_nonzero_false_is_zero(Slot.count_agent_slots(slots, aid), ab_def)
       agent_add_when_zero(
         Nat.is_eq(aid, agent_id),
@@ -251,11 +310,11 @@ def acquire_agent_case(
         {==},
         zero_aid,
         inv)
-    case False{} True{}:
+    case False{} False{} True{}:
       inv
-    case True{} False{}:
+    case False{} True{} _:
       inv
-    case True{} True{}:
+    case True{} _ _:
       inv
 
 def Laws.acquire_preserves_single_agent_slot(slots, req, agent_id, inv):
@@ -264,6 +323,7 @@ def Laws.acquire_preserves_single_agent_slot(slots, req, agent_id, inv):
       acquire_agent_case(
         Slot.has_agent_slot(slots, aid),
         Slot.host_blocked(slots, host),
+        Slot.has_exec_slot(slots, eid),
         slots,
         aid,
         host,
@@ -299,6 +359,7 @@ def host_add_when_zero(
 
 def acquire_host_isolated_case(
   agent_busy: Bool,
+  exec_busy: Bool,
   +slots: List<&2, Slot.ActiveSlot>,
   +aid: Nat,
   +eid: Nat,
@@ -307,18 +368,21 @@ def acquire_host_isolated_case(
 ) -> {Nat.is_le(
   Slot.count_host_slots(
     Slot.result_slots(
-      Slot.acquire_if_allowed(agent_busy, False{}, slots, Slot.ActiveSlot{aid, Slot.Isolated{}, eid})),
+      Slot.acquire_if_allowed(agent_busy, False{}, exec_busy, slots, Slot.ActiveSlot{aid, Slot.Isolated{}, eid})),
     host_id),
   1n) == True{} : Bool}:
-  match agent_busy:
-    case False{}:
+  match agent_busy exec_busy:
+    case False{} False{}:
       inv
-    case True{}:
+    case False{} True{}:
+      inv
+    case True{} _:
       inv
 
 def acquire_host_shared_case(
   agent_busy: Bool,
   host_busy: Bool,
+  exec_busy: Bool,
   +slots: List<&2, Slot.ActiveSlot>,
   +aid: Nat,
   +hid: Nat,
@@ -329,11 +393,11 @@ def acquire_host_shared_case(
 ) -> {Nat.is_le(
   Slot.count_host_slots(
     Slot.result_slots(
-      Slot.acquire_if_allowed(agent_busy, host_busy, slots, Slot.ActiveSlot{aid, Slot.SharedHost{hid}, eid})),
+      Slot.acquire_if_allowed(agent_busy, host_busy, exec_busy, slots, Slot.ActiveSlot{aid, Slot.SharedHost{hid}, eid})),
     host_id),
   1n) == True{} : Bool}:
-  match agent_busy host_busy:
-    case False{} False{}:
+  match agent_busy host_busy exec_busy:
+    case False{} False{} False{}:
       zero_hid = is_nonzero_false_is_zero(Slot.count_host_slots(slots, hid), hb_def)
       host_add_when_zero(
         Nat.is_eq(hid, host_id),
@@ -343,11 +407,11 @@ def acquire_host_shared_case(
         {==},
         zero_hid,
         inv)
-    case False{} True{}:
+    case False{} False{} True{}:
       inv
-    case True{} False{}:
+    case False{} True{} _:
       inv
-    case True{} True{}:
+    case True{} _ _:
       inv
 
 def Laws.acquire_preserves_shared_host_mutex(slots, req, host_id, inv):
@@ -357,6 +421,7 @@ def Laws.acquire_preserves_shared_host_mutex(slots, req, host_id, inv):
         case Slot.Isolated{}:
           acquire_host_isolated_case(
             Slot.has_agent_slot(slots, aid),
+            Slot.has_exec_slot(slots, eid),
             slots,
             aid,
             eid,
@@ -366,6 +431,7 @@ def Laws.acquire_preserves_shared_host_mutex(slots, req, host_id, inv):
           acquire_host_shared_case(
             Slot.has_agent_slot(slots, aid),
             Slot.has_host_slot(slots, hid),
+            Slot.has_exec_slot(slots, eid),
             slots,
             aid,
             hid,
@@ -380,14 +446,15 @@ def release_agent_step(
   host: Slot.HostProfile,
   eid: Nat,
   +rest: List<&2, Slot.ActiveSlot>,
+  +rel_agent: Nat,
   +exec_id: Nat,
   +agent_id: Nat,
   ih: {Nat.is_le(
-    Slot.count_agent_slots(Slot.release_slot(rest, exec_id), agent_id),
+    Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), agent_id),
     Slot.count_agent_slots(rest, agent_id)) == True{} : Bool}
 ) -> {Nat.is_le(
   Slot.count_agent_slots(
-    Slot.keep_slot_if(keep, Slot.ActiveSlot{aid, host, eid}, Slot.release_slot(rest, exec_id)),
+    Slot.keep_slot_if(keep, Slot.ActiveSlot{aid, host, eid}, Slot.release_slot(rest, rel_agent, exec_id)),
     agent_id),
   Slot.add_if(Nat.is_eq(aid, agent_id), Slot.count_agent_slots(rest, agent_id)))
   == True{} : Bool}:
@@ -395,43 +462,45 @@ def release_agent_step(
     case True{}:
       add_if_le_step(
         Nat.is_eq(aid, agent_id),
-        Slot.count_agent_slots(Slot.release_slot(rest, exec_id), agent_id),
+        Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), agent_id),
         Slot.count_agent_slots(rest, agent_id),
         ih)
     case False{}:
       add_if_le_drop(
         Nat.is_eq(aid, agent_id),
-        Slot.count_agent_slots(Slot.release_slot(rest, exec_id), agent_id),
+        Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), agent_id),
         Slot.count_agent_slots(rest, agent_id),
         ih)
 
-def Laws.release_never_increases_agent_slots(slots, exec_id, agent_id):
+def Laws.release_never_increases_agent_slots(slots, rel_agent, exec_id, agent_id):
   match slots:
     case Nil{}:
       {==}
     case Con{Slot.ActiveSlot{+aid, +host, +eid}, +rest}:
       release_agent_step(
-        Bool.not(Nat.is_eq(eid, exec_id)),
+        Bool.not(Bool.and(Nat.is_eq(aid, rel_agent), Nat.is_eq(eid, exec_id))),
         aid,
         host,
         eid,
         rest,
+        rel_agent,
         exec_id,
         agent_id,
-        Laws.release_never_increases_agent_slots(rest, exec_id, agent_id))
+        Laws.release_never_increases_agent_slots(rest, rel_agent, exec_id, agent_id))
 
 def release_host_step(
   keep: Bool,
   +slot: Slot.ActiveSlot,
   +rest: List<&2, Slot.ActiveSlot>,
+  +rel_agent: Nat,
   +exec_id: Nat,
   +host_id: Nat,
   ih: {Nat.is_le(
-    Slot.count_host_slots(Slot.release_slot(rest, exec_id), host_id),
+    Slot.count_host_slots(Slot.release_slot(rest, rel_agent, exec_id), host_id),
     Slot.count_host_slots(rest, host_id)) == True{} : Bool}
 ) -> {Nat.is_le(
   Slot.count_host_slots(
-    Slot.keep_slot_if(keep, slot, Slot.release_slot(rest, exec_id)),
+    Slot.keep_slot_if(keep, slot, Slot.release_slot(rest, rel_agent, exec_id)),
     host_id),
   Slot.add_if(Slot.slot_uses_host(slot, host_id), Slot.count_host_slots(rest, host_id)))
   == True{} : Bool}:
@@ -439,28 +508,139 @@ def release_host_step(
     case True{}:
       add_if_le_step(
         Slot.slot_uses_host(slot, host_id),
-        Slot.count_host_slots(Slot.release_slot(rest, exec_id), host_id),
+        Slot.count_host_slots(Slot.release_slot(rest, rel_agent, exec_id), host_id),
         Slot.count_host_slots(rest, host_id),
         ih)
     case False{}:
       add_if_le_drop(
         Slot.slot_uses_host(slot, host_id),
-        Slot.count_host_slots(Slot.release_slot(rest, exec_id), host_id),
+        Slot.count_host_slots(Slot.release_slot(rest, rel_agent, exec_id), host_id),
         Slot.count_host_slots(rest, host_id),
         ih)
 
-def Laws.release_never_increases_host_slots(slots, exec_id, host_id):
+def Laws.release_never_increases_host_slots(slots, rel_agent, exec_id, host_id):
   match slots:
     case Nil{}:
       {==}
     case Con{Slot.ActiveSlot{+aid, +host, +eid}, +rest}:
       release_host_step(
-        Bool.not(Nat.is_eq(eid, exec_id)),
+        Bool.not(Bool.and(Nat.is_eq(aid, rel_agent), Nat.is_eq(eid, exec_id))),
         Slot.ActiveSlot{aid, host, eid},
         rest,
+        rel_agent,
         exec_id,
         host_id,
-        Laws.release_never_increases_host_slots(rest, exec_id, host_id))
+        Laws.release_never_increases_host_slots(rest, rel_agent, exec_id, host_id))
+
+def release_other_keep_case(
+  keep: Bool,
+  +aid: Nat,
+  host: Slot.HostProfile,
+  eid: Nat,
+  +rest: List<&2, Slot.ActiveSlot>,
+  +rel_agent: Nat,
+  +exec_id: Nat,
+  +other_agent: Nat,
+  eq_false: {Nat.is_eq(aid, other_agent) == False{} : Bool},
+  ih: {Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), other_agent)
+    == Slot.count_agent_slots(rest, other_agent) : Nat}
+) -> {Slot.count_agent_slots(
+  Slot.keep_slot_if(keep, Slot.ActiveSlot{aid, host, eid}, Slot.release_slot(rest, rel_agent, exec_id)),
+  other_agent)
+  == Slot.count_agent_slots(rest, other_agent) : Nat}:
+  match keep:
+    case False{}:
+      ih
+    case True{}:
+      ef_sym = Equal.sym(Bool, Nat.is_eq(aid, other_agent), False{}, eq_false)
+      %ef_sym : {Slot.add_if(_, Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), other_agent))
+        == Slot.count_agent_slots(rest, other_agent) : Nat}
+      ih
+
+def release_other_agent_step(
+  eq_other: Bool,
+  +aid: Nat,
+  host: Slot.HostProfile,
+  +eid: Nat,
+  +rest: List<&2, Slot.ActiveSlot>,
+  +rel_agent: Nat,
+  +exec_id: Nat,
+  +other_agent: Nat,
+  +eq_def: {Nat.is_eq(aid, other_agent) == eq_other : Bool},
+  neq: {Nat.is_eq(other_agent, rel_agent) == False{} : Bool},
+  ih: {Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), other_agent)
+    == Slot.count_agent_slots(rest, other_agent) : Nat}
+) -> {Slot.count_agent_slots(
+  Slot.keep_slot_if(
+    Bool.not(Bool.and(Nat.is_eq(aid, rel_agent), Nat.is_eq(eid, exec_id))),
+    Slot.ActiveSlot{aid, host, eid},
+    Slot.release_slot(rest, rel_agent, exec_id)),
+  other_agent)
+  == Slot.add_if(eq_other, Slot.count_agent_slots(rest, other_agent)) : Nat}:
+  match eq_other:
+    case False{}:
+      release_other_keep_case(
+        Bool.not(Bool.and(Nat.is_eq(aid, rel_agent), Nat.is_eq(eid, exec_id))),
+        aid,
+        host,
+        eid,
+        rest,
+        rel_agent,
+        exec_id,
+        other_agent,
+        eq_def,
+        ih)
+    case True{}:
+      aid_eq = nat_eq_sound(aid, other_agent, eq_def)
+      aid_ne_rel = Equal.trans(Bool,
+        Nat.is_eq(aid, rel_agent),
+        Nat.is_eq(other_agent, rel_agent),
+        False{},
+        Equal.cong(Nat, Bool, x => Nat.is_eq(x, rel_agent), aid, other_agent, aid_eq),
+        neq)
+      aid_ne_sym = Equal.sym(Bool, Nat.is_eq(aid, rel_agent), False{}, aid_ne_rel)
+      %aid_ne_sym : {Slot.count_agent_slots(
+        Slot.keep_slot_if(
+          Bool.not(Bool.and(_, Nat.is_eq(eid, exec_id))),
+          Slot.ActiveSlot{aid, host, eid},
+          Slot.release_slot(rest, rel_agent, exec_id)),
+        other_agent)
+        == 1n+Slot.count_agent_slots(rest, other_agent) : Nat}
+      eq_sym = Equal.sym(Bool, Nat.is_eq(aid, other_agent), True{}, eq_def)
+      %eq_sym : {Slot.add_if(_, Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), other_agent))
+        == 1n+Slot.count_agent_slots(rest, other_agent) : Nat}
+      Equal.cong(Nat, Nat, n => 1n+n,
+        Slot.count_agent_slots(Slot.release_slot(rest, rel_agent, exec_id), other_agent),
+        Slot.count_agent_slots(rest, other_agent),
+        ih)
+
+def release_other_agent_go(
+  slots: List<&2, Slot.ActiveSlot>,
+  +rel_agent: Nat,
+  +exec_id: Nat,
+  +other_agent: Nat,
+  +neq: {Nat.is_eq(other_agent, rel_agent) == False{} : Bool}
+) -> {Slot.count_agent_slots(Slot.release_slot(slots, rel_agent, exec_id), other_agent)
+  == Slot.count_agent_slots(slots, other_agent) : Nat}:
+  match slots:
+    case Nil{}:
+      {==}
+    case Con{Slot.ActiveSlot{+aid, +host, +eid}, +rest}:
+      release_other_agent_step(
+        Nat.is_eq(aid, other_agent),
+        aid,
+        host,
+        eid,
+        rest,
+        rel_agent,
+        exec_id,
+        other_agent,
+        {==},
+        neq,
+        release_other_agent_go(rest, rel_agent, exec_id, other_agent, neq))
+
+def Laws.release_preserves_other_agent_slots(slots, rel_agent, exec_id, other_agent, neq):
+  release_other_agent_go(slots, rel_agent, exec_id, other_agent, neq)
 
 def Laws.valid_isolated_and_distinct_host_runs():
   {==}
@@ -592,6 +772,51 @@ def Laws.cancelling_ignores_auto_replay():
 
 def Laws.unknown_hold_ignores_auto_replay():
   {==}
+
+def Laws.cancelling_releases_only_on_confirm(ev, rel):
+  match ev:
+    case Hold.ConfirmCompleted{}:
+      {==}
+    case Hold.ConfirmFailed{}:
+      {==}
+    case Hold.ConfirmCancelled{}:
+      {==}
+    case Hold.RequestCancel{}:
+      absurd({Hold.is_confirmed_terminal_event(Hold.RequestCancel{}) == True{} : Bool}, false_ne_true(rel))
+    case Hold.TransportLost{}:
+      absurd({Hold.is_confirmed_terminal_event(Hold.TransportLost{}) == True{} : Bool}, false_ne_true(rel))
+    case Hold.ReconcileCompleted{}:
+      absurd({Hold.is_confirmed_terminal_event(Hold.ReconcileCompleted{}) == True{} : Bool}, false_ne_true(rel))
+    case Hold.ReconcileFailed{}:
+      absurd({Hold.is_confirmed_terminal_event(Hold.ReconcileFailed{}) == True{} : Bool}, false_ne_true(rel))
+    case Hold.ReconcileCancelled{}:
+      absurd({Hold.is_confirmed_terminal_event(Hold.ReconcileCancelled{}) == True{} : Bool}, false_ne_true(rel))
+    case Hold.AttemptAutoReplay{}:
+      absurd({Hold.is_confirmed_terminal_event(Hold.AttemptAutoReplay{}) == True{} : Bool}, false_ne_true(rel))
+
+def Laws.cancelling_transport_lost_holds_unknown():
+  {==}
+
+def Laws.cancel_request_prevents_auto_replay(ev):
+  match ev:
+    case Hold.RequestCancel{}:
+      {==}
+    case Hold.TransportLost{}:
+      {==}
+    case Hold.ConfirmCompleted{}:
+      {==}
+    case Hold.ConfirmFailed{}:
+      {==}
+    case Hold.ConfirmCancelled{}:
+      {==}
+    case Hold.ReconcileCompleted{}:
+      {==}
+    case Hold.ReconcileFailed{}:
+      {==}
+    case Hold.ReconcileCancelled{}:
+      {==}
+    case Hold.AttemptAutoReplay{}:
+      {==}
 
 def Laws.unknown_hold_releases_only_on_reconcile(ev, rel):
   match ev:
@@ -922,130 +1147,350 @@ def zero_approvals_gate_false(
     case 1n+p:
       bool_and_false_r(Nat.is_ge(p, 0n))
 
-def Laws.missing_verdicts_blocks_merge(sha, req):
+def Laws.missing_verdicts_blocks_merge(sha, gen, req):
   zero_approvals_gate_false(req, False{})
 
 def Laws.zero_required_approvals_rejected(pr):
   match pr:
-    case Gate.PrState{_, _}:
+    case Gate.PrState{_, _, _}:
       {==}
 
 def stale_implies_zero_approvals(
   reviews: List<&2, Gate.ReviewRecord>,
   +sha: Nat,
+  +gen: Nat,
   stale: {Gate.all_reviews_stale(reviews, sha) == True{} : Bool}
-) -> {Gate.count_fresh_approvals(reviews, sha) == 0n : Nat}:
+) -> {Gate.count_fresh_approvals(reviews, sha, gen) == 0n : Nat}:
   match reviews:
     case Nil{}:
       {==}
-    case Con{Gate.ReviewRecord{_, +rsha, verdict}, +rest}:
+    case Con{Gate.ReviewRecord{+rid, +rsha, +rgen, verdict}, +rest}:
       bool_and_elim(
         {Gate.add_if_approval(
-          Bool.and(Nat.is_eq(rsha, sha), Gate.verdict_is_approve(verdict)),
-          Gate.count_fresh_approvals(rest, sha)) == 0n : Nat},
+          Bool.and(
+            Bool.and(
+              Nat.is_eq(rsha, sha),
+              Bool.and(Nat.is_eq(rgen, gen), Gate.verdict_is_approve(verdict))),
+            Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, rid))),
+          Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat},
         Bool.not(Nat.is_eq(rsha, sha)),
         Gate.all_reviews_stale(rest, sha),
         stale,
         ne_true => rest_stale => (
           eq_false = Equal.sym(Bool, Nat.is_eq(rsha, sha), False{},
             bool_not_true_is_false(Nat.is_eq(rsha, sha), ne_true))
-          ih = stale_implies_zero_approvals(rest, sha, rest_stale)
+          ih = stale_implies_zero_approvals(rest, sha, gen, rest_stale)
           %eq_false : {Gate.add_if_approval(
-            Bool.and(_, Gate.verdict_is_approve(verdict)),
-            Gate.count_fresh_approvals(rest, sha)) == 0n : Nat}
+            Bool.and(
+              Bool.and(_, Bool.and(Nat.is_eq(rgen, gen), Gate.verdict_is_approve(verdict))),
+              Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, rid))),
+            Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat}
           ih
         ))
 
-def Laws.stale_approvals_never_satisfy_gate(reviews, sha, req, stale):
-  z = Equal.sym(Nat, Gate.count_fresh_approvals(reviews, sha), 0n,
-    stale_implies_zero_approvals(reviews, sha, stale))
+def Laws.stale_approvals_never_satisfy_gate(reviews, sha, gen, req, stale):
+  z = Equal.sym(Nat, Gate.count_fresh_approvals(reviews, sha, gen), 0n,
+    stale_implies_zero_approvals(reviews, sha, gen, stale))
   %z : {Bool.and(
     Nat.is_ge(req, 1n),
-    Bool.and(Nat.is_ge(_, req), Bool.not(Gate.has_blocking_review(reviews, sha)))) == False{} : Bool}
-  zero_approvals_gate_false(req, Gate.has_blocking_review(reviews, sha))
+    Bool.and(Nat.is_ge(_, req), Bool.not(Gate.has_blocking_review(reviews, sha, gen)))) == False{} : Bool}
+  zero_approvals_gate_false(req, Gate.has_blocking_review(reviews, sha, gen))
 
 def no_approvals_implies_zero_fresh(
   reviews: List<&2, Gate.ReviewRecord>,
   +sha: Nat,
+  +gen: Nat,
   none: {Gate.no_approvals_present(reviews) == True{} : Bool}
-) -> {Gate.count_fresh_approvals(reviews, sha) == 0n : Nat}:
+) -> {Gate.count_fresh_approvals(reviews, sha, gen) == 0n : Nat}:
   match reviews:
     case Nil{}:
       {==}
-    case Con{Gate.ReviewRecord{_, +rsha, +verdict}, +rest}:
+    case Con{Gate.ReviewRecord{+rid, +rsha, +rgen, +verdict}, +rest}:
       bool_and_elim(
         {Gate.add_if_approval(
-          Bool.and(Nat.is_eq(rsha, sha), Gate.verdict_is_approve(verdict)),
-          Gate.count_fresh_approvals(rest, sha)) == 0n : Nat},
+          Bool.and(
+            Bool.and(
+              Nat.is_eq(rsha, sha),
+              Bool.and(Nat.is_eq(rgen, gen), Gate.verdict_is_approve(verdict))),
+            Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, rid))),
+          Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat},
         Bool.not(Gate.verdict_is_approve(verdict)),
         Gate.no_approvals_present(rest),
         none,
         not_app => rest_none => (
           app_false = Equal.sym(Bool, Gate.verdict_is_approve(verdict), False{},
             bool_not_true_is_false(Gate.verdict_is_approve(verdict), not_app))
-          ih = no_approvals_implies_zero_fresh(rest, sha, rest_none)
+          ih = no_approvals_implies_zero_fresh(rest, sha, gen, rest_none)
           %app_false : {Gate.add_if_approval(
-            Bool.and(Nat.is_eq(rsha, sha), _),
-            Gate.count_fresh_approvals(rest, sha)) == 0n : Nat}
-          and_false = Equal.sym(Bool, Bool.and(Nat.is_eq(rsha, sha), False{}), False{},
+            Bool.and(
+              Bool.and(Nat.is_eq(rsha, sha), Bool.and(Nat.is_eq(rgen, gen), _)),
+              Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, rid))),
+            Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat}
+          gen_false = Equal.sym(Bool, Bool.and(Nat.is_eq(rgen, gen), False{}), False{},
+            bool_and_false_r(Nat.is_eq(rgen, gen)))
+          %gen_false : {Gate.add_if_approval(
+            Bool.and(
+              Bool.and(Nat.is_eq(rsha, sha), _),
+              Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, rid))),
+            Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat}
+          sha_false = Equal.sym(Bool, Bool.and(Nat.is_eq(rsha, sha), False{}), False{},
             bool_and_false_r(Nat.is_eq(rsha, sha)))
-          %and_false : {Gate.add_if_approval(_, Gate.count_fresh_approvals(rest, sha)) == 0n : Nat}
+          %sha_false : {Gate.add_if_approval(
+            Bool.and(_, Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, rid))),
+            Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat}
           ih
         ))
 
-def Laws.no_approvals_never_satisfy_gate(reviews, sha, req, none):
-  z = Equal.sym(Nat, Gate.count_fresh_approvals(reviews, sha), 0n,
-    no_approvals_implies_zero_fresh(reviews, sha, none))
+def Laws.no_approvals_never_satisfy_gate(reviews, sha, gen, req, none):
+  z = Equal.sym(Nat, Gate.count_fresh_approvals(reviews, sha, gen), 0n,
+    no_approvals_implies_zero_fresh(reviews, sha, gen, none))
   %z : {Bool.and(
     Nat.is_ge(req, 1n),
-    Bool.and(Nat.is_ge(_, req), Bool.not(Gate.has_blocking_review(reviews, sha)))) == False{} : Bool}
-  zero_approvals_gate_false(req, Gate.has_blocking_review(reviews, sha))
+    Bool.and(Nat.is_ge(_, req), Bool.not(Gate.has_blocking_review(reviews, sha, gen)))) == False{} : Bool}
+  zero_approvals_gate_false(req, Gate.has_blocking_review(reviews, sha, gen))
 
-def Laws.request_changes_blocks_merge(reviews, sha, req, blocked):
-  blk = Equal.sym(Bool, Gate.has_blocking_review(reviews, sha), True{}, blocked)
+def Laws.request_changes_blocks_merge(reviews, sha, gen, req, blocked):
+  blk = Equal.sym(Bool, Gate.has_blocking_review(reviews, sha, gen), True{}, blocked)
   %blk : {Bool.and(
     Nat.is_ge(req, 1n),
-    Bool.and(Nat.is_ge(Gate.count_fresh_approvals(reviews, sha), req), Bool.not(_))) == False{} : Bool}
+    Bool.and(Nat.is_ge(Gate.count_fresh_approvals(reviews, sha, gen), req), Bool.not(_))) == False{} : Bool}
   inner = Equal.sym(Bool,
-    Bool.and(Nat.is_ge(Gate.count_fresh_approvals(reviews, sha), req), False{}),
+    Bool.and(Nat.is_ge(Gate.count_fresh_approvals(reviews, sha, gen), req), False{}),
     False{},
-    bool_and_false_r(Nat.is_ge(Gate.count_fresh_approvals(reviews, sha), req)))
+    bool_and_false_r(Nat.is_ge(Gate.count_fresh_approvals(reviews, sha, gen), req)))
   %inner : {Bool.and(Nat.is_ge(req, 1n), _) == False{} : Bool}
   bool_and_false_r(Nat.is_ge(req, 1n))
 
-def older_implies_stale(
+def same_reviewer_no_fresh_implies_zero(
   reviews: List<&2, Gate.ReviewRecord>,
-  +new_sha: Nat,
-  older: {Gate.all_reviews_older_than(reviews, new_sha) == True{} : Bool}
-) -> {Gate.all_reviews_stale(reviews, new_sha) == True{} : Bool}:
+  +rid: Nat,
+  +sha: Nat,
+  +gen: Nat,
+  same: {Gate.all_reviews_by_reviewer(reviews, rid) == True{} : Bool},
+  no_fresh: {Gate.has_fresh_approval_by(reviews, sha, gen, rid) == False{} : Bool}
+) -> {Gate.count_fresh_approvals(reviews, sha, gen) == 0n : Nat}:
   match reviews:
     case Nil{}:
       {==}
-    case Con{Gate.ReviewRecord{_, +rsha, _}, +rest}:
+    case Con{Gate.ReviewRecord{+r_id, +r_sha, +r_gen, +verdict}, +rest}:
       bool_and_elim(
-        {Bool.and(
-          Bool.not(Nat.is_eq(rsha, new_sha)),
-          Gate.all_reviews_stale(rest, new_sha)) == True{} : Bool},
-        Nat.is_lt(rsha, new_sha),
-        Gate.all_reviews_older_than(rest, new_sha),
-        older,
-        lt_true => rest_older => (
-          eq_false = nat_lt_implies_eq_false(rsha, new_sha, lt_true)
-          not_eq_true = Equal.cong(Bool, Bool, b => Bool.not(b), Nat.is_eq(rsha, new_sha), False{}, eq_false)
-          rest_stale = older_implies_stale(rest, new_sha, rest_older)
-          bool_and_true_both(
-            Bool.not(Nat.is_eq(rsha, new_sha)),
-            Gate.all_reviews_stale(rest, new_sha),
-            not_eq_true,
-            rest_stale)
+        {Gate.add_if_approval(
+          Bool.and(
+            Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+            Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, r_id))),
+          Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat},
+        Nat.is_eq(r_id, rid),
+        Gate.all_reviews_by_reviewer(rest, rid),
+        same,
+        id_eq_b => rest_same =>
+          bool_or_false_elim(
+            {Gate.add_if_approval(
+              Bool.and(
+                Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+                Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, r_id))),
+              Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat},
+            Bool.and(
+              Nat.is_eq(r_id, rid),
+              Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen)),
+            Gate.has_fresh_approval_by(rest, sha, gen, rid),
+            no_fresh,
+            head_false => rest_no_fresh => (
+              head_not_fresh = Equal.trans(Bool,
+                Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+                Bool.and(
+                  Nat.is_eq(r_id, rid),
+                  Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen)),
+                False{},
+                Equal.cong(Bool, Bool,
+                  b => Bool.and(b, Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen)),
+                  True{},
+                  Nat.is_eq(r_id, rid),
+                  Equal.sym(Bool, Nat.is_eq(r_id, rid), True{}, id_eq_b)),
+                head_false)
+              hf_sym = Equal.sym(Bool,
+                Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+                False{},
+                head_not_fresh)
+              %hf_sym : {Gate.add_if_approval(
+                Bool.and(_, Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, r_id))),
+                Gate.count_fresh_approvals(rest, sha, gen)) == 0n : Nat}
+              same_reviewer_no_fresh_implies_zero(rest, rid, sha, gen, rest_same, rest_no_fresh)
+            )))
+
+def add_if_zero_le_1(b: Bool) -> {Nat.is_le(Gate.add_if_approval(b, 0n), 1n) == True{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+def single_reviewer_step(
+  has_rest: Bool,
+  +r_id: Nat,
+  +r_sha: Nat,
+  +r_gen: Nat,
+  +verdict: Gate.ReviewVerdict,
+  +rest: List<&2, Gate.ReviewRecord>,
+  +rid: Nat,
+  +sha: Nat,
+  +gen: Nat,
+  hr_def: {Gate.has_fresh_approval_by(rest, sha, gen, rid) == has_rest : Bool},
+  id_eq: {r_id == rid : Nat},
+  rest_same: {Gate.all_reviews_by_reviewer(rest, rid) == True{} : Bool},
+  ih: {Nat.is_le(Gate.count_fresh_approvals(rest, sha, gen), 1n) == True{} : Bool}
+) -> {Nat.is_le(
+  Gate.add_if_approval(
+    Bool.and(
+      Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+      Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, r_id))),
+    Gate.count_fresh_approvals(rest, sha, gen)),
+  1n) == True{} : Bool}:
+  match has_rest:
+    case True{}:
+      hr_r_id = Equal.trans(Bool,
+        Gate.has_fresh_approval_by(rest, sha, gen, r_id),
+        Gate.has_fresh_approval_by(rest, sha, gen, rid),
+        True{},
+        Equal.cong(Nat, Bool, x => Gate.has_fresh_approval_by(rest, sha, gen, x), r_id, rid, id_eq),
+        hr_def)
+      hr_sym = Equal.sym(Bool, Gate.has_fresh_approval_by(rest, sha, gen, r_id), True{}, hr_r_id)
+      %hr_sym : {Nat.is_le(
+        Gate.add_if_approval(
+          Bool.and(
+            Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+            Bool.not(_)),
+          Gate.count_fresh_approvals(rest, sha, gen)),
+        1n) == True{} : Bool}
+      and_f = Equal.sym(Bool,
+        Bool.and(Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen), False{}),
+        False{},
+        bool_and_false_r(Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen)))
+      %and_f : {Nat.is_le(
+        Gate.add_if_approval(_, Gate.count_fresh_approvals(rest, sha, gen)),
+        1n) == True{} : Bool}
+      ih
+    case False{}:
+      z_rest = Equal.sym(Nat, Gate.count_fresh_approvals(rest, sha, gen), 0n,
+        same_reviewer_no_fresh_implies_zero(rest, rid, sha, gen, rest_same, hr_def))
+      %z_rest : {Nat.is_le(
+        Gate.add_if_approval(
+          Bool.and(
+            Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+            Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, r_id))),
+          _),
+        1n) == True{} : Bool}
+      add_if_zero_le_1(
+        Bool.and(
+          Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+          Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, r_id))))
+
+def single_reviewer_count_le_1(
+  reviews: List<&2, Gate.ReviewRecord>,
+  +rid: Nat,
+  +sha: Nat,
+  +gen: Nat,
+  same: {Gate.all_reviews_by_reviewer(reviews, rid) == True{} : Bool}
+) -> {Nat.is_le(Gate.count_fresh_approvals(reviews, sha, gen), 1n) == True{} : Bool}:
+  match reviews:
+    case Nil{}:
+      {==}
+    case Con{Gate.ReviewRecord{+r_id, +r_sha, +r_gen, +verdict}, +rest}:
+      bool_and_elim(
+        {Nat.is_le(
+          Gate.add_if_approval(
+            Bool.and(
+              Gate.is_fresh_approval(Gate.ReviewRecord{r_id, r_sha, r_gen, verdict}, sha, gen),
+              Bool.not(Gate.has_fresh_approval_by(rest, sha, gen, r_id))),
+            Gate.count_fresh_approvals(rest, sha, gen)),
+          1n) == True{} : Bool},
+        Nat.is_eq(r_id, rid),
+        Gate.all_reviews_by_reviewer(rest, rid),
+        same,
+        id_eq_b => +rest_same =>
+          single_reviewer_step(
+            Gate.has_fresh_approval_by(rest, sha, gen, rid),
+            r_id,
+            r_sha,
+            r_gen,
+            verdict,
+            rest,
+            rid,
+            sha,
+            gen,
+            {==},
+            nat_eq_sound(r_id, rid, id_eq_b),
+            rest_same,
+            single_reviewer_count_le_1(rest, rid, sha, gen, rest_same)))
+
+def le_1_ge_2_false(
+  n: Nat,
+  extra: Nat,
+  le1: {Nat.is_le(n, 1n) == True{} : Bool}
+) -> {Nat.is_ge(n, 2n+extra) == False{} : Bool}:
+  match n:
+    case 0n:
+      {==}
+    case 1n:
+      {==}
+    case 2n+p:
+      absurd({Nat.is_ge(2n+p, 2n+extra) == False{} : Bool}, false_ne_true(le1))
+
+def Laws.duplicate_reviewer_cannot_satisfy_quorum(reviews, rid, sha, gen, extra, same_reviewer):
+  le1 = single_reviewer_count_le_1(reviews, rid, sha, gen, same_reviewer)
+  ge_false = Equal.sym(Bool,
+    Nat.is_ge(Gate.count_fresh_approvals(reviews, sha, gen), 2n+extra),
+    False{},
+    le_1_ge_2_false(Gate.count_fresh_approvals(reviews, sha, gen), extra, le1))
+  %ge_false : {Bool.and(
+    Nat.is_ge(2n+extra, 1n),
+    Bool.and(_, Bool.not(Gate.has_blocking_review(reviews, sha, gen)))) == False{} : Bool}
+  bool_and_false_r(Nat.is_ge(2n+extra, 1n))
+
+def at_most_gen_implies_zero_next_gen(
+  reviews: List<&2, Gate.ReviewRecord>,
+  +sha: Nat,
+  +gen: Nat,
+  prior: {Gate.all_reviews_at_most_gen(reviews, gen) == True{} : Bool}
+) -> {Gate.count_fresh_approvals(reviews, sha, 1n+gen) == 0n : Nat}:
+  match reviews:
+    case Nil{}:
+      {==}
+    case Con{Gate.ReviewRecord{+rid, +rsha, +rgen, verdict}, +rest}:
+      bool_and_elim(
+        {Gate.add_if_approval(
+          Bool.and(
+            Bool.and(
+              Nat.is_eq(rsha, sha),
+              Bool.and(Nat.is_eq(rgen, 1n+gen), Gate.verdict_is_approve(verdict))),
+            Bool.not(Gate.has_fresh_approval_by(rest, sha, 1n+gen, rid))),
+          Gate.count_fresh_approvals(rest, sha, 1n+gen)) == 0n : Nat},
+        Nat.is_le(rgen, gen),
+        Gate.all_reviews_at_most_gen(rest, gen),
+        prior,
+        le_true => rest_prior => (
+          eq_false = Equal.sym(Bool, Nat.is_eq(rgen, 1n+gen), False{},
+            nat_le_implies_eq_succ_false(rgen, gen, le_true))
+          ih = at_most_gen_implies_zero_next_gen(rest, sha, gen, rest_prior)
+          %eq_false : {Gate.add_if_approval(
+            Bool.and(
+              Bool.and(Nat.is_eq(rsha, sha), Bool.and(_, Gate.verdict_is_approve(verdict))),
+              Bool.not(Gate.has_fresh_approval_by(rest, sha, 1n+gen, rid))),
+            Gate.count_fresh_approvals(rest, sha, 1n+gen)) == 0n : Nat}
+          sha_false = Equal.sym(Bool, Bool.and(Nat.is_eq(rsha, sha), False{}), False{},
+            bool_and_false_r(Nat.is_eq(rsha, sha)))
+          %sha_false : {Gate.add_if_approval(
+            Bool.and(_, Bool.not(Gate.has_fresh_approval_by(rest, sha, 1n+gen, rid))),
+            Gate.count_fresh_approvals(rest, sha, 1n+gen)) == 0n : Nat}
+          ih
         ))
 
-def Laws.new_head_sha_invalidates_prior_approvals(old_sha, reviews, new_sha, req, older):
-  Laws.stale_approvals_never_satisfy_gate(
-    reviews,
-    new_sha,
-    req,
-    older_implies_stale(reviews, new_sha, older))
+def Laws.new_head_push_invalidates_prior_approvals(old_sha, gen, reviews, new_sha, req, prior):
+  z = Equal.sym(Nat, Gate.count_fresh_approvals(reviews, new_sha, 1n+gen), 0n,
+    at_most_gen_implies_zero_next_gen(reviews, new_sha, gen, prior))
+  %z : {Bool.and(
+    Nat.is_ge(req, 1n),
+    Bool.and(Nat.is_ge(_, req), Bool.not(Gate.has_blocking_review(reviews, new_sha, 1n+gen)))) == False{} : Bool}
+  zero_approvals_gate_false(req, Gate.has_blocking_review(reviews, new_sha, 1n+gen))
 
 def Laws.valid_fresh_approval_satisfies_then_push_invalidates():
   {==}

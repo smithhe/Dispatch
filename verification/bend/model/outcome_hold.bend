@@ -102,6 +102,18 @@ def allows_auto_replay(s: ExecutionState) -> Bool:
     case _:
       False{}
 
+# True iff the event is a confirmed terminal completion from an active/cancelling run.
+def is_confirmed_terminal_event(ev: ExecutionEvent) -> Bool:
+  match ev:
+    case ConfirmCompleted{}:
+      True{}
+    case ConfirmFailed{}:
+      True{}
+    case ConfirmCancelled{}:
+      True{}
+    case _:
+      False{}
+
 # True iff the event is an explicit operator or reconciler resolution.
 def is_reconciliation_event(ev: ExecutionEvent) -> Bool:
   match ev:
@@ -177,7 +189,7 @@ def step_execution(+rec: SlotRecord, ev: ExecutionEvent) -> SlotRecord:
         case Cancelling{} ConfirmCompleted{}:
           SlotRecord{Completed{}, Released{}, False{}}
         case Cancelling{} ConfirmFailed{}:
-          SlotRecord{Failed{}, Released{}, False{}}
+          SlotRecord{Cancelled{}, Released{}, False{}}
         case Cancelling{} ConfirmCancelled{}:
           SlotRecord{Cancelled{}, Released{}, False{}}
         case Cancelling{} _:
