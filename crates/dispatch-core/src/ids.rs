@@ -1,0 +1,304 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize, Serializer};
+use thiserror::Error;
+
+const MAX_ID_LEN: usize = 128;
+
+/// Validation errors for strongly typed domain identifiers.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum IdError {
+    #[error("{kind} must not be empty")]
+    Empty { kind: &'static str },
+    #[error("{kind} must not have leading or trailing whitespace")]
+    SurroundingWhitespace { kind: &'static str },
+    #[error("{kind} must contain only printable ASCII without whitespace or control characters")]
+    InvalidCharacters { kind: &'static str },
+    #[error("{kind} exceeds maximum length of {max} characters")]
+    TooLong { kind: &'static str, max: usize },
+}
+
+/// Validation errors for cryptographic and Git commit digests.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DigestError {
+    #[error("SHA-256 digest must be exactly 64 hexadecimal characters")]
+    InvalidSha256,
+    #[error("Git commit SHA must be 40 (SHA-1) or 64 (SHA-256) hexadecimal characters")]
+    InvalidGitCommitSha,
+}
+
+fn validate_id(kind: &'static str, raw: &str) -> Result<(), IdError> {
+    if raw.trim().is_empty() {
+        return Err(IdError::Empty { kind });
+    }
+    if raw != raw.trim() {
+        return Err(IdError::SurroundingWhitespace { kind });
+    }
+    if raw.len() > MAX_ID_LEN {
+        return Err(IdError::TooLong {
+            kind,
+            max: MAX_ID_LEN,
+        });
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(IdError::InvalidCharacters { kind });
+    }
+    Ok(())
+}
+
+macro_rules! define_id {
+    ($(#[$meta:meta])* $name:ident, $label:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+        #[serde(try_from = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+                let raw = value.into();
+                validate_id($label, &raw)?;
+                Ok(Self(raw))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = IdError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = IdError;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::new(value)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = IdError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::new(s)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+define_id!(
+    /// Strongly typed organization identifier.
+    OrgId,
+    "organization ID"
+);
+define_id!(
+    /// Strongly typed team identifier.
+    TeamId,
+    "team ID"
+);
+define_id!(
+    /// Strongly typed project identifier.
+    ProjectId,
+    "project ID"
+);
+define_id!(
+    /// Strongly typed persistent agent identifier.
+    AgentId,
+    "agent ID"
+);
+define_id!(
+    /// Strongly typed goal identifier.
+    GoalId,
+    "goal ID"
+);
+define_id!(
+    /// Strongly typed ticket or subtask identifier.
+    TicketId,
+    "ticket ID"
+);
+define_id!(
+    /// Strongly typed execution run identifier.
+    ExecutionId,
+    "execution ID"
+);
+define_id!(
+    /// Strongly typed shared execution host identifier (e.g. a host shared across Hermes profiles).
+    HostId,
+    "host ID"
+);
+define_id!(
+    /// Opaque handle referencing a stored credential; never contains raw secret material.
+    CredentialId,
+    "credential ID"
+);
+define_id!(
+    /// Strongly typed Decision Inbox card identifier.
+    DecisionCardId,
+    "decision card ID"
+);
+define_id!(
+    /// Strongly typed pull-request review identifier.
+    ReviewId,
+    "review ID"
+);
+
+/// Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Sha256Digest(String);
+
+impl Sha256Digest {
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, DigestError> {
+        let s = raw.as_ref();
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(DigestError::InvalidSha256);
+        }
+        Ok(Self(s.to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Serialize for Sha256Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for Sha256Digest {
+    type Error = DigestError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl FromStr for Sha256Digest {
+    type Err = DigestError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for Sha256Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Canonical lowercase hexadecimal Git commit SHA (40-char SHA-1 or 64-char SHA-256).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct GitCommitSha(String);
+
+impl GitCommitSha {
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, DigestError> {
+        let s = raw.as_ref();
+        if !matches!(s.len(), 40 | 64) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(DigestError::InvalidGitCommitSha);
+        }
+        Ok(Self(s.to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Serialize for GitCommitSha {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for GitCommitSha {
+    type Error = DigestError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl FromStr for GitCommitSha {
+    type Err = DigestError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for GitCommitSha {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_validate_and_roundtrip_json() {
+        let org = OrgId::new("org_acme").expect("valid org id");
+        let json = serde_json::to_string(&org).expect("serialize");
+        assert_eq!(json, r#""org_acme""#);
+        let decoded: OrgId = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, org);
+
+        assert!(OrgId::new("").is_err());
+        assert!(OrgId::new("   ").is_err());
+        assert!(OrgId::new(" org_acme").is_err());
+        assert!(OrgId::new("org acme").is_err());
+        assert!(OrgId::new("org\nacme").is_err());
+        assert!(OrgId::new("a".repeat(MAX_ID_LEN + 1)).is_err());
+        assert!(serde_json::from_str::<AgentId>(r#""""#).is_err());
+    }
+
+    #[test]
+    fn digests_normalize_lowercase_and_reject_malformed_values() {
+        let sha256_upper = "A".repeat(64);
+        let digest = Sha256Digest::parse(&sha256_upper).expect("valid sha256");
+        assert_eq!(digest.as_str(), "a".repeat(64));
+        assert!(Sha256Digest::parse("a".repeat(63)).is_err());
+        assert!(Sha256Digest::parse("g".repeat(64)).is_err());
+
+        let commit_sha1 = GitCommitSha::parse("ABCDEF0123456789abcdef0123456789ABCDEF01")
+            .expect("valid 40-char git sha");
+        assert_eq!(
+            commit_sha1.as_str(),
+            "abcdef0123456789abcdef0123456789abcdef01"
+        );
+        let commit_sha256 = GitCommitSha::parse("F".repeat(64)).expect("valid 64-char git sha");
+        assert_eq!(commit_sha256.as_str(), "f".repeat(64));
+
+        assert!(GitCommitSha::parse("abc123").is_err());
+        assert!(serde_json::from_str::<GitCommitSha>(r#""not-a-sha""#).is_err());
+    }
+}

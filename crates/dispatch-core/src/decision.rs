@@ -1,0 +1,728 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::domain::{ActionType, TerminalOutcome};
+use crate::ids::{
+    AgentId, DecisionCardId, ExecutionId, GoalId, OrgId, ProjectId, Sha256Digest, TicketId,
+};
+use crate::policy::{RepoIdentifier, TargetEnvironment};
+
+/// Errors returned by Decision Inbox card construction, resolution, and verification.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DecisionError {
+    #[error("{field} must not be empty")]
+    EmptyField { field: &'static str },
+    #[error("decision card {0} is already resolved")]
+    AlreadyResolved(DecisionCardId),
+    #[error("resolution does not match decision card kind")]
+    IncompatibleResolution,
+    #[error("infra exact-plan SHA mismatch: expected {expected}, got {actual}")]
+    PlanShaMismatch {
+        expected: Sha256Digest,
+        actual: Sha256Digest,
+    },
+    #[error("decision card {0} is not an approved infra exact-plan approval")]
+    InfraApprovalRequired(DecisionCardId),
+    #[error("unknown-outcome hold card requires an execution_id")]
+    MissingExecutionIdForHold,
+}
+
+/// Discriminated payload for the four canonical Decision Inbox card categories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecisionCardKind {
+    /// Clarification question raised when an agent needs operator input to proceed.
+    ClarificationQuestion {
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
+    /// Approval request for a proposed plan or guarded action.
+    PlanActionApproval {
+        summary: String,
+        action: ActionType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_environment: Option<TargetEnvironment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<RepoIdentifier>,
+    },
+    /// Exact-plan SHA-256 approval required before applying infrastructure mutations.
+    InfraExactPlanApproval {
+        summary: String,
+        target_environment: TargetEnvironment,
+        plan_sha256: Sha256Digest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_ref: Option<String>,
+    },
+    /// Escalation (e.g. guardrail limit reached) or unknown-outcome hold reconciliation.
+    EscalationHoldResolution {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<ExecutionId>,
+        reason: String,
+        #[serde(default)]
+        is_unknown_outcome_hold: bool,
+    },
+}
+
+impl DecisionCardKind {
+    fn validate(&self) -> Result<(), DecisionError> {
+        match self {
+            Self::ClarificationQuestion { question, options } => {
+                validate_non_empty("clarification question", question)?;
+                for opt in options {
+                    validate_non_empty("clarification option", opt)?;
+                }
+            }
+            Self::PlanActionApproval { summary, .. } => {
+                validate_non_empty("plan/action summary", summary)?;
+            }
+            Self::InfraExactPlanApproval {
+                summary,
+                artifact_ref,
+                ..
+            } => {
+                validate_non_empty("infra plan summary", summary)?;
+                if let Some(reference) = artifact_ref {
+                    validate_non_empty("artifact reference", reference)?;
+                }
+            }
+            Self::EscalationHoldResolution {
+                execution_id,
+                reason,
+                is_unknown_outcome_hold,
+            } => {
+                validate_non_empty("escalation reason", reason)?;
+                if *is_unknown_outcome_hold && execution_id.is_none() {
+                    return Err(DecisionError::MissingExecutionIdForHold);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Typed operator or system resolution recorded on a Decision Inbox card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "resolution", rename_all = "snake_case")]
+pub enum DecisionResolution {
+    Answered {
+        answer: String,
+    },
+    Approved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    ExactPlanApproved {
+        approved_plan_sha256: Sha256Digest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    HoldReconciled {
+        outcome: TerminalOutcome,
+        note: String,
+    },
+    EscalationResolved {
+        note: String,
+    },
+    Rejected {
+        reason: String,
+    },
+    Superseded {
+        reason: String,
+    },
+    Expired,
+}
+
+/// Resolution paired with the resolving actor identity (optional only for automatic expiry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionResolutionRecord {
+    pub resolution: DecisionResolution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawDecisionCard {
+    id: DecisionCardId,
+    org_id: OrgId,
+    project_id: ProjectId,
+    #[serde(default)]
+    goal_id: Option<GoalId>,
+    #[serde(default)]
+    ticket_id: Option<TicketId>,
+    #[serde(default)]
+    requested_by: Option<AgentId>,
+    title: String,
+    kind: DecisionCardKind,
+    #[serde(default)]
+    resolution: Option<DecisionResolutionRecord>,
+}
+
+/// Decision Inbox card enforcing kind-safe resolutions and exact-plan SHA verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawDecisionCard")]
+pub struct DecisionCard {
+    id: DecisionCardId,
+    org_id: OrgId,
+    project_id: ProjectId,
+    goal_id: Option<GoalId>,
+    ticket_id: Option<TicketId>,
+    requested_by: Option<AgentId>,
+    title: String,
+    kind: DecisionCardKind,
+    resolution: Option<DecisionResolutionRecord>,
+}
+
+impl TryFrom<RawDecisionCard> for DecisionCard {
+    type Error = DecisionError;
+
+    fn try_from(raw: RawDecisionCard) -> Result<Self, Self::Error> {
+        let mut card = Self::new(raw.id, raw.org_id, raw.project_id, raw.title, raw.kind)?;
+        card.goal_id = raw.goal_id;
+        card.ticket_id = raw.ticket_id;
+        card.requested_by = raw.requested_by;
+        if let Some(record) = raw.resolution {
+            card.validate_resolution_record(&record)?;
+            card.resolution = Some(record);
+        }
+        Ok(card)
+    }
+}
+
+impl DecisionCard {
+    pub fn new(
+        id: DecisionCardId,
+        org_id: OrgId,
+        project_id: ProjectId,
+        title: impl Into<String>,
+        kind: DecisionCardKind,
+    ) -> Result<Self, DecisionError> {
+        let title = title.into();
+        validate_non_empty("decision card title", &title)?;
+        kind.validate()?;
+        Ok(Self {
+            id,
+            org_id,
+            project_id,
+            goal_id: None,
+            ticket_id: None,
+            requested_by: None,
+            title,
+            kind,
+            resolution: None,
+        })
+    }
+
+    pub fn with_context(
+        mut self,
+        goal_id: Option<GoalId>,
+        ticket_id: Option<TicketId>,
+        requested_by: Option<AgentId>,
+    ) -> Self {
+        self.goal_id = goal_id;
+        self.ticket_id = ticket_id;
+        self.requested_by = requested_by;
+        self
+    }
+
+    pub fn id(&self) -> &DecisionCardId {
+        &self.id
+    }
+
+    pub fn org_id(&self) -> &OrgId {
+        &self.org_id
+    }
+
+    pub fn project_id(&self) -> &ProjectId {
+        &self.project_id
+    }
+
+    pub fn goal_id(&self) -> Option<&GoalId> {
+        self.goal_id.as_ref()
+    }
+
+    pub fn ticket_id(&self) -> Option<&TicketId> {
+        self.ticket_id.as_ref()
+    }
+
+    pub fn requested_by(&self) -> Option<&AgentId> {
+        self.requested_by.as_ref()
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn kind(&self) -> &DecisionCardKind {
+        &self.kind
+    }
+
+    pub fn resolution(&self) -> Option<&DecisionResolutionRecord> {
+        self.resolution.as_ref()
+    }
+
+    pub const fn is_pending(&self) -> bool {
+        self.resolution.is_none()
+    }
+
+    /// Resolves a [`DecisionCardKind::ClarificationQuestion`] card with an operator answer.
+    pub fn answer_clarification(
+        &mut self,
+        answer: impl Into<String>,
+        resolved_by: impl Into<String>,
+    ) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::Answered {
+                answer: answer.into(),
+            },
+            resolved_by: Some(resolved_by.into()),
+        })
+    }
+
+    /// Approves a [`DecisionCardKind::PlanActionApproval`] card.
+    pub fn approve_plan_action(
+        &mut self,
+        note: Option<String>,
+        resolved_by: impl Into<String>,
+    ) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::Approved { note },
+            resolved_by: Some(resolved_by.into()),
+        })
+    }
+
+    /// Approves a [`DecisionCardKind::InfraExactPlanApproval`] card bound strictly to the exact
+    /// SHA-256 digest of the reviewed infrastructure plan.
+    pub fn approve_infra_exact_plan(
+        &mut self,
+        approved_plan_sha256: Sha256Digest,
+        note: Option<String>,
+        resolved_by: impl Into<String>,
+    ) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::ExactPlanApproved {
+                approved_plan_sha256,
+                note,
+            },
+            resolved_by: Some(resolved_by.into()),
+        })
+    }
+
+    /// Reconciles an unknown-outcome hold card with a confirmed terminal outcome.
+    pub fn reconcile_unknown_hold(
+        &mut self,
+        outcome: TerminalOutcome,
+        note: impl Into<String>,
+        resolved_by: impl Into<String>,
+    ) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::HoldReconciled {
+                outcome,
+                note: note.into(),
+            },
+            resolved_by: Some(resolved_by.into()),
+        })
+    }
+
+    /// Resolves a non-unknown-hold escalation card (e.g. guardrail pause).
+    pub fn resolve_escalation(
+        &mut self,
+        note: impl Into<String>,
+        resolved_by: impl Into<String>,
+    ) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::EscalationResolved { note: note.into() },
+            resolved_by: Some(resolved_by.into()),
+        })
+    }
+
+    /// Rejects a plan/action approval, infra plan approval, or non-hold escalation card.
+    pub fn reject(
+        &mut self,
+        reason: impl Into<String>,
+        resolved_by: impl Into<String>,
+    ) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::Rejected {
+                reason: reason.into(),
+            },
+            resolved_by: Some(resolved_by.into()),
+        })
+    }
+
+    /// Supersedes any pending card (e.g. when a new plan replaces an older pending card).
+    pub fn supersede(
+        &mut self,
+        reason: impl Into<String>,
+        resolved_by: impl Into<String>,
+    ) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::Superseded {
+                reason: reason.into(),
+            },
+            resolved_by: Some(resolved_by.into()),
+        })
+    }
+
+    /// Expires any pending card without requiring an operator identity.
+    pub fn expire(&mut self) -> Result<(), DecisionError> {
+        self.apply_resolution(DecisionResolutionRecord {
+            resolution: DecisionResolution::Expired,
+            resolved_by: None,
+        })
+    }
+
+    /// Verifies at execution time that this card grants exact-plan approval for `actual_plan_sha256`.
+    pub fn verify_infra_plan_approval(
+        &self,
+        actual_plan_sha256: &Sha256Digest,
+    ) -> Result<(), DecisionError> {
+        let DecisionCardKind::InfraExactPlanApproval { plan_sha256, .. } = &self.kind else {
+            return Err(DecisionError::InfraApprovalRequired(self.id.clone()));
+        };
+        let Some(DecisionResolutionRecord {
+            resolution:
+                DecisionResolution::ExactPlanApproved {
+                    approved_plan_sha256,
+                    ..
+                },
+            ..
+        }) = &self.resolution
+        else {
+            return Err(DecisionError::InfraApprovalRequired(self.id.clone()));
+        };
+        if approved_plan_sha256 != plan_sha256 || approved_plan_sha256 != actual_plan_sha256 {
+            return Err(DecisionError::PlanShaMismatch {
+                expected: plan_sha256.clone(),
+                actual: actual_plan_sha256.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn apply_resolution(&mut self, record: DecisionResolutionRecord) -> Result<(), DecisionError> {
+        if self.resolution.is_some() {
+            return Err(DecisionError::AlreadyResolved(self.id.clone()));
+        }
+        self.validate_resolution_record(&record)?;
+        self.resolution = Some(record);
+        Ok(())
+    }
+
+    fn validate_resolution_record(
+        &self,
+        record: &DecisionResolutionRecord,
+    ) -> Result<(), DecisionError> {
+        match &record.resolution {
+            DecisionResolution::Expired => {
+                if let Some(ref actor) = record.resolved_by {
+                    validate_non_empty("resolved_by", actor)?;
+                }
+                return Ok(());
+            }
+            DecisionResolution::Superseded { reason } => {
+                validate_non_empty("supersede reason", reason)?;
+                require_actor(&record.resolved_by)?;
+                return Ok(());
+            }
+            _ => {
+                require_actor(&record.resolved_by)?;
+            }
+        }
+
+        match (&self.kind, &record.resolution) {
+            (
+                DecisionCardKind::ClarificationQuestion { .. },
+                DecisionResolution::Answered { answer },
+            ) => {
+                validate_non_empty("clarification answer", answer)?;
+                Ok(())
+            }
+            (DecisionCardKind::PlanActionApproval { .. }, DecisionResolution::Approved { .. }) => {
+                Ok(())
+            }
+            (
+                DecisionCardKind::PlanActionApproval { .. },
+                DecisionResolution::Rejected { reason },
+            ) => {
+                validate_non_empty("rejection reason", reason)?;
+                Ok(())
+            }
+            (
+                DecisionCardKind::InfraExactPlanApproval { plan_sha256, .. },
+                DecisionResolution::ExactPlanApproved {
+                    approved_plan_sha256,
+                    ..
+                },
+            ) => {
+                if approved_plan_sha256 != plan_sha256 {
+                    return Err(DecisionError::PlanShaMismatch {
+                        expected: plan_sha256.clone(),
+                        actual: approved_plan_sha256.clone(),
+                    });
+                }
+                Ok(())
+            }
+            (
+                DecisionCardKind::InfraExactPlanApproval { .. },
+                DecisionResolution::Rejected { reason },
+            ) => {
+                validate_non_empty("rejection reason", reason)?;
+                Ok(())
+            }
+            (
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold: true,
+                    ..
+                },
+                DecisionResolution::HoldReconciled { note, .. },
+            ) => {
+                validate_non_empty("reconciliation note", note)?;
+                Ok(())
+            }
+            (
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold: false,
+                    ..
+                },
+                DecisionResolution::EscalationResolved { note },
+            ) => {
+                validate_non_empty("escalation resolution note", note)?;
+                Ok(())
+            }
+            (
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold: false,
+                    ..
+                },
+                DecisionResolution::Rejected { reason },
+            ) => {
+                validate_non_empty("rejection reason", reason)?;
+                Ok(())
+            }
+            _ => Err(DecisionError::IncompatibleResolution),
+        }
+    }
+}
+
+fn validate_non_empty(field: &'static str, value: &str) -> Result<(), DecisionError> {
+    if value.trim().is_empty() {
+        return Err(DecisionError::EmptyField { field });
+    }
+    Ok(())
+}
+
+fn require_actor(actor: &Option<String>) -> Result<(), DecisionError> {
+    match actor {
+        Some(value) => validate_non_empty("resolved_by", value),
+        None => Err(DecisionError::EmptyField {
+            field: "resolved_by",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_ids() -> (DecisionCardId, OrgId, ProjectId) {
+        (
+            DecisionCardId::new("card_1").unwrap(),
+            OrgId::new("org_1").unwrap(),
+            ProjectId::new("proj_1").unwrap(),
+        )
+    }
+
+    #[test]
+    fn infra_exact_plan_approval_enforces_exact_sha_binding() {
+        let (id, org, proj) = base_ids();
+        let expected_sha = Sha256Digest::parse("a".repeat(64)).unwrap();
+        let wrong_sha = Sha256Digest::parse("b".repeat(64)).unwrap();
+
+        let mut card = DecisionCard::new(
+            id.clone(),
+            org,
+            proj,
+            "Apply staging network plan",
+            DecisionCardKind::InfraExactPlanApproval {
+                summary: "Add private subnet route table".into(),
+                target_environment: TargetEnvironment::staging(),
+                plan_sha256: expected_sha.clone(),
+                artifact_ref: Some("artifacts/plans/plan-1.json".into()),
+            },
+        )
+        .unwrap();
+
+        // Pending card cannot pass execution-time verification.
+        assert_eq!(
+            card.verify_infra_plan_approval(&expected_sha),
+            Err(DecisionError::InfraApprovalRequired(id.clone()))
+        );
+
+        // Approving with mismatched SHA fails closed.
+        assert_eq!(
+            card.approve_infra_exact_plan(wrong_sha.clone(), None, "owner"),
+            Err(DecisionError::PlanShaMismatch {
+                expected: expected_sha.clone(),
+                actual: wrong_sha.clone(),
+            })
+        );
+        assert!(card.is_pending());
+
+        // Plain plan approval is incompatible with infra exact-plan cards.
+        assert_eq!(
+            card.approve_plan_action(None, "owner"),
+            Err(DecisionError::IncompatibleResolution)
+        );
+
+        // Approving with exact SHA succeeds.
+        card.approve_infra_exact_plan(expected_sha.clone(), Some("LGTM".into()), "owner")
+            .unwrap();
+        assert!(!card.is_pending());
+
+        // Execution-time check succeeds only for the exact approved SHA.
+        card.verify_infra_plan_approval(&expected_sha)
+            .expect("exact sha passes");
+        assert_eq!(
+            card.verify_infra_plan_approval(&wrong_sha),
+            Err(DecisionError::PlanShaMismatch {
+                expected: expected_sha,
+                actual: wrong_sha,
+            })
+        );
+
+        // Once resolved, card is immutable.
+        assert_eq!(
+            card.reject("too late", "owner"),
+            Err(DecisionError::AlreadyResolved(id))
+        );
+    }
+
+    #[test]
+    fn clarification_plan_and_unknown_hold_cards_enforce_kind_specific_resolutions() {
+        let (id, org, proj) = base_ids();
+
+        // Clarification card
+        let mut clar = DecisionCard::new(
+            id.clone(),
+            org.clone(),
+            proj.clone(),
+            "Choose API pagination style",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Cursor or offset pagination?".into(),
+                options: vec!["cursor".into(), "offset".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            clar.approve_plan_action(None, "owner"),
+            Err(DecisionError::IncompatibleResolution)
+        );
+        clar.answer_clarification("cursor", "owner").unwrap();
+
+        // Plan/action approval card
+        let mut plan = DecisionCard::new(
+            DecisionCardId::new("card_2").unwrap(),
+            org.clone(),
+            proj.clone(),
+            "Deploy staging build",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Deploy commit abc123 to staging".into(),
+                action: ActionType::DeployStaging,
+                target_environment: Some(TargetEnvironment::staging()),
+                repository: Some(RepoIdentifier::parse("acme/dispatch").unwrap()),
+            },
+        )
+        .unwrap();
+        plan.approve_plan_action(Some("approved".into()), "owner")
+            .unwrap();
+
+        // Unknown-outcome hold requires execution_id and HoldReconciled resolution.
+        assert_eq!(
+            DecisionCard::new(
+                DecisionCardId::new("card_bad").unwrap(),
+                org.clone(),
+                proj.clone(),
+                "Hold without exec id",
+                DecisionCardKind::EscalationHoldResolution {
+                    execution_id: None,
+                    reason: "Lost heartbeat".into(),
+                    is_unknown_outcome_hold: true,
+                },
+            ),
+            Err(DecisionError::MissingExecutionIdForHold)
+        );
+
+        let mut hold = DecisionCard::new(
+            DecisionCardId::new("card_3").unwrap(),
+            org,
+            proj,
+            "Reconcile lost worker execution",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: Some(ExecutionId::new("run_9").unwrap()),
+                reason: "Worker disconnected mid-run".into(),
+                is_unknown_outcome_hold: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hold.reject("cannot blindly reject unknown hold", "owner"),
+            Err(DecisionError::IncompatibleResolution)
+        );
+        hold.reconcile_unknown_hold(
+            TerminalOutcome::Cancelled,
+            "confirmed remote process terminated",
+            "owner",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn deserialization_rejects_mismatched_resolution_and_sha() {
+        let bad_sha_json = format!(
+            r#"{{
+                "id": "card_x",
+                "org_id": "org_1",
+                "project_id": "proj_1",
+                "title": "Apply infra",
+                "kind": {{
+                    "kind": "infra_exact_plan_approval",
+                    "summary": "apply",
+                    "target_environment": "production",
+                    "plan_sha256": "{}"
+                }},
+                "resolution": {{
+                    "resolution": {{
+                        "resolution": "exact_plan_approved",
+                        "approved_plan_sha256": "{}"
+                    }},
+                    "resolved_by": "owner"
+                }}
+            }}"#,
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        assert!(serde_json::from_str::<DecisionCard>(&bad_sha_json).is_err());
+
+        // Valid infra card round-trips cleanly.
+        let (id, org, proj) = base_ids();
+        let sha = Sha256Digest::parse("c".repeat(64)).unwrap();
+        let mut card = DecisionCard::new(
+            id,
+            org,
+            proj,
+            "Apply prod plan",
+            DecisionCardKind::InfraExactPlanApproval {
+                summary: "Rotate TLS cert".into(),
+                target_environment: TargetEnvironment::production(),
+                plan_sha256: sha.clone(),
+                artifact_ref: None,
+            },
+        )
+        .unwrap();
+        card.approve_infra_exact_plan(sha, None, "owner").unwrap();
+        let serialized = serde_json::to_string(&card).expect("serialize card");
+        let roundtripped: DecisionCard = serde_json::from_str(&serialized).expect("roundtrip card");
+        assert_eq!(roundtripped, card);
+    }
+}
