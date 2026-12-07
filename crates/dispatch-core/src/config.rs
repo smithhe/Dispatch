@@ -213,19 +213,45 @@ impl ServerConfig {
             })?;
 
         let public_url_raw = reader.get_or("DISPATCH_PUBLIC_URL", "http://localhost:8080")?;
-        let public_url = validate_http_url("DISPATCH_PUBLIC_URL", &public_url_raw, false)?;
+        let public_url = validate_http_url(
+            "DISPATCH_PUBLIC_URL",
+            &public_url_raw,
+            HttpUrlOptions {
+                allow_query: false,
+                require_https_non_loopback: false,
+                preserve_exact: false,
+            },
+        )?;
 
         let web_origin_raw = reader.get_or("DISPATCH_WEB_ORIGIN", DEFAULT_WEB_ORIGINS)?;
         let web_origins = parse_origins("DISPATCH_WEB_ORIGIN", &web_origin_raw)?;
         let database_url = reader.get_non_empty("DATABASE_URL")?;
 
+        // OIDC issuer and redirect URIs participate in exact string matching with the IdP,
+        // so validate syntax strictly while preserving the configured string verbatim.
         let issuer_url = match reader.get_non_empty("OIDC_ISSUER_URL")? {
-            Some(raw) => Some(validate_http_url("OIDC_ISSUER_URL", &raw, false)?),
+            Some(raw) => Some(validate_http_url(
+                "OIDC_ISSUER_URL",
+                &raw,
+                HttpUrlOptions {
+                    allow_query: false,
+                    require_https_non_loopback: true,
+                    preserve_exact: true,
+                },
+            )?),
             None => None,
         };
         let redirect_uri_raw =
             reader.get_or("OIDC_REDIRECT_URI", "http://localhost:5173/auth/callback")?;
-        let redirect_uri = validate_http_url("OIDC_REDIRECT_URI", &redirect_uri_raw, true)?;
+        let redirect_uri = validate_http_url(
+            "OIDC_REDIRECT_URI",
+            &redirect_uri_raw,
+            HttpUrlOptions {
+                allow_query: true,
+                require_https_non_loopback: false,
+                preserve_exact: true,
+            },
+        )?;
 
         let desktop_redirect_uri_raw =
             reader.get_or("OIDC_DESKTOP_REDIRECT_URI", "dispatch://auth/callback")?;
@@ -249,7 +275,15 @@ impl ServerConfig {
         let backend = ObjectStoreBackend::parse(&backend_raw)?;
         let log_retention_days = reader.parse_u32("OBJECT_STORE_LOG_RETENTION_DAYS", 90)?;
         let endpoint = match reader.get_non_empty("OBJECT_STORE_ENDPOINT")? {
-            Some(raw) => Some(validate_http_url("OBJECT_STORE_ENDPOINT", &raw, false)?),
+            Some(raw) => Some(validate_http_url(
+                "OBJECT_STORE_ENDPOINT",
+                &raw,
+                HttpUrlOptions {
+                    allow_query: false,
+                    require_https_non_loopback: false,
+                    preserve_exact: false,
+                },
+            )?),
             None => None,
         };
 
@@ -319,7 +353,7 @@ pub fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<String>, Config
         let canonical =
             canonicalize_strict_origin(trimmed).ok_or_else(|| ConfigError::InvalidValue {
                 key,
-                value: raw.to_string(),
+                value: sanitize_url_for_error(raw),
             })?;
         if !origins.contains(&canonical) {
             origins.push(canonical);
@@ -328,7 +362,7 @@ pub fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<String>, Config
     if origins.is_empty() {
         return Err(ConfigError::InvalidValue {
             key,
-            value: raw.to_string(),
+            value: sanitize_url_for_error(raw),
         });
     }
     Ok(origins)
@@ -412,14 +446,20 @@ pub fn is_strict_origin(origin: &str) -> bool {
     canonicalize_strict_origin(origin).is_some()
 }
 
+struct HttpUrlOptions {
+    allow_query: bool,
+    require_https_non_loopback: bool,
+    preserve_exact: bool,
+}
+
 fn validate_http_url(
     key: &'static str,
     raw: &str,
-    allow_query: bool,
+    opts: HttpUrlOptions,
 ) -> Result<String, ConfigError> {
     let invalid = || ConfigError::InvalidValue {
         key,
-        value: raw.to_string(),
+        value: sanitize_url_for_error(raw),
     };
 
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
@@ -449,7 +489,7 @@ fn validate_http_url(
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
-        || (!allow_query && parsed.query().is_some())
+        || (!opts.allow_query && parsed.query().is_some())
         || parsed.port() == Some(0)
     {
         return Err(invalid());
@@ -457,8 +497,16 @@ fn validate_http_url(
 
     validate_url_host(&parsed).ok_or_else(invalid)?;
 
+    if opts.require_https_non_loopback && parsed.scheme() == "http" && !is_loopback_host(&parsed) {
+        return Err(invalid());
+    }
+
+    if opts.preserve_exact {
+        return Ok(raw.to_string());
+    }
+
     let serialized = parsed.as_str();
-    let canonical = if parsed.path() == "/" && parsed.query().is_none() && !raw.ends_with('/') {
+    let canonical = if parsed.path() == "/" && parsed.query().is_none() {
         serialized.strip_suffix('/').unwrap_or(serialized)
     } else {
         serialized
@@ -466,39 +514,50 @@ fn validate_http_url(
     Ok(canonical.to_string())
 }
 
+/// Validates a native/desktop OIDC redirect URI per RFC 8252 while preserving the configured
+/// string verbatim for exact IdP matching:
+/// - Loopback HTTP (`http://127.0.0.1[:port]/...`, `http://localhost[:port]/...`, `http://[::1][:port]/...`)
+/// - HTTPS universal links (`https://...`)
+/// - Private-use custom schemes with either validated authority (`dispatch://auth/callback`) or
+///   RFC 8252 §7.1 single-slash path (`com.example.app:/oauth2redirect`)
 fn validate_desktop_redirect_uri(key: &'static str, raw: &str) -> Result<String, ConfigError> {
     let invalid = || ConfigError::InvalidValue {
         key,
-        value: raw.to_string(),
+        value: sanitize_url_for_error(raw),
     };
 
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(invalid());
     }
 
-    let (scheme_raw, after_scheme) = raw.split_once("://").ok_or_else(invalid)?;
+    let (scheme_raw, rest) = raw.split_once(':').ok_or_else(invalid)?;
     let scheme_lower = scheme_raw.to_ascii_lowercase();
-    if matches!(
-        scheme_lower.as_str(),
-        "javascript" | "data" | "file" | "vbscript"
-    ) {
+    if !is_valid_uri_scheme(&scheme_lower) || is_disallowed_redirect_scheme(&scheme_lower) {
         return Err(invalid());
     }
 
-    if matches!(scheme_lower.as_str(), "http" | "https") {
-        return validate_http_url(key, raw, true);
+    if scheme_lower == "http" {
+        return validate_http_url(
+            key,
+            raw,
+            HttpUrlOptions {
+                allow_query: true,
+                require_https_non_loopback: true,
+                preserve_exact: true,
+            },
+        );
     }
 
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    if authority.is_empty()
-        || authority.ends_with(':')
-        || authority.contains('\\')
-        || authority.contains('@')
-    {
-        return Err(invalid());
+    if scheme_lower == "https" {
+        return validate_http_url(
+            key,
+            raw,
+            HttpUrlOptions {
+                allow_query: true,
+                require_https_non_loopback: false,
+                preserve_exact: true,
+            },
+        );
     }
 
     let parsed = Url::parse(raw).map_err(|_| invalid())?;
@@ -506,12 +565,88 @@ fn validate_desktop_redirect_uri(key: &'static str, raw: &str) -> Result<String,
         || parsed.password().is_some()
         || parsed.fragment().is_some()
         || parsed.port() == Some(0)
-        || parsed.host().is_none()
     {
         return Err(invalid());
     }
 
-    Ok(parsed.as_str().to_string())
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        let authority_end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        let authority = &after_slashes[..authority_end];
+        if authority.is_empty()
+            || authority.ends_with(':')
+            || authority.contains('*')
+            || authority.contains('\\')
+            || authority.contains('@')
+        {
+            return Err(invalid());
+        }
+        // Validate the custom scheme's authority through the WHATWG special-scheme host parser.
+        let http_probe = Url::parse(&format!("http://{authority}")).map_err(|_| invalid())?;
+        validate_url_host(&http_probe).ok_or_else(invalid)?;
+    } else if let Some(path_and_query) = rest.strip_prefix('/') {
+        // RFC 8252 §7.1 single-slash private-use URI (e.g. `com.example.app:/oauth2redirect`).
+        let path_end = path_and_query
+            .find(['?', '#'])
+            .unwrap_or(path_and_query.len());
+        let path_part = &path_and_query[..path_end];
+        if path_part.is_empty() || path_part.contains('\\') {
+            return Err(invalid());
+        }
+    } else {
+        return Err(invalid());
+    }
+
+    Ok(raw.to_string())
+}
+
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_disallowed_redirect_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "javascript"
+            | "data"
+            | "file"
+            | "vbscript"
+            | "ftp"
+            | "ftps"
+            | "ws"
+            | "wss"
+            | "blob"
+            | "about"
+            | "ssh"
+            | "mailto"
+            | "tel"
+    )
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let trimmed = domain.strip_suffix('.').unwrap_or(domain);
+            trimmed.eq_ignore_ascii_case("localhost")
+        }
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn sanitize_url_for_error(raw: &str) -> String {
+    if raw.contains('@') {
+        "<redacted url with userinfo>".to_string()
+    } else {
+        "<invalid url>".to_string()
+    }
 }
 
 fn validate_url_host(url: &Url) -> Option<()> {
@@ -654,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_public_oidc_and_object_store_urls() {
+    fn validates_public_oidc_and_object_store_urls_and_redacts_error_credentials() {
         for (key, bad) in [
             ("DISPATCH_PUBLIC_URL", "http://999.999.999.999"),
             ("DISPATCH_PUBLIC_URL", "ftp://dispatch.example.org"),
@@ -666,16 +801,24 @@ mod tests {
             ("DISPATCH_PUBLIC_URL", "https://dispatch.example.org#frag"),
             ("DISPATCH_PUBLIC_URL", "https://dispatch.example.org:0"),
             ("OIDC_ISSUER_URL", "not-a-url"),
+            ("OIDC_ISSUER_URL", "http://id.example.org"),
             ("OIDC_ISSUER_URL", "https://999.999.999.999"),
             ("OIDC_ISSUER_URL", "https://id.example.org?query=1"),
             ("OIDC_REDIRECT_URI", "https://app.example.org/cb#frag"),
             ("OIDC_REDIRECT_URI", "ftp://app.example.org/cb"),
             ("OIDC_DESKTOP_REDIRECT_URI", "javascript://alert(1)"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "ws://localhost:8080/cb"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "http://remote.example.org/cb"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "dispatch://999.999.999.999/cb"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "dispatch://bad..host/cb"),
             ("OIDC_DESKTOP_REDIRECT_URI", "dispatch://auth/callback#frag"),
             ("OIDC_DESKTOP_REDIRECT_URI", "not-a-uri"),
             ("OBJECT_STORE_ENDPOINT", "https://999.999.999.999"),
             ("OBJECT_STORE_ENDPOINT", "s3://bucket-only"),
-            ("OBJECT_STORE_ENDPOINT", "https://key:secret@s3.example.org"),
+            (
+                "OBJECT_STORE_ENDPOINT",
+                "https://key:super-secret@s3.example.org",
+            ),
         ] {
             let mut env = HashMap::new();
             env.insert(key.into(), bad.into());
@@ -684,47 +827,69 @@ mod tests {
                 matches!(err, ConfigError::InvalidValue { key: err_key, .. } if err_key == key),
                 "expected InvalidValue for {key}={bad}, got {err:?}"
             );
+            let rendered = err.to_string();
+            assert!(!rendered.contains("super-secret"));
+            assert!(!rendered.contains("user:pass"));
         }
 
+        // OIDC URLs preserve exact configured strings (e.g. explicit `:443`, single-slash RFC 8252
+        // native callback), while public_url and endpoint canonicalize consistently (stripping bare `/`).
         let mut valid = HashMap::new();
         valid.insert(
             "DISPATCH_PUBLIC_URL".into(),
-            "HTTPS://Dispatch.Example.Org.:443".into(),
+            "HTTPS://Dispatch.Example.Org.:443/".into(),
         );
         valid.insert(
             "OIDC_ISSUER_URL".into(),
-            "https://[::ffff:127.0.0.1]:8443/oidc".into(),
+            "https://id.example.org:443/oidc".into(),
         );
         valid.insert(
             "OIDC_REDIRECT_URI".into(),
-            "https://dispatch.example.org/auth/callback?provider=oidc".into(),
+            "https://dispatch.example.org:443/auth/callback?provider=oidc".into(),
         );
         valid.insert(
             "OIDC_DESKTOP_REDIRECT_URI".into(),
-            "http://127.0.0.1:41234/auth/callback".into(),
+            "com.example.dispatch:/oauth2redirect".into(),
         );
         valid.insert(
             "OBJECT_STORE_ENDPOINT".into(),
-            "https://s3.us-west-004.backblazeb2.com.".into(),
+            "https://s3.us-west-004.backblazeb2.com./".into(),
         );
 
         let cfg = ServerConfig::from_map(&valid).expect("valid urls");
         assert_eq!(cfg.public_url, "https://dispatch.example.org.");
         assert_eq!(
             cfg.oidc.issuer_url.as_deref(),
-            Some("https://[::ffff:7f00:1]:8443/oidc")
+            Some("https://id.example.org:443/oidc")
         );
         assert_eq!(
             cfg.oidc.redirect_uri,
-            "https://dispatch.example.org/auth/callback?provider=oidc"
+            "https://dispatch.example.org:443/auth/callback?provider=oidc"
         );
         assert_eq!(
             cfg.oidc.desktop_redirect_uri,
-            "http://127.0.0.1:41234/auth/callback"
+            "com.example.dispatch:/oauth2redirect"
         );
         assert_eq!(
             cfg.object_store.endpoint.as_deref(),
             Some("https://s3.us-west-004.backblazeb2.com.")
+        );
+
+        // Loopback HTTP is permitted for both local OIDC issuer and RFC 8252 desktop callback.
+        let mut loopback = HashMap::new();
+        loopback.insert("OIDC_ISSUER_URL".into(), "http://localhost:8081".into());
+        loopback.insert(
+            "OIDC_DESKTOP_REDIRECT_URI".into(),
+            "http://127.0.0.1:41234/auth/callback".into(),
+        );
+        let cfg = ServerConfig::from_map(&loopback).expect("loopback oidc valid");
+        assert_eq!(
+            cfg.oidc.issuer_url.as_deref(),
+            Some("http://localhost:8081")
+        );
+        assert_eq!(
+            cfg.oidc.desktop_redirect_uri,
+            "http://127.0.0.1:41234/auth/callback"
         );
     }
 
