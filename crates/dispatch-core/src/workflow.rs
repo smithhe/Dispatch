@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ids::GitCommitSha;
-use crate::review::{ReviewGate, ReviewGateError};
+use crate::review::{PullRequestRef, ReviewGate, ReviewGateError};
 
 /// Canonical 6-column workflow stages synchronized with per-team issue tracker states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -104,6 +104,11 @@ pub enum WorkflowError {
     CodeTicketRequiresPrMerge,
     #[error("non-code tickets cannot use complete_code_with_gate()")]
     NonCodeTicketCannotUseReviewGate,
+    #[error("review gate belongs to PR {actual:?}, expected {expected:?}")]
+    PullRequestMismatch {
+        expected: PullRequestRef,
+        actual: PullRequestRef,
+    },
     #[error("review gate rejected code ticket completion: {0}")]
     ReviewGate(#[from] ReviewGateError),
 }
@@ -328,12 +333,23 @@ impl TicketWorkflow {
         Ok(self.stage)
     }
 
-    /// Marks a ticket `Done` from `InProgress` or `InReview`.
+    /// Marks a ticket `Done`.
     ///
-    /// - [`TicketKind::Code`] tickets require `pr_merged && verified`.
-    /// - [`TicketKind::NonCode`] tickets require `verified` and do not require `pr_merged`.
+    /// - `Blocked` tickets must be unblocked first (`WorkflowError::MustUnblockFirst`).
+    /// - [`TicketKind::Code`] tickets must be in `InReview` and satisfy `pr_merged && verified`.
+    /// - [`TicketKind::NonCode`] tickets may complete from `InProgress` or `InReview` when
+    ///   `verified` is true without requiring `pr_merged`.
     pub fn complete(&mut self, pr_merged: bool, verified: bool) -> Result<(), WorkflowError> {
-        if !matches!(self.stage, TicketStage::InProgress | TicketStage::InReview) {
+        if self.stage == TicketStage::Blocked {
+            return Err(WorkflowError::MustUnblockFirst);
+        }
+        let valid_stage = match self.kind {
+            TicketKind::Code => self.stage == TicketStage::InReview,
+            TicketKind::NonCode => {
+                matches!(self.stage, TicketStage::InProgress | TicketStage::InReview)
+            }
+        };
+        if !valid_stage {
             return Err(WorkflowError::InvalidCompletionStage(self.stage));
         }
         let satisfied = match self.kind {
@@ -348,20 +364,30 @@ impl TicketWorkflow {
         Ok(())
     }
 
-    /// Marks a [`TicketKind::Code`] ticket `Done` from `InReview` only when the SHA-bound
-    /// [`ReviewGate`] unlocks `expected_head_sha` and both merge and verification succeeded.
+    /// Marks a [`TicketKind::Code`] ticket `Done` from `InReview` only when `gate` matches
+    /// `expected_pr`, unlocks `expected_head_sha`, and both merge and verification succeeded.
     pub fn complete_code_with_gate(
         &mut self,
+        expected_pr: &PullRequestRef,
         expected_head_sha: &GitCommitSha,
         gate: &ReviewGate,
         pr_merged: bool,
         verified: bool,
     ) -> Result<(), WorkflowError> {
+        if self.stage == TicketStage::Blocked {
+            return Err(WorkflowError::MustUnblockFirst);
+        }
         if self.kind != TicketKind::Code {
             return Err(WorkflowError::NonCodeTicketCannotUseReviewGate);
         }
         if self.stage != TicketStage::InReview {
             return Err(WorkflowError::InvalidCompletionStage(self.stage));
+        }
+        if gate.pr() != expected_pr {
+            return Err(WorkflowError::PullRequestMismatch {
+                expected: expected_pr.clone(),
+                actual: gate.pr().clone(),
+            });
         }
         gate.can_merge(expected_head_sha)?;
         self.complete(pr_merged, verified)
@@ -597,12 +623,14 @@ mod tests {
 
         let sha = GitCommitSha::parse("a".repeat(40)).unwrap();
         let pr = PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").unwrap(), 7).unwrap();
+        let other_pr =
+            PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").unwrap(), 99).unwrap();
         let mut gate =
             ReviewGate::new(pr.clone(), "author", sha.clone(), ReviewPolicy::default()).unwrap();
 
         // Locked review gate blocks `complete_code_with_gate`.
         assert!(matches!(
-            wf.complete_code_with_gate(&sha, &gate, true, true),
+            wf.complete_code_with_gate(&pr, &sha, &gate, true, true),
             Err(WorkflowError::ReviewGate(
                 ReviewGateError::MergeBlocked { .. }
             ))
@@ -611,7 +639,7 @@ mod tests {
         gate.record_review(
             ReviewRecord::new(
                 ReviewId::new("rev_1").unwrap(),
-                pr,
+                pr.clone(),
                 "reviewer",
                 sha.clone(),
                 ReviewVerdict::Approve,
@@ -621,21 +649,34 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        wf.complete_code_with_gate(&sha, &gate, true, true)
+
+        // Passing gate for a DIFFERENT PR sharing the same SHA is rejected.
+        assert_eq!(
+            wf.complete_code_with_gate(&other_pr, &sha, &gate, true, true),
+            Err(WorkflowError::PullRequestMismatch {
+                expected: other_pr,
+                actual: pr.clone(),
+            })
+        );
+
+        wf.complete_code_with_gate(&pr, &sha, &gate, true, true)
             .expect("complete after review gate unlock, merge, and verification");
         assert_eq!(wf.stage(), TicketStage::Done);
 
+        // Code tickets cannot skip InReview via either complete() or complete_code_with_gate().
         let mut in_progress = TicketWorkflow::new(TicketStage::InProgress).expect("valid stage");
         assert_eq!(
-            in_progress.complete_code_with_gate(&sha, &gate, true, true),
+            in_progress.complete(true, true),
             Err(WorkflowError::InvalidCompletionStage(
                 TicketStage::InProgress
             ))
         );
-        in_progress
-            .complete(true, true)
-            .expect("complete directly from InProgress when verified");
-        assert_eq!(in_progress.stage(), TicketStage::Done);
+        assert_eq!(
+            in_progress.complete_code_with_gate(&pr, &sha, &gate, true, true),
+            Err(WorkflowError::InvalidCompletionStage(
+                TicketStage::InProgress
+            ))
+        );
     }
 
     #[test]
@@ -668,7 +709,7 @@ mod tests {
 
         assert_eq!(
             blocked.complete(true, true),
-            Err(WorkflowError::InvalidCompletionStage(TicketStage::Blocked))
+            Err(WorkflowError::MustUnblockFirst)
         );
         assert_eq!(blocked.stage(), TicketStage::Blocked);
         assert!(blocked.blocker().is_some());

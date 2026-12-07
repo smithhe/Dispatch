@@ -111,6 +111,20 @@ impl RepoIdentifier {
         &self.0
     }
 
+    /// Returns true when this environment name designates a production tier
+    /// (`prod`, `production`, or `prod-*`/`prod_*`/`prod.*`/`production-*`/`production_*`/`production.*`).
+    pub fn is_production_like(&self) -> bool {
+        let s = self.0.as_str();
+        s == "production"
+            || s == "prod"
+            || s.starts_with("prod-")
+            || s.starts_with("prod_")
+            || s.starts_with("prod.")
+            || s.starts_with("production-")
+            || s.starts_with("production_")
+            || s.starts_with("production.")
+    }
+
     pub fn owner(&self) -> &str {
         self.0.split_once('/').map_or("", |(owner, _)| owner)
     }
@@ -188,6 +202,20 @@ impl TargetEnvironment {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns true when this environment name designates a production tier
+    /// (`prod`, `production`, or `prod-*`/`prod_*`/`prod.*`/`production-*`/`production_*`/`production.*`).
+    pub fn is_production_like(&self) -> bool {
+        let s = self.0.as_str();
+        s == "production"
+            || s == "prod"
+            || s.starts_with("prod-")
+            || s.starts_with("prod_")
+            || s.starts_with("prod.")
+            || s.starts_with("production-")
+            || s.starts_with("production_")
+            || s.starts_with("production.")
     }
 }
 
@@ -341,8 +369,8 @@ impl PolicyScope {
         }
         if let Some(ref env) = check.environment {
             let env_compatible = match check.action {
-                ActionType::DeployProduction => env.as_str() == "production",
-                ActionType::DeployStaging => env.as_str() != "production",
+                ActionType::DeployProduction => env.is_production_like(),
+                ActionType::DeployStaging => !env.is_production_like(),
                 _ => true,
             };
             if !env_compatible {
@@ -549,14 +577,36 @@ impl SubtaskScope {
         self.scope.validate_narrowing(&parent.scope)
     }
 
-    /// Re-validates a nested subtask against both its immediate parent subtask and its root goal.
+    /// Re-validates a direct child subtask against both its top-level parent subtask and root goal.
+    ///
+    /// For multi-level nesting (depth >= 2), use [`Self::validate_chain`] so every ancestor edge
+    /// up to `goal` is verified.
     pub fn validate_against_parent_and_goal(
         &self,
         parent: &SubtaskScope,
         goal: &GoalScope,
     ) -> Result<(), PolicyError> {
         self.validate_against_parent(parent)?;
+        parent.validate_against_goal(goal)?;
         self.validate_goal_binding(goal)
+    }
+
+    /// Re-validates a nested subtask across its full ancestor chain (ordered from immediate parent
+    /// up to the top-level subtask) and root [`GoalScope`], verifying narrowing on every edge.
+    pub fn validate_chain(
+        &self,
+        ancestors: &[&SubtaskScope],
+        goal: &GoalScope,
+    ) -> Result<(), PolicyError> {
+        if ancestors.is_empty() {
+            return self.validate_against_goal(goal);
+        }
+        let mut current = self;
+        for &parent in ancestors {
+            current.validate_against_parent(parent)?;
+            current = parent;
+        }
+        current.validate_against_goal(goal)
     }
 
     fn validate_goal_binding(&self, goal: &GoalScope) -> Result<(), PolicyError> {
@@ -755,6 +805,25 @@ mod tests {
             })
         );
 
+        // Multi-level ancestor chain validation verifies every edge up to the root goal.
+        let grandchild = nested_child
+            .narrow_child(
+                TicketId::new("ticket_1c").unwrap(),
+                PolicyScope::new(
+                    [RepoIdentifier::parse("acme/dispatch").unwrap()],
+                    [],
+                    [ActionType::ReadRepo],
+                ),
+            )
+            .expect("valid grandchild");
+        assert!(matches!(
+            grandchild.validate_against_parent_and_goal(&nested_child, &goal_scope),
+            Err(PolicyError::RequiresParentSubtaskValidation { .. })
+        ));
+        grandchild
+            .validate_chain(&[&nested_child, &subtask_scope], &goal_scope)
+            .expect("full ancestor chain validates");
+
         // Self-parenting subtask is rejected on both narrow_child and deserialization.
         assert_eq!(
             subtask_scope.narrow_child(
@@ -811,7 +880,7 @@ mod tests {
             })
         );
 
-        // Omitting required repository or environment targets fails closed.
+        // Omitting required repository or environment targets fails closed (including RunTests).
         let missing_repo = ScopeCheck {
             action: ActionType::PushCode,
             repository: None,
@@ -820,6 +889,14 @@ mod tests {
         assert_eq!(
             project.scope.authorizes(&missing_repo),
             Err(PolicyError::MissingRepositoryTarget(ActionType::PushCode))
+        );
+        assert_eq!(
+            project.scope.authorizes(&ScopeCheck {
+                action: ActionType::RunTests,
+                repository: None,
+                environment: None,
+            }),
+            Err(PolicyError::MissingRepositoryTarget(ActionType::RunTests))
         );
         let missing_env = ScopeCheck {
             action: ActionType::DeployStaging,
@@ -833,27 +910,41 @@ mod tests {
             ))
         );
 
-        // Even when a scope contains both staging and production, DeployStaging cannot target
-        // production and DeployProduction cannot target staging.
+        // Even when a scope contains staging and production-like environments (`prod`,
+        // `production-eu`), DeployStaging cannot target any production-like environment and
+        // DeployProduction accepts production-like environments while rejecting staging.
+        let prod_eu = TargetEnvironment::parse("production-eu").unwrap();
+        let prod_short = TargetEnvironment::parse("prod").unwrap();
         let wide_deploy = PolicyScope::new(
             [],
             [
                 TargetEnvironment::staging(),
                 TargetEnvironment::production(),
+                prod_eu.clone(),
+                prod_short.clone(),
             ],
             [ActionType::DeployStaging, ActionType::DeployProduction],
         );
-        assert_eq!(
-            wide_deploy.authorizes(&ScopeCheck {
-                action: ActionType::DeployStaging,
-                repository: None,
-                environment: Some(TargetEnvironment::production()),
-            }),
-            Err(PolicyError::ActionEnvironmentMismatch {
-                action: ActionType::DeployStaging,
-                environment: TargetEnvironment::production(),
-            })
-        );
+        for prod_env in [TargetEnvironment::production(), prod_eu, prod_short] {
+            assert_eq!(
+                wide_deploy.authorizes(&ScopeCheck {
+                    action: ActionType::DeployStaging,
+                    repository: None,
+                    environment: Some(prod_env.clone()),
+                }),
+                Err(PolicyError::ActionEnvironmentMismatch {
+                    action: ActionType::DeployStaging,
+                    environment: prod_env.clone(),
+                })
+            );
+            wide_deploy
+                .authorizes(&ScopeCheck {
+                    action: ActionType::DeployProduction,
+                    repository: None,
+                    environment: Some(prod_env),
+                })
+                .expect("DeployProduction allowed for production-like environment");
+        }
         assert_eq!(
             wide_deploy.authorizes(&ScopeCheck {
                 action: ActionType::DeployProduction,

@@ -178,7 +178,7 @@ impl Team {
         key: impl Into<String>,
     ) -> Result<Self, RosterError> {
         let name = name.into();
-        let key = key.into();
+        let key = key.into().trim().to_string();
         validate_non_empty("team name", &name)?;
         validate_non_empty("team key", &key)?;
         Ok(Self {
@@ -475,11 +475,9 @@ impl OrgRoster {
         if !self.organizations.contains_key(&team.org_id) {
             return Err(RosterError::OrganizationNotFound(team.org_id));
         }
-        if self
-            .teams
-            .values()
-            .any(|existing| existing.org_id == team.org_id && existing.key == team.key)
-        {
+        if self.teams.values().any(|existing| {
+            existing.org_id == team.org_id && existing.key.eq_ignore_ascii_case(&team.key)
+        }) {
             return Err(RosterError::DuplicateTeamKey {
                 org_id: team.org_id,
                 key: team.key,
@@ -977,13 +975,13 @@ mod tests {
                     TeamId::new("team_dup").unwrap(),
                     OrgId::new("org_acme").unwrap(),
                     "Core 2",
-                    "CORE",
+                    " core ",
                 )
                 .unwrap()
             ),
             Err(RosterError::DuplicateTeamKey {
                 org_id: OrgId::new("org_acme").unwrap(),
-                key: "CORE".to_string(),
+                key: "core".to_string(),
             })
         );
     }
