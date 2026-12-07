@@ -912,7 +912,13 @@ def Laws.cancel_requested_is_monotonic(rec, ev, cancelled):
         case True{}:
           cancel_monotonic_true(state, ownership, auto_replay, ev)
 
-def Laws.request_cancel_latches_intent(ownership, cancel_req, auto_replay):
+def Laws.request_cancel_running_enters_cancelling(ownership, cancel_req, auto_replay):
+  {==}
+
+def Laws.request_cancel_unknown_hold_stays_held(ownership, cancel_req, auto_replay):
+  {==}
+
+def Laws.request_cancel_failed_disarms_replay(ownership, cancel_req, auto_replay):
   {==}
 
 def safe_cancelled_true_auto_replay_absurd(

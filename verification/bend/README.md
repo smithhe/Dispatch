@@ -16,12 +16,12 @@ All files here are strictly isolated from `crates/` and `apps/`, and verificatio
   export BEND_NO_TELEMETRY=1
   bend version
   ```
-- **Observed check time:** `~0.37s` wall-clock for all 48 formal laws (`bend verification/bend/PROOF.bend --check-only`).
+- **Observed check time:** `~0.37s` wall-clock for all 50 formal laws (`bend verification/bend/PROOF.bend --check-only`).
 - **Lean-verified kernel (`--verdict`) note:** Bend `2.0.40` also supports `bend PROOF.bend --verdict` to cross-check proofs using its Lean-formalized `BendTT` kernel (`~/.bend/bend2/bendtt.lean`). The release tarball does **not** include a prebuilt `bendtt` kernel executable; running `--verdict` requires Lean `v4.34.0` (`elan` toolchain `leanprover/lean4:v4.34.0`) in `$PATH` or `$BENDTT` pointing to a prebuilt kernel binary. Exporting the kernel IR (`bend verification/bend/PROOF.bend -o /tmp/PROOF.bendtt`) works out of the box without Lean.
 
 ### Running Checks Locally
 
-Run the full verification suite (all 48 proofs + exact open-claim count check on `LAWS.bend` + 7 negative counterexample checks with exact diagnostic matching):
+Run the full verification suite (all 50 proofs + exact open-claim count check on `LAWS.bend` + 7 negative counterexample checks with exact diagnostic matching):
 
 ```bash
 ./verification/bend/check.sh
@@ -30,10 +30,10 @@ Run the full verification suite (all 48 proofs + exact open-claim count check on
 Or run individual commands directly:
 
 ```bash
-# Verify all 48 laws in LAWS.bend are mechanically proven by PROOF.bend
+# Verify all 50 laws in LAWS.bend are mechanically proven by PROOF.bend
 BEND_NO_TELEMETRY=1 bend verification/bend/PROOF.bend --check-only
 
-# Confirm LAWS.bend alone has 48 open claims (expected: SOME PROOFS FAIL)
+# Confirm LAWS.bend alone has 50 open claims (expected: SOME PROOFS FAIL)
 BEND_NO_TELEMETRY=1 bend verification/bend/LAWS.bend --check-only
 
 # Confirm an invalid claim is rejected (expected: SOME PROOFS FAIL, exit 1)
@@ -49,7 +49,7 @@ BEND_NO_TELEMETRY=1 bend verification/bend/counterexamples/bad_stale_sha_merge.b
 verification/bend/
 ├── README.md                                  # This document (usage, mapping, practicality verdict)
 ├── check.sh                                   # Opt-in local runner (proofs + negative counterexamples)
-├── LAWS.bend                                  # Canonical specification: 48 formal safety laws
+├── LAWS.bend                                  # Canonical specification: 50 formal safety laws
 ├── PROOF.bend                                 # Complete mechanical proofs discharging every law
 ├── model/
 │   ├── slot_mutex.bend                        # Invariant 1: Per-agent slot & shared-host mutex
@@ -97,7 +97,7 @@ The spike follows Bend 2's native **law-driven development** split:
   - `step_preserves_record_safety`: Exhaustive proof over all `SlotRecord × ExecutionEvent` pairs that every valid transition preserves slot ownership and auto-replay safety.
   - `cancelling_ignores_auto_replay` & `unknown_hold_ignores_auto_replay`: `AttemptAutoReplay` leaves both states unchanged with `Held` ownership and `auto_replay == False`.
   - `cancelling_releases_only_on_confirm` & `cancelling_transport_lost_holds_unknown`: Leaving `Cancelling` to `Released` requires a confirmed terminal event (`ConfirmCompleted`, `ConfirmFailed`, `ConfirmCancelled`), and `Cancelling + TransportLost` transitions to `UnknownHold` (`Held`, `cancel_requested == True`).
-  - `cancel_requested_is_monotonic`, `request_cancel_latches_intent`, & `cancel_request_prevents_auto_replay`: `RequestCancel` latches `cancel_requested == True` (and clears `auto_replay`) from `Running`, `UnknownHold`, and `Failed`, no supervisor transition ever clears it, and folding any arbitrary event trace via `run_events` (including `Cancelling -> TransportLost -> UnknownHold -> ReconcileFailed -> AttemptAutoReplay`) keeps `record_auto_replay == False`.
+  - `cancel_requested_is_monotonic`, `request_cancel_running_enters_cancelling`, `request_cancel_unknown_hold_stays_held`, `request_cancel_failed_disarms_replay`, & `cancel_request_prevents_auto_replay`: Exact post-state equalities prove `RequestCancel` transitions `Running -> Cancelling (Held, cancel_requested=True, auto_replay=False)`, keeps `UnknownHold` held with `cancel_requested=True, auto_replay=False`, and keeps `Failed` released with `cancel_requested=True, auto_replay=False`; no supervisor transition ever clears `cancel_requested`, and folding any arbitrary event trace via `run_events` (including `Cancelling -> TransportLost -> UnknownHold -> ReconcileFailed -> AttemptAutoReplay`) keeps `record_auto_replay == False`.
   - `unknown_hold_releases_only_on_reconcile`: Leaving `UnknownHold` to `Released` ownership requires an explicit reconciliation event (`ReconcileCompleted`, `ReconcileFailed`, or `ReconcileCancelled`).
 - **Valid transition witness:** `valid_reconcile_releases_ownership` proves `Running -> TransportLost -> UnknownHold (Held) -> ReconcileCancelled -> Cancelled (Released)`.
 - **Rejected counterexample:** [`counterexamples/bad_unknown_release.bend`](counterexamples/bad_unknown_release.bend) attempts to prove `AttemptAutoReplay` releases `UnknownHold`; Bend rejects it.
@@ -140,7 +140,7 @@ The spike follows Bend 2's native **law-driven development** split:
 
 ### What Worked Well
 
-1. **Zero-friction user-space install and very fast checking:** Installing Bend `2.0.40` takes ~2 seconds with SHA-256 verification and no `sudo`. Checking all 48 laws and ~1,500 lines of inductive proofs runs in **~0.37 seconds** (`--check-only`), which is fast enough for tight local iteration.
+1. **Zero-friction user-space install and very fast checking:** Installing Bend `2.0.40` takes ~2 seconds with SHA-256 verification and no `sudo`. Checking all 50 laws and ~1,500 lines of inductive proofs runs in **~0.37 seconds** (`--check-only`), which is fast enough for tight local iteration.
 2. **Clean `LAWS.bend` / `PROOF.bend` separation:** Keeping specifications in `LAWS.bend` and proofs in `PROOF.bend` (enforced by the compiler) maps well onto safety-critical review workflows—reviewers can audit `LAWS.bend` independently from the proof plumbing.
 3. **Clear error diagnostics:** Type mismatches, affine reuse violations, and failed counterexamples report exact locations and `expected` vs. `observed` normalized terms.
 

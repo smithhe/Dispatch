@@ -198,33 +198,38 @@ law cancel_requested_is_monotonic:
   for cancelled: {Hold.record_cancel_requested(rec) == True{} : Bool}
   {Hold.record_cancel_requested(Hold.step_execution(rec, ev)) == True{} : Bool}
 
-# RequestCancel latches cancel_requested = True (and clears auto_replay) from
-# Running, UnknownHold, and Failed records.
-law request_cancel_latches_intent:
+# RequestCancel on Running enters Cancelling with Held ownership, cancel_requested = True,
+# and auto_replay = False.
+law request_cancel_running_enters_cancelling:
   for ownership: Hold.OwnershipStatus
   for cancel_req: Bool
   for auto_replay: Bool
-  {Bool.and(
-    Hold.record_cancel_requested(
-      Hold.step_execution(
-        Hold.SlotRecord{Hold.Running{}, ownership, cancel_req, auto_replay},
-        Hold.RequestCancel{})),
-    Bool.and(
-      Hold.record_cancel_requested(
-        Hold.step_execution(
-          Hold.SlotRecord{Hold.UnknownHold{}, ownership, cancel_req, auto_replay},
-          Hold.RequestCancel{})),
-      Bool.and(
-        Hold.record_cancel_requested(
-          Hold.step_execution(
-            Hold.SlotRecord{Hold.Failed{}, ownership, cancel_req, auto_replay},
-            Hold.RequestCancel{})),
-        Bool.not(
-          Hold.record_auto_replay(
-            Hold.step_execution(
-              Hold.SlotRecord{Hold.Failed{}, ownership, cancel_req, auto_replay},
-              Hold.RequestCancel{}))))))
-    == True{} : Bool}
+  {Hold.step_execution(
+    Hold.SlotRecord{Hold.Running{}, ownership, cancel_req, auto_replay},
+    Hold.RequestCancel{})
+    == Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, True{}, False{}} : Hold.SlotRecord}
+
+# RequestCancel on UnknownHold stays in UnknownHold with Held ownership,
+# cancel_requested = True, and auto_replay = False.
+law request_cancel_unknown_hold_stays_held:
+  for ownership: Hold.OwnershipStatus
+  for cancel_req: Bool
+  for auto_replay: Bool
+  {Hold.step_execution(
+    Hold.SlotRecord{Hold.UnknownHold{}, ownership, cancel_req, auto_replay},
+    Hold.RequestCancel{})
+    == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, True{}, False{}} : Hold.SlotRecord}
+
+# RequestCancel on Failed stays in Failed with Released ownership,
+# cancel_requested = True, and auto_replay = False (disarming pending replay).
+law request_cancel_failed_disarms_replay:
+  for ownership: Hold.OwnershipStatus
+  for cancel_req: Bool
+  for auto_replay: Bool
+  {Hold.step_execution(
+    Hold.SlotRecord{Hold.Failed{}, ownership, cancel_req, auto_replay},
+    Hold.RequestCancel{})
+    == Hold.SlotRecord{Hold.Failed{}, Hold.Released{}, True{}, False{}} : Hold.SlotRecord}
 
 # Once cancellation has been requested on any safe record (e.g. Cancelling or
 # UnknownHold after RequestCancel), no arbitrary sequence of supervisor events
