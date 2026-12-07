@@ -2600,24 +2600,30 @@ fn inferred_resubscribe_resources(
     let Some(op) = op else {
         return Vec::new();
     };
-    let kind = match classify_resource_name(&op.id) {
-        ResourceKind::Unknown => extract_single_root_selection_field(&op.payload.query)
-            .map(classify_resource_name)
-            .unwrap_or(ResourceKind::Unknown),
-        known => known,
+    let Some(root_field) = extract_single_root_selection_field(
+        &op.payload.query,
+        op.payload.operation_name.as_deref(),
+    ) else {
+        // Multi-root, top-level fragment, ambiguous multi-operation document, or unparseable
+        // query: fall back conservatively to all tracked resources.
+        return tracked_resources.to_vec();
     };
-    match kind {
+    match classify_resource_name(root_field) {
         ResourceKind::Unknown => tracked_resources.to_vec(),
         specific if tracked_resources.contains(&specific) => vec![specific],
         _ => Vec::new(),
     }
 }
 
-/// Extracts the single top-level root field name from a GraphQL subscription selection set,
-/// skipping operation headers, variable/argument parentheses, comments, strings, directives,
-/// aliases, and nested selection sets. Returns `None` if zero or multiple root fields (or
-/// top-level fragments) are present so callers fall back conservatively.
-fn extract_single_root_selection_field(query: &str) -> Option<&str> {
+/// Extracts the single top-level root field name from the target GraphQL subscription operation,
+/// scanning all top-level definitions (skipping `fragment`, `query`, and `mutation` blocks),
+/// disambiguating multi-operation documents via `operation_name`, and skipping comments, strings,
+/// variable/argument parentheses, directives, aliases, and nested selection sets. Returns `None`
+/// whenever the target operation or its single root field cannot be uniquely identified.
+fn extract_single_root_selection_field<'a>(
+    query: &'a str,
+    operation_name: Option<&str>,
+) -> Option<&'a str> {
     let bytes = query.as_bytes();
     let len = bytes.len();
     let mut i = 0_usize;
@@ -2636,7 +2642,7 @@ fn extract_single_root_selection_field(query: &str) -> Option<&str> {
         }
     };
 
-    let skip_string = |idx: &mut usize| {
+    let skip_string = |idx: &mut usize| -> bool {
         if *idx + 2 < len && &bytes[*idx..*idx + 3] == b"\"\"\"" {
             *idx += 3;
             while *idx + 2 < len {
@@ -2646,11 +2652,12 @@ fn extract_single_root_selection_field(query: &str) -> Option<&str> {
                 }
                 if &bytes[*idx..*idx + 3] == b"\"\"\"" {
                     *idx += 3;
-                    return;
+                    return true;
                 }
                 *idx += 1;
             }
             *idx = len;
+            false
         } else {
             *idx += 1;
             while *idx < len {
@@ -2660,19 +2667,24 @@ fn extract_single_root_selection_field(query: &str) -> Option<&str> {
                 }
                 if bytes[*idx] == b'"' {
                     *idx += 1;
-                    return;
+                    return true;
                 }
                 *idx += 1;
             }
+            false
         }
     };
 
-    let skip_parens = |idx: &mut usize| {
+    let skip_parens = |idx: &mut usize| -> bool {
         let mut paren_depth = 1_usize;
         *idx += 1;
         while *idx < len && paren_depth > 0 {
             match bytes[*idx] {
-                b'"' => skip_string(idx),
+                b'"' => {
+                    if !skip_string(idx) {
+                        return false;
+                    }
+                }
                 b'#' => {
                     while *idx < len && bytes[*idx] != b'\n' {
                         *idx += 1;
@@ -2689,9 +2701,10 @@ fn extract_single_root_selection_field(query: &str) -> Option<&str> {
                 _ => *idx += 1,
             }
         }
+        paren_depth == 0
     };
 
-    let scan_ident = |idx: &mut usize| -> Option<&str> {
+    let scan_ident = |idx: &mut usize| -> Option<&'a str> {
         if *idx >= len || !(bytes[*idx].is_ascii_alphabetic() || bytes[*idx] == b'_') {
             return None;
         }
@@ -2703,68 +2716,209 @@ fn extract_single_root_selection_field(query: &str) -> Option<&str> {
         Some(&query[start..*idx])
     };
 
-    // Advance to the opening `{` of the top-level selection set.
-    while i < len {
-        skip_ws_and_comments(&mut i);
-        if i >= len {
-            return None;
+    // Skips a balanced `{ ... }` block starting at `bytes[*idx] == b'{'`.
+    let skip_selection_set = |idx: &mut usize| -> bool {
+        if *idx >= len || bytes[*idx] != b'{' {
+            return false;
         }
-        match bytes[i] {
-            b'"' => skip_string(&mut i),
-            b'(' => skip_parens(&mut i),
-            b'{' => {
-                i += 1;
-                break;
+        let mut depth = 1_usize;
+        *idx += 1;
+        while *idx < len && depth > 0 {
+            match bytes[*idx] {
+                b'"' => {
+                    if !skip_string(idx) {
+                        return false;
+                    }
+                }
+                b'#' => {
+                    while *idx < len && bytes[*idx] != b'\n' {
+                        *idx += 1;
+                    }
+                }
+                b'{' => {
+                    depth += 1;
+                    *idx += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    *idx += 1;
+                }
+                _ => *idx += 1,
             }
-            _ => i += 1,
         }
-    }
+        depth == 0
+    };
 
-    let mut depth = 1_usize;
-    let mut root_field: Option<&str> = None;
-    while i < len && depth > 0 {
+    // Parses a balanced `{ ... }` selection set starting at `bytes[*idx] == b'{'`, advancing
+    // past the closing `}` and returning `Ok(Some(field))` if exactly one concrete top-level
+    // root field is selected, `Ok(None)` if zero/multiple/fragment selections appear at depth 1,
+    // or `Err(())` if the block is syntactically unclosed/malformed.
+    let parse_selection_set = |idx: &mut usize| -> Result<Option<&'a str>, ()> {
+        if *idx >= len || bytes[*idx] != b'{' {
+            return Err(());
+        }
+        *idx += 1;
+        let mut depth = 1_usize;
+        let mut root_field: Option<&'a str> = None;
+        let mut ambiguous = false;
+        while *idx < len && depth > 0 {
+            skip_ws_and_comments(idx);
+            if *idx >= len {
+                return Err(());
+            }
+            match bytes[*idx] {
+                b'"' => {
+                    if !skip_string(idx) {
+                        return Err(());
+                    }
+                }
+                b'(' => {
+                    if !skip_parens(idx) {
+                        return Err(());
+                    }
+                }
+                b'{' => {
+                    depth += 1;
+                    *idx += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    *idx += 1;
+                }
+                b'@' => {
+                    *idx += 1;
+                    let _ = scan_ident(idx);
+                    skip_ws_and_comments(idx);
+                    if *idx < len && bytes[*idx] == b'(' && !skip_parens(idx) {
+                        return Err(());
+                    }
+                }
+                b'.' if depth == 1 => {
+                    ambiguous = true;
+                    *idx += 1;
+                }
+                _ if depth == 1 => {
+                    let Some(mut field_name) = scan_ident(idx) else {
+                        return Err(());
+                    };
+                    skip_ws_and_comments(idx);
+                    if *idx < len && bytes[*idx] == b':' {
+                        *idx += 1;
+                        skip_ws_and_comments(idx);
+                        field_name = scan_ident(idx).ok_or(())?;
+                    }
+                    if root_field.is_some() {
+                        ambiguous = true;
+                    } else {
+                        root_field = Some(field_name);
+                    }
+                }
+                _ => *idx += 1,
+            }
+        }
+        if depth != 0 {
+            return Err(());
+        }
+        Ok(if ambiguous { None } else { root_field })
+    };
+
+    // Skips optional variable definitions `(...)`, directives `@dir(...)`, or fragment type
+    // conditions until reaching the opening `{` of the definition's selection set.
+    let advance_to_brace = |idx: &mut usize| -> bool {
+        while *idx < len {
+            skip_ws_and_comments(idx);
+            if *idx >= len {
+                return false;
+            }
+            match bytes[*idx] {
+                b'{' => return true,
+                b'"' => {
+                    if !skip_string(idx) {
+                        return false;
+                    }
+                }
+                b'(' => {
+                    if !skip_parens(idx) {
+                        return false;
+                    }
+                }
+                b'}' => return false,
+                _ => *idx += 1,
+            }
+        }
+        false
+    };
+
+    let mut total_operations = 0_usize;
+    let mut subscription_count = 0_usize;
+    let mut matched_subscription_field: Option<Option<&'a str>> = None;
+    let mut matched_count = 0_usize;
+    let mut shorthand_field: Option<Option<&'a str>> = None;
+
+    loop {
         skip_ws_and_comments(&mut i);
         if i >= len {
-            return None;
+            break;
         }
-        match bytes[i] {
-            b'"' => skip_string(&mut i),
-            b'(' => skip_parens(&mut i),
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            b'@' => {
-                i += 1;
-                let _ = scan_ident(&mut i);
-                skip_ws_and_comments(&mut i);
-                if i < len && bytes[i] == b'(' {
-                    skip_parens(&mut i);
-                }
-            }
-            b'.' if depth == 1 => return None,
-            _ if depth == 1 => {
-                let mut field_name = scan_ident(&mut i)?;
-                skip_ws_and_comments(&mut i);
-                if i < len && bytes[i] == b':' {
-                    i += 1;
-                    skip_ws_and_comments(&mut i);
-                    field_name = scan_ident(&mut i)?;
-                }
-                if root_field.is_some() {
+        if bytes[i] == b'{' {
+            total_operations += 1;
+            let field = parse_selection_set(&mut i).ok()?;
+            shorthand_field = Some(field);
+            continue;
+        }
+
+        let keyword = scan_ident(&mut i)?;
+        match keyword {
+            "fragment" => {
+                if !advance_to_brace(&mut i) || !skip_selection_set(&mut i) {
                     return None;
                 }
-                root_field = Some(field_name);
             }
-            _ => i += 1,
+            "query" | "mutation" => {
+                total_operations += 1;
+                if !advance_to_brace(&mut i) || !skip_selection_set(&mut i) {
+                    return None;
+                }
+            }
+            "subscription" => {
+                total_operations += 1;
+                subscription_count += 1;
+                skip_ws_and_comments(&mut i);
+                let op_name = if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    scan_ident(&mut i)
+                } else {
+                    None
+                };
+                if !advance_to_brace(&mut i) {
+                    return None;
+                }
+                let field = parse_selection_set(&mut i).ok()?;
+                if let Some(wanted) = operation_name {
+                    if op_name == Some(wanted) {
+                        matched_count += 1;
+                        matched_subscription_field = Some(field);
+                    }
+                } else {
+                    matched_subscription_field = Some(field);
+                }
+            }
+            _ => return None,
         }
     }
 
-    if depth == 0 { root_field } else { None }
+    if operation_name.is_some() {
+        if matched_count == 1 {
+            matched_subscription_field.flatten()
+        } else {
+            None
+        }
+    } else if total_operations == 1 && subscription_count == 1 {
+        matched_subscription_field.flatten()
+    } else if total_operations == 1 && subscription_count == 0 {
+        shorthand_field.flatten()
+    } else {
+        None
+    }
 }
 
 fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> ResourceKind {
@@ -3788,11 +3942,47 @@ mod tests {
             vec![ResourceKind::Issue]
         );
         let multi_root = SubscriptionOperation::new(
-            "sub-1",
+            "issue-and-comment",
             "subscription { issueUpdated { id } commentCreated { id } }",
         );
         assert_eq!(
             inferred_resubscribe_resources(Some(&multi_root), CORE_CATCHUP_RESOURCES),
+            CORE_CATCHUP_RESOURCES.to_vec()
+        );
+
+        // Leading fragment definitions, multi-operation documents, and misleading operation IDs
+        // must classify strictly from the target subscription's single root field.
+        let misleading_id = SubscriptionOperation::new(
+            "agent-activity-monitor",
+            "subscription { issueUpdated { id updatedAt } }",
+        );
+        assert_eq!(
+            inferred_resubscribe_resources(Some(&misleading_id), AGENT_SESSION_CATCHUP_RESOURCES),
+            vec![ResourceKind::Issue]
+        );
+        let leading_fragment = SubscriptionOperation::new(
+            "sub-1",
+            "fragment IssueRef on Comment { issue { id } } subscription { commentCreated { ...IssueRef } }",
+        );
+        assert_eq!(
+            inferred_resubscribe_resources(Some(&leading_fragment), CORE_CATCHUP_RESOURCES),
+            vec![ResourceKind::Comment]
+        );
+        let mut multi_op_named = SubscriptionOperation::new(
+            "sub-1",
+            "query Warmup { issues { id } } subscription WatchComments { commentCreated { id } }",
+        );
+        multi_op_named.payload.operation_name = Some("WatchComments".into());
+        assert_eq!(
+            inferred_resubscribe_resources(Some(&multi_op_named), CORE_CATCHUP_RESOURCES),
+            vec![ResourceKind::Comment]
+        );
+        let multi_op_unnamed = SubscriptionOperation::new(
+            "sub-1",
+            "query Warmup { issues { id } } subscription WatchComments { commentCreated { id } }",
+        );
+        assert_eq!(
+            inferred_resubscribe_resources(Some(&multi_op_unnamed), CORE_CATCHUP_RESOURCES),
             CORE_CATCHUP_RESOURCES.to_vec()
         );
 

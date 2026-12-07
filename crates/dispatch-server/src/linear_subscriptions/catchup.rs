@@ -634,17 +634,53 @@ impl LinearHttpClient {
             }
         }
 
+        let need_session_fields = agent_subscription_fields.iter().any(|f| {
+            f.return_type
+                .trim_matches(|c| c == '!' || c == '[' || c == ']')
+                == "AgentSession"
+        });
+        let need_activity_fields = agent_subscription_fields.iter().any(|f| {
+            f.return_type
+                .trim_matches(|c| c == '!' || c == '[' || c == ']')
+                == "AgentActivity"
+        });
+        if !need_session_fields && !need_activity_fields {
+            return Ok(AgentSessionSchemaReport {
+                viewer_is_app: None,
+                agent_subscription_fields,
+                agent_query_fields: Vec::new(),
+                agent_mutation_fields: Vec::new(),
+                agent_session_type_fields: Vec::new(),
+                agent_activity_type_fields: Vec::new(),
+                graphql_errors,
+            });
+        }
+
         let mut session_errors = Vec::new();
         let mut activity_errors = Vec::new();
         let (session_res, activity_res) = tokio::join!(
-            tokio::time::timeout_at(
-                deadline,
-                self.introspect_type_field_names("AgentSession", &mut session_errors),
-            ),
-            tokio::time::timeout_at(
-                deadline,
-                self.introspect_type_field_names("AgentActivity", &mut activity_errors),
-            ),
+            async {
+                if need_session_fields {
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.introspect_type_field_names("AgentSession", &mut session_errors),
+                    )
+                    .await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            async {
+                if need_activity_fields {
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.introspect_type_field_names("AgentActivity", &mut activity_errors),
+                    )
+                    .await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
         );
         graphql_errors.extend(session_errors);
         graphql_errors.extend(activity_errors);
