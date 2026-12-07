@@ -23,6 +23,11 @@ pub enum DecisionError {
         action: ActionType,
         target: &'static str,
     },
+    #[error("plan/action approval for {action:?} cannot target environment {environment}")]
+    ActionEnvironmentMismatch {
+        action: ActionType,
+        environment: TargetEnvironment,
+    },
     #[error("operator identity is required for this decision resolution")]
     OperatorApprovalRequired,
     #[error("decision card {card_id} cannot be self-resolved by requester {actor}")]
@@ -30,6 +35,8 @@ pub enum DecisionError {
         card_id: DecisionCardId,
         actor: String,
     },
+    #[error("infra approval organization mismatch: expected {expected}, got {actual}")]
+    OrgMismatch { expected: OrgId, actual: OrgId },
     #[error("infra approval project mismatch: expected {expected}, got {actual}")]
     ProjectMismatch {
         expected: ProjectId,
@@ -179,6 +186,19 @@ impl DecisionCardKind {
                         action: *action,
                         target: "target_environment",
                     });
+                }
+                if let Some(env) = target_environment {
+                    let compatible = match action {
+                        ActionType::DeployProduction => env.is_production_like(),
+                        ActionType::DeployStaging => !env.is_production_like(),
+                        _ => true,
+                    };
+                    if !compatible {
+                        return Err(DecisionError::ActionEnvironmentMismatch {
+                            action: *action,
+                            environment: env.clone(),
+                        });
+                    }
                 }
             }
             Self::InfraExactPlanApproval {
@@ -504,9 +524,10 @@ impl DecisionCard {
     }
 
     /// Verifies at execution time that this card grants exact-plan approval for the exact
-    /// `expected_project_id`, `expected_environment`, and `actual_plan_sha256`.
+    /// `expected_org_id`, `expected_project_id`, `expected_environment`, and `actual_plan_sha256`.
     pub fn verify_infra_plan_approval(
         &self,
+        expected_org_id: &OrgId,
         expected_project_id: &ProjectId,
         expected_environment: &TargetEnvironment,
         actual_plan_sha256: &Sha256Digest,
@@ -530,6 +551,12 @@ impl DecisionCard {
         else {
             return Err(DecisionError::InfraApprovalRequired(self.id.clone()));
         };
+        if &self.org_id != expected_org_id {
+            return Err(DecisionError::OrgMismatch {
+                expected: expected_org_id.clone(),
+                actual: self.org_id.clone(),
+            });
+        }
         if &self.project_id != expected_project_id {
             return Err(DecisionError::ProjectMismatch {
                 expected: expected_project_id.clone(),
@@ -722,6 +749,7 @@ mod tests {
     #[test]
     fn infra_exact_plan_approval_enforces_project_environment_and_sha_binding() {
         let (id, org, proj) = base_ids();
+        let other_org = OrgId::new("org_other").unwrap();
         let other_proj = ProjectId::new("proj_other").unwrap();
         let expected_sha = Sha256Digest::parse("a".repeat(64)).unwrap();
         let wrong_sha = Sha256Digest::parse("b".repeat(64)).unwrap();
@@ -747,7 +775,7 @@ mod tests {
 
         let mut card = DecisionCard::new(
             id.clone(),
-            org,
+            org.clone(),
             proj.clone(),
             "Apply staging network plan",
             DecisionCardKind::InfraExactPlanApproval {
@@ -763,7 +791,12 @@ mod tests {
 
         // Pending card cannot pass execution-time verification.
         assert_eq!(
-            card.verify_infra_plan_approval(&proj, &TargetEnvironment::staging(), &expected_sha),
+            card.verify_infra_plan_approval(
+                &org,
+                &proj,
+                &TargetEnvironment::staging(),
+                &expected_sha
+            ),
             Err(DecisionError::InfraApprovalRequired(id.clone()))
         );
 
@@ -805,11 +838,28 @@ mod tests {
             .unwrap();
         assert!(!card.is_pending());
 
-        // Execution-time check succeeds only for matching project, environment, AND exact SHA.
-        card.verify_infra_plan_approval(&proj, &TargetEnvironment::staging(), &expected_sha)
-            .expect("exact project + env + sha passes");
+        // Execution-time check succeeds only for matching org, project, environment, AND exact SHA.
+        card.verify_infra_plan_approval(&org, &proj, &TargetEnvironment::staging(), &expected_sha)
+            .expect("exact org + project + env + sha passes");
         assert_eq!(
-            card.verify_infra_plan_approval(&proj, &TargetEnvironment::production(), &expected_sha),
+            card.verify_infra_plan_approval(
+                &other_org,
+                &proj,
+                &TargetEnvironment::staging(),
+                &expected_sha
+            ),
+            Err(DecisionError::OrgMismatch {
+                expected: other_org,
+                actual: org.clone(),
+            })
+        );
+        assert_eq!(
+            card.verify_infra_plan_approval(
+                &org,
+                &proj,
+                &TargetEnvironment::production(),
+                &expected_sha
+            ),
             Err(DecisionError::EnvironmentMismatch {
                 expected: TargetEnvironment::production(),
                 actual: TargetEnvironment::staging(),
@@ -817,6 +867,7 @@ mod tests {
         );
         assert_eq!(
             card.verify_infra_plan_approval(
+                &org,
                 &other_proj,
                 &TargetEnvironment::staging(),
                 &expected_sha
@@ -827,7 +878,7 @@ mod tests {
             })
         );
         assert_eq!(
-            card.verify_infra_plan_approval(&proj, &TargetEnvironment::staging(), &wrong_sha),
+            card.verify_infra_plan_approval(&org, &proj, &TargetEnvironment::staging(), &wrong_sha),
             Err(DecisionError::PlanShaMismatch {
                 expected: expected_sha,
                 actual: wrong_sha,
@@ -1005,7 +1056,7 @@ mod tests {
         );
         assert!(serde_json::from_str::<DecisionCard>(&padded_self_json).is_err());
 
-        // PlanActionApproval enforces required targets (e.g. DeployProduction requires environment).
+        // PlanActionApproval enforces required targets AND deploy-environment compatibility.
         let (id, org, proj) = base_ids();
         assert_eq!(
             DecisionCard::new(
@@ -1023,6 +1074,42 @@ mod tests {
             Err(DecisionError::MissingApprovalTarget {
                 action: ActionType::DeployProduction,
                 target: "target_environment",
+            })
+        );
+        assert_eq!(
+            DecisionCard::new(
+                id.clone(),
+                org.clone(),
+                proj.clone(),
+                "Staging deploy to prod",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "deploy".into(),
+                    action: ActionType::DeployStaging,
+                    target_environment: Some(TargetEnvironment::production()),
+                    repository: None,
+                },
+            ),
+            Err(DecisionError::ActionEnvironmentMismatch {
+                action: ActionType::DeployStaging,
+                environment: TargetEnvironment::production(),
+            })
+        );
+        assert_eq!(
+            DecisionCard::new(
+                id.clone(),
+                org.clone(),
+                proj.clone(),
+                "Prod deploy to staging",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "deploy".into(),
+                    action: ActionType::DeployProduction,
+                    target_environment: Some(TargetEnvironment::staging()),
+                    repository: None,
+                },
+            ),
+            Err(DecisionError::ActionEnvironmentMismatch {
+                action: ActionType::DeployProduction,
+                environment: TargetEnvironment::staging(),
             })
         );
 
