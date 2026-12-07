@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,10 +14,23 @@ pub enum ReviewGateError {
     InvalidPullRequestNumber,
     #[error("required approvals must be at least 1")]
     InvalidRequiredApprovals,
-    #[error("reviewer identity must not be empty")]
-    EmptyReviewer,
+    #[error("review submitted_seq must be positive")]
+    InvalidSubmissionSequence,
+    #[error("{field} must not be empty")]
+    EmptyIdentity { field: &'static str },
     #[error("duplicate review ID: {0}")]
     DuplicateReviewId(ReviewId),
+    #[error("review {review_id} belongs to PR {actual:?}, expected {expected:?}")]
+    PullRequestMismatch {
+        review_id: ReviewId,
+        expected: PullRequestRef,
+        actual: PullRequestRef,
+    },
+    #[error("PR author {author} cannot submit a decisive {verdict:?} review on their own PR")]
+    AuthorCannotReviewOwnPr {
+        author: String,
+        verdict: ReviewVerdict,
+    },
     #[error("PR head SHA mismatch: expected {expected}, current head is {current}")]
     HeadShaMismatch {
         expected: GitCommitSha,
@@ -28,6 +41,14 @@ pub enum ReviewGateError {
         head_sha: GitCommitSha,
         reasons: Vec<ReviewGateBlockReason>,
     },
+}
+
+fn normalize_identity(field: &'static str, raw: &str) -> Result<String, ReviewGateError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ReviewGateError::EmptyIdentity { field });
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 #[derive(Deserialize)]
@@ -131,21 +152,26 @@ impl ReviewPolicy {
 #[derive(Deserialize)]
 struct RawReviewRecord {
     id: ReviewId,
+    pr: PullRequestRef,
     reviewer: String,
     commit_sha: GitCommitSha,
     verdict: ReviewVerdict,
+    submitted_seq: i64,
     #[serde(default)]
     summary: String,
 }
 
-/// Immutable review verdict bound to the exact commit SHA reviewed.
+/// Immutable review verdict bound to its originating pull request, exact commit SHA,
+/// case-normalized reviewer identity, and authoritative submission sequence number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawReviewRecord")]
 pub struct ReviewRecord {
     id: ReviewId,
+    pr: PullRequestRef,
     reviewer: String,
     commit_sha: GitCommitSha,
     verdict: ReviewVerdict,
+    submitted_seq: i64,
     summary: String,
 }
 
@@ -155,9 +181,11 @@ impl TryFrom<RawReviewRecord> for ReviewRecord {
     fn try_from(raw: RawReviewRecord) -> Result<Self, Self::Error> {
         Self::new(
             raw.id,
+            raw.pr,
             raw.reviewer,
             raw.commit_sha,
             raw.verdict,
+            raw.submitted_seq,
             raw.summary,
         )
     }
@@ -166,26 +194,34 @@ impl TryFrom<RawReviewRecord> for ReviewRecord {
 impl ReviewRecord {
     pub fn new(
         id: ReviewId,
+        pr: PullRequestRef,
         reviewer: impl Into<String>,
         commit_sha: GitCommitSha,
         verdict: ReviewVerdict,
+        submitted_seq: i64,
         summary: impl Into<String>,
     ) -> Result<Self, ReviewGateError> {
-        let reviewer = reviewer.into();
-        if reviewer.trim().is_empty() {
-            return Err(ReviewGateError::EmptyReviewer);
+        if submitted_seq <= 0 {
+            return Err(ReviewGateError::InvalidSubmissionSequence);
         }
+        let reviewer = normalize_identity("reviewer", &reviewer.into())?;
         Ok(Self {
             id,
-            reviewer: reviewer.trim().to_string(),
+            pr,
+            reviewer,
             commit_sha,
             verdict,
+            submitted_seq,
             summary: summary.into(),
         })
     }
 
     pub fn id(&self) -> &ReviewId {
         &self.id
+    }
+
+    pub fn pr(&self) -> &PullRequestRef {
+        &self.pr
     }
 
     pub fn reviewer(&self) -> &str {
@@ -200,6 +236,10 @@ impl ReviewRecord {
         self.verdict
     }
 
+    pub const fn submitted_seq(&self) -> i64 {
+        self.submitted_seq
+    }
+
     pub fn summary(&self) -> &str {
         &self.summary
     }
@@ -211,7 +251,7 @@ impl ReviewRecord {
 pub enum ReviewGateBlockReason {
     InsufficientApprovals { current: i32, required: i32 },
     ChangesRequested { reviewers: Vec<String> },
-    StaleApprovalsOnly { stale_count: usize },
+    StaleApprovalsOnly { stale_count: i32 },
 }
 
 /// Evaluation outcome of a [`ReviewGate`] for its current head SHA.
@@ -231,6 +271,7 @@ pub enum ReviewGateDecision {
 #[derive(Deserialize)]
 struct RawReviewGate {
     pr: PullRequestRef,
+    author: String,
     head_sha: GitCommitSha,
     #[serde(default)]
     policy: ReviewPolicy,
@@ -241,16 +282,21 @@ struct RawReviewGate {
 /// SHA-bound pull-request review-gate state machine.
 ///
 /// Invariants:
+/// - Every review must belong to `self.pr`; reviews from another PR sharing the same head commit
+///   are rejected.
+/// - The PR `author` cannot approve or request changes on their own PR; reviewer identities are
+///   normalized case-insensitively so casing variants cannot inflate approval counts.
 /// - Approvals are bound strictly to `head_sha`. Advancing `head_sha` immediately invalidates
 ///   approvals recorded against older commits without erasing audit history.
-/// - Each reviewer's latest decisive verdict (`Approve` or `RequestChanges`) on `head_sha`
-///   determines their current standing; `Comment` neither grants approval nor clears a prior
-///   decisive verdict; duplicate approvals by the same reviewer count once.
+/// - `RequestChanges` is sticky across commits: a reviewer whose latest decisive review (ordered
+///   by `submitted_seq`) is `RequestChanges` continues blocking merge even after new commits are
+///   pushed until that reviewer submits a newer decisive approval on `head_sha`.
 /// - Missing or stale verdicts can never unlock merge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawReviewGate")]
 pub struct ReviewGate {
     pr: PullRequestRef,
+    author: String,
     head_sha: GitCommitSha,
     policy: ReviewPolicy,
     reviews: Vec<ReviewRecord>,
@@ -260,7 +306,7 @@ impl TryFrom<RawReviewGate> for ReviewGate {
     type Error = ReviewGateError;
 
     fn try_from(raw: RawReviewGate) -> Result<Self, Self::Error> {
-        let mut gate = Self::new(raw.pr, raw.head_sha, raw.policy);
+        let mut gate = Self::new(raw.pr, raw.author, raw.head_sha, raw.policy)?;
         for review in raw.reviews {
             gate.record_review(review)?;
         }
@@ -269,17 +315,28 @@ impl TryFrom<RawReviewGate> for ReviewGate {
 }
 
 impl ReviewGate {
-    pub fn new(pr: PullRequestRef, head_sha: GitCommitSha, policy: ReviewPolicy) -> Self {
-        Self {
+    pub fn new(
+        pr: PullRequestRef,
+        author: impl Into<String>,
+        head_sha: GitCommitSha,
+        policy: ReviewPolicy,
+    ) -> Result<Self, ReviewGateError> {
+        let author = normalize_identity("PR author", &author.into())?;
+        Ok(Self {
             pr,
+            author,
             head_sha,
             policy,
             reviews: Vec::new(),
-        }
+        })
     }
 
     pub fn pr(&self) -> &PullRequestRef {
         &self.pr
+    }
+
+    pub fn author(&self) -> &str {
+        &self.author
     }
 
     pub fn head_sha(&self) -> &GitCommitSha {
@@ -295,6 +352,7 @@ impl ReviewGate {
     }
 
     /// Updates the pull request's head commit SHA, making any approvals for prior commits stale.
+    /// Sticky `RequestChanges` verdicts remain active until re-reviewed on the new head.
     /// Returns `true` when the head SHA actually changed.
     pub fn advance_head(&mut self, new_head_sha: GitCommitSha) -> bool {
         if self.head_sha == new_head_sha {
@@ -304,8 +362,21 @@ impl ReviewGate {
         true
     }
 
-    /// Appends a review verdict bound to its exact commit SHA.
+    /// Appends a review verdict bound to `self.pr` and its exact commit SHA.
     pub fn record_review(&mut self, review: ReviewRecord) -> Result<(), ReviewGateError> {
+        if review.pr != self.pr {
+            return Err(ReviewGateError::PullRequestMismatch {
+                review_id: review.id,
+                expected: self.pr.clone(),
+                actual: review.pr,
+            });
+        }
+        if review.reviewer == self.author && review.verdict != ReviewVerdict::Comment {
+            return Err(ReviewGateError::AuthorCannotReviewOwnPr {
+                author: self.author.clone(),
+                verdict: review.verdict,
+            });
+        }
         if self.reviews.iter().any(|existing| existing.id == review.id) {
             return Err(ReviewGateError::DuplicateReviewId(review.id));
         }
@@ -313,34 +384,45 @@ impl ReviewGate {
         Ok(())
     }
 
-    /// Returns unique reviewer identities whose latest decisive verdict on `head_sha` is `Approve`.
+    /// Returns unique reviewer identities whose latest decisive verdict is `Approve` bound to
+    /// the current `head_sha`.
     pub fn active_approvers_for_head(&self) -> Vec<&str> {
-        self.latest_head_verdicts()
+        self.latest_decisive_per_reviewer()
             .into_iter()
-            .filter_map(|(reviewer, verdict)| {
-                (verdict == ReviewVerdict::Approve).then_some(reviewer)
+            .filter_map(|(reviewer, review)| {
+                (review.verdict == ReviewVerdict::Approve && review.commit_sha == self.head_sha)
+                    .then_some(reviewer)
             })
             .collect()
     }
 
-    /// Returns approval records bound to commits other than the current `head_sha`.
+    /// Returns the latest unsuperseded approval records for reviewers whose latest decisive
+    /// verdict is an `Approve` on a commit other than `self.head_sha`.
     pub fn stale_approvals(&self) -> Vec<&ReviewRecord> {
-        self.reviews
-            .iter()
-            .filter(|r| r.verdict == ReviewVerdict::Approve && r.commit_sha != self.head_sha)
+        self.latest_decisive_per_reviewer()
+            .into_values()
+            .filter(|review| {
+                review.verdict == ReviewVerdict::Approve && review.commit_sha != self.head_sha
+            })
             .collect()
     }
 
     /// Evaluates whether merge is currently unlocked for `self.head_sha`.
     pub fn evaluate(&self) -> ReviewGateDecision {
-        let latest = self.latest_head_verdicts();
+        let latest = self.latest_decisive_per_reviewer();
 
         let mut approvals: i32 = 0;
+        let mut stale_approvals: i32 = 0;
         let mut change_requesters = Vec::new();
-        for (reviewer, verdict) in latest {
-            match verdict {
+
+        for (reviewer, review) in latest {
+            match review.verdict {
                 ReviewVerdict::Approve => {
-                    approvals = approvals.saturating_add(1);
+                    if review.commit_sha == self.head_sha {
+                        approvals = approvals.saturating_add(1);
+                    } else {
+                        stale_approvals = stale_approvals.saturating_add(1);
+                    }
                 }
                 ReviewVerdict::RequestChanges => {
                     change_requesters.push(reviewer.to_string());
@@ -360,17 +442,10 @@ impl ReviewGate {
                 current: approvals,
                 required: self.policy.required_approvals,
             });
-            if approvals == 0 {
-                let stale_reviewers: BTreeSet<&str> = self
-                    .stale_approvals()
-                    .into_iter()
-                    .map(|r| r.reviewer.as_str())
-                    .collect();
-                if !stale_reviewers.is_empty() {
-                    reasons.push(ReviewGateBlockReason::StaleApprovalsOnly {
-                        stale_count: stale_reviewers.len(),
-                    });
-                }
+            if approvals == 0 && stale_approvals > 0 {
+                reasons.push(ReviewGateBlockReason::StaleApprovalsOnly {
+                    stale_count: stale_approvals,
+                });
             }
         }
 
@@ -404,20 +479,29 @@ impl ReviewGate {
         }
     }
 
-    fn latest_head_verdicts(&self) -> BTreeMap<&str, ReviewVerdict> {
-        let mut latest = BTreeMap::new();
-        for review in &self.reviews {
-            if review.commit_sha != self.head_sha {
+    /// Returns each non-author reviewer's latest decisive review (`Approve` or `RequestChanges`)
+    /// across the pull request, ordered strictly by `(submitted_seq, insertion_index)`.
+    fn latest_decisive_per_reviewer(&self) -> BTreeMap<&str, &ReviewRecord> {
+        let mut latest: BTreeMap<&str, (i64, usize, &ReviewRecord)> = BTreeMap::new();
+        for (idx, review) in self.reviews.iter().enumerate() {
+            if review.reviewer == self.author || review.verdict == ReviewVerdict::Comment {
                 continue;
             }
-            if matches!(
-                review.verdict,
-                ReviewVerdict::Approve | ReviewVerdict::RequestChanges
-            ) {
-                latest.insert(review.reviewer.as_str(), review.verdict);
+            let key = (review.submitted_seq, idx);
+            match latest.get(review.reviewer.as_str()) {
+                Some(&(prev_seq, prev_idx, _)) if (prev_seq, prev_idx) >= key => {}
+                _ => {
+                    latest.insert(
+                        review.reviewer.as_str(),
+                        (review.submitted_seq, idx, review),
+                    );
+                }
             }
         }
         latest
+            .into_iter()
+            .map(|(reviewer, (_, _, record))| (reviewer, record))
+            .collect()
     }
 }
 
@@ -429,10 +513,33 @@ mod tests {
         GitCommitSha::parse(ch.to_string().repeat(40)).unwrap()
     }
 
+    fn pr(num: i64) -> PullRequestRef {
+        PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").unwrap(), num).unwrap()
+    }
+
     fn sample_gate(head: GitCommitSha, required_approvals: i32) -> ReviewGate {
-        let pr = PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").unwrap(), 42).unwrap();
         let policy = ReviewPolicy::new(required_approvals, true).unwrap();
-        ReviewGate::new(pr, head, policy)
+        ReviewGate::new(pr(42), "author_agent", head, policy).unwrap()
+    }
+
+    fn review(
+        id: &str,
+        pr_num: i64,
+        reviewer: &str,
+        commit_sha: GitCommitSha,
+        verdict: ReviewVerdict,
+        seq: i64,
+    ) -> ReviewRecord {
+        ReviewRecord::new(
+            ReviewId::new(id).unwrap(),
+            pr(pr_num),
+            reviewer,
+            commit_sha,
+            verdict,
+            seq,
+            "review note",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -454,30 +561,59 @@ mod tests {
         );
 
         // Comment alone never unlocks merge.
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("rev_1").unwrap(),
-                "reviewer_a",
-                sha1.clone(),
-                ReviewVerdict::Comment,
-                "looks promising",
-            )
-            .unwrap(),
-        )
+        gate.record_review(review(
+            "rev_1",
+            42,
+            "reviewer_a",
+            sha1.clone(),
+            ReviewVerdict::Comment,
+            1,
+        ))
         .unwrap();
         assert!(gate.can_merge(&sha1).is_err());
 
-        // Approval bound to `sha1` unlocks merge for `sha1`.
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("rev_2").unwrap(),
+        // Approval from a DIFFERENT PR sharing `sha1` is rejected.
+        assert_eq!(
+            gate.record_review(review(
+                "rev_wrong_pr",
+                99,
                 "reviewer_a",
                 sha1.clone(),
                 ReviewVerdict::Approve,
-                "approved",
-            )
-            .unwrap(),
-        )
+                2,
+            )),
+            Err(ReviewGateError::PullRequestMismatch {
+                review_id: ReviewId::new("rev_wrong_pr").unwrap(),
+                expected: pr(42),
+                actual: pr(99),
+            })
+        );
+
+        // Author self-approval is rejected (case-insensitively).
+        assert_eq!(
+            gate.record_review(review(
+                "rev_self",
+                42,
+                "AUTHOR_AGENT",
+                sha1.clone(),
+                ReviewVerdict::Approve,
+                2,
+            )),
+            Err(ReviewGateError::AuthorCannotReviewOwnPr {
+                author: "author_agent".to_string(),
+                verdict: ReviewVerdict::Approve,
+            })
+        );
+
+        // Approval bound to `sha1` unlocks merge for `sha1`.
+        gate.record_review(review(
+            "rev_2",
+            42,
+            "reviewer_a",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            2,
+        ))
         .unwrap();
         gate.can_merge(&sha1).expect("unlocked on sha1");
 
@@ -508,139 +644,145 @@ mod tests {
         );
 
         // Out-of-order approval arriving for old `sha1` still cannot unlock `sha2`.
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("rev_3").unwrap(),
-                "reviewer_b",
-                sha1,
-                ReviewVerdict::Approve,
-                "late approval on old head",
-            )
-            .unwrap(),
-        )
+        gate.record_review(review(
+            "rev_3",
+            42,
+            "reviewer_b",
+            sha1,
+            ReviewVerdict::Approve,
+            3,
+        ))
         .unwrap();
         assert!(gate.can_merge(&sha2).is_err());
 
         // Fresh approval on `sha2` unlocks merge for `sha2`.
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("rev_4").unwrap(),
-                "reviewer_a",
-                sha2.clone(),
-                ReviewVerdict::Approve,
-                "re-approved on sha2",
-            )
-            .unwrap(),
-        )
+        gate.record_review(review(
+            "rev_4",
+            42,
+            "reviewer_a",
+            sha2.clone(),
+            ReviewVerdict::Approve,
+            4,
+        ))
         .unwrap();
         gate.can_merge(&sha2).expect("unlocked on sha2");
     }
 
     #[test]
-    fn duplicate_approvals_count_once_and_request_changes_blocks_until_reapproved() {
+    fn request_changes_persists_across_pushes_and_out_of_order_late_reviews_cannot_overwrite() {
         let sha1 = sha('a');
-        let mut gate = sample_gate(sha1.clone(), 2);
+        let sha2 = sha('b');
+        let mut gate = sample_gate(sha1.clone(), 1);
 
-        // Same reviewer approving twice only counts as 1 approval.
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("r1").unwrap(),
-                "alice",
-                sha1.clone(),
-                ReviewVerdict::Approve,
-                "lgtm",
-            )
-            .unwrap(),
-        )
+        // Bob requests changes on sha1 (seq 10).
+        gate.record_review(review(
+            "r1",
+            42,
+            "Bob",
+            sha1.clone(),
+            ReviewVerdict::RequestChanges,
+            10,
+        ))
         .unwrap();
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("r2").unwrap(),
-                "alice",
-                sha1.clone(),
-                ReviewVerdict::Approve,
-                "still lgtm",
-            )
-            .unwrap(),
-        )
+
+        // Late-arriving older approval from Bob on sha1 (seq 5) MUST NOT overwrite seq 10!
+        gate.record_review(review(
+            "r2",
+            42,
+            "bob",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            5,
+        ))
         .unwrap();
-        assert_eq!(gate.active_approvers_for_head(), vec!["alice"]);
         assert!(gate.can_merge(&sha1).is_err());
 
-        // Second reviewer requests changes -> blocks merge.
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("r3").unwrap(),
-                "bob",
-                sha1.clone(),
-                ReviewVerdict::RequestChanges,
-                "fix edge case",
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(matches!(gate.evaluate(), ReviewGateDecision::Locked { .. }));
-
-        // Third reviewer approves -> 2 approvals, but Bob's RequestChanges STILL blocks merge!
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("r4").unwrap(),
-                "carol",
-                sha1.clone(),
-                ReviewVerdict::Approve,
-                "ok",
-            )
-            .unwrap(),
-        )
+        // Author pushes sha2 and Alice approves sha2 — Bob's RequestChanges STILL blocks merge!
+        gate.advance_head(sha2.clone());
+        gate.record_review(review(
+            "r3",
+            42,
+            "Alice",
+            sha2.clone(),
+            ReviewVerdict::Approve,
+            11,
+        ))
         .unwrap();
         assert_eq!(
             gate.evaluate(),
             ReviewGateDecision::Locked {
-                head_sha: sha1.clone(),
+                head_sha: sha2.clone(),
                 reasons: vec![ReviewGateBlockReason::ChangesRequested {
                     reviewers: vec!["bob".to_string()],
                 }],
             }
         );
 
-        // Bob submitting a Comment does NOT clear his RequestChanges.
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("r5").unwrap(),
-                "bob",
-                sha1.clone(),
-                ReviewVerdict::Comment,
-                "re-checking",
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(gate.can_merge(&sha1).is_err());
-
-        // Bob submitting Approve on `sha1` clears his RequestChanges -> merge unlocked!
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("r6").unwrap(),
-                "bob",
-                sha1.clone(),
-                ReviewVerdict::Approve,
-                "resolved",
-            )
-            .unwrap(),
-        )
+        // Bob re-reviews and approves on sha2 (seq 12) -> clears block and unlocks merge.
+        gate.record_review(review(
+            "r4",
+            42,
+            "bob",
+            sha2.clone(),
+            ReviewVerdict::Approve,
+            12,
+        ))
         .unwrap();
         assert_eq!(
             gate.evaluate(),
             ReviewGateDecision::Unlocked {
-                head_sha: sha1.clone(),
-                valid_approvals: 3,
+                head_sha: sha2.clone(),
+                valid_approvals: 2,
             }
         );
-        gate.can_merge(&sha1).expect("merge unlocked");
+        gate.can_merge(&sha2).expect("merge unlocked");
     }
 
     #[test]
-    fn deserialization_validates_pr_policy_and_unique_review_ids() {
+    fn case_variants_do_not_inflate_approvals_and_superseded_approvals_are_not_stale() {
+        let sha1 = sha('c');
+        let sha2 = sha('d');
+        let mut gate = sample_gate(sha1.clone(), 2);
+
+        // "Alice" and "alice" normalize to the same reviewer and count once.
+        gate.record_review(review(
+            "r1",
+            42,
+            "Alice",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            1,
+        ))
+        .unwrap();
+        gate.record_review(review(
+            "r2",
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            2,
+        ))
+        .unwrap();
+        assert_eq!(gate.active_approvers_for_head(), vec!["alice"]);
+        assert!(gate.can_merge(&sha1).is_err());
+
+        // Alice then requests changes on sha1 (superseding her prior sha1 approval).
+        gate.record_review(review(
+            "r3",
+            42,
+            "ALICE",
+            sha1.clone(),
+            ReviewVerdict::RequestChanges,
+            3,
+        ))
+        .unwrap();
+        gate.advance_head(sha2);
+        // Superseded approval on sha1 must NOT be reported as a stale approval.
+        assert!(gate.stale_approvals().is_empty());
+    }
+
+    #[test]
+    fn deserialization_validates_pr_policy_seq_and_roundtrips() {
         let bad_pr = r#"{"repository":"acme/dispatch","number":0}"#;
         assert!(serde_json::from_str::<PullRequestRef>(bad_pr).is_err());
 
@@ -651,10 +793,11 @@ mod tests {
         let dup_gate = format!(
             r#"{{
                 "pr": {{"repository":"acme/dispatch","number":1}},
+                "author": "dev",
                 "head_sha": "{sha1}",
                 "reviews": [
-                    {{"id":"r1","reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE"}},
-                    {{"id":"r1","reviewer":"bob","commit_sha":"{sha1}","verdict":"APPROVE"}}
+                    {{"id":"r1","pr":{{"repository":"acme/dispatch","number":1}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"r1","pr":{{"repository":"acme/dispatch","number":1}},"reviewer":"bob","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":2}}
                 ]
             }}"#
         );
@@ -662,17 +805,8 @@ mod tests {
 
         // Valid ReviewGate round-trips cleanly.
         let mut gate = sample_gate(sha1.clone(), 1);
-        gate.record_review(
-            ReviewRecord::new(
-                ReviewId::new("r_ok").unwrap(),
-                "alice",
-                sha1,
-                ReviewVerdict::Approve,
-                "approved",
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        gate.record_review(review("r_ok", 42, "alice", sha1, ReviewVerdict::Approve, 1))
+            .unwrap();
         let serialized = serde_json::to_string(&gate).expect("serialize gate");
         let roundtripped: ReviewGate = serde_json::from_str(&serialized).expect("roundtrip gate");
         assert_eq!(roundtripped, gate);

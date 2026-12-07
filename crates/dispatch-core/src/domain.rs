@@ -59,6 +59,29 @@ impl ActionType {
         matches!(self, Self::ModifyInfrastructure)
     }
 
+    /// Returns true when this action targets a repository and therefore requires an explicit
+    /// [`crate::RepoIdentifier`] during policy authorization.
+    pub const fn requires_repository(self) -> bool {
+        matches!(
+            self,
+            Self::ReadRepo
+                | Self::CreateBranch
+                | Self::PushCode
+                | Self::OpenPullRequest
+                | Self::CommentPullRequest
+                | Self::MergePullRequest
+        )
+    }
+
+    /// Returns true when this action targets a deployment or infrastructure environment and
+    /// therefore requires an explicit [`crate::TargetEnvironment`] during policy authorization.
+    pub const fn requires_environment(self) -> bool {
+        matches!(
+            self,
+            Self::DeployStaging | Self::DeployProduction | Self::ModifyInfrastructure
+        )
+    }
+
     /// Returns true when this action mutates code, infrastructure, or deployment state.
     pub const fn is_mutating(self) -> bool {
         !matches!(self, Self::ReadRepo | Self::RunTests)
@@ -125,9 +148,11 @@ impl ExecutionOutcome {
 
     /// Returns true when Dispatch may automatically replay this execution.
     ///
-    /// Safety invariant: `Running`, `Cancelling`, `UnknownHold`, `Completed`, and `Cancelled`
-    /// never auto-replay; in particular, `Cancelling` and `UnknownHold` are strictly forbidden
-    /// from auto-replay to prevent duplicate side effects while remote state is unconfirmed.
+    /// Safety invariant: no `ExecutionOutcome` (`Running`, `Cancelling`, `UnknownHold`,
+    /// `Completed`, `Failed`, or `Cancelled`) auto-replays. In particular, `Cancelling` and
+    /// `UnknownHold` are strictly forbidden from auto-replay to prevent duplicate side effects
+    /// while remote state is unconfirmed; retrying after a confirmed `Failed` run requires
+    /// scheduling a distinct execution attempt.
     pub const fn allows_auto_replay(self) -> bool {
         false
     }

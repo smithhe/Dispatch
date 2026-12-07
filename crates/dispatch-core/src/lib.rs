@@ -15,7 +15,8 @@ pub mod workflow;
 
 pub use config::{ConfigError, ObjectStoreBackend, ObjectStoreConfig, OidcConfig, ServerConfig};
 pub use decision::{
-    DecisionCard, DecisionCardKind, DecisionError, DecisionResolution, DecisionResolutionRecord,
+    DecisionActor, DecisionCard, DecisionCardKind, DecisionError, DecisionResolution,
+    DecisionResolutionRecord,
 };
 pub use domain::{
     ActionType, ExecutionOutcome, ReviewVerdict, RuntimeKind, StopScope, TerminalOutcome,

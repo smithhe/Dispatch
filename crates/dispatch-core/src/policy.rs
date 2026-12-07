@@ -16,7 +16,9 @@ pub enum PolicyError {
         "repository identifier must be formatted as `<owner>/<repo>` with valid ASCII segments"
     )]
     InvalidRepository,
-    #[error("target environment must be 1..=64 lowercase ASCII identifier characters")]
+    #[error(
+        "target environment must be 1..=64 ASCII alphanumeric, '-', '_', or '.' characters starting and ending with an alphanumeric character"
+    )]
     InvalidEnvironment,
     #[error(
         "scope widening rejected (repos: {unauthorized_repositories:?}, envs: {unauthorized_environments:?}, actions: {unauthorized_actions:?})"
@@ -33,8 +35,32 @@ pub enum PolicyError {
     },
     #[error("subtask scope belongs to goal {actual}, expected {expected}")]
     GoalMismatch { expected: GoalId, actual: GoalId },
+    #[error("subtask {0} cannot declare itself as its own parent")]
+    SelfParentSubtask(TicketId),
+    #[error("subtask {ticket_id} expects parent ticket {expected:?}, got {actual:?}")]
+    ParentSubtaskMismatch {
+        ticket_id: TicketId,
+        expected: Option<TicketId>,
+        actual: Option<TicketId>,
+    },
+    #[error(
+        "nested subtask {ticket_id} has parent {parent_ticket_id} and must be validated via validate_against_parent()"
+    )]
+    RequiresParentSubtaskValidation {
+        ticket_id: TicketId,
+        parent_ticket_id: TicketId,
+    },
     #[error("action {0:?} is outside the allowed policy scope")]
     ActionNotAllowed(ActionType),
+    #[error("action {0:?} requires an explicit repository target")]
+    MissingRepositoryTarget(ActionType),
+    #[error("action {0:?} requires an explicit environment target")]
+    MissingEnvironmentTarget(ActionType),
+    #[error("action {action:?} cannot target environment {environment}")]
+    ActionEnvironmentMismatch {
+        action: ActionType,
+        environment: TargetEnvironment,
+    },
     #[error("repository {0} is outside the allowed policy scope")]
     RepositoryNotAllowed(RepoIdentifier),
     #[error("target environment {0} is outside the allowed policy scope")]
@@ -292,20 +318,44 @@ impl PolicyScope {
     }
 
     /// Verifies that a concrete action/repo/environment request lies inside this scope.
+    ///
+    /// Fails closed when an action requires a repository or target environment that was omitted,
+    /// or when a deploy action targets an incompatible environment (e.g. `DeployStaging` targeting
+    /// `production`, or `DeployProduction` targeting a non-production environment).
     pub fn authorizes(&self, check: &ScopeCheck) -> Result<(), PolicyError> {
         if !self.actions.contains(&check.action) {
             return Err(PolicyError::ActionNotAllowed(check.action));
+        }
+
+        if check.action.requires_repository() && check.repository.is_none() {
+            return Err(PolicyError::MissingRepositoryTarget(check.action));
         }
         if let Some(ref repo) = check.repository
             && !self.repositories.contains(repo)
         {
             return Err(PolicyError::RepositoryNotAllowed(repo.clone()));
         }
-        if let Some(ref env) = check.environment
-            && !self.environments.contains(env)
-        {
-            return Err(PolicyError::EnvironmentNotAllowed(env.clone()));
+
+        if check.action.requires_environment() && check.environment.is_none() {
+            return Err(PolicyError::MissingEnvironmentTarget(check.action));
         }
+        if let Some(ref env) = check.environment {
+            let env_compatible = match check.action {
+                ActionType::DeployProduction => env.as_str() == "production",
+                ActionType::DeployStaging => env.as_str() != "production",
+                _ => true,
+            };
+            if !env_compatible {
+                return Err(PolicyError::ActionEnvironmentMismatch {
+                    action: check.action,
+                    environment: env.clone(),
+                });
+            }
+            if !self.environments.contains(env) {
+                return Err(PolicyError::EnvironmentNotAllowed(env.clone()));
+            }
+        }
+
         Ok(())
     }
 }
@@ -381,19 +431,51 @@ impl GoalScope {
     }
 }
 
+#[derive(Deserialize)]
+struct RawSubtaskScope {
+    ticket_id: TicketId,
+    goal_id: GoalId,
+    project_id: ProjectId,
+    #[serde(default)]
+    parent_ticket_id: Option<TicketId>,
+    scope: PolicyScope,
+}
+
 /// Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].
 ///
 /// Invariant: decomposing work into subtasks may narrow or preserve scope, never widen it.
+/// Nested subtasks retain `parent_ticket_id` and must be re-validated against their immediate
+/// parent subtask via [`Self::validate_against_parent`] after restoration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSubtaskScope")]
 pub struct SubtaskScope {
     ticket_id: TicketId,
     goal_id: GoalId,
     project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_ticket_id: Option<TicketId>,
     scope: PolicyScope,
 }
 
+impl TryFrom<RawSubtaskScope> for SubtaskScope {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawSubtaskScope) -> Result<Self, Self::Error> {
+        if raw.parent_ticket_id.as_ref() == Some(&raw.ticket_id) {
+            return Err(PolicyError::SelfParentSubtask(raw.ticket_id));
+        }
+        Ok(Self {
+            ticket_id: raw.ticket_id,
+            goal_id: raw.goal_id,
+            project_id: raw.project_id,
+            parent_ticket_id: raw.parent_ticket_id,
+            scope: raw.scope,
+        })
+    }
+}
+
 impl SubtaskScope {
-    /// Derives a validated subtask scope that narrows (or matches) `goal.scope()`.
+    /// Derives a validated top-level subtask scope that narrows (or matches) `goal.scope()`.
     pub fn derive(
         ticket_id: TicketId,
         goal: &GoalScope,
@@ -404,6 +486,7 @@ impl SubtaskScope {
             ticket_id,
             goal_id: goal.goal_id.clone(),
             project_id: goal.project_id.clone(),
+            parent_ticket_id: None,
             scope: requested,
         })
     }
@@ -414,17 +497,69 @@ impl SubtaskScope {
         child_ticket_id: TicketId,
         requested: PolicyScope,
     ) -> Result<Self, PolicyError> {
+        if child_ticket_id == self.ticket_id {
+            return Err(PolicyError::SelfParentSubtask(child_ticket_id));
+        }
         requested.validate_narrowing(&self.scope)?;
         Ok(Self {
             ticket_id: child_ticket_id,
             goal_id: self.goal_id.clone(),
             project_id: self.project_id.clone(),
+            parent_ticket_id: Some(self.ticket_id.clone()),
             scope: requested,
         })
     }
 
-    /// Re-validates this subtask scope against its parent goal scope.
+    /// Re-validates a top-level (non-nested) subtask scope against its parent goal scope.
+    ///
+    /// Nested subtasks with `parent_ticket_id.is_some()` are rejected here so callers cannot
+    /// skip immediate-parent narrowing validation; use [`Self::validate_against_parent`] or
+    /// [`Self::validate_against_parent_and_goal`].
     pub fn validate_against_goal(&self, goal: &GoalScope) -> Result<(), PolicyError> {
+        if let Some(ref parent_ticket_id) = self.parent_ticket_id {
+            return Err(PolicyError::RequiresParentSubtaskValidation {
+                ticket_id: self.ticket_id.clone(),
+                parent_ticket_id: parent_ticket_id.clone(),
+            });
+        }
+        self.validate_goal_binding(goal)
+    }
+
+    /// Re-validates a nested subtask scope against its immediate parent [`SubtaskScope`].
+    pub fn validate_against_parent(&self, parent: &SubtaskScope) -> Result<(), PolicyError> {
+        if self.project_id != parent.project_id {
+            return Err(PolicyError::ProjectMismatch {
+                expected: parent.project_id.clone(),
+                actual: self.project_id.clone(),
+            });
+        }
+        if self.goal_id != parent.goal_id {
+            return Err(PolicyError::GoalMismatch {
+                expected: parent.goal_id.clone(),
+                actual: self.goal_id.clone(),
+            });
+        }
+        if self.parent_ticket_id.as_ref() != Some(&parent.ticket_id) {
+            return Err(PolicyError::ParentSubtaskMismatch {
+                ticket_id: self.ticket_id.clone(),
+                expected: Some(parent.ticket_id.clone()),
+                actual: self.parent_ticket_id.clone(),
+            });
+        }
+        self.scope.validate_narrowing(&parent.scope)
+    }
+
+    /// Re-validates a nested subtask against both its immediate parent subtask and its root goal.
+    pub fn validate_against_parent_and_goal(
+        &self,
+        parent: &SubtaskScope,
+        goal: &GoalScope,
+    ) -> Result<(), PolicyError> {
+        self.validate_against_parent(parent)?;
+        self.validate_goal_binding(goal)
+    }
+
+    fn validate_goal_binding(&self, goal: &GoalScope) -> Result<(), PolicyError> {
         if self.project_id != goal.project_id {
             return Err(PolicyError::ProjectMismatch {
                 expected: goal.project_id.clone(),
@@ -442,6 +577,10 @@ impl SubtaskScope {
 
     pub fn ticket_id(&self) -> &TicketId {
         &self.ticket_id
+    }
+
+    pub fn parent_ticket_id(&self) -> Option<&TicketId> {
+        self.parent_ticket_id.as_ref()
     }
 
     pub fn goal_id(&self) -> &GoalId {
@@ -567,6 +706,66 @@ mod tests {
             }
         );
 
+        // Restored nested subtask must be validated against its immediate parent, not just goal.
+        let nested_child = subtask_scope
+            .narrow_child(
+                TicketId::new("ticket_1b").unwrap(),
+                PolicyScope::new(
+                    [RepoIdentifier::parse("acme/dispatch").unwrap()],
+                    [],
+                    [ActionType::ReadRepo],
+                ),
+            )
+            .expect("valid nested child");
+        assert_eq!(
+            nested_child.parent_ticket_id(),
+            Some(&TicketId::new("ticket_1").unwrap())
+        );
+        assert_eq!(
+            nested_child.validate_against_goal(&goal_scope),
+            Err(PolicyError::RequiresParentSubtaskValidation {
+                ticket_id: TicketId::new("ticket_1b").unwrap(),
+                parent_ticket_id: TicketId::new("ticket_1").unwrap(),
+            })
+        );
+        nested_child
+            .validate_against_parent_and_goal(&subtask_scope, &goal_scope)
+            .expect("parent-aware restore validation passes");
+
+        // Tampered restored child that widens back to PushCode (allowed by goal, denied by parent)
+        // is caught by validate_against_parent().
+        let tampered_json = r#"{
+            "ticket_id": "ticket_1b",
+            "goal_id": "goal_1",
+            "project_id": "proj_dispatch",
+            "parent_ticket_id": "ticket_1",
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo", "push_code"]
+            }
+        }"#;
+        let restored: SubtaskScope = serde_json::from_str(tampered_json).unwrap();
+        assert_eq!(
+            restored.validate_against_parent(&subtask_scope),
+            Err(PolicyError::ScopeWidened {
+                unauthorized_repositories: BTreeSet::new(),
+                unauthorized_environments: BTreeSet::new(),
+                unauthorized_actions: BTreeSet::from([ActionType::PushCode]),
+            })
+        );
+
+        // Self-parenting subtask is rejected on both narrow_child and deserialization.
+        assert_eq!(
+            subtask_scope.narrow_child(
+                TicketId::new("ticket_1").unwrap(),
+                subtask_scope.scope().clone()
+            ),
+            Err(PolicyError::SelfParentSubtask(
+                TicketId::new("ticket_1").unwrap()
+            ))
+        );
+
         // Goal cannot widen into production, another repo, or ModifyInfrastructure.
         let bad_repo = RepoIdentifier::parse("acme/secrets").unwrap();
         let err = GoalScope::derive(
@@ -606,9 +805,65 @@ mod tests {
         };
         assert_eq!(
             project.scope.authorizes(&denied_env),
-            Err(PolicyError::EnvironmentNotAllowed(
-                TargetEnvironment::production()
+            Err(PolicyError::ActionEnvironmentMismatch {
+                action: ActionType::DeployStaging,
+                environment: TargetEnvironment::production(),
+            })
+        );
+
+        // Omitting required repository or environment targets fails closed.
+        let missing_repo = ScopeCheck {
+            action: ActionType::PushCode,
+            repository: None,
+            environment: None,
+        };
+        assert_eq!(
+            project.scope.authorizes(&missing_repo),
+            Err(PolicyError::MissingRepositoryTarget(ActionType::PushCode))
+        );
+        let missing_env = ScopeCheck {
+            action: ActionType::DeployStaging,
+            repository: Some(RepoIdentifier::parse("acme/dispatch").unwrap()),
+            environment: None,
+        };
+        assert_eq!(
+            project.scope.authorizes(&missing_env),
+            Err(PolicyError::MissingEnvironmentTarget(
+                ActionType::DeployStaging
             ))
+        );
+
+        // Even when a scope contains both staging and production, DeployStaging cannot target
+        // production and DeployProduction cannot target staging.
+        let wide_deploy = PolicyScope::new(
+            [],
+            [
+                TargetEnvironment::staging(),
+                TargetEnvironment::production(),
+            ],
+            [ActionType::DeployStaging, ActionType::DeployProduction],
+        );
+        assert_eq!(
+            wide_deploy.authorizes(&ScopeCheck {
+                action: ActionType::DeployStaging,
+                repository: None,
+                environment: Some(TargetEnvironment::production()),
+            }),
+            Err(PolicyError::ActionEnvironmentMismatch {
+                action: ActionType::DeployStaging,
+                environment: TargetEnvironment::production(),
+            })
+        );
+        assert_eq!(
+            wide_deploy.authorizes(&ScopeCheck {
+                action: ActionType::DeployProduction,
+                repository: None,
+                environment: Some(TargetEnvironment::staging()),
+            }),
+            Err(PolicyError::ActionEnvironmentMismatch {
+                action: ActionType::DeployProduction,
+                environment: TargetEnvironment::staging(),
+            })
         );
 
         let other = PolicyScope::new(

@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ids::GitCommitSha;
+use crate::review::{ReviewGate, ReviewGateError};
+
 /// Canonical 6-column workflow stages synchronized with per-team issue tracker states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +102,10 @@ pub enum WorkflowError {
         "code tickets cannot use complete_non_code(); a merged PR and verification are required"
     )]
     CodeTicketRequiresPrMerge,
+    #[error("non-code tickets cannot use complete_code_with_gate()")]
+    NonCodeTicketCannotUseReviewGate,
+    #[error("review gate rejected code ticket completion: {0}")]
+    ReviewGate(#[from] ReviewGateError),
 }
 
 #[derive(Deserialize)]
@@ -125,36 +132,49 @@ impl TryFrom<RawTicketWorkflow> for TicketWorkflow {
     type Error = WorkflowError;
 
     fn try_from(raw: RawTicketWorkflow) -> Result<Self, Self::Error> {
-        match (raw.stage, raw.blocker) {
-            (TicketStage::Blocked, Some(blocker)) => Self::new_blocked_with_kind(blocker, raw.kind),
-            (TicketStage::Blocked, None) => Err(WorkflowError::BlockedRequiresMetadata),
-            (_, Some(_)) => Err(WorkflowError::UnexpectedBlockerMetadata),
-            (stage, None) => Ok(Self {
-                stage,
-                kind: raw.kind,
-                blocker: None,
-            }),
-        }
+        Self::restore(raw.stage, raw.kind, raw.blocker)
     }
 }
 
 impl TicketWorkflow {
-    /// Creates a code-ticket workflow in any non-`Blocked` stage.
-    /// Use [`Self::new_blocked`] for blocked tickets.
+    /// Creates a new code-ticket workflow in an active non-`Blocked`, non-`Done` stage.
+    ///
+    /// Use [`Self::new_blocked`] for blocked tickets, [`Self::complete`] to reach `Done`, or
+    /// [`Self::restore`] when hydrating a persisted workflow record.
     pub fn new(stage: TicketStage) -> Result<Self, WorkflowError> {
         Self::new_with_kind(stage, TicketKind::Code)
     }
 
-    /// Creates a workflow with an explicit [`TicketKind`] in any non-`Blocked` stage.
+    /// Creates a new workflow with an explicit [`TicketKind`] in a non-`Blocked`, non-`Done` stage.
     pub fn new_with_kind(stage: TicketStage, kind: TicketKind) -> Result<Self, WorkflowError> {
-        if stage == TicketStage::Blocked {
-            return Err(WorkflowError::BlockedRequiresMetadata);
+        match stage {
+            TicketStage::Blocked => Err(WorkflowError::BlockedRequiresMetadata),
+            TicketStage::Done => Err(WorkflowError::UseCompleteForDone),
+            _ => Ok(Self {
+                stage,
+                kind,
+                blocker: None,
+            }),
         }
-        Ok(Self {
-            stage,
-            kind,
-            blocker: None,
-        })
+    }
+
+    /// Restores a persisted workflow record (including `Done` or `Blocked`) while enforcing the
+    /// stage/blocker metadata invariant.
+    pub fn restore(
+        stage: TicketStage,
+        kind: TicketKind,
+        blocker: Option<BlockerState>,
+    ) -> Result<Self, WorkflowError> {
+        match (stage, blocker) {
+            (TicketStage::Blocked, Some(blocker)) => Self::new_blocked_with_kind(blocker, kind),
+            (TicketStage::Blocked, None) => Err(WorkflowError::BlockedRequiresMetadata),
+            (_, Some(_)) => Err(WorkflowError::UnexpectedBlockerMetadata),
+            (stage, None) => Ok(Self {
+                stage,
+                kind,
+                blocker: None,
+            }),
+        }
     }
 
     /// Creates a code-ticket workflow already in `Blocked` with validated blocker metadata.
@@ -191,8 +211,8 @@ impl TicketWorkflow {
     /// `Backlog <-> Ready <-> InProgress <-> InReview`.
     ///
     /// Transitions into `Blocked` must use [`Self::block`], leaving `Blocked` must use
-    /// [`Self::unblock`], and transitioning to `Done` must use [`Self::complete`] or
-    /// [`Self::complete_non_code`].
+    /// [`Self::unblock`], and transitioning to `Done` must use [`Self::complete`],
+    /// [`Self::complete_code_with_gate`], or [`Self::complete_non_code`].
     pub fn transition_to(&mut self, target: TicketStage) -> Result<(), WorkflowError> {
         if self.stage == TicketStage::Blocked {
             return Err(WorkflowError::MustUnblockFirst);
@@ -227,34 +247,49 @@ impl TicketWorkflow {
 
     /// Advances a ticket from `Backlog` to `Ready`.
     pub fn mark_ready(&mut self) -> Result<(), WorkflowError> {
-        self.transition_to(TicketStage::Ready)
+        self.transition_from(TicketStage::Backlog, TicketStage::Ready)
+    }
+
+    /// Returns a `Ready` ticket back to `Backlog`.
+    pub fn return_to_backlog(&mut self) -> Result<(), WorkflowError> {
+        self.transition_from(TicketStage::Ready, TicketStage::Backlog)
     }
 
     /// Starts work on a `Ready` ticket, moving it to `InProgress`.
     pub fn start(&mut self) -> Result<(), WorkflowError> {
-        if self.stage != TicketStage::Ready {
-            return Err(WorkflowError::InvalidTransition {
-                from: self.stage,
-                to: TicketStage::InProgress,
-            });
-        }
-        self.transition_to(TicketStage::InProgress)
+        self.transition_from(TicketStage::Ready, TicketStage::InProgress)
+    }
+
+    /// Returns an `InProgress` ticket back to `Ready`.
+    pub fn return_to_ready(&mut self) -> Result<(), WorkflowError> {
+        self.transition_from(TicketStage::InProgress, TicketStage::Ready)
     }
 
     /// Submits an `InProgress` ticket for review (`InReview`).
     pub fn submit_for_review(&mut self) -> Result<(), WorkflowError> {
-        self.transition_to(TicketStage::InReview)
+        self.transition_from(TicketStage::InProgress, TicketStage::InReview)
     }
 
     /// Returns an `InReview` ticket back to `InProgress` for rework after review feedback.
     pub fn request_changes(&mut self) -> Result<(), WorkflowError> {
-        if self.stage != TicketStage::InReview {
+        self.transition_from(TicketStage::InReview, TicketStage::InProgress)
+    }
+
+    fn transition_from(
+        &mut self,
+        expected_from: TicketStage,
+        target: TicketStage,
+    ) -> Result<(), WorkflowError> {
+        if self.stage == TicketStage::Blocked {
+            return Err(WorkflowError::MustUnblockFirst);
+        }
+        if self.stage != expected_from {
             return Err(WorkflowError::InvalidTransition {
                 from: self.stage,
-                to: TicketStage::InProgress,
+                to: target,
             });
         }
-        self.transition_to(TicketStage::InProgress)
+        self.transition_to(target)
     }
 
     /// Moves a ticket into `Blocked` while remembering the previous stage for restoration.
@@ -313,6 +348,25 @@ impl TicketWorkflow {
         Ok(())
     }
 
+    /// Marks a [`TicketKind::Code`] ticket `Done` from `InReview` only when the SHA-bound
+    /// [`ReviewGate`] unlocks `expected_head_sha` and both merge and verification succeeded.
+    pub fn complete_code_with_gate(
+        &mut self,
+        expected_head_sha: &GitCommitSha,
+        gate: &ReviewGate,
+        pr_merged: bool,
+        verified: bool,
+    ) -> Result<(), WorkflowError> {
+        if self.kind != TicketKind::Code {
+            return Err(WorkflowError::NonCodeTicketCannotUseReviewGate);
+        }
+        if self.stage != TicketStage::InReview {
+            return Err(WorkflowError::InvalidCompletionStage(self.stage));
+        }
+        gate.can_merge(expected_head_sha)?;
+        self.complete(pr_merged, verified)
+    }
+
     /// Marks a [`TicketKind::NonCode`] ticket `Done` once verified without requiring a merged PR.
     pub fn complete_non_code(&mut self, verified: bool) -> Result<(), WorkflowError> {
         if self.kind != TicketKind::NonCode {
@@ -325,6 +379,10 @@ impl TicketWorkflow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::ReviewVerdict;
+    use crate::ids::ReviewId;
+    use crate::policy::RepoIdentifier;
+    use crate::review::{PullRequestRef, ReviewPolicy, ReviewRecord};
 
     #[test]
     fn canonical_stage_transitions_and_rework_loop() {
@@ -332,16 +390,22 @@ mod tests {
         wf.mark_ready().expect("backlog -> ready");
         assert_eq!(wf.stage(), TicketStage::Ready);
 
-        wf.transition_to(TicketStage::Backlog)
-            .expect("ready -> backlog");
+        wf.return_to_backlog().expect("ready -> backlog");
         assert_eq!(wf.stage(), TicketStage::Backlog);
 
         wf.mark_ready().expect("backlog -> ready");
         wf.start().expect("ready -> in_progress");
         assert_eq!(wf.stage(), TicketStage::InProgress);
 
-        wf.transition_to(TicketStage::Ready)
-            .expect("in_progress -> ready");
+        // `mark_ready()` only advances Backlog -> Ready; demoting InProgress uses `return_to_ready`.
+        assert_eq!(
+            wf.mark_ready(),
+            Err(WorkflowError::InvalidTransition {
+                from: TicketStage::InProgress,
+                to: TicketStage::Ready,
+            })
+        );
+        wf.return_to_ready().expect("in_progress -> ready");
         wf.start().expect("ready -> in_progress");
 
         wf.submit_for_review().expect("in_progress -> in_review");
@@ -356,7 +420,12 @@ mod tests {
     }
 
     #[test]
-    fn invalid_stage_jumps_and_gate_bypasses_are_rejected() {
+    fn invalid_stage_jumps_done_construction_and_blocked_helpers_are_consistent() {
+        assert_eq!(
+            TicketWorkflow::new(TicketStage::Done),
+            Err(WorkflowError::UseCompleteForDone)
+        );
+
         let mut backlog = TicketWorkflow::new(TicketStage::Backlog).expect("backlog");
         assert_eq!(
             backlog.transition_to(TicketStage::InProgress),
@@ -390,12 +459,24 @@ mod tests {
         in_review
             .block("Awaiting CI", "owner", "Retry CI")
             .expect("block");
+        // Every stage transition helper reports MustUnblockFirst consistently while Blocked.
         assert_eq!(
             in_review.transition_to(TicketStage::InReview),
             Err(WorkflowError::MustUnblockFirst)
         );
+        assert_eq!(in_review.mark_ready(), Err(WorkflowError::MustUnblockFirst));
+        assert_eq!(in_review.start(), Err(WorkflowError::MustUnblockFirst));
+        assert_eq!(
+            in_review.submit_for_review(),
+            Err(WorkflowError::MustUnblockFirst)
+        );
+        assert_eq!(
+            in_review.request_changes(),
+            Err(WorkflowError::MustUnblockFirst)
+        );
 
-        let mut done = TicketWorkflow::new(TicketStage::Done).expect("done");
+        let mut done = TicketWorkflow::restore(TicketStage::Done, TicketKind::Code, None)
+            .expect("restore done");
         assert_eq!(
             done.transition_to(TicketStage::InProgress),
             Err(WorkflowError::InvalidTransition {
@@ -475,6 +556,11 @@ mod tests {
             serde_json::from_str(r#"{"stage":"in_progress","kind":"non_code","blocker":null}"#)
                 .expect("valid non_code json");
         assert_eq!(non_code.kind(), TicketKind::NonCode);
+
+        let restored_done: TicketWorkflow =
+            serde_json::from_str(r#"{"stage":"done","kind":"code","blocker":null}"#)
+                .expect("persisted done restores via serde");
+        assert_eq!(restored_done.stage(), TicketStage::Done);
     }
 
     #[test]
@@ -485,7 +571,8 @@ mod tests {
             Err(WorkflowError::IncompleteBlockerMetadata)
         );
 
-        let mut done = TicketWorkflow::new(TicketStage::Done).expect("valid stage");
+        let mut done = TicketWorkflow::restore(TicketStage::Done, TicketKind::Code, None)
+            .expect("restore done");
         assert_eq!(
             done.block("reason", "owner", "action"),
             Err(WorkflowError::CannotBlockDone)
@@ -493,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn code_tickets_require_merge_and_verification() {
+    fn code_tickets_require_merge_verification_and_support_review_gate_completion() {
         let mut wf = TicketWorkflow::new(TicketStage::InReview).expect("valid stage");
         assert_eq!(
             wf.complete(false, true),
@@ -507,11 +594,44 @@ mod tests {
             wf.complete_non_code(true),
             Err(WorkflowError::CodeTicketRequiresPrMerge)
         );
-        wf.complete(true, true)
-            .expect("complete after merge and verification");
+
+        let sha = GitCommitSha::parse("a".repeat(40)).unwrap();
+        let pr = PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").unwrap(), 7).unwrap();
+        let mut gate =
+            ReviewGate::new(pr.clone(), "author", sha.clone(), ReviewPolicy::default()).unwrap();
+
+        // Locked review gate blocks `complete_code_with_gate`.
+        assert!(matches!(
+            wf.complete_code_with_gate(&sha, &gate, true, true),
+            Err(WorkflowError::ReviewGate(
+                ReviewGateError::MergeBlocked { .. }
+            ))
+        ));
+
+        gate.record_review(
+            ReviewRecord::new(
+                ReviewId::new("rev_1").unwrap(),
+                pr,
+                "reviewer",
+                sha.clone(),
+                ReviewVerdict::Approve,
+                1,
+                "lgtm",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        wf.complete_code_with_gate(&sha, &gate, true, true)
+            .expect("complete after review gate unlock, merge, and verification");
         assert_eq!(wf.stage(), TicketStage::Done);
 
         let mut in_progress = TicketWorkflow::new(TicketStage::InProgress).expect("valid stage");
+        assert_eq!(
+            in_progress.complete_code_with_gate(&sha, &gate, true, true),
+            Err(WorkflowError::InvalidCompletionStage(
+                TicketStage::InProgress
+            ))
+        );
         in_progress
             .complete(true, true)
             .expect("complete directly from InProgress when verified");
@@ -554,7 +674,8 @@ mod tests {
         assert!(blocked.blocker().is_some());
 
         for stage in [TicketStage::Backlog, TicketStage::Ready, TicketStage::Done] {
-            let mut wf = TicketWorkflow::new(stage).expect("valid stage");
+            let mut wf =
+                TicketWorkflow::restore(stage, TicketKind::Code, None).expect("restore stage");
             assert_eq!(
                 wf.complete(true, true),
                 Err(WorkflowError::InvalidCompletionStage(stage))

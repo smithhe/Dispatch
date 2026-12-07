@@ -199,6 +199,20 @@ impl TryFrom<String> for Sha256Digest {
     }
 }
 
+impl TryFrom<&str> for Sha256Digest {
+    type Error = DigestError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl AsRef<str> for Sha256Digest {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl FromStr for Sha256Digest {
     type Err = DigestError;
 
@@ -243,6 +257,20 @@ impl TryFrom<String> for GitCommitSha {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::parse(value)
+    }
+}
+
+impl TryFrom<&str> for GitCommitSha {
+    type Error = DigestError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl AsRef<str> for GitCommitSha {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 

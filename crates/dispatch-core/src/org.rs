@@ -15,8 +15,12 @@ pub enum RosterError {
     InvalidSlug,
     #[error("duplicate organization ID: {0}")]
     DuplicateOrganization(OrgId),
+    #[error("duplicate organization slug: {0}")]
+    DuplicateOrganizationSlug(String),
     #[error("duplicate team ID: {0}")]
     DuplicateTeam(TeamId),
+    #[error("duplicate team key {key} in organization {org_id}")]
+    DuplicateTeamKey { org_id: OrgId, key: String },
     #[error("duplicate agent ID: {0}")]
     DuplicateAgent(AgentId),
     #[error("organization not found: {0}")]
@@ -453,6 +457,13 @@ impl OrgRoster {
         if self.organizations.contains_key(&org.id) {
             return Err(RosterError::DuplicateOrganization(org.id));
         }
+        if self
+            .organizations
+            .values()
+            .any(|existing| existing.slug == org.slug)
+        {
+            return Err(RosterError::DuplicateOrganizationSlug(org.slug));
+        }
         self.organizations.insert(org.id.clone(), org);
         Ok(())
     }
@@ -463,6 +474,16 @@ impl OrgRoster {
         }
         if !self.organizations.contains_key(&team.org_id) {
             return Err(RosterError::OrganizationNotFound(team.org_id));
+        }
+        if self
+            .teams
+            .values()
+            .any(|existing| existing.org_id == team.org_id && existing.key == team.key)
+        {
+            return Err(RosterError::DuplicateTeamKey {
+                org_id: team.org_id,
+                key: team.key,
+            });
         }
         self.teams.insert(team.id.clone(), team);
         Ok(())
@@ -688,9 +709,11 @@ impl OrgRoster {
     /// Authorizes `requester` delegating work requiring `required_credentials` and
     /// `required_actions` to `assignee`.
     ///
-    /// Security invariant: `requester`'s credentials and permissions NEVER transfer to
-    /// `assignee` — `assignee` must be active and directly hold every required credential
-    /// and action itself, regardless of reporting hierarchy.
+    /// Security invariants:
+    /// - Both `requester` and `assignee` must belong to the same organization and be `Active`.
+    /// - Any active agent in the organization may delegate a request to an active peer or
+    ///   subordinate, but `requester`'s credentials and permissions NEVER transfer to
+    ///   `assignee` — `assignee` must directly hold every required credential and action itself.
     pub fn authorize_delegated_dispatch(
         &self,
         requester: &AgentId,
@@ -711,6 +734,12 @@ impl OrgRoster {
             return Err(RosterError::CrossOrgDelegation {
                 requester: requester.clone(),
                 assignee: assignee.clone(),
+            });
+        }
+        if req_agent.status != AgentStatus::Active {
+            return Err(RosterError::AgentNotActive {
+                agent_id: req_agent.id.clone(),
+                status: req_agent.status,
             });
         }
         if target_agent.status != AgentStatus::Active {
@@ -901,8 +930,8 @@ mod tests {
     }
 
     #[test]
-    fn paused_or_disabled_agents_cannot_authorize_actions() {
-        let (mut roster, _, _, _, _) = sample_roster();
+    fn paused_or_disabled_agents_cannot_authorize_actions_or_delegate() {
+        let (mut roster, _, worker_id, _, worker_cred) = sample_roster();
         let paused_id = AgentId::new("agent_paused").unwrap();
         let paused = Agent::new(
             paused_id.clone(),
@@ -920,8 +949,41 @@ mod tests {
         assert_eq!(
             roster.authorize_action(&paused_id, ActionType::ReadRepo),
             Err(RosterError::AgentNotActive {
+                agent_id: paused_id.clone(),
+                status: AgentStatus::Paused,
+            })
+        );
+
+        let creds = BTreeSet::from([worker_cred]);
+        let actions = BTreeSet::from([ActionType::ReadRepo]);
+        assert_eq!(
+            roster.authorize_delegated_dispatch(&paused_id, &worker_id, &creds, &actions),
+            Err(RosterError::AgentNotActive {
                 agent_id: paused_id,
                 status: AgentStatus::Paused,
+            })
+        );
+
+        // Duplicate org slug and team key within the same org are rejected.
+        assert_eq!(
+            roster.register_organization(
+                Organization::new(OrgId::new("org_dup").unwrap(), "Acme 2", "acme").unwrap()
+            ),
+            Err(RosterError::DuplicateOrganizationSlug("acme".to_string()))
+        );
+        assert_eq!(
+            roster.register_team(
+                Team::new(
+                    TeamId::new("team_dup").unwrap(),
+                    OrgId::new("org_acme").unwrap(),
+                    "Core 2",
+                    "CORE",
+                )
+                .unwrap()
+            ),
+            Err(RosterError::DuplicateTeamKey {
+                org_id: OrgId::new("org_acme").unwrap(),
+                key: "CORE".to_string(),
             })
         );
     }
