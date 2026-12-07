@@ -26,6 +26,16 @@ type PrState is Data:
     reviews: List<&2, ReviewRecord>
   }
 
+def pr_head_gen(pr: PrState) -> Nat:
+  match pr:
+    case PrState{_, gen, _}:
+      gen
+
+def pr_reviews(pr: PrState) -> List<&2, ReviewRecord>:
+  match pr:
+    case PrState{_, _, reviews}:
+      reviews
+
 def verdict_is_approve(v: ReviewVerdict) -> Bool:
   match v:
     case Approve{}:
@@ -147,6 +157,28 @@ def no_approvals_present(reviews: List<&2, ReviewRecord>) -> Bool:
       True{}
     case Con{ReviewRecord{_, _, _, verdict}, rest}:
       Bool.and(Bool.not(verdict_is_approve(verdict)), no_approvals_present(rest))
+
+def prepend_review_if(
+  valid_gen: Bool,
+  sha: Nat,
+  gen: Nat,
+  rev: ReviewRecord,
+  reviews: List<&2, ReviewRecord>
+) -> PrState:
+  match valid_gen:
+    case True{}:
+      PrState{sha, gen, Con{rev, reviews}}
+    case False{}:
+      PrState{sha, gen, reviews}
+
+# Ingest a review record bound to the head generation captured when the review
+# started. Future-generation records (rev.head_gen > pr.head_gen) are rejected,
+# while delayed earlier-generation records retain their original rev.head_gen
+# rather than being restamped to pr.head_gen.
+def record_review(pr: PrState, +rev: ReviewRecord) -> PrState:
+  match pr rev:
+    case PrState{sha, +gen, reviews} ReviewRecord{_, _, +rgen, _}:
+      prepend_review_if(Nat.is_le(rgen, gen), sha, gen, rev, reviews)
 
 # Advance the PR head to a new commit SHA and increment head_gen while
 # preserving prior review history (so even a revert/force-push to a previously

@@ -161,16 +161,17 @@ law step_preserves_record_safety:
 # Attempting auto-replay while Cancelling leaves state held and auto_replay False.
 law cancelling_ignores_auto_replay:
   {Hold.step_execution(
-    Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
+    Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, True{}, False{}},
     Hold.AttemptAutoReplay{})
-    == Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}} : Hold.SlotRecord}
+    == Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, True{}, False{}} : Hold.SlotRecord}
 
 # Attempting auto-replay while UnknownHold leaves state held and auto_replay False.
 law unknown_hold_ignores_auto_replay:
+  for +cancel_req: Bool
   {Hold.step_execution(
-    Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}},
+    Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, cancel_req, False{}},
     Hold.AttemptAutoReplay{})
-    == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}} : Hold.SlotRecord}
+    == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, cancel_req, False{}} : Hold.SlotRecord}
 
 # Leaving Cancelling to Released ownership requires a confirmed terminal event.
 law cancelling_releases_only_on_confirm:
@@ -178,35 +179,44 @@ law cancelling_releases_only_on_confirm:
   for rel: {Hold.ownership_is_released(
     Hold.record_ownership(
       Hold.step_execution(
-        Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
+        Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, True{}, False{}},
         ev))) == True{} : Bool}
   {Hold.is_confirmed_terminal_event(ev) == True{} : Bool}
 
-# Losing transport during Cancelling transitions to UnknownHold with Held ownership.
+# Losing transport during Cancelling transitions to UnknownHold while preserving
+# both Held ownership and cancel_requested = True.
 law cancelling_transport_lost_holds_unknown:
   {Hold.step_execution(
-    Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
+    Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, True{}, False{}},
     Hold.TransportLost{})
-    == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}} : Hold.SlotRecord}
+    == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, True{}, False{}} : Hold.SlotRecord}
 
-# Once cancellation has been requested (Cancelling), no subsequent event followed
-# by AttemptAutoReplay can arm auto_replay (including ConfirmFailed).
-law cancel_request_prevents_auto_replay:
+# Operator cancellation intent is monotonic: once set, no supervisor event clears it.
+law cancel_requested_is_monotonic:
+  for +rec: Hold.SlotRecord
   for ev: Hold.ExecutionEvent
-  {Hold.record_auto_replay(
-    Hold.step_execution(
-      Hold.step_execution(
-        Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
-        ev),
-      Hold.AttemptAutoReplay{})) == False{} : Bool}
+  for cancelled: {Hold.record_cancel_requested(rec) == True{} : Bool}
+  {Hold.record_cancel_requested(Hold.step_execution(rec, ev)) == True{} : Bool}
+
+# Once cancellation has been requested on any safe record (e.g. Cancelling or
+# UnknownHold after RequestCancel), no arbitrary sequence of supervisor events
+# — including Cancelling -> TransportLost -> UnknownHold -> ReconcileFailed ->
+# AttemptAutoReplay — can ever arm auto_replay.
+law cancel_request_prevents_auto_replay:
+  for events: List<&2, Hold.ExecutionEvent>
+  for +rec: Hold.SlotRecord
+  for safe: {Hold.record_safe(rec) == True{} : Bool}
+  for cancelled: {Hold.record_cancel_requested(rec) == True{} : Bool}
+  {Hold.record_auto_replay(Hold.run_events(events, rec)) == False{} : Bool}
 
 # Leaving UnknownHold to Released ownership requires an explicit reconciliation event.
 law unknown_hold_releases_only_on_reconcile:
+  for +cancel_req: Bool
   for +ev: Hold.ExecutionEvent
   for rel: {Hold.ownership_is_released(
     Hold.record_ownership(
       Hold.step_execution(
-        Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}},
+        Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, cancel_req, False{}},
         ev))) == True{} : Bool}
   {Hold.is_reconciliation_event(ev) == True{} : Bool}
 
@@ -216,7 +226,7 @@ law valid_reconcile_releases_ownership:
   {Hold.step_execution(
     Hold.step_execution(Hold.start_execution(), Hold.TransportLost{}),
     Hold.ReconcileCancelled{})
-    == Hold.SlotRecord{Hold.Cancelled{}, Hold.Released{}, False{}} : Hold.SlotRecord}
+    == Hold.SlotRecord{Hold.Cancelled{}, Hold.Released{}, True{}, False{}} : Hold.SlotRecord}
 
 
 # ============================================================================
@@ -378,6 +388,40 @@ law duplicate_reviewer_cannot_satisfy_quorum:
   for same_reviewer: {Gate.all_reviews_by_reviewer(reviews, rid) == True{} : Bool}
   {Gate.merge_gate_satisfied(Gate.PrState{sha, gen, reviews}, 2n+extra) == False{} : Bool}
 
+# Mixed-reviewer deduplication idempotency: for any arbitrary review history,
+# prepending a duplicate fresh Approve from a reviewer who already approved
+# (sha, gen) leaves count_fresh_approvals unchanged.
+law duplicate_fresh_approval_idempotent:
+  for +reviews: List<&2, Gate.ReviewRecord>
+  for +rid: Nat
+  for +sha: Nat
+  for +gen: Nat
+  for already: {Gate.has_fresh_approval_by(reviews, sha, gen, rid) == True{} : Bool}
+  {Gate.count_fresh_approvals(
+    Con{Gate.ReviewRecord{rid, sha, gen, Gate.Approve{}}, reviews},
+    sha,
+    gen) == Gate.count_fresh_approvals(reviews, sha, gen) : Nat}
+
+# Ingesting a review record preserves the head_gen freshness bound invariant
+# (future-generation records are rejected; in-range/delayed records keep their
+# original generation <= pr.head_gen).
+law record_review_preserves_gen_bound:
+  for +pr: Gate.PrState
+  for +rev: Gate.ReviewRecord
+  for inv: {Gate.all_reviews_at_most_gen(Gate.pr_reviews(pr), Gate.pr_head_gen(pr)) == True{} : Bool}
+  {Gate.all_reviews_at_most_gen(
+    Gate.pr_reviews(Gate.record_review(pr, rev)),
+    Gate.pr_head_gen(Gate.record_review(pr, rev))) == True{} : Bool}
+
+# Pushing a new head preserves the head_gen freshness bound invariant.
+law push_new_head_preserves_gen_bound:
+  for +pr: Gate.PrState
+  for new_sha: Nat
+  for inv: {Gate.all_reviews_at_most_gen(Gate.pr_reviews(pr), Gate.pr_head_gen(pr)) == True{} : Bool}
+  {Gate.all_reviews_at_most_gen(
+    Gate.pr_reviews(Gate.push_new_head(pr, new_sha)),
+    Gate.pr_head_gen(Gate.push_new_head(pr, new_sha))) == True{} : Bool}
+
 # Pushing a new head advances head_gen and invalidates all approvals recorded at
 # prior generations — even if new_sha reverts to a previously approved commit SHA.
 law new_head_push_invalidates_prior_approvals:
@@ -390,6 +434,17 @@ law new_head_push_invalidates_prior_approvals:
   {Gate.merge_gate_satisfied(
     Gate.push_new_head(Gate.PrState{old_sha, gen, reviews}, new_sha),
     req) == False{} : Bool}
+
+# Delayed review ingestion after a same-SHA revert (10n gen 1n -> 11n gen 2n ->
+# 10n gen 3n) retains its start generation (gen 1n) and never opens the gate.
+law delayed_review_after_revert_stays_stale:
+  {Gate.merge_gate_satisfied(
+    Gate.record_review(
+      Gate.push_new_head(
+        Gate.push_new_head(Gate.PrState{10n, 1n, Nil{}}, 11n),
+        10n),
+      Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}),
+    1n) == False{} : Bool}
 
 # Non-vacuity witness: fresh Approve on (SHA 10n, gen 1n) opens gate; pushing
 # SHA 11n (gen 2n) closes gate; reverting back to SHA 10n (gen 3n) keeps gate

@@ -81,13 +81,6 @@ def bool_not_true_is_false(b: Bool, e: {Bool.not(b) == True{} : Bool}) ->
     case True{}:
       absurd({True{} == False{} : Bool}, false_ne_true(e))
 
-def nat_eq_refl(a: Nat) -> {Nat.is_eq(a, a) == True{} : Bool}:
-  match a:
-    case 0n:
-      {==}
-    case 1n+ap:
-      nat_eq_refl(ap)
-
 def nat_eq_sound(a: Nat, b: Nat, e: {Nat.is_eq(a, b) == True{} : Bool}) ->
   {a == b : Nat}:
   match a b:
@@ -686,9 +679,29 @@ def Laws.only_confirmed_terminals_release(s):
     case Hold.Cancelled{}:
       {==}
 
+def reconcile_failed_safe(
+  cancel_req: Bool
+) -> {Hold.record_safe(Hold.reconcile_failed_outcome(cancel_req)) == True{} : Bool}:
+  match cancel_req:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def replay_if_not_cancelled_safe(
+  cancel_req: Bool,
+  rec: Hold.SlotRecord,
+  safe: {Hold.record_safe(rec) == True{} : Bool}
+) -> {Hold.record_safe(Hold.replay_if_not_cancelled(cancel_req, rec)) == True{} : Bool}:
+  match cancel_req:
+    case True{}:
+      safe
+    case False{}:
+      {==}
+
 def Laws.step_preserves_record_safety(rec, ev, safe):
   match rec:
-    case Hold.SlotRecord{state, ownership, auto_replay}:
+    case Hold.SlotRecord{state, ownership, +cancel_req, auto_replay}:
       match state ev:
         case Hold.Running{} Hold.RequestCancel{}:
           {==}
@@ -697,7 +710,7 @@ def Laws.step_preserves_record_safety(rec, ev, safe):
         case Hold.Running{} Hold.ConfirmCompleted{}:
           {==}
         case Hold.Running{} Hold.ConfirmFailed{}:
-          {==}
+          reconcile_failed_safe(cancel_req)
         case Hold.Running{} Hold.ConfirmCancelled{}:
           {==}
         case Hold.Running{} Hold.ReconcileCompleted{}:
@@ -727,7 +740,7 @@ def Laws.step_preserves_record_safety(rec, ev, safe):
         case Hold.Cancelling{} Hold.AttemptAutoReplay{}:
           safe
         case Hold.UnknownHold{} Hold.RequestCancel{}:
-          safe
+          {==}
         case Hold.UnknownHold{} Hold.TransportLost{}:
           safe
         case Hold.UnknownHold{} Hold.ConfirmCompleted{}:
@@ -739,13 +752,16 @@ def Laws.step_preserves_record_safety(rec, ev, safe):
         case Hold.UnknownHold{} Hold.ReconcileCompleted{}:
           {==}
         case Hold.UnknownHold{} Hold.ReconcileFailed{}:
-          {==}
+          reconcile_failed_safe(cancel_req)
         case Hold.UnknownHold{} Hold.ReconcileCancelled{}:
           {==}
         case Hold.UnknownHold{} Hold.AttemptAutoReplay{}:
           safe
         case Hold.Failed{} Hold.AttemptAutoReplay{}:
-          {==}
+          replay_if_not_cancelled_safe(
+            cancel_req,
+            Hold.SlotRecord{Hold.Failed{}, ownership, cancel_req, auto_replay},
+            safe)
         case Hold.Failed{} Hold.RequestCancel{}:
           safe
         case Hold.Failed{} Hold.TransportLost{}:
@@ -770,7 +786,7 @@ def Laws.step_preserves_record_safety(rec, ev, safe):
 def Laws.cancelling_ignores_auto_replay():
   {==}
 
-def Laws.unknown_hold_ignores_auto_replay():
+def Laws.unknown_hold_ignores_auto_replay(cancel_req):
   {==}
 
 def Laws.cancelling_releases_only_on_confirm(ev, rel):
@@ -797,28 +813,163 @@ def Laws.cancelling_releases_only_on_confirm(ev, rel):
 def Laws.cancelling_transport_lost_holds_unknown():
   {==}
 
-def Laws.cancel_request_prevents_auto_replay(ev):
-  match ev:
-    case Hold.RequestCancel{}:
+def cancel_monotonic_true(
+  state: Hold.ExecutionState,
+  ownership: Hold.OwnershipStatus,
+  auto_replay: Bool,
+  ev: Hold.ExecutionEvent
+) -> {Hold.record_cancel_requested(
+  Hold.step_execution(Hold.SlotRecord{state, ownership, True{}, auto_replay}, ev))
+  == True{} : Bool}:
+  match state ev:
+    case Hold.Running{} Hold.RequestCancel{}:
       {==}
-    case Hold.TransportLost{}:
+    case Hold.Running{} Hold.TransportLost{}:
       {==}
-    case Hold.ConfirmCompleted{}:
+    case Hold.Running{} Hold.ConfirmCompleted{}:
       {==}
-    case Hold.ConfirmFailed{}:
+    case Hold.Running{} Hold.ConfirmFailed{}:
       {==}
-    case Hold.ConfirmCancelled{}:
+    case Hold.Running{} Hold.ConfirmCancelled{}:
       {==}
-    case Hold.ReconcileCompleted{}:
+    case Hold.Running{} Hold.ReconcileCompleted{}:
       {==}
-    case Hold.ReconcileFailed{}:
+    case Hold.Running{} Hold.ReconcileFailed{}:
       {==}
-    case Hold.ReconcileCancelled{}:
+    case Hold.Running{} Hold.ReconcileCancelled{}:
       {==}
-    case Hold.AttemptAutoReplay{}:
+    case Hold.Running{} Hold.AttemptAutoReplay{}:
+      {==}
+    case Hold.Cancelling{} Hold.RequestCancel{}:
+      {==}
+    case Hold.Cancelling{} Hold.TransportLost{}:
+      {==}
+    case Hold.Cancelling{} Hold.ConfirmCompleted{}:
+      {==}
+    case Hold.Cancelling{} Hold.ConfirmFailed{}:
+      {==}
+    case Hold.Cancelling{} Hold.ConfirmCancelled{}:
+      {==}
+    case Hold.Cancelling{} Hold.ReconcileCompleted{}:
+      {==}
+    case Hold.Cancelling{} Hold.ReconcileFailed{}:
+      {==}
+    case Hold.Cancelling{} Hold.ReconcileCancelled{}:
+      {==}
+    case Hold.Cancelling{} Hold.AttemptAutoReplay{}:
+      {==}
+    case Hold.UnknownHold{} Hold.RequestCancel{}:
+      {==}
+    case Hold.UnknownHold{} Hold.TransportLost{}:
+      {==}
+    case Hold.UnknownHold{} Hold.ConfirmCompleted{}:
+      {==}
+    case Hold.UnknownHold{} Hold.ConfirmFailed{}:
+      {==}
+    case Hold.UnknownHold{} Hold.ConfirmCancelled{}:
+      {==}
+    case Hold.UnknownHold{} Hold.ReconcileCompleted{}:
+      {==}
+    case Hold.UnknownHold{} Hold.ReconcileFailed{}:
+      {==}
+    case Hold.UnknownHold{} Hold.ReconcileCancelled{}:
+      {==}
+    case Hold.UnknownHold{} Hold.AttemptAutoReplay{}:
+      {==}
+    case Hold.Failed{} Hold.AttemptAutoReplay{}:
+      {==}
+    case Hold.Failed{} Hold.RequestCancel{}:
+      {==}
+    case Hold.Failed{} Hold.TransportLost{}:
+      {==}
+    case Hold.Failed{} Hold.ConfirmCompleted{}:
+      {==}
+    case Hold.Failed{} Hold.ConfirmFailed{}:
+      {==}
+    case Hold.Failed{} Hold.ConfirmCancelled{}:
+      {==}
+    case Hold.Failed{} Hold.ReconcileCompleted{}:
+      {==}
+    case Hold.Failed{} Hold.ReconcileFailed{}:
+      {==}
+    case Hold.Failed{} Hold.ReconcileCancelled{}:
+      {==}
+    case Hold.Completed{} _:
+      {==}
+    case Hold.Cancelled{} _:
       {==}
 
-def Laws.unknown_hold_releases_only_on_reconcile(ev, rel):
+def Laws.cancel_requested_is_monotonic(rec, ev, cancelled):
+  match rec:
+    case Hold.SlotRecord{state, ownership, cancel_req, auto_replay}:
+      match cancel_req:
+        case False{}:
+          absurd(
+            {Hold.record_cancel_requested(
+              Hold.step_execution(Hold.SlotRecord{state, ownership, False{}, auto_replay}, ev))
+              == True{} : Bool},
+            false_ne_true(cancelled))
+        case True{}:
+          cancel_monotonic_true(state, ownership, auto_replay, ev)
+
+def safe_cancelled_true_auto_replay_absurd(
+  state: Hold.ExecutionState,
+  ownership: Hold.OwnershipStatus,
+  safe: {Hold.record_safe(Hold.SlotRecord{state, ownership, True{}, True{}}) == True{} : Bool}
+) -> {True{} == False{} : Bool}:
+  match state ownership:
+    case Hold.Running{} Hold.Held{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Running{} Hold.Released{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Cancelling{} Hold.Held{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Cancelling{} Hold.Released{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.UnknownHold{} Hold.Held{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.UnknownHold{} Hold.Released{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Completed{} Hold.Held{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Completed{} Hold.Released{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Cancelled{} Hold.Held{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Cancelled{} Hold.Released{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Failed{} Hold.Held{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+    case Hold.Failed{} Hold.Released{}:
+      absurd({True{} == False{} : Bool}, false_ne_true(safe))
+
+def safe_and_cancelled_no_auto_replay(
+  +rec: Hold.SlotRecord,
+  safe: {Hold.record_safe(rec) == True{} : Bool},
+  cancelled: {Hold.record_cancel_requested(rec) == True{} : Bool}
+) -> {Hold.record_auto_replay(rec) == False{} : Bool}:
+  match rec:
+    case Hold.SlotRecord{state, ownership, cancel_req, auto_replay}:
+      match cancel_req auto_replay:
+        case False{} _:
+          absurd({auto_replay == False{} : Bool}, false_ne_true(cancelled))
+        case True{} False{}:
+          {==}
+        case True{} True{}:
+          safe_cancelled_true_auto_replay_absurd(state, ownership, safe)
+
+def Laws.cancel_request_prevents_auto_replay(events, rec, safe, cancelled):
+  match events:
+    case Nil{}:
+      safe_and_cancelled_no_auto_replay(rec, safe, cancelled)
+    case Con{+ev, rest}:
+      Laws.cancel_request_prevents_auto_replay(
+        rest,
+        Hold.step_execution(rec, ev),
+        Laws.step_preserves_record_safety(rec, ev, safe),
+        Laws.cancel_requested_is_monotonic(rec, ev, cancelled))
+
+def Laws.unknown_hold_releases_only_on_reconcile(cancel_req, ev, rel):
   match ev:
     case Hold.ReconcileCompleted{}:
       {==}
@@ -1446,6 +1597,93 @@ def Laws.duplicate_reviewer_cannot_satisfy_quorum(reviews, rid, sha, gen, extra,
     Bool.and(_, Bool.not(Gate.has_blocking_review(reviews, sha, gen)))) == False{} : Bool}
   bool_and_false_r(Nat.is_ge(2n+extra, 1n))
 
+def Laws.duplicate_fresh_approval_idempotent(reviews, rid, sha, gen, already):
+  al_sym = Equal.sym(Bool, Gate.has_fresh_approval_by(reviews, sha, gen, rid), True{}, already)
+  %al_sym : {Gate.add_if_approval(
+    Bool.and(
+      Gate.is_fresh_approval(Gate.ReviewRecord{rid, sha, gen, Gate.Approve{}}, sha, gen),
+      Bool.not(_)),
+    Gate.count_fresh_approvals(reviews, sha, gen))
+    == Gate.count_fresh_approvals(reviews, sha, gen) : Nat}
+  and_f = Equal.sym(Bool,
+    Bool.and(
+      Gate.is_fresh_approval(Gate.ReviewRecord{rid, sha, gen, Gate.Approve{}}, sha, gen),
+      False{}),
+    False{},
+    bool_and_false_r(
+      Gate.is_fresh_approval(Gate.ReviewRecord{rid, sha, gen, Gate.Approve{}}, sha, gen)))
+  %and_f : {Gate.add_if_approval(_, Gate.count_fresh_approvals(reviews, sha, gen))
+    == Gate.count_fresh_approvals(reviews, sha, gen) : Nat}
+  {==}
+
+def record_review_gen_case(
+  valid_gen: Bool,
+  sha: Nat,
+  +gen: Nat,
+  +rid: Nat,
+  +rsha: Nat,
+  +rgen: Nat,
+  +verdict: Gate.ReviewVerdict,
+  +reviews: List<&2, Gate.ReviewRecord>,
+  le_def: {Nat.is_le(rgen, gen) == valid_gen : Bool},
+  inv: {Gate.all_reviews_at_most_gen(reviews, gen) == True{} : Bool}
+) -> {Gate.all_reviews_at_most_gen(
+  Gate.pr_reviews(
+    Gate.prepend_review_if(valid_gen, sha, gen, Gate.ReviewRecord{rid, rsha, rgen, verdict}, reviews)),
+  Gate.pr_head_gen(
+    Gate.prepend_review_if(valid_gen, sha, gen, Gate.ReviewRecord{rid, rsha, rgen, verdict}, reviews)))
+  == True{} : Bool}:
+  match valid_gen:
+    case False{}:
+      inv
+    case True{}:
+      bool_and_true_both(
+        Nat.is_le(rgen, gen),
+        Gate.all_reviews_at_most_gen(reviews, gen),
+        le_def,
+        inv)
+
+def Laws.record_review_preserves_gen_bound(pr, rev, inv):
+  match pr rev:
+    case Gate.PrState{sha, +gen, +reviews} Gate.ReviewRecord{+rid, +rsha, +rgen, +verdict}:
+      record_review_gen_case(
+        Nat.is_le(rgen, gen),
+        sha,
+        gen,
+        rid,
+        rsha,
+        rgen,
+        verdict,
+        reviews,
+        {==},
+        inv)
+
+def all_reviews_gen_step(
+  reviews: List<&2, Gate.ReviewRecord>,
+  +gen: Nat,
+  inv: {Gate.all_reviews_at_most_gen(reviews, gen) == True{} : Bool}
+) -> {Gate.all_reviews_at_most_gen(reviews, 1n+gen) == True{} : Bool}:
+  match reviews:
+    case Nil{}:
+      {==}
+    case Con{Gate.ReviewRecord{_, _, +rgen, _}, +rest}:
+      bool_and_elim(
+        {Bool.and(Nat.is_le(rgen, 1n+gen), Gate.all_reviews_at_most_gen(rest, 1n+gen)) == True{} : Bool},
+        Nat.is_le(rgen, gen),
+        Gate.all_reviews_at_most_gen(rest, gen),
+        inv,
+        le_h => rest_inv =>
+          bool_and_true_both(
+            Nat.is_le(rgen, 1n+gen),
+            Gate.all_reviews_at_most_gen(rest, 1n+gen),
+            nat_le_succ_r(rgen, gen, le_h),
+            all_reviews_gen_step(rest, gen, rest_inv)))
+
+def Laws.push_new_head_preserves_gen_bound(pr, new_sha, inv):
+  match pr:
+    case Gate.PrState{_, +gen, +reviews}:
+      all_reviews_gen_step(reviews, gen, inv)
+
 def at_most_gen_implies_zero_next_gen(
   reviews: List<&2, Gate.ReviewRecord>,
   +sha: Nat,
@@ -1491,6 +1729,9 @@ def Laws.new_head_push_invalidates_prior_approvals(old_sha, gen, reviews, new_sh
     Nat.is_ge(req, 1n),
     Bool.and(Nat.is_ge(_, req), Bool.not(Gate.has_blocking_review(reviews, new_sha, 1n+gen)))) == False{} : Bool}
   zero_approvals_gate_false(req, Gate.has_blocking_review(reviews, new_sha, 1n+gen))
+
+def Laws.delayed_review_after_revert_stays_stale():
+  {==}
 
 def Laws.valid_fresh_approval_satisfies_then_push_invalidates():
   {==}

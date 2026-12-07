@@ -29,11 +29,12 @@ type ExecutionEvent is Data:
   AttemptAutoReplay{}
 
 # Tracked execution slot record combining lifecycle state, slot ownership,
-# and whether automatic replay has been armed.
+# monotonic operator cancellation intent, and whether automatic replay is armed.
 type SlotRecord is Data:
   SlotRecord{
     state: ExecutionState,
     ownership: OwnershipStatus,
+    cancel_requested: Bool,
     auto_replay: Bool
   }
 
@@ -127,18 +128,20 @@ def is_reconciliation_event(ev: ExecutionEvent) -> Bool:
       False{}
 
 # State invariant for SlotRecord:
-#   - Non-terminal states (Running, Cancelling, UnknownHold) always keep
-#     ownership Held and auto_replay False.
-#   - Confirmed terminal states (Completed, Failed, Cancelled) have ownership
-#     Released, and Completed/Cancelled keep auto_replay False.
+#   - Running and UnknownHold keep ownership Held and auto_replay False.
+#   - Cancelling keeps ownership Held, cancel_requested True, and auto_replay False.
+#   - Completed and Cancelled have ownership Released and auto_replay False.
+#   - Failed has ownership Released and forbids auto_replay whenever cancel_requested is True.
 def record_safe(rec: SlotRecord) -> Bool:
   match rec:
-    case SlotRecord{state, ownership, auto_replay}:
+    case SlotRecord{state, ownership, cancel_requested, auto_replay}:
       match state:
         case Running{}:
           Bool.and(ownership_is_held(ownership), Bool.not(auto_replay))
         case Cancelling{}:
-          Bool.and(ownership_is_held(ownership), Bool.not(auto_replay))
+          Bool.and(
+            ownership_is_held(ownership),
+            Bool.and(cancel_requested, Bool.not(auto_replay)))
         case UnknownHold{}:
           Bool.and(ownership_is_held(ownership), Bool.not(auto_replay))
         case Completed{}:
@@ -146,67 +149,102 @@ def record_safe(rec: SlotRecord) -> Bool:
         case Cancelled{}:
           Bool.and(ownership_is_released(ownership), Bool.not(auto_replay))
         case Failed{}:
-          ownership_is_released(ownership)
+          Bool.and(
+            ownership_is_released(ownership),
+            Bool.or(Bool.not(cancel_requested), Bool.not(auto_replay)))
 
 def record_state(rec: SlotRecord) -> ExecutionState:
   match rec:
-    case SlotRecord{s, _, _}:
+    case SlotRecord{s, _, _, _}:
       s
 
 def record_ownership(rec: SlotRecord) -> OwnershipStatus:
   match rec:
-    case SlotRecord{_, o, _}:
+    case SlotRecord{_, o, _, _}:
       o
+
+def record_cancel_requested(rec: SlotRecord) -> Bool:
+  match rec:
+    case SlotRecord{_, _, c, _}:
+      c
 
 def record_auto_replay(rec: SlotRecord) -> Bool:
   match rec:
-    case SlotRecord{_, _, r}:
+    case SlotRecord{_, _, _, r}:
       r
 
 # Initial record for a newly started execution.
 def start_execution() -> SlotRecord:
-  SlotRecord{Running{}, Held{}, False{}}
+  SlotRecord{Running{}, Held{}, False{}, False{}}
+
+# Reconciling an UnknownHold run that failed: if operator cancellation was ever
+# requested, land in non-replayable Cancelled; otherwise land in Failed.
+def reconcile_failed_outcome(cancel_requested: Bool) -> SlotRecord:
+  match cancel_requested:
+    case True{}:
+      SlotRecord{Cancelled{}, Released{}, True{}, False{}}
+    case False{}:
+      SlotRecord{Failed{}, Released{}, False{}, False{}}
+
+# Re-arming replay on a confirmed Failed run is permitted only when cancellation
+# was never requested.
+def replay_if_not_cancelled(cancel_requested: Bool, rec: SlotRecord) -> SlotRecord:
+  match cancel_requested:
+    case True{}:
+      rec
+    case False{}:
+      SlotRecord{Failed{}, Released{}, False{}, True{}}
 
 # State transition function for the execution supervisor.
 def step_execution(+rec: SlotRecord, ev: ExecutionEvent) -> SlotRecord:
   match rec:
-    case SlotRecord{state, _, _}:
+    case SlotRecord{state, _, +cancel_req, _}:
       match state ev:
         case Running{} RequestCancel{}:
-          SlotRecord{Cancelling{}, Held{}, False{}}
+          SlotRecord{Cancelling{}, Held{}, True{}, False{}}
         case Running{} TransportLost{}:
-          SlotRecord{UnknownHold{}, Held{}, False{}}
+          SlotRecord{UnknownHold{}, Held{}, cancel_req, False{}}
         case Running{} ConfirmCompleted{}:
-          SlotRecord{Completed{}, Released{}, False{}}
+          SlotRecord{Completed{}, Released{}, cancel_req, False{}}
         case Running{} ConfirmFailed{}:
-          SlotRecord{Failed{}, Released{}, False{}}
+          reconcile_failed_outcome(cancel_req)
         case Running{} ConfirmCancelled{}:
-          SlotRecord{Cancelled{}, Released{}, False{}}
+          SlotRecord{Cancelled{}, Released{}, True{}, False{}}
         case Running{} _:
           rec
         case Cancelling{} TransportLost{}:
-          SlotRecord{UnknownHold{}, Held{}, False{}}
+          SlotRecord{UnknownHold{}, Held{}, True{}, False{}}
         case Cancelling{} ConfirmCompleted{}:
-          SlotRecord{Completed{}, Released{}, False{}}
+          SlotRecord{Completed{}, Released{}, True{}, False{}}
         case Cancelling{} ConfirmFailed{}:
-          SlotRecord{Cancelled{}, Released{}, False{}}
+          SlotRecord{Cancelled{}, Released{}, True{}, False{}}
         case Cancelling{} ConfirmCancelled{}:
-          SlotRecord{Cancelled{}, Released{}, False{}}
+          SlotRecord{Cancelled{}, Released{}, True{}, False{}}
         case Cancelling{} _:
           rec
+        case UnknownHold{} RequestCancel{}:
+          SlotRecord{UnknownHold{}, Held{}, True{}, False{}}
         case UnknownHold{} ReconcileCompleted{}:
-          SlotRecord{Completed{}, Released{}, False{}}
+          SlotRecord{Completed{}, Released{}, cancel_req, False{}}
         case UnknownHold{} ReconcileFailed{}:
-          SlotRecord{Failed{}, Released{}, False{}}
+          reconcile_failed_outcome(cancel_req)
         case UnknownHold{} ReconcileCancelled{}:
-          SlotRecord{Cancelled{}, Released{}, False{}}
+          SlotRecord{Cancelled{}, Released{}, True{}, False{}}
         case UnknownHold{} _:
           rec
         case Failed{} AttemptAutoReplay{}:
-          SlotRecord{Failed{}, Released{}, True{}}
+          replay_if_not_cancelled(cancel_req, rec)
         case Failed{} _:
           rec
         case Completed{} _:
           rec
         case Cancelled{} _:
           rec
+
+# Fold an arbitrary trace of supervisor events over a SlotRecord.
+def run_events(events: List<&2, ExecutionEvent>, rec: SlotRecord) -> SlotRecord:
+  match events:
+    case Nil{}:
+      rec
+    case Con{ev, rest}:
+      run_events(rest, step_execution(rec, ev))

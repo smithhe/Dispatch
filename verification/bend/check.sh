@@ -48,9 +48,15 @@ fi
 
 export BEND_NO_TELEMETRY=1
 
+expected_laws="$(grep -c '^law ' "$SCRIPT_DIR/LAWS.bend")"
+if [[ "$expected_laws" -eq 0 ]]; then
+  echo "error: no laws found in LAWS.bend" >&2
+  exit 1
+fi
+
 echo "==> Bend toolchain: $("$BEND_BIN" version)"
 
-echo "==> Checking all 40 invariant laws via PROOF.bend (--check-only)"
+echo "==> Checking all ${expected_laws} invariant laws via PROOF.bend (--check-only)"
 set +e
 proof_out="$("$BEND_BIN" "$SCRIPT_DIR/PROOF.bend" --check-only 2>&1)"
 proof_rc=$?
@@ -61,19 +67,19 @@ if [[ "$proof_rc" -ne 0 ]] || ! grep -q "^ALL PROOFS CHECK$" <<<"$proof_out"; th
   exit 1
 fi
 
-echo "==> Confirming LAWS.bend contains open claims without PROOF.bend"
+echo "==> Confirming LAWS.bend contains all ${expected_laws} open claims without PROOF.bend"
 set +e
 laws_out="$("$BEND_BIN" "$SCRIPT_DIR/LAWS.bend" --check-only 2>&1)"
 laws_rc=$?
 set -e
 if [[ "$laws_rc" -eq 0 ]] \
   || ! grep -q "^SOME PROOFS FAIL$" <<<"$laws_out" \
-  || ! grep -Eq "^Error: [0-9]+ TODOs found\.$" <<<"$laws_out"; then
-  echo "error: expected LAWS.bend alone to report open TODO claims, got rc=$laws_rc" >&2
+  || ! grep -Eq "^Error: ${expected_laws} TODOs found\.$" <<<"$laws_out"; then
+  echo "error: expected LAWS.bend alone to report ${expected_laws} open TODO claims, got rc=$laws_rc" >&2
   echo "$laws_out" >&2
   exit 1
 fi
-echo "    OK ($(grep -E '^Error: [0-9]+ TODOs found\.$' <<<"$laws_out"))"
+echo "    OK ($(grep -E "^Error: ${expected_laws} TODOs found\.$" <<<"$laws_out"))"
 
 echo "==> Confirming negative counterexamples are rejected for the intended false claims"
 for file in "$SCRIPT_DIR"/counterexamples/*.bend; do
