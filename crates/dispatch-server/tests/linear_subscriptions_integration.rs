@@ -5779,8 +5779,25 @@ async fn single_rejected_subscription_is_isolated_without_tearing_down_healthy_s
         let _sub1 = ws.next().await.unwrap().unwrap();
         let _sub2 = ws.next().await.unwrap().unwrap();
 
-        // Reject `agent-activity-created` with ServerMessage::Error while `agent-session-created`
-        // remains healthy on the same WebSocket connection.
+        // Reject `agent-activity-created` with ServerMessage::Error, accept its single bounded
+        // in-session resubscribe and reject it again, verifying it is isolated once retries are
+        // exhausted while `agent-session-created` remains healthy on the same WebSocket.
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Error {
+                id: "agent-activity-created".into(),
+                payload: json!([{ "message": "Cannot query field on AgentActivity" }]),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let retry_sub = ws.next().await.expect("bounded retry sub").expect("frame");
+        let retry_val: Value = serde_json::from_str(retry_sub.to_text().unwrap()).unwrap();
+        assert_eq!(retry_val["type"], "subscribe");
+        assert_eq!(retry_val["id"], "agent-activity-created");
+
         ws.send(Message::Text(
             serde_json::to_string(&ServerMessage::Error {
                 id: "agent-activity-created".into(),
@@ -5863,7 +5880,7 @@ async fn single_rejected_subscription_is_isolated_without_tearing_down_healthy_s
 
     assert_eq!(metrics.connections_established, 1);
     assert_eq!(metrics.reconnect_attempts, 0);
-    assert_eq!(metrics.subscription_error_count, 1);
+    assert_eq!(metrics.subscription_error_count, 2);
 }
 
 #[tokio::test]

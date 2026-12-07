@@ -1222,7 +1222,8 @@ fn redact_bearer_tokens(input: &str) -> String {
 }
 
 /// Finds the next ASCII case-insensitive `"bearer"` followed by RFC 9110 optional horizontal
-/// whitespace (`' '` or `'\t'`), returning `(start_of_bearer, start_of_token)`.
+/// whitespace (`' '` or `'\t'`), then skips any further ASCII whitespace (including line wraps)
+/// and returns `(start_of_bearer, start_of_token)`.
 fn find_bearer_prefix(haystack: &str) -> Option<(usize, usize)> {
     const BEARER: &[u8] = b"bearer";
     let bytes = haystack.as_bytes();
@@ -1233,8 +1234,8 @@ fn find_bearer_prefix(haystack: &str) -> Option<(usize, usize)> {
         if bytes[i..i + BEARER.len()].eq_ignore_ascii_case(BEARER)
             && matches!(bytes[i + BEARER.len()], b' ' | b'\t')
         {
-            let mut end = i + BEARER.len();
-            while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+            let mut end = i + BEARER.len() + 1;
+            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
                 end += 1;
             }
             return Some((i, end));
@@ -1569,17 +1570,19 @@ mod tests {
             "upstream rejected Authorization: Bearer [REDACTED] and Bearer [REDACTED]"
         );
 
-        // RFC 9110 tab OWS and dotted/suffixed `lin_oauth_` tokens must be redacted completely.
+        // RFC 9110 tab OWS, line-wrapped Bearer values, and dotted/suffixed `lin_oauth_` tokens
+        // must all be redacted completely.
         let tab_and_dotted = redact_secret_occurrences(
-            "headers: Bearer\topaque_tab_secret.999 and Bearer lin_oauth_abc.def.ghi and Bearer lin_oauth_foo/bar+baz=123",
+            "headers: Bearer\topaque_tab_secret.999 and Bearer \nopaque_wrapped.jwt and Bearer lin_oauth_abc.def.ghi and Bearer lin_oauth_foo/bar+baz=123",
             "",
         );
         assert!(!tab_and_dotted.contains("opaque_tab_secret"));
+        assert!(!tab_and_dotted.contains("opaque_wrapped"));
         assert!(!tab_and_dotted.contains(".def.ghi"));
         assert!(!tab_and_dotted.contains("/bar+baz=123"));
         assert_eq!(
             tab_and_dotted,
-            "headers: Bearer\t[REDACTED] and Bearer [REDACTED] and Bearer [REDACTED]"
+            "headers: Bearer\t[REDACTED] and Bearer \n[REDACTED] and Bearer [REDACTED] and Bearer [REDACTED]"
         );
 
         let empty_oauth = LinearSubscriptionConfig::new(LinearAuth::oauth_bearer("Bearer   "));
