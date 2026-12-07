@@ -111,20 +111,6 @@ impl RepoIdentifier {
         &self.0
     }
 
-    /// Returns true when this environment name designates a production tier
-    /// (`prod`, `production`, or `prod-*`/`prod_*`/`prod.*`/`production-*`/`production_*`/`production.*`).
-    pub fn is_production_like(&self) -> bool {
-        let s = self.0.as_str();
-        s == "production"
-            || s == "prod"
-            || s.starts_with("prod-")
-            || s.starts_with("prod_")
-            || s.starts_with("prod.")
-            || s.starts_with("production-")
-            || s.starts_with("production_")
-            || s.starts_with("production.")
-    }
-
     pub fn owner(&self) -> &str {
         self.0.split_once('/').map_or("", |(owner, _)| owner)
     }
@@ -465,23 +451,24 @@ struct RawSubtaskScope {
     goal_id: GoalId,
     project_id: ProjectId,
     #[serde(default)]
-    parent_ticket_id: Option<TicketId>,
+    ancestor_ticket_ids: Vec<TicketId>,
     scope: PolicyScope,
 }
 
 /// Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].
 ///
 /// Invariant: decomposing work into subtasks may narrow or preserve scope, never widen it.
-/// Nested subtasks retain `parent_ticket_id` and must be re-validated against their immediate
-/// parent subtask via [`Self::validate_against_parent`] after restoration.
+/// Nested subtasks retain their full `ancestor_ticket_ids` chain (ordered from immediate parent
+/// up to the top-level subtask) and must be re-validated against their ancestor chain via
+/// [`Self::validate_against_parent`] or [`Self::validate_chain`] after restoration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSubtaskScope")]
 pub struct SubtaskScope {
     ticket_id: TicketId,
     goal_id: GoalId,
     project_id: ProjectId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    parent_ticket_id: Option<TicketId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ancestor_ticket_ids: Vec<TicketId>,
     scope: PolicyScope,
 }
 
@@ -489,14 +476,18 @@ impl TryFrom<RawSubtaskScope> for SubtaskScope {
     type Error = PolicyError;
 
     fn try_from(raw: RawSubtaskScope) -> Result<Self, Self::Error> {
-        if raw.parent_ticket_id.as_ref() == Some(&raw.ticket_id) {
-            return Err(PolicyError::SelfParentSubtask(raw.ticket_id));
+        let mut seen = BTreeSet::new();
+        seen.insert(&raw.ticket_id);
+        for ancestor in &raw.ancestor_ticket_ids {
+            if !seen.insert(ancestor) {
+                return Err(PolicyError::SelfParentSubtask(raw.ticket_id));
+            }
         }
         Ok(Self {
             ticket_id: raw.ticket_id,
             goal_id: raw.goal_id,
             project_id: raw.project_id,
-            parent_ticket_id: raw.parent_ticket_id,
+            ancestor_ticket_ids: raw.ancestor_ticket_ids,
             scope: raw.scope,
         })
     }
@@ -514,37 +505,42 @@ impl SubtaskScope {
             ticket_id,
             goal_id: goal.goal_id.clone(),
             project_id: goal.project_id.clone(),
-            parent_ticket_id: None,
+            ancestor_ticket_ids: Vec::new(),
             scope: requested,
         })
     }
 
-    /// Derives a nested child subtask scope from this subtask, preventing widening at any depth.
+    /// Derives a nested child subtask scope from this subtask, preventing widening at any depth
+    /// and recording the complete ancestor chain (`[self.ticket_id, ..self.ancestor_ticket_ids]`).
     pub fn narrow_child(
         &self,
         child_ticket_id: TicketId,
         requested: PolicyScope,
     ) -> Result<Self, PolicyError> {
-        if child_ticket_id == self.ticket_id {
+        if child_ticket_id == self.ticket_id || self.ancestor_ticket_ids.contains(&child_ticket_id)
+        {
             return Err(PolicyError::SelfParentSubtask(child_ticket_id));
         }
         requested.validate_narrowing(&self.scope)?;
+        let mut ancestor_ticket_ids = Vec::with_capacity(self.ancestor_ticket_ids.len() + 1);
+        ancestor_ticket_ids.push(self.ticket_id.clone());
+        ancestor_ticket_ids.extend(self.ancestor_ticket_ids.iter().cloned());
         Ok(Self {
             ticket_id: child_ticket_id,
             goal_id: self.goal_id.clone(),
             project_id: self.project_id.clone(),
-            parent_ticket_id: Some(self.ticket_id.clone()),
+            ancestor_ticket_ids,
             scope: requested,
         })
     }
 
     /// Re-validates a top-level (non-nested) subtask scope against its parent goal scope.
     ///
-    /// Nested subtasks with `parent_ticket_id.is_some()` are rejected here so callers cannot
-    /// skip immediate-parent narrowing validation; use [`Self::validate_against_parent`] or
-    /// [`Self::validate_against_parent_and_goal`].
+    /// Nested subtasks with `parent_ticket_id().is_some()` are rejected here so callers cannot
+    /// skip immediate-parent narrowing validation; use [`Self::validate_against_parent`],
+    /// [`Self::validate_against_parent_and_goal`], or [`Self::validate_chain`].
     pub fn validate_against_goal(&self, goal: &GoalScope) -> Result<(), PolicyError> {
-        if let Some(ref parent_ticket_id) = self.parent_ticket_id {
+        if let Some(parent_ticket_id) = self.parent_ticket_id() {
             return Err(PolicyError::RequiresParentSubtaskValidation {
                 ticket_id: self.ticket_id.clone(),
                 parent_ticket_id: parent_ticket_id.clone(),
@@ -567,11 +563,14 @@ impl SubtaskScope {
                 actual: self.goal_id.clone(),
             });
         }
-        if self.parent_ticket_id.as_ref() != Some(&parent.ticket_id) {
+        let mut expected_ancestors = Vec::with_capacity(parent.ancestor_ticket_ids.len() + 1);
+        expected_ancestors.push(parent.ticket_id.clone());
+        expected_ancestors.extend(parent.ancestor_ticket_ids.iter().cloned());
+        if self.ancestor_ticket_ids != expected_ancestors {
             return Err(PolicyError::ParentSubtaskMismatch {
                 ticket_id: self.ticket_id.clone(),
                 expected: Some(parent.ticket_id.clone()),
-                actual: self.parent_ticket_id.clone(),
+                actual: self.parent_ticket_id().cloned(),
             });
         }
         self.scope.validate_narrowing(&parent.scope)
@@ -630,7 +629,12 @@ impl SubtaskScope {
     }
 
     pub fn parent_ticket_id(&self) -> Option<&TicketId> {
-        self.parent_ticket_id.as_ref()
+        self.ancestor_ticket_ids.first()
+    }
+
+    /// Returns the full ancestor ticket chain ordered from immediate parent up to the root subtask.
+    pub fn ancestor_ticket_ids(&self) -> &[TicketId] {
+        &self.ancestor_ticket_ids
     }
 
     pub fn goal_id(&self) -> &GoalId {
@@ -788,7 +792,7 @@ mod tests {
             "ticket_id": "ticket_1b",
             "goal_id": "goal_1",
             "project_id": "proj_dispatch",
-            "parent_ticket_id": "ticket_1",
+            "ancestor_ticket_ids": ["ticket_1"],
             "scope": {
                 "repositories": ["acme/dispatch"],
                 "environments": [],
@@ -820,6 +824,13 @@ mod tests {
             grandchild.validate_against_parent_and_goal(&nested_child, &goal_scope),
             Err(PolicyError::RequiresParentSubtaskValidation { .. })
         ));
+        assert_eq!(
+            grandchild.ancestor_ticket_ids(),
+            &[
+                TicketId::new("ticket_1b").unwrap(),
+                TicketId::new("ticket_1").unwrap(),
+            ]
+        );
         grandchild
             .validate_chain(&[&nested_child, &subtask_scope], &goal_scope)
             .expect("full ancestor chain validates");

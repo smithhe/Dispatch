@@ -63,7 +63,7 @@ pub enum ExecutionError {
     EmptyReason { field: &'static str },
     #[error("execution record in UnknownHold requires a non-empty hold_reason")]
     MissingHoldReason,
-    #[error("execution record in Running cannot carry a hold_reason")]
+    #[error("execution record in Running or Cancelling cannot carry a hold_reason")]
     UnexpectedHoldReason,
     #[error("non-terminal execution record cannot carry a reconciliation_note")]
     UnexpectedReconciliationNote,
@@ -72,15 +72,15 @@ pub enum ExecutionError {
 /// Authoritative request to acquire execution ownership for a ticket run.
 ///
 /// Fields are private and constructible only via [`Self::for_subtask_and_agent`], guaranteeing
-/// that `goal_id`, `ticket_id`, `parent_ticket_id`, `agent_id`, and `host_id` always come from
-/// authoritative domain objects rather than untrusted caller inputs.
+/// that `goal_id`, `ticket_id`, `ancestor_ticket_ids`, `agent_id`, and `host_id` always come
+/// from authoritative domain objects rather than untrusted caller inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecutionRequest {
     execution_id: ExecutionId,
     goal_id: GoalId,
     ticket_id: TicketId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    parent_ticket_id: Option<TicketId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ancestor_ticket_ids: Vec<TicketId>,
     agent_id: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_id: Option<HostId>,
@@ -88,9 +88,8 @@ pub struct ExecutionRequest {
 
 impl ExecutionRequest {
     /// Builds an authoritative execution request from a validated [`SubtaskScope`] and roster
-    /// [`Agent`], deriving `goal_id`, `ticket_id`, `parent_ticket_id`, `agent_id`, and `host_id`
-    /// directly from domain state so shared-host locking, `Stop Goal`, and ancestor `Stop Ticket`
-    /// controls cannot be bypassed.
+    /// [`Agent`], deriving `goal_id`, `ticket_id`, `ancestor_ticket_ids`, `agent_id`, and `host_id`
+    /// directly from domain state.
     pub fn for_subtask_and_agent(
         execution_id: ExecutionId,
         subtask: &SubtaskScope,
@@ -106,7 +105,7 @@ impl ExecutionRequest {
             execution_id,
             goal_id: subtask.goal_id().clone(),
             ticket_id: subtask.ticket_id().clone(),
-            parent_ticket_id: subtask.parent_ticket_id().cloned(),
+            ancestor_ticket_ids: subtask.ancestor_ticket_ids().to_vec(),
             agent_id: agent.id().clone(),
             host_id: agent.host_id().cloned(),
         })
@@ -125,7 +124,11 @@ impl ExecutionRequest {
     }
 
     pub fn parent_ticket_id(&self) -> Option<&TicketId> {
-        self.parent_ticket_id.as_ref()
+        self.ancestor_ticket_ids.first()
+    }
+
+    pub fn ancestor_ticket_ids(&self) -> &[TicketId] {
+        &self.ancestor_ticket_ids
     }
 
     pub fn agent_id(&self) -> &AgentId {
@@ -158,6 +161,8 @@ struct RawExecutionRecord {
     execution_id: ExecutionId,
     goal_id: GoalId,
     ticket_id: TicketId,
+    #[serde(default)]
+    ancestor_ticket_ids: Vec<TicketId>,
     agent_id: AgentId,
     #[serde(default)]
     host_id: Option<HostId>,
@@ -177,6 +182,8 @@ pub struct ExecutionRecord {
     execution_id: ExecutionId,
     goal_id: GoalId,
     ticket_id: TicketId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ancestor_ticket_ids: Vec<TicketId>,
     agent_id: AgentId,
     host_id: Option<HostId>,
     outcome: ExecutionOutcome,
@@ -199,7 +206,11 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
         if raw.outcome == ExecutionOutcome::UnknownHold && raw.hold_reason.is_none() {
             return Err(ExecutionError::MissingHoldReason);
         }
-        if raw.outcome == ExecutionOutcome::Running && raw.hold_reason.is_some() {
+        if matches!(
+            raw.outcome,
+            ExecutionOutcome::Running | ExecutionOutcome::Cancelling
+        ) && raw.hold_reason.is_some()
+        {
             return Err(ExecutionError::UnexpectedHoldReason);
         }
         if let Some(ref note) = raw.reconciliation_note
@@ -216,6 +227,7 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
             execution_id: raw.execution_id,
             goal_id: raw.goal_id,
             ticket_id: raw.ticket_id,
+            ancestor_ticket_ids: raw.ancestor_ticket_ids,
             agent_id: raw.agent_id,
             host_id: raw.host_id,
             outcome: raw.outcome,
@@ -237,6 +249,10 @@ impl ExecutionRecord {
 
     pub fn ticket_id(&self) -> &TicketId {
         &self.ticket_id
+    }
+
+    pub fn ancestor_ticket_ids(&self) -> &[TicketId] {
+        &self.ancestor_ticket_ids
     }
 
     pub fn agent_id(&self) -> &AgentId {
@@ -316,9 +332,9 @@ impl ExecutionLocks {
         Ok(())
     }
 
-    /// Resolves the agent from `roster` and derives authoritative `goal_id`, `ticket_id`,
-    /// `parent_ticket_id`, `agent_id`, and `host_id` from `subtask` and `roster` before
-    /// acquiring ownership locks.
+    /// Resolves the agent authoritatively from `roster` and derives `goal_id`, `ticket_id`,
+    /// `ancestor_ticket_ids`, `agent_id`, and `host_id` from `subtask` and `roster` before
+    /// acquiring agent, ticket, and shared-host ownership locks.
     pub fn acquire_slot_verified(
         &mut self,
         execution_id: ExecutionId,
@@ -333,9 +349,7 @@ impl ExecutionLocks {
         self.acquire_slot(request)
     }
 
-    /// Acquires the agent, ticket, and (when present) shared-host ownership locks for an
-    /// authoritative [`ExecutionRequest`] built via [`ExecutionRequest::for_subtask_and_agent`].
-    pub fn acquire_slot(
+    fn acquire_slot(
         &mut self,
         request: ExecutionRequest,
     ) -> Result<&ExecutionRecord, ExecutionError> {
@@ -357,9 +371,7 @@ impl ExecutionLocks {
         if self.stopped_tickets.contains_key(&request.ticket_id) {
             return Err(ExecutionError::TicketStopped(request.ticket_id));
         }
-        if let Some(stopped_ancestor) =
-            self.find_stopped_ancestor(request.parent_ticket_id.as_ref())
-        {
+        if let Some(stopped_ancestor) = self.find_stopped_ancestor(&request.ancestor_ticket_ids) {
             return Err(ExecutionError::TicketStopped(stopped_ancestor));
         }
         if let Some(held_by) = self.ticket_locks.get(&request.ticket_id) {
@@ -387,10 +399,16 @@ impl ExecutionLocks {
         self.ticket_goals
             .entry(request.ticket_id.clone())
             .or_insert_with(|| request.goal_id.clone());
-        if let Some(parent_ticket_id) = request.parent_ticket_id {
+
+        // Record the complete ancestor edge chain (first-write-wins, consistent with ticket_goals).
+        let mut child_cursor = &request.ticket_id;
+        for ancestor in &request.ancestor_ticket_ids {
             self.ticket_parents
-                .insert(request.ticket_id.clone(), parent_ticket_id);
+                .entry(child_cursor.clone())
+                .or_insert_with(|| ancestor.clone());
+            child_cursor = ancestor;
         }
+
         self.ticket_locks
             .insert(request.ticket_id.clone(), exec_id.clone());
         self.agent_locks
@@ -403,6 +421,7 @@ impl ExecutionLocks {
             execution_id: exec_id.clone(),
             goal_id: request.goal_id,
             ticket_id: request.ticket_id,
+            ancestor_ticket_ids: request.ancestor_ticket_ids,
             agent_id: request.agent_id,
             host_id: request.host_id,
             outcome: ExecutionOutcome::Running,
@@ -414,17 +433,19 @@ impl ExecutionLocks {
         Ok(&self.executions[&exec_id])
     }
 
-    fn find_stopped_ancestor(&self, direct_parent: Option<&TicketId>) -> Option<TicketId> {
-        let mut cursor = direct_parent;
+    fn find_stopped_ancestor(&self, ancestors: &[TicketId]) -> Option<TicketId> {
         let mut visited = BTreeSet::new();
-        while let Some(ancestor) = cursor {
-            if !visited.insert(ancestor) {
-                break;
+        for ancestor in ancestors {
+            let mut cursor = Some(ancestor);
+            while let Some(current) = cursor {
+                if !visited.insert(current) {
+                    break;
+                }
+                if self.stopped_tickets.contains_key(current) {
+                    return Some(current.clone());
+                }
+                cursor = self.ticket_parents.get(current);
             }
-            if self.stopped_tickets.contains_key(ancestor) {
-                return Some(ancestor.clone());
-            }
-            cursor = self.ticket_parents.get(ancestor);
         }
         None
     }
@@ -635,7 +656,12 @@ impl ExecutionLocks {
         let mut held_in_unknown = Vec::new();
 
         for record in self.executions.values_mut() {
-            if !target_tickets.contains(&record.ticket_id) {
+            let matches_tree = target_tickets.contains(&record.ticket_id)
+                || record
+                    .ancestor_ticket_ids
+                    .iter()
+                    .any(|ancestor| target_tickets.contains(ancestor));
+            if !matches_tree {
                 continue;
             }
             match record.outcome {
@@ -1246,21 +1272,86 @@ mod tests {
             ))
         );
 
-        let late_child = parent_subtask
+        // Grandchild derived through an undispatched middle ticket is also blocked by Stop Ticket.
+        let t_gp = fx.subtask(&g1, "t_gp");
+        let t_mid = t_gp
+            .narrow_child(TicketId::new("t_mid").unwrap(), fx.project.scope.clone())
+            .unwrap();
+        let t_leaf_running = t_mid
             .narrow_child(
-                TicketId::new("t_child_late").unwrap(),
+                TicketId::new("t_leaf_running").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let t_leaf_late = t_mid
+            .narrow_child(
+                TicketId::new("t_leaf_late").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+
+        // Dispatch `t_leaf_running` even though `t_mid` never ran.
+        locks
+            .acquire_slot_verified(
+                ExecutionId::new("run_leaf").unwrap(),
+                &t_leaf_running,
+                &AgentId::new("agent_3").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+
+        // Stopping `t_gp` transitions already-running `t_leaf_running`, propagates the stop across
+        // the tracked `t_mid -> t_gp` edge, and blocks `t_leaf_late`.
+        let gp_report = locks
+            .stop_ticket(
+                TicketId::new("t_gp").unwrap(),
+                "grandparent ticket cancelled",
+            )
+            .unwrap();
+        assert_eq!(
+            gp_report.transitioned_to_cancelling,
+            vec![ExecutionId::new("run_leaf").unwrap()]
+        );
+        assert!(matches!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_leaf_late").unwrap(),
+                &t_leaf_late,
+                &AgentId::new("agent_4").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketStopped(_))
+        ));
+
+        // Even when NEITHER `t_mid_fresh` nor any sibling ever ran before `stop_ticket(t_gp_fresh)`,
+        // `t_leaf_fresh` carries the full ancestor chain `[t_mid_fresh, t_gp_fresh]` and is blocked!
+        let t_gp_fresh = fx.subtask(&g1, "t_gp_fresh");
+        locks
+            .stop_ticket(
+                TicketId::new("t_gp_fresh").unwrap(),
+                "stopped before decomposition",
+            )
+            .unwrap();
+        let t_mid_fresh = t_gp_fresh
+            .narrow_child(
+                TicketId::new("t_mid_fresh").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let t_leaf_fresh = t_mid_fresh
+            .narrow_child(
+                TicketId::new("t_leaf_fresh").unwrap(),
                 fx.project.scope.clone(),
             )
             .unwrap();
         assert_eq!(
             locks.acquire_slot_verified(
-                ExecutionId::new("run_3").unwrap(),
-                &late_child,
-                &AgentId::new("agent_2").unwrap(),
+                ExecutionId::new("run_leaf_fresh").unwrap(),
+                &t_leaf_fresh,
+                &AgentId::new("agent_4").unwrap(),
                 &fx.roster,
             ),
             Err(ExecutionError::TicketStopped(
-                TicketId::new("t_parent").unwrap()
+                TicketId::new("t_gp_fresh").unwrap()
             ))
         );
     }

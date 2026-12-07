@@ -293,9 +293,9 @@ struct RawReviewGate {
 ///   normalized case-insensitively so casing variants cannot inflate approval counts.
 /// - Approvals are bound strictly to `head_sha`. Advancing `head_sha` immediately invalidates
 ///   approvals recorded against older commits without erasing audit history.
-/// - `RequestChanges` is sticky across commits: a reviewer whose latest decisive review (ordered
-///   by `submitted_seq`) is `RequestChanges` continues blocking merge even after new commits are
-///   pushed until that reviewer submits a newer decisive approval on `head_sha`.
+/// - `RequestChanges` is sticky across commits: any `RequestChanges` recorded on any commit
+///   continues blocking merge even after new commits are pushed until that reviewer submits a
+///   strictly newer `Approve` on `head_sha` (an `Approve` on an older commit cannot clear it).
 /// - Missing or stale verdicts can never unlock merge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawReviewGate")]
