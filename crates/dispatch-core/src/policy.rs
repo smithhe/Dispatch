@@ -191,17 +191,23 @@ impl TargetEnvironment {
     }
 
     /// Returns true when this environment name designates a production tier
-    /// (`prod`, `production`, or `prod-*`/`prod_*`/`prod.*`/`production-*`/`production_*`/`production.*`).
+    /// (matching delimiter-separated `prod` / `production` segments such as `prod`,
+    /// `production`, `us-east-prod`, `eu-production`, `app.prod`, `prod1`, while excluding
+    /// explicit non-production markers such as `non-prod`, `nonprod`, `pre-prod`, `preprod`).
     pub fn is_production_like(&self) -> bool {
-        let s = self.0.as_str();
-        s == "production"
-            || s == "prod"
-            || s.starts_with("prod-")
-            || s.starts_with("prod_")
-            || s.starts_with("prod.")
-            || s.starts_with("production-")
-            || s.starts_with("production_")
-            || s.starts_with("production.")
+        let segments: Vec<&str> = self.0.split(['-', '_', '.']).collect();
+        if segments
+            .iter()
+            .any(|&seg| matches!(seg, "nonprod" | "preprod"))
+        {
+            return false;
+        }
+        for pair in segments.windows(2) {
+            if matches!(pair[0], "non" | "pre" | "not") && is_prod_segment(pair[1]) {
+                return false;
+            }
+        }
+        segments.iter().any(|&seg| is_prod_segment(seg))
     }
 }
 
@@ -231,6 +237,16 @@ impl fmt::Display for TargetEnvironment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+fn is_prod_segment(seg: &str) -> bool {
+    if let Some(suffix) = seg.strip_prefix("production") {
+        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(suffix) = seg.strip_prefix("prod") {
+        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 /// Policy scope boundary governing allowed repositories, target environments, and action types.
@@ -446,11 +462,11 @@ impl GoalScope {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawSubtaskScope {
     ticket_id: TicketId,
     goal_id: GoalId,
     project_id: ProjectId,
-    #[serde(default)]
     ancestor_ticket_ids: Vec<TicketId>,
     scope: PolicyScope,
 }
@@ -459,15 +475,15 @@ struct RawSubtaskScope {
 ///
 /// Invariant: decomposing work into subtasks may narrow or preserve scope, never widen it.
 /// Nested subtasks retain their full `ancestor_ticket_ids` chain (ordered from immediate parent
-/// up to the top-level subtask) and must be re-validated against their ancestor chain via
-/// [`Self::validate_against_parent`] or [`Self::validate_chain`] after restoration.
+/// up to the top-level subtask). When restoring persisted subtasks, callers should use
+/// [`Self::validate_restored`] / [`Self::validate_chain`] with the authoritative persisted
+/// parent chain rather than trusting `ancestor_ticket_ids` in isolation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSubtaskScope")]
 pub struct SubtaskScope {
     ticket_id: TicketId,
     goal_id: GoalId,
     project_id: ProjectId,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ancestor_ticket_ids: Vec<TicketId>,
     scope: PolicyScope,
 }
@@ -588,6 +604,20 @@ impl SubtaskScope {
         self.validate_against_parent(parent)?;
         parent.validate_against_goal(goal)?;
         self.validate_goal_binding(goal)
+    }
+
+    /// Re-validates a restored subtask against its authoritative persisted ancestor chain
+    /// (ordered from immediate parent up to the top-level subtask; pass `&[]` only when the
+    /// authoritative ticket hierarchy confirms this ticket is top-level) and root [`GoalScope`].
+    ///
+    /// Fails closed if a persisted payload tampered with `ancestor_ticket_ids` (including trying
+    /// to clear `ancestor_ticket_ids` to `[]` for a nested ticket).
+    pub fn validate_restored(
+        &self,
+        authoritative_ancestors: &[&SubtaskScope],
+        goal: &GoalScope,
+    ) -> Result<(), PolicyError> {
+        self.validate_chain(authoritative_ancestors, goal)
     }
 
     /// Re-validates a nested subtask across its full ancestor chain (ordered from immediate parent
@@ -809,6 +839,42 @@ mod tests {
             })
         );
 
+        // Omitting `ancestor_ticket_ids` or passing an unknown legacy field fails closed on deserialize.
+        let missing_ancestors_json = r#"{
+            "ticket_id": "ticket_1b",
+            "goal_id": "goal_1",
+            "project_id": "proj_dispatch",
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo"]
+            }
+        }"#;
+        assert!(serde_json::from_str::<SubtaskScope>(missing_ancestors_json).is_err());
+
+        // Tampered payload with emptied `ancestor_ticket_ids: []` is caught by `validate_restored`
+        // when the caller supplies the authoritative persisted parent chain.
+        let emptied_ancestors_json = r#"{
+            "ticket_id": "ticket_1b",
+            "goal_id": "goal_1",
+            "project_id": "proj_dispatch",
+            "ancestor_ticket_ids": [],
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo", "push_code"]
+            }
+        }"#;
+        let tampered_top: SubtaskScope = serde_json::from_str(emptied_ancestors_json).unwrap();
+        assert_eq!(
+            tampered_top.validate_restored(&[&subtask_scope], &goal_scope),
+            Err(PolicyError::ParentSubtaskMismatch {
+                ticket_id: TicketId::new("ticket_1b").unwrap(),
+                expected: Some(TicketId::new("ticket_1").unwrap()),
+                actual: None,
+            })
+        );
+
         // Multi-level ancestor chain validation verifies every edge up to the root goal.
         let grandchild = nested_child
             .narrow_child(
@@ -921,11 +987,15 @@ mod tests {
             ))
         );
 
-        // Even when a scope contains staging and production-like environments (`prod`,
-        // `production-eu`), DeployStaging cannot target any production-like environment and
-        // DeployProduction accepts production-like environments while rejecting staging.
+        // Production-like detection covers prefixes, suffixes, infixes, and numbered tiers while
+        // excluding explicit non-production names (`non-prod`, `pre-prod`, `nonprod`, `preprod`).
         let prod_eu = TargetEnvironment::parse("production-eu").unwrap();
         let prod_short = TargetEnvironment::parse("prod").unwrap();
+        let us_east_prod = TargetEnvironment::parse("us-east-prod").unwrap();
+        let app_prod = TargetEnvironment::parse("app.prod").unwrap();
+        let prod1 = TargetEnvironment::parse("prod1").unwrap();
+        let non_prod = TargetEnvironment::parse("non-prod").unwrap();
+        let pre_prod = TargetEnvironment::parse("pre-prod").unwrap();
         let wide_deploy = PolicyScope::new(
             [],
             [
@@ -933,10 +1003,22 @@ mod tests {
                 TargetEnvironment::production(),
                 prod_eu.clone(),
                 prod_short.clone(),
+                us_east_prod.clone(),
+                app_prod.clone(),
+                prod1.clone(),
+                non_prod.clone(),
+                pre_prod.clone(),
             ],
             [ActionType::DeployStaging, ActionType::DeployProduction],
         );
-        for prod_env in [TargetEnvironment::production(), prod_eu, prod_short] {
+        for prod_env in [
+            TargetEnvironment::production(),
+            prod_eu,
+            prod_short,
+            us_east_prod,
+            app_prod,
+            prod1,
+        ] {
             assert_eq!(
                 wide_deploy.authorizes(&ScopeCheck {
                     action: ActionType::DeployStaging,
@@ -956,17 +1038,26 @@ mod tests {
                 })
                 .expect("DeployProduction allowed for production-like environment");
         }
-        assert_eq!(
-            wide_deploy.authorizes(&ScopeCheck {
-                action: ActionType::DeployProduction,
-                repository: None,
-                environment: Some(TargetEnvironment::staging()),
-            }),
-            Err(PolicyError::ActionEnvironmentMismatch {
-                action: ActionType::DeployProduction,
-                environment: TargetEnvironment::staging(),
-            })
-        );
+        for non_prod_env in [TargetEnvironment::staging(), non_prod, pre_prod] {
+            wide_deploy
+                .authorizes(&ScopeCheck {
+                    action: ActionType::DeployStaging,
+                    repository: None,
+                    environment: Some(non_prod_env.clone()),
+                })
+                .expect("DeployStaging allowed for non-production environment");
+            assert_eq!(
+                wide_deploy.authorizes(&ScopeCheck {
+                    action: ActionType::DeployProduction,
+                    repository: None,
+                    environment: Some(non_prod_env.clone()),
+                }),
+                Err(PolicyError::ActionEnvironmentMismatch {
+                    action: ActionType::DeployProduction,
+                    environment: non_prod_env,
+                })
+            );
+        }
 
         let other = PolicyScope::new(
             [RepoIdentifier::parse("acme/dispatch").unwrap()],
