@@ -582,6 +582,59 @@ impl LinearHttpClient {
         })
     }
 
+    /// Lightweight schema discovery for `watch` startup: queries only root `Subscription` fields
+    /// plus `AgentSession` / `AgentActivity` object field names (skipping `viewer.app`, `Query`,
+    /// and `Mutation` introspection).
+    pub async fn introspect_agent_watch_schema(
+        &self,
+    ) -> Result<AgentSessionSchemaReport, LinearSyncError> {
+        let mut graphql_errors = Vec::new();
+        let (_status, _date, root_body) = self
+            .post_graphql(ROOT_TYPES_INTROSPECTION_QUERY, json!({}))
+            .await?;
+        graphql_errors.extend(extract_redacted_errors(&root_body, self.auth.raw_secret()));
+
+        let subscription_type_name = root_body
+            .pointer("/data/__schema/subscriptionType/name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let mut agent_subscription_fields = Vec::new();
+        if let Some(ref sub_type) = subscription_type_name {
+            let (_status, _date, sub_body) = self
+                .post_graphql(ROOT_TYPE_SLIM_FIELDS_QUERY, json!({ "typeName": sub_type }))
+                .await?;
+            graphql_errors.extend(extract_redacted_errors(&sub_body, self.auth.raw_secret()));
+            if let Some(fields) = sub_body
+                .pointer("/data/__type/fields")
+                .and_then(Value::as_array)
+            {
+                agent_subscription_fields = fields
+                    .iter()
+                    .filter_map(parse_introspected_field)
+                    .filter(|field| field.name.to_ascii_lowercase().contains("agent"))
+                    .collect();
+            }
+        }
+
+        let agent_session_type_fields = self
+            .introspect_type_field_names("AgentSession", &mut graphql_errors)
+            .await;
+        let agent_activity_type_fields = self
+            .introspect_type_field_names("AgentActivity", &mut graphql_errors)
+            .await;
+
+        Ok(AgentSessionSchemaReport {
+            viewer_is_app: None,
+            agent_subscription_fields,
+            agent_query_fields: Vec::new(),
+            agent_mutation_fields: Vec::new(),
+            agent_session_type_fields,
+            agent_activity_type_fields,
+            graphql_errors,
+        })
+    }
+
     async fn introspect_type_field_names(
         &self,
         type_name: &str,
