@@ -421,23 +421,26 @@ async fn resolve_watch_operations(
     }
 
     // Derive `AgentSession` / `AgentActivity` watch subscriptions from the same schema-aware
-    // builder used by `probe` under a single bounded `http_timeout` deadline. If object-field
-    // introspection failed partially (returning empty type fields or GraphQL errors), fall back
-    // per-field to the rich default query so `watch` never subscribes with timestamp-less `{ id }`.
-    let discovery_result = tokio::time::timeout(config.http_timeout, async {
+    // builder used by `probe` under a single bounded `http_timeout` deadline. Object-field
+    // lookups run concurrently inside `introspect_agent_watch_schema` so a partial failure or
+    // timeout preserves already-discovered subscription roots and falls back per-field to rich
+    // defaults (never subscribing with timestamp-less `{ id }`).
+    let discovery_result = async {
         let http_client = LinearHttpClient::new(
             config.http_url.clone(),
             config.auth.clone(),
             config.http_timeout,
         )?
         .with_max_response_bytes(config.max_http_response_bytes)?;
-        let agent_schema = http_client.introspect_agent_watch_schema().await?;
+        let agent_schema = http_client
+            .introspect_agent_watch_schema(config.http_timeout)
+            .await?;
         Ok::<_, anyhow::Error>(agent_schema)
-    })
+    }
     .await;
 
     let agent_ops = match discovery_result {
-        Ok(Ok(agent_schema)) => {
+        Ok(agent_schema) => {
             if !agent_schema.graphql_errors.is_empty() {
                 tracing::warn!(
                     errors = %agent_schema.graphql_errors.join("; "),
@@ -487,17 +490,10 @@ async fn resolve_watch_operations(
             }
             ops
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             tracing::warn!(
                 error = %redact_secret_occurrences(&err.to_string(), config.auth.raw_secret()),
                 "schema introspection for watch profile failed; falling back to default AgentSession subscriptions"
-            );
-            Vec::new()
-        }
-        Err(_) => {
-            tracing::warn!(
-                timeout = ?config.http_timeout,
-                "schema introspection for watch profile timed out; falling back to default AgentSession subscriptions"
             );
             Vec::new()
         }
@@ -1591,6 +1587,10 @@ mod tests {
                                         "type": { "name": "AgentSession", "kind": "OBJECT" }
                                     },
                                     {
+                                        "name": "agentSessionPrompted",
+                                        "type": { "name": "AgentSession", "kind": "OBJECT" }
+                                    },
+                                    {
                                         "name": "agentActivityCreated",
                                         "type": { "name": "AgentActivity", "kind": "OBJECT" }
                                     }
@@ -1638,14 +1638,14 @@ mod tests {
         let ops = resolve_watch_operations(&cfg, SubscriptionProfile::AgentSession, None)
             .await
             .expect("resolve");
-        assert_eq!(ops.len(), 2);
-        // AgentSession fell back to rich default selection with `createdAt updatedAt` instead of `{ id }`.
-        let session_op = ops
-            .iter()
-            .find(|o| o.id == "agent-session-created")
-            .expect("session op");
-        assert!(session_op.payload.query.contains("createdAt"));
-        assert!(session_op.payload.query.contains("updatedAt"));
+        assert_eq!(ops.len(), 3);
+        // Both `agentSessionCreated` and `agentSessionPrompted` fell back to rich default
+        // selections with `createdAt updatedAt` instead of `{ id }`.
+        for id in ["agent-session-created", "agent-session-prompted"] {
+            let session_op = ops.iter().find(|o| o.id == id).expect("session op");
+            assert!(session_op.payload.query.contains("createdAt"));
+            assert!(session_op.payload.query.contains("updatedAt"));
+        }
         // AgentActivity kept its schema-validated selection.
         let activity_op = ops
             .iter()

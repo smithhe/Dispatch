@@ -582,16 +582,26 @@ impl LinearHttpClient {
         })
     }
 
-    /// Lightweight schema discovery for `watch` startup: queries only root `Subscription` fields
-    /// plus `AgentSession` / `AgentActivity` object field names (skipping `viewer.app`, `Query`,
-    /// and `Mutation` introspection).
+    /// Lightweight schema discovery for `watch` startup under a single `total_timeout` deadline:
+    /// queries root `Subscription` fields, then fetches `AgentSession` and `AgentActivity` object
+    /// field names concurrently within the remaining budget so a slow object-field lookup never
+    /// discards already-discovered subscription roots.
     pub async fn introspect_agent_watch_schema(
         &self,
+        total_timeout: Duration,
     ) -> Result<AgentSessionSchemaReport, LinearSyncError> {
+        let deadline = tokio::time::Instant::now() + total_timeout;
         let mut graphql_errors = Vec::new();
-        let (_status, _date, root_body) = self
-            .post_graphql(ROOT_TYPES_INTROSPECTION_QUERY, json!({}))
-            .await?;
+        let (_status, _date, root_body) = tokio::time::timeout_at(
+            deadline,
+            self.post_graphql(ROOT_TYPES_INTROSPECTION_QUERY, json!({})),
+        )
+        .await
+        .map_err(|_| {
+            LinearSyncError::Http(format!(
+                "watch schema root discovery timed out after {total_timeout:?}"
+            ))
+        })??;
         graphql_errors.extend(extract_redacted_errors(&root_body, self.auth.raw_secret()));
 
         let subscription_type_name = root_body
@@ -601,9 +611,16 @@ impl LinearHttpClient {
 
         let mut agent_subscription_fields = Vec::new();
         if let Some(ref sub_type) = subscription_type_name {
-            let (_status, _date, sub_body) = self
-                .post_graphql(ROOT_TYPE_SLIM_FIELDS_QUERY, json!({ "typeName": sub_type }))
-                .await?;
+            let (_status, _date, sub_body) = tokio::time::timeout_at(
+                deadline,
+                self.post_graphql(ROOT_TYPE_SLIM_FIELDS_QUERY, json!({ "typeName": sub_type })),
+            )
+            .await
+            .map_err(|_| {
+                LinearSyncError::Http(format!(
+                    "watch Subscription fields discovery timed out after {total_timeout:?}"
+                ))
+            })??;
             graphql_errors.extend(extract_redacted_errors(&sub_body, self.auth.raw_secret()));
             if let Some(fields) = sub_body
                 .pointer("/data/__type/fields")
@@ -617,12 +634,39 @@ impl LinearHttpClient {
             }
         }
 
-        let agent_session_type_fields = self
-            .introspect_type_field_names("AgentSession", &mut graphql_errors)
-            .await;
-        let agent_activity_type_fields = self
-            .introspect_type_field_names("AgentActivity", &mut graphql_errors)
-            .await;
+        let mut session_errors = Vec::new();
+        let mut activity_errors = Vec::new();
+        let (session_res, activity_res) = tokio::join!(
+            tokio::time::timeout_at(
+                deadline,
+                self.introspect_type_field_names("AgentSession", &mut session_errors),
+            ),
+            tokio::time::timeout_at(
+                deadline,
+                self.introspect_type_field_names("AgentActivity", &mut activity_errors),
+            ),
+        );
+        graphql_errors.extend(session_errors);
+        graphql_errors.extend(activity_errors);
+
+        let agent_session_type_fields = match session_res {
+            Ok(fields) => fields,
+            Err(_) => {
+                graphql_errors.push(format!(
+                    "AgentSession field discovery timed out after {total_timeout:?}"
+                ));
+                Vec::new()
+            }
+        };
+        let agent_activity_type_fields = match activity_res {
+            Ok(fields) => fields,
+            Err(_) => {
+                graphql_errors.push(format!(
+                    "AgentActivity field discovery timed out after {total_timeout:?}"
+                ));
+                Vec::new()
+            }
+        };
 
         Ok(AgentSessionSchemaReport {
             viewer_is_app: None,

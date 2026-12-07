@@ -145,10 +145,16 @@ pub fn default_agent_session_subscriptions() -> Vec<SubscriptionOperation> {
 }
 
 /// Returns the default `AgentSession` / `AgentActivity` subscription operation matching
-/// `root_field_name` exactly.
+/// `root_field_name` exactly (including `agentSessionPrompted` when advertised by a server schema).
 pub fn default_agent_session_subscription_for_field(
     root_field_name: &str,
 ) -> Option<SubscriptionOperation> {
+    if root_field_name == "agentSessionPrompted" {
+        return Some(SubscriptionOperation::new(
+            "agent-session-prompted",
+            "subscription DispatchAgentSessionPrompted { agentSessionPrompted { id createdAt updatedAt status issue { id } } }",
+        ));
+    }
     DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS
         .iter()
         .find(|(root_field, _, _)| *root_field == root_field_name)
@@ -1588,6 +1594,7 @@ impl LinearSubscriptionClient {
                                                             &mut pending_catchup,
                                                             &live_watermarks,
                                                             &unseen_resource_floors,
+                                                            tracked_resources,
                                                             &affected,
                                                         );
                                                         catchup_retry_sleep = None;
@@ -1632,6 +1639,7 @@ impl LinearSubscriptionClient {
                                                             &mut pending_catchup,
                                                             &live_watermarks,
                                                             &unseen_resource_floors,
+                                                            tracked_resources,
                                                             &affected,
                                                         );
                                                         catchup_retry_sleep = None;
@@ -1713,6 +1721,7 @@ impl LinearSubscriptionClient {
                     &mut pending_catchup,
                     &live_watermarks,
                     &unseen_resource_floors,
+                    tracked_resources,
                     tracked_resources,
                 );
             }
@@ -1860,11 +1869,12 @@ fn record_disconnect_floor(
     live_watermarks: &ResourceWatermarks,
     unseen_resource_floors: &UnseenResourceFloors,
     tracked_resources: &[ResourceKind],
+    target_resources: &[ResourceKind],
 ) {
     let live_min = live_watermarks
         .select_resources(tracked_resources)
         .overall_min();
-    for &resource in tracked_resources {
+    for &resource in target_resources {
         if pending_catchup.get(resource).is_some() {
             continue;
         }
@@ -2532,8 +2542,9 @@ fn extract_subscription_events_detailed(
 
         // Always use the canonical cross-source dedupe key so live events with an envelope
         // `eventId` deduplicate cleanly against HTTP catch-up records, while distinguishing
-        // `prompted` events (including distinct envelope `eventId`s sharing `updatedAt`) so
-        // neither `agentSessionUpdated` / catch-up nor same-second follow-up prompts collapse.
+        // `prompted` events (using a timestamp-independent `(resource, entity_id, event_id)` key
+        // when an envelope `eventId` is present so same-timestamp distinct prompts never collapse
+        // and timestamp-less replays of the same `eventId` still deduplicate).
         let envelope_event_id = obj
             .get("eventId")
             .and_then(Value::as_str)
@@ -2543,7 +2554,10 @@ fn extract_subscription_events_detailed(
             NormalizedLinearEvent::build_dedupe_key(resource, &entity_id, updated_at);
         let (dedupe_key, secondary_dedupe_key) = if is_prompted_action(&action) {
             match envelope_event_id {
-                Some(event_id) => (format!("{canonical_key}:prompted:{event_id}"), None),
+                Some(event_id) => (
+                    format!("{}:{}:prompted:{event_id}", resource.as_str(), entity_id),
+                    None,
+                ),
                 None => (format!("{canonical_key}:prompted"), None),
             }
         } else {
@@ -2587,7 +2601,9 @@ fn inferred_resubscribe_resources(
         return Vec::new();
     };
     let kind = match classify_resource_name(&op.id) {
-        ResourceKind::Unknown => classify_resource_name(&op.payload.query),
+        ResourceKind::Unknown => extract_single_root_selection_field(&op.payload.query)
+            .map(classify_resource_name)
+            .unwrap_or(ResourceKind::Unknown),
         known => known,
     };
     match kind {
@@ -2595,6 +2611,160 @@ fn inferred_resubscribe_resources(
         specific if tracked_resources.contains(&specific) => vec![specific],
         _ => Vec::new(),
     }
+}
+
+/// Extracts the single top-level root field name from a GraphQL subscription selection set,
+/// skipping operation headers, variable/argument parentheses, comments, strings, directives,
+/// aliases, and nested selection sets. Returns `None` if zero or multiple root fields (or
+/// top-level fragments) are present so callers fall back conservatively.
+fn extract_single_root_selection_field(query: &str) -> Option<&str> {
+    let bytes = query.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+
+    let skip_ws_and_comments = |idx: &mut usize| {
+        while *idx < len {
+            if bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',' {
+                *idx += 1;
+            } else if bytes[*idx] == b'#' {
+                while *idx < len && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    };
+
+    let skip_string = |idx: &mut usize| {
+        if *idx + 2 < len && &bytes[*idx..*idx + 3] == b"\"\"\"" {
+            *idx += 3;
+            while *idx + 2 < len {
+                if bytes[*idx] == b'\\' && *idx + 3 < len {
+                    *idx += 2;
+                    continue;
+                }
+                if &bytes[*idx..*idx + 3] == b"\"\"\"" {
+                    *idx += 3;
+                    return;
+                }
+                *idx += 1;
+            }
+            *idx = len;
+        } else {
+            *idx += 1;
+            while *idx < len {
+                if bytes[*idx] == b'\\' {
+                    *idx = (*idx + 2).min(len);
+                    continue;
+                }
+                if bytes[*idx] == b'"' {
+                    *idx += 1;
+                    return;
+                }
+                *idx += 1;
+            }
+        }
+    };
+
+    let skip_parens = |idx: &mut usize| {
+        let mut paren_depth = 1_usize;
+        *idx += 1;
+        while *idx < len && paren_depth > 0 {
+            match bytes[*idx] {
+                b'"' => skip_string(idx),
+                b'#' => {
+                    while *idx < len && bytes[*idx] != b'\n' {
+                        *idx += 1;
+                    }
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    *idx += 1;
+                }
+                b')' => {
+                    paren_depth -= 1;
+                    *idx += 1;
+                }
+                _ => *idx += 1,
+            }
+        }
+    };
+
+    let scan_ident = |idx: &mut usize| -> Option<&str> {
+        if *idx >= len || !(bytes[*idx].is_ascii_alphabetic() || bytes[*idx] == b'_') {
+            return None;
+        }
+        let start = *idx;
+        *idx += 1;
+        while *idx < len && (bytes[*idx].is_ascii_alphanumeric() || bytes[*idx] == b'_') {
+            *idx += 1;
+        }
+        Some(&query[start..*idx])
+    };
+
+    // Advance to the opening `{` of the top-level selection set.
+    while i < len {
+        skip_ws_and_comments(&mut i);
+        if i >= len {
+            return None;
+        }
+        match bytes[i] {
+            b'"' => skip_string(&mut i),
+            b'(' => skip_parens(&mut i),
+            b'{' => {
+                i += 1;
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut depth = 1_usize;
+    let mut root_field: Option<&str> = None;
+    while i < len && depth > 0 {
+        skip_ws_and_comments(&mut i);
+        if i >= len {
+            return None;
+        }
+        match bytes[i] {
+            b'"' => skip_string(&mut i),
+            b'(' => skip_parens(&mut i),
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'@' => {
+                i += 1;
+                let _ = scan_ident(&mut i);
+                skip_ws_and_comments(&mut i);
+                if i < len && bytes[i] == b'(' {
+                    skip_parens(&mut i);
+                }
+            }
+            b'.' if depth == 1 => return None,
+            _ if depth == 1 => {
+                let mut field_name = scan_ident(&mut i)?;
+                skip_ws_and_comments(&mut i);
+                if i < len && bytes[i] == b':' {
+                    i += 1;
+                    skip_ws_and_comments(&mut i);
+                    field_name = scan_ident(&mut i)?;
+                }
+                if root_field.is_some() {
+                    return None;
+                }
+                root_field = Some(field_name);
+            }
+            _ => i += 1,
+        }
+    }
+
+    if depth == 0 { root_field } else { None }
 }
 
 fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> ResourceKind {
@@ -2609,9 +2779,15 @@ fn infer_resource_kind(explicit_type: Option<&str>, root_field: &str) -> Resourc
 
 fn classify_resource_name(raw: &str) -> ResourceKind {
     let candidate = raw.to_ascii_lowercase();
-    if candidate.contains("agentactivity") || candidate.contains("agent_activity") {
+    if candidate.contains("agentactivity")
+        || candidate.contains("agent_activity")
+        || candidate.contains("agent-activity")
+    {
         ResourceKind::AgentActivity
-    } else if candidate.contains("agentsession") || candidate.contains("agent_session") {
+    } else if candidate.contains("agentsession")
+        || candidate.contains("agent_session")
+        || candidate.contains("agent-session")
+    {
         ResourceKind::AgentSession
     } else if candidate.contains("comment") {
         ResourceKind::Comment
@@ -3496,6 +3672,11 @@ mod tests {
         assert!(default_agent_session_subscription_for_field("agentSessionCreated").is_some());
         assert!(default_agent_session_subscription_for_field("agentSessionUpdated").is_some());
         assert!(default_agent_session_subscription_for_field("agentActivityCreated").is_some());
+        let prompted_default = default_agent_session_subscription_for_field("agentSessionPrompted")
+            .expect("agentSessionPrompted default fallback");
+        assert_eq!(prompted_default.id, "agent-session-prompted");
+        assert!(prompted_default.payload.query.contains("createdAt"));
+        assert!(prompted_default.payload.query.contains("updatedAt"));
 
         // `agentSessionPrompted` carries a `:prompted` dedupe discriminator so a sibling
         // `agentSessionUpdated` event with the same `updatedAt` never suppresses it.
@@ -3547,12 +3728,38 @@ mod tests {
         let p1 = extract_subscription_events_detailed("sub", &prompted_env_1, observed);
         let p2 = extract_subscription_events_detailed("sub", &prompted_env_2, observed);
         assert_ne!(p1[0].event.dedupe_key, p2[0].event.dedupe_key);
-        assert!(p1[0].event.dedupe_key.ends_with(":prompted:evt-prompt-1"));
-        assert!(p2[0].event.dedupe_key.ends_with(":prompted:evt-prompt-2"));
+        assert_eq!(
+            p1[0].event.dedupe_key,
+            "agent_session:as-100:prompted:evt-prompt-1"
+        );
+        assert_eq!(
+            p2[0].event.dedupe_key,
+            "agent_session:as-100:prompted:evt-prompt-2"
+        );
         assert!(p1[0].secondary_dedupe_key.is_none());
         assert!(p2[0].secondary_dedupe_key.is_none());
 
-        // Untracked `AgentActivity` resubscribes must not invalidate tracked catch-up floors.
+        // A timestamp-less `prompted` envelope replay with the same `eventId` at two different
+        // `observed_at` timestamps must still produce the exact same dedupe key.
+        let prompted_no_ts = json!({
+            "data": {
+                "agentSessionEvent": {
+                    "action": "prompted",
+                    "type": "AgentSession",
+                    "eventId": "evt-no-ts",
+                    "data": { "id": "as-100" }
+                }
+            }
+        });
+        let replay_a = extract_subscription_events_detailed("sub", &prompted_no_ts, observed);
+        let replay_b = extract_subscription_events_detailed(
+            "sub",
+            &prompted_no_ts,
+            observed + ChronoDuration::seconds(2),
+        );
+        assert_eq!(replay_a[0].event.dedupe_key, replay_b[0].event.dedupe_key);
+
+        // Hyphenated IDs and root-field-only query extraction avoid nested-field misclassification.
         let activity_op = SubscriptionOperation::new(
             "agent-activity-created",
             "subscription { agentActivityCreated { id createdAt } }",
@@ -3561,12 +3768,60 @@ mod tests {
             inferred_resubscribe_resources(Some(&activity_op), AGENT_SESSION_CATCHUP_RESOURCES)
                 .is_empty()
         );
-        let issue_op =
-            SubscriptionOperation::new("sub-1", "subscription { issueUpdated { id updatedAt } }");
+        let session_op = SubscriptionOperation::new(
+            "agent-session-created",
+            "subscription { agentSessionCreated { id activities { id } } }",
+        );
         assert_eq!(
-            inferred_resubscribe_resources(Some(&issue_op), CORE_CATCHUP_RESOURCES),
+            inferred_resubscribe_resources(Some(&session_op), AGENT_SESSION_CATCHUP_RESOURCES),
+            vec![ResourceKind::AgentSession]
+        );
+        let issue_with_nested_project = SubscriptionOperation::new(
+            "sub-1",
+            "subscription { issueUpdated { id updatedAt project { id } } }",
+        );
+        assert_eq!(
+            inferred_resubscribe_resources(
+                Some(&issue_with_nested_project),
+                CORE_CATCHUP_RESOURCES,
+            ),
             vec![ResourceKind::Issue]
         );
+        let multi_root = SubscriptionOperation::new(
+            "sub-1",
+            "subscription { issueUpdated { id } commentCreated { id } }",
+        );
+        assert_eq!(
+            inferred_resubscribe_resources(Some(&multi_root), CORE_CATCHUP_RESOURCES),
+            CORE_CATCHUP_RESOURCES.to_vec()
+        );
+
+        // `record_disconnect_floor` clamps unseen target resources against sibling `live_min` from
+        // full `tracked_resources`, while only writing pending floors for `target_resources`.
+        let sibling_live_ts = observed - ChronoDuration::seconds(30);
+        let skewed_unseen_ts = observed + ChronoDuration::seconds(10);
+        let mut live_wm = ResourceWatermarks::default();
+        live_wm.observe(ResourceKind::Comment, sibling_live_ts);
+        let mut unseen = UnseenResourceFloors::default();
+        unseen.set(
+            ResourceKind::Issue,
+            Some(UnseenFloor {
+                ts: skewed_unseen_ts,
+                source: FloorSource::LocalFallback,
+                captured_at: Instant::now(),
+            }),
+        );
+        let mut pending = ResourceWatermarks::default();
+        record_disconnect_floor(
+            &mut pending,
+            &live_wm,
+            &unseen,
+            CORE_CATCHUP_RESOURCES,
+            &[ResourceKind::Issue],
+        );
+        assert_eq!(pending.issues, Some(sibling_live_ts));
+        assert!(pending.comments.is_none());
+        assert!(pending.projects.is_none());
 
         // `build_agent_subscription_probe_operations` validates selections against introspected
         // fields (including `{ id }` object fields when present, omitting speculative `updatedAt`
