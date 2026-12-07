@@ -1,0 +1,333 @@
+import Base
+import ./model/slot_mutex.bend as Slot
+import ./model/outcome_hold.bend as Hold
+import ./model/goal_scope.bend as GoalScope
+import ./model/review_gate.bend as Gate
+
+# ============================================================================
+# Invariant 1: Single active execution slot per agent & shared-host mutex
+# ============================================================================
+
+# Hermes runtimes default to a serialized SharedHost profile.
+law hermes_uses_shared_host:
+  for +host_id: Nat
+  {Slot.default_host_profile(Slot.Hermes{}, host_id)
+    == Slot.SharedHost{host_id} : Slot.HostProfile}
+
+# A busy agent cannot acquire a second concurrent execution slot.
+law busy_agent_acquire_rejected:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +aid: Nat
+  for +host: Slot.HostProfile
+  for +eid: Nat
+  for busy: {Slot.has_agent_slot(slots, aid) == True{} : Bool}
+  {Slot.is_acquired(Slot.try_acquire(slots, Slot.ActiveSlot{aid, host, eid}))
+    == False{} : Bool}
+
+# A busy SharedHost rejects any concurrent acquisition on that host, even for
+# a different agent (e.g. serialized Hermes host runs).
+law busy_shared_host_rejected:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +aid: Nat
+  for +hid: Nat
+  for +eid: Nat
+  for busy: {Slot.has_host_slot(slots, hid) == True{} : Bool}
+  {Slot.is_acquired(Slot.try_acquire(slots, Slot.ActiveSlot{aid, Slot.SharedHost{hid}, eid}))
+    == False{} : Bool}
+
+# Acquiring a slot preserves the <= 1 active slot invariant for every agent.
+law acquire_preserves_single_agent_slot:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +req: Slot.ActiveSlot
+  for +agent_id: Nat
+  for inv: {Nat.is_le(Slot.count_agent_slots(slots, agent_id), 1n) == True{} : Bool}
+  {Nat.is_le(
+    Slot.count_agent_slots(Slot.result_slots(Slot.try_acquire(slots, req)), agent_id),
+    1n) == True{} : Bool}
+
+# Acquiring a slot preserves the <= 1 active slot mutex for every shared host.
+law acquire_preserves_shared_host_mutex:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +req: Slot.ActiveSlot
+  for +host_id: Nat
+  for inv: {Nat.is_le(Slot.count_host_slots(slots, host_id), 1n) == True{} : Bool}
+  {Nat.is_le(
+    Slot.count_host_slots(Slot.result_slots(Slot.try_acquire(slots, req)), host_id),
+    1n) == True{} : Bool}
+
+# Releasing a slot never increases any agent's active slot count.
+law release_never_increases_agent_slots:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +exec_id: Nat
+  for +agent_id: Nat
+  {Nat.is_le(
+    Slot.count_agent_slots(Slot.release_slot(slots, exec_id), agent_id),
+    Slot.count_agent_slots(slots, agent_id)) == True{} : Bool}
+
+# Releasing a slot never increases any shared host's active slot count.
+law release_never_increases_host_slots:
+  for +slots: List<&2, Slot.ActiveSlot>
+  for +exec_id: Nat
+  for +host_id: Nat
+  {Nat.is_le(
+    Slot.count_host_slots(Slot.release_slot(slots, exec_id), host_id),
+    Slot.count_host_slots(slots, host_id)) == True{} : Bool}
+
+# Non-vacuity witness: distinct agents on Isolated hosts and distinct SharedHosts
+# run concurrently, while a second run on the same SharedHost is rejected.
+law valid_isolated_and_distinct_host_runs:
+  {Bool.and(
+    Slot.is_acquired(
+      Slot.try_acquire(
+        Con{Slot.ActiveSlot{1n, Slot.Isolated{}, 10n}, Nil{}},
+        Slot.ActiveSlot{2n, Slot.Isolated{}, 11n})),
+    Bool.and(
+      Slot.is_acquired(
+        Slot.try_acquire(
+          Con{Slot.ActiveSlot{1n, Slot.SharedHost{1n}, 20n}, Nil{}},
+          Slot.ActiveSlot{2n, Slot.SharedHost{2n}, 21n})),
+      Bool.not(
+        Slot.is_acquired(
+          Slot.try_acquire(
+            Con{Slot.ActiveSlot{1n, Slot.SharedHost{1n}, 20n}, Nil{}},
+            Slot.ActiveSlot{2n, Slot.SharedHost{1n}, 22n})))))
+    == True{} : Bool}
+
+
+# ============================================================================
+# Invariant 2: Unknown / Cancelling execution outcomes remain held
+# ============================================================================
+
+# Cancelling never releases the execution slot.
+law cancelling_never_releases:
+  {Hold.allows_slot_release(Hold.Cancelling{}) == False{} : Bool}
+
+# UnknownHold never releases the execution slot.
+law unknown_hold_never_releases:
+  {Hold.allows_slot_release(Hold.UnknownHold{}) == False{} : Bool}
+
+# Neither Cancelling nor UnknownHold ever permits auto-replay.
+law uncertain_states_never_auto_replay:
+  for +s: Hold.ExecutionState
+  for held: {Hold.is_uncertain_held(s) == True{} : Bool}
+  {Hold.allows_auto_replay(s) == False{} : Bool}
+
+# Only confirmed terminal states (Completed, Failed, Cancelled) release ownership.
+law only_confirmed_terminals_release:
+  for +s: Hold.ExecutionState
+  {Hold.allows_slot_release(s) == Hold.is_confirmed_terminal(s) : Bool}
+
+# Every execution transition preserves SlotRecord safety (ownership + auto-replay).
+law step_preserves_record_safety:
+  for +rec: Hold.SlotRecord
+  for ev: Hold.ExecutionEvent
+  for safe: {Hold.record_safe(rec) == True{} : Bool}
+  {Hold.record_safe(Hold.step_execution(rec, ev)) == True{} : Bool}
+
+# Attempting auto-replay while Cancelling leaves state held and auto_replay False.
+law cancelling_ignores_auto_replay:
+  {Hold.step_execution(
+    Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}},
+    Hold.AttemptAutoReplay{})
+    == Hold.SlotRecord{Hold.Cancelling{}, Hold.Held{}, False{}} : Hold.SlotRecord}
+
+# Attempting auto-replay while UnknownHold leaves state held and auto_replay False.
+law unknown_hold_ignores_auto_replay:
+  {Hold.step_execution(
+    Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}},
+    Hold.AttemptAutoReplay{})
+    == Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}} : Hold.SlotRecord}
+
+# Leaving UnknownHold to Released ownership requires an explicit reconciliation event.
+law unknown_hold_releases_only_on_reconcile:
+  for +ev: Hold.ExecutionEvent
+  for rel: {Hold.ownership_is_released(
+    Hold.record_ownership(
+      Hold.step_execution(
+        Hold.SlotRecord{Hold.UnknownHold{}, Hold.Held{}, False{}},
+        ev))) == True{} : Bool}
+  {Hold.is_reconciliation_event(ev) == True{} : Bool}
+
+# Non-vacuity witness: Running -> TransportLost -> UnknownHold (Held) ->
+# ReconcileCancelled -> Cancelled (Released).
+law valid_reconcile_releases_ownership:
+  {Hold.step_execution(
+    Hold.step_execution(Hold.start_execution(), Hold.TransportLost{}),
+    Hold.ReconcileCancelled{})
+    == Hold.SlotRecord{Hold.Cancelled{}, Hold.Released{}, False{}} : Hold.SlotRecord}
+
+
+# ============================================================================
+# Invariant 3: Stop Goal & scope-narrowing monotonicity
+# ============================================================================
+
+# A stopped goal blocks any individual child/subtask dispatch.
+law stopped_goal_blocks_child:
+  for scope: GoalScope.Scope
+  for child: GoalScope.ChildTask
+  {GoalScope.can_dispatch_child(GoalScope.Goal{GoalScope.Stopped{}, scope}, child)
+    == False{} : Bool}
+
+# Once a goal is stopped, zero queued child/subtask dispatches can start.
+law stopped_goal_zero_dispatches:
+  for g: GoalScope.Goal
+  for tasks: List<&2, GoalScope.ChildTask>
+  {GoalScope.count_started_dispatches(GoalScope.stop_goal(g), tasks) == 0n : Nat}
+
+# Strict checked decomposition only succeeds when child scope is within parent scope.
+law checked_decompose_never_widens:
+  for +parent: GoalScope.Scope
+  for +req: GoalScope.Scope
+  for +child: GoalScope.Scope
+  for ok: {GoalScope.decompose_scope(parent, req) == Some{child} : Maybe<&2, GoalScope.Scope>}
+  {GoalScope.scope_within(child, parent) == True{} : Bool}
+
+# Clamping decomposition always yields a scope within parent scope.
+law clamped_decompose_never_widens:
+  for +parent: GoalScope.Scope
+  for req: GoalScope.Scope
+  {GoalScope.scope_within(GoalScope.clamp_scope(parent, req), parent) == True{} : Bool}
+
+# Multi-level decomposition (project -> goal -> child task) is transitive.
+law scope_narrowing_transitive:
+  for leaf: GoalScope.Scope
+  for +mid: GoalScope.Scope
+  for +root: GoalScope.Scope
+  for lm: {GoalScope.scope_within(leaf, mid) == True{} : Bool}
+  for mr: {GoalScope.scope_within(mid, root) == True{} : Bool}
+  {GoalScope.scope_within(leaf, root) == True{} : Bool}
+
+# Requesting an unauthorized repository blocks child dispatch.
+law widened_repo_blocks_dispatch:
+  for +x: Nat
+  for +cr: List<&2, Nat>
+  for ce: List<&2, Nat>
+  for ca: List<&2, Nat>
+  for +pr: List<&2, Nat>
+  for pe: List<&2, Nat>
+  for pa: List<&2, Nat>
+  for tid: Nat
+  for in_child: {GoalScope.nat_mem(x, cr) == True{} : Bool}
+  for not_in_parent: {GoalScope.nat_mem(x, pr) == False{} : Bool}
+  {GoalScope.can_dispatch_child(
+    GoalScope.Goal{GoalScope.Active{}, GoalScope.Scope{pr, pe, pa}},
+    GoalScope.ChildTask{tid, GoalScope.Scope{cr, ce, ca}}) == False{} : Bool}
+
+# Requesting an unauthorized environment blocks child dispatch.
+law widened_env_blocks_dispatch:
+  for +x: Nat
+  for cr: List<&2, Nat>
+  for +ce: List<&2, Nat>
+  for ca: List<&2, Nat>
+  for pr: List<&2, Nat>
+  for +pe: List<&2, Nat>
+  for pa: List<&2, Nat>
+  for tid: Nat
+  for in_child: {GoalScope.nat_mem(x, ce) == True{} : Bool}
+  for not_in_parent: {GoalScope.nat_mem(x, pe) == False{} : Bool}
+  {GoalScope.can_dispatch_child(
+    GoalScope.Goal{GoalScope.Active{}, GoalScope.Scope{pr, pe, pa}},
+    GoalScope.ChildTask{tid, GoalScope.Scope{cr, ce, ca}}) == False{} : Bool}
+
+# Requesting an unauthorized action type blocks child dispatch.
+law widened_action_blocks_dispatch:
+  for +x: Nat
+  for cr: List<&2, Nat>
+  for ce: List<&2, Nat>
+  for +ca: List<&2, Nat>
+  for pr: List<&2, Nat>
+  for pe: List<&2, Nat>
+  for +pa: List<&2, Nat>
+  for tid: Nat
+  for in_child: {GoalScope.nat_mem(x, ca) == True{} : Bool}
+  for not_in_parent: {GoalScope.nat_mem(x, pa) == False{} : Bool}
+  {GoalScope.can_dispatch_child(
+    GoalScope.Goal{GoalScope.Active{}, GoalScope.Scope{pr, pe, pa}},
+    GoalScope.ChildTask{tid, GoalScope.Scope{cr, ce, ca}}) == False{} : Bool}
+
+# Non-vacuity witness: active goal permits narrowed child dispatch, and
+# stop_goal immediately blocks that same child.
+law valid_narrowed_dispatch_allowed:
+  {Bool.and(
+    GoalScope.can_dispatch_child(
+      GoalScope.Goal{GoalScope.Active{}, GoalScope.Scope{[1n, 2n], [10n, 20n], [100n, 101n]}},
+      GoalScope.ChildTask{1n, GoalScope.Scope{[1n], [10n], [100n]}}),
+    Bool.not(
+      GoalScope.can_dispatch_child(
+        GoalScope.stop_goal(
+          GoalScope.Goal{GoalScope.Active{}, GoalScope.Scope{[1n, 2n], [10n, 20n], [100n, 101n]}}),
+        GoalScope.ChildTask{1n, GoalScope.Scope{[1n], [10n], [100n]}})))
+    == True{} : Bool}
+
+
+# ============================================================================
+# Invariant 4: SHA-bound review-gate monotonicity
+# ============================================================================
+
+# Missing review verdicts never satisfy the merge gate.
+law missing_verdicts_blocks_merge:
+  for sha: Nat
+  for +req: Nat
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, Nil{}}, req) == False{} : Bool}
+
+# Zero required approvals cannot bypass the merge gate.
+law zero_required_approvals_rejected:
+  for pr: Gate.PrState
+  {Gate.merge_gate_satisfied(pr, 0n) == False{} : Bool}
+
+# Approvals bound only to stale head SHAs never satisfy the current merge gate.
+law stale_approvals_never_satisfy_gate:
+  for +reviews: List<&2, Gate.ReviewRecord>
+  for +sha: Nat
+  for +req: Nat
+  for stale: {Gate.all_reviews_stale(reviews, sha) == True{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, reviews}, req) == False{} : Bool}
+
+# Comment or RequestChanges verdicts alone (no Approve) never satisfy the merge gate.
+law no_approvals_never_satisfy_gate:
+  for +reviews: List<&2, Gate.ReviewRecord>
+  for +sha: Nat
+  for +req: Nat
+  for none: {Gate.no_approvals_present(reviews) == True{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, reviews}, req) == False{} : Bool}
+
+# A fresh RequestChanges on the current head SHA blocks merge even with approvals.
+law request_changes_blocks_merge:
+  for +reviews: List<&2, Gate.ReviewRecord>
+  for +sha: Nat
+  for +req: Nat
+  for blocked: {Gate.has_blocking_review(reviews, sha) == True{} : Bool}
+  {Gate.merge_gate_satisfied(Gate.PrState{sha, reviews}, req) == False{} : Bool}
+
+# Pushing a strictly newer head SHA invalidates all prior-SHA approvals.
+law new_head_sha_invalidates_prior_approvals:
+  for old_sha: Nat
+  for +reviews: List<&2, Gate.ReviewRecord>
+  for +new_sha: Nat
+  for +req: Nat
+  for older: {Gate.all_reviews_older_than(reviews, new_sha) == True{} : Bool}
+  {Gate.merge_gate_satisfied(
+    Gate.push_new_head(Gate.PrState{old_sha, reviews}, new_sha),
+    req) == False{} : Bool}
+
+# Non-vacuity witness: fresh Approve on SHA 10n opens gate; pushing SHA 11n
+# closes gate; fresh Approve on SHA 11n re-opens gate.
+law valid_fresh_approval_satisfies_then_push_invalidates:
+  {Bool.and(
+    Gate.merge_gate_satisfied(
+      Gate.PrState{10n, Con{Gate.ReviewRecord{1n, 10n, Gate.Approve{}}, Nil{}}},
+      1n),
+    Bool.and(
+      Bool.not(
+        Gate.merge_gate_satisfied(
+          Gate.push_new_head(
+            Gate.PrState{10n, Con{Gate.ReviewRecord{1n, 10n, Gate.Approve{}}, Nil{}}},
+            11n),
+          1n)),
+      Gate.merge_gate_satisfied(
+        Gate.PrState{
+          11n,
+          Con{Gate.ReviewRecord{1n, 11n, Gate.Approve{}},
+            Con{Gate.ReviewRecord{1n, 10n, Gate.Approve{}}, Nil{}}}},
+        1n)))
+    == True{} : Bool}
