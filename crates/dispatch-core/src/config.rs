@@ -1,42 +1,15 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::{Host, Url};
 
 use crate::guardrails::{ExecutionGuardrails, GoalGuardrails, GuardrailError};
 
 const DEFAULT_WEB_ORIGINS: &str = "http://localhost:5173,http://tauri.localhost,tauri://localhost";
-
-const KNOWN_ENV_KEYS: &[&str] = &[
-    "DISPATCH_BIND_ADDR",
-    "DISPATCH_PUBLIC_URL",
-    "DISPATCH_WEB_ORIGIN",
-    "DATABASE_URL",
-    "OIDC_ISSUER_URL",
-    "OIDC_CLIENT_ID",
-    "OIDC_REDIRECT_URI",
-    "OIDC_DESKTOP_REDIRECT_URI",
-    "OIDC_SCOPES",
-    "OIDC_ALLOWED_SUBJECT",
-    "OBJECT_STORE_BACKEND",
-    "OBJECT_STORE_ENDPOINT",
-    "OBJECT_STORE_REGION",
-    "OBJECT_STORE_BUCKET",
-    "OBJECT_STORE_PREFIX",
-    "OBJECT_STORE_ACCESS_KEY_ID",
-    "OBJECT_STORE_SECRET_ACCESS_KEY",
-    "OBJECT_STORE_LOCAL_DIR",
-    "OBJECT_STORE_LOG_RETENTION_DAYS",
-    "DISPATCH_STALL_TIMEOUT_SECS",
-    "DISPATCH_SOFT_CHECKPOINT_SECS",
-    "DISPATCH_HARD_CEILING_SECS",
-    "DISPATCH_GOAL_MAX_ACTIVE_SECS",
-    "DISPATCH_GOAL_MAX_ATTEMPTS",
-    "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
-];
 
 /// Supported artifact storage backends compatible with the Rust `object_store` crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,8 +120,56 @@ pub enum ConfigError {
     Guardrails(#[from] GuardrailError),
 }
 
+struct EnvReader<F> {
+    lookup: F,
+}
+
+impl<F> EnvReader<F>
+where
+    F: FnMut(&'static str) -> Result<Option<String>, ConfigError>,
+{
+    fn get_non_empty(&mut self, key: &'static str) -> Result<Option<String>, ConfigError> {
+        Ok((self.lookup)(key)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
+    fn get_or(&mut self, key: &'static str, default: &str) -> Result<String, ConfigError> {
+        Ok(self
+            .get_non_empty(key)?
+            .unwrap_or_else(|| default.to_string()))
+    }
+
+    fn parse_i64(&mut self, key: &'static str, default: i64) -> Result<i64, ConfigError> {
+        match self.get_non_empty(key)? {
+            Some(raw) => raw
+                .parse::<i64>()
+                .map_err(|_| ConfigError::InvalidValue { key, value: raw }),
+            None => Ok(default),
+        }
+    }
+
+    fn parse_i32(&mut self, key: &'static str, default: i32) -> Result<i32, ConfigError> {
+        match self.get_non_empty(key)? {
+            Some(raw) => raw
+                .parse::<i32>()
+                .map_err(|_| ConfigError::InvalidValue { key, value: raw }),
+            None => Ok(default),
+        }
+    }
+
+    fn parse_u32(&mut self, key: &'static str, default: u32) -> Result<u32, ConfigError> {
+        match self.get_non_empty(key)? {
+            Some(raw) => raw
+                .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidValue { key, value: raw }),
+            None => Ok(default),
+        }
+    }
+}
+
 impl ServerConfig {
-    /// Loads server configuration from known process environment variables without
+    /// Loads server configuration from process environment variables without
     /// panicking on unrelated non-UTF-8 inherited variables.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_os_lookup(|key| std::env::var_os(key))
@@ -159,22 +180,31 @@ impl ServerConfig {
     where
         F: FnMut(&str) -> Option<OsString>,
     {
-        let mut env = HashMap::new();
-        for &key in KNOWN_ENV_KEYS {
-            if let Some(raw) = lookup(key) {
-                let value = raw.into_string().map_err(|_| ConfigError::InvalidValue {
+        Self::from_lookup(|key| match lookup(key) {
+            Some(raw) => raw
+                .into_string()
+                .map(Some)
+                .map_err(|_| ConfigError::InvalidValue {
                     key,
                     value: "<non-utf8>".to_string(),
-                })?;
-                env.insert(key.to_string(), value);
-            }
-        }
-        Self::from_map(&env)
+                }),
+            None => Ok(None),
+        })
     }
 
     /// Loads server configuration from a key-value map (deterministic for tests).
     pub fn from_map(env: &HashMap<String, String>) -> Result<Self, ConfigError> {
-        let bind_raw = get_or(env, "DISPATCH_BIND_ADDR", "127.0.0.1:8080");
+        Self::from_lookup(|key| Ok(env.get(key).cloned()))
+    }
+
+    /// Single source of truth for loading every configuration key from any lookup backend.
+    fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
+    where
+        F: FnMut(&'static str) -> Result<Option<String>, ConfigError>,
+    {
+        let mut reader = EnvReader { lookup };
+
+        let bind_raw = reader.get_or("DISPATCH_BIND_ADDR", "127.0.0.1:8080")?;
         let bind_addr = bind_raw
             .parse::<SocketAddr>()
             .map_err(|_| ConfigError::InvalidValue {
@@ -182,82 +212,87 @@ impl ServerConfig {
                 value: bind_raw,
             })?;
 
-        let public_url = get_or(env, "DISPATCH_PUBLIC_URL", "http://localhost:8080");
-        let web_origin_raw = get_or(env, "DISPATCH_WEB_ORIGIN", DEFAULT_WEB_ORIGINS);
+        let public_url_raw = reader.get_or("DISPATCH_PUBLIC_URL", "http://localhost:8080")?;
+        let public_url = validate_http_url("DISPATCH_PUBLIC_URL", &public_url_raw, false)?;
+
+        let web_origin_raw = reader.get_or("DISPATCH_WEB_ORIGIN", DEFAULT_WEB_ORIGINS)?;
         let web_origins = parse_origins("DISPATCH_WEB_ORIGIN", &web_origin_raw)?;
-        let database_url = get_non_empty(env, "DATABASE_URL");
+        let database_url = reader.get_non_empty("DATABASE_URL")?;
+
+        let issuer_url = match reader.get_non_empty("OIDC_ISSUER_URL")? {
+            Some(raw) => Some(validate_http_url("OIDC_ISSUER_URL", &raw, false)?),
+            None => None,
+        };
+        let redirect_uri_raw =
+            reader.get_or("OIDC_REDIRECT_URI", "http://localhost:5173/auth/callback")?;
+        let redirect_uri = validate_http_url("OIDC_REDIRECT_URI", &redirect_uri_raw, true)?;
+
+        let desktop_redirect_uri_raw =
+            reader.get_or("OIDC_DESKTOP_REDIRECT_URI", "dispatch://auth/callback")?;
+        let desktop_redirect_uri =
+            validate_desktop_redirect_uri("OIDC_DESKTOP_REDIRECT_URI", &desktop_redirect_uri_raw)?;
 
         let oidc = OidcConfig {
-            issuer_url: get_non_empty(env, "OIDC_ISSUER_URL"),
-            client_id: get_non_empty(env, "OIDC_CLIENT_ID"),
-            redirect_uri: get_or(
-                env,
-                "OIDC_REDIRECT_URI",
-                "http://localhost:5173/auth/callback",
-            ),
-            desktop_redirect_uri: get_or(
-                env,
-                "OIDC_DESKTOP_REDIRECT_URI",
-                "dispatch://auth/callback",
-            ),
-            scopes: get_or(env, "OIDC_SCOPES", "openid profile email")
+            issuer_url,
+            client_id: reader.get_non_empty("OIDC_CLIENT_ID")?,
+            redirect_uri,
+            desktop_redirect_uri,
+            scopes: reader
+                .get_or("OIDC_SCOPES", "openid profile email")?
                 .split_whitespace()
                 .map(str::to_string)
                 .collect(),
-            allowed_subject: get_non_empty(env, "OIDC_ALLOWED_SUBJECT"),
+            allowed_subject: reader.get_non_empty("OIDC_ALLOWED_SUBJECT")?,
         };
 
-        let backend_raw = get_or(env, "OBJECT_STORE_BACKEND", "memory");
+        let backend_raw = reader.get_or("OBJECT_STORE_BACKEND", "memory")?;
         let backend = ObjectStoreBackend::parse(&backend_raw)?;
-        let log_retention_days = parse_u32(env, "OBJECT_STORE_LOG_RETENTION_DAYS", 90)?;
+        let log_retention_days = reader.parse_u32("OBJECT_STORE_LOG_RETENTION_DAYS", 90)?;
+        let endpoint = match reader.get_non_empty("OBJECT_STORE_ENDPOINT")? {
+            Some(raw) => Some(validate_http_url("OBJECT_STORE_ENDPOINT", &raw, false)?),
+            None => None,
+        };
 
         let object_store = ObjectStoreConfig {
             backend,
-            endpoint: get_non_empty(env, "OBJECT_STORE_ENDPOINT"),
-            region: get_non_empty(env, "OBJECT_STORE_REGION"),
-            bucket: get_non_empty(env, "OBJECT_STORE_BUCKET"),
-            prefix: get_or(env, "OBJECT_STORE_PREFIX", "artifacts/"),
-            access_key_id: get_non_empty(env, "OBJECT_STORE_ACCESS_KEY_ID"),
-            secret_access_key: get_non_empty(env, "OBJECT_STORE_SECRET_ACCESS_KEY"),
-            local_dir: get_non_empty(env, "OBJECT_STORE_LOCAL_DIR"),
+            endpoint,
+            region: reader.get_non_empty("OBJECT_STORE_REGION")?,
+            bucket: reader.get_non_empty("OBJECT_STORE_BUCKET")?,
+            prefix: reader.get_or("OBJECT_STORE_PREFIX", "artifacts/")?,
+            access_key_id: reader.get_non_empty("OBJECT_STORE_ACCESS_KEY_ID")?,
+            secret_access_key: reader.get_non_empty("OBJECT_STORE_SECRET_ACCESS_KEY")?,
+            local_dir: reader.get_non_empty("OBJECT_STORE_LOCAL_DIR")?,
             log_retention_days,
         };
 
         let default_exec = ExecutionGuardrails::default();
-        let execution_guardrails = ExecutionGuardrails {
-            stall_timeout_secs: parse_u64(
-                env,
+        let execution_guardrails = ExecutionGuardrails::new(
+            reader.parse_i64(
                 "DISPATCH_STALL_TIMEOUT_SECS",
-                default_exec.stall_timeout_secs,
+                default_exec.stall_timeout_secs(),
             )?,
-            soft_checkpoint_secs: parse_u64(
-                env,
+            reader.parse_i64(
                 "DISPATCH_SOFT_CHECKPOINT_SECS",
-                default_exec.soft_checkpoint_secs,
+                default_exec.soft_checkpoint_secs(),
             )?,
-            hard_ceiling_secs: parse_u64(
-                env,
+            reader.parse_i64(
                 "DISPATCH_HARD_CEILING_SECS",
-                default_exec.hard_ceiling_secs,
+                default_exec.hard_ceiling_secs(),
             )?,
-        };
-        execution_guardrails.validate()?;
+        )?;
 
         let default_goal = GoalGuardrails::default();
-        let goal_guardrails = GoalGuardrails {
-            max_active_secs: parse_u64(
-                env,
+        let goal_guardrails = GoalGuardrails::new(
+            reader.parse_i64(
                 "DISPATCH_GOAL_MAX_ACTIVE_SECS",
-                default_goal.max_active_secs,
+                default_goal.max_active_secs(),
             )?,
-            max_attempts: parse_u32(env, "DISPATCH_GOAL_MAX_ATTEMPTS", default_goal.max_attempts)?,
-            max_review_rounds: parse_u32(
-                env,
+            reader.parse_i32("DISPATCH_GOAL_MAX_ATTEMPTS", default_goal.max_attempts())?,
+            reader.parse_i32(
                 "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
-                default_goal.max_review_rounds,
+                default_goal.max_review_rounds(),
             )?,
-        };
-        goal_guardrails.validate()?;
+        )?;
 
         Ok(Self {
             bind_addr,
@@ -273,8 +308,10 @@ impl ServerConfig {
 }
 
 /// Validates and canonicalizes a comma-separated list of strict origins
-/// (`http://`, `https://`, or `tauri://`), normalizing scheme/host casing and
-/// stripping default ports (`:80` for `http`, `:443` for `https`).
+/// (`http://`, `https://`, or `tauri://`), normalizing scheme/host casing,
+/// preserving single trailing-dot FQDNs, serializing IPv6 per WHATWG rules
+/// (including `[::ffff:7f00:1]`), and stripping default ports (`:80` for `http`,
+/// `:443` for `https`).
 pub fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<String>, ConfigError> {
     let mut origins = Vec::new();
     for entry in raw.split(',') {
@@ -297,14 +334,14 @@ pub fn parse_origins(key: &'static str, raw: &str) -> Result<Vec<String>, Config
     Ok(origins)
 }
 
-/// Validates and canonicalizes a strict `<scheme>://<host>[:<port>]` origin without
-/// wildcards, control characters, paths, trailing slashes, userinfo, queries, or fragments.
+/// Validates and canonicalizes a strict `<scheme>://<host>[:<port>]` origin using
+/// the WHATWG-compliant `url` crate, rejecting wildcards, control characters,
+/// backslashes, paths, trailing slashes, empty ports, port 0, userinfo, queries,
+/// fragments, and invalid IPv4/domain hosts.
 pub fn canonicalize_strict_origin(origin: &str) -> Option<String> {
     if origin.is_empty()
         || origin.contains('*')
-        || !origin
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b' ')
+        || !origin.bytes().all(|byte| byte.is_ascii_graphic())
     {
         return None;
     }
@@ -318,7 +355,9 @@ pub fn canonicalize_strict_origin(origin: &str) -> Option<String> {
     };
 
     if authority.is_empty()
+        || authority.ends_with(':')
         || authority.contains('/')
+        || authority.contains('\\')
         || authority.contains('?')
         || authority.contains('#')
         || authority.contains('@')
@@ -326,44 +365,43 @@ pub fn canonicalize_strict_origin(origin: &str) -> Option<String> {
         return None;
     }
 
-    let (canonical_host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
-        let (ipv6_raw, after_bracket) = rest.split_once(']')?;
-        let addr = ipv6_raw.parse::<Ipv6Addr>().ok()?;
-        let port_opt = if after_bracket.is_empty() {
-            None
-        } else {
-            Some(after_bracket.strip_prefix(':')?)
-        };
-        (format!("[{addr}]"), port_opt)
-    } else {
-        let (host_raw, port_opt) = if let Some((host, port)) = authority.rsplit_once(':') {
-            if host.contains(':') {
-                return None;
-            }
-            (host, Some(port))
-        } else {
-            (authority, None)
-        };
-
-        if !is_valid_host(host_raw) {
+    let (parsed_for_host, explicit_port) = if scheme == "tauri" {
+        // Parse with `tauri://` to preserve explicit ports like `:80`/`:443` (not default for
+        // `tauri`), and also parse with `http://` to enforce WHATWG special-scheme host
+        // normalization and strict IPv4/IPv6 parsing.
+        let tauri_url = Url::parse(&format!("tauri://{authority}")).ok()?;
+        let http_probe = Url::parse(&format!("http://{authority}")).ok()?;
+        if !tauri_url.path().is_empty()
+            || !tauri_url.username().is_empty()
+            || tauri_url.password().is_some()
+            || tauri_url.query().is_some()
+            || tauri_url.fragment().is_some()
+        {
             return None;
         }
-        (host_raw.to_ascii_lowercase(), port_opt)
-    };
-
-    let parsed_port = match port_opt {
-        None => None,
-        Some(port_str) => {
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
-            let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
-            if is_default { None } else { Some(port) }
+        (http_probe, tauri_url.port())
+    } else {
+        let parsed = Url::parse(&format!("{scheme}://{authority}")).ok()?;
+        if parsed.path() != "/"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
         }
+        let port = parsed.port();
+        (parsed, port)
     };
 
-    Some(match parsed_port {
+    if explicit_port == Some(0) {
+        return None;
+    }
+
+    validate_url_host(&parsed_for_host)?;
+    let canonical_host = parsed_for_host.host_str()?;
+
+    Some(match explicit_port {
         Some(port) => format!("{scheme}://{canonical_host}:{port}"),
         None => format!("{scheme}://{canonical_host}"),
     })
@@ -374,11 +412,122 @@ pub fn is_strict_origin(origin: &str) -> bool {
     canonicalize_strict_origin(origin).is_some()
 }
 
-fn is_valid_host(host: &str) -> bool {
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+fn validate_http_url(
+    key: &'static str,
+    raw: &str,
+    allow_query: bool,
+) -> Result<String, ConfigError> {
+    let invalid = || ConfigError::InvalidValue {
+        key,
+        value: raw.to_string(),
+    };
+
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+
+    let (scheme_raw, after_scheme) = raw.split_once("://").ok_or_else(invalid)?;
+    let scheme_lower = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "http" | "https") {
+        return Err(invalid());
+    }
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains('\\')
+        || authority.contains('@')
+    {
+        return Err(invalid());
+    }
+
+    let parsed = Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || (!allow_query && parsed.query().is_some())
+        || parsed.port() == Some(0)
+    {
+        return Err(invalid());
+    }
+
+    validate_url_host(&parsed).ok_or_else(invalid)?;
+
+    let serialized = parsed.as_str();
+    let canonical = if parsed.path() == "/" && parsed.query().is_none() && !raw.ends_with('/') {
+        serialized.strip_suffix('/').unwrap_or(serialized)
+    } else {
+        serialized
+    };
+    Ok(canonical.to_string())
+}
+
+fn validate_desktop_redirect_uri(key: &'static str, raw: &str) -> Result<String, ConfigError> {
+    let invalid = || ConfigError::InvalidValue {
+        key,
+        value: raw.to_string(),
+    };
+
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+
+    let (scheme_raw, after_scheme) = raw.split_once("://").ok_or_else(invalid)?;
+    let scheme_lower = scheme_raw.to_ascii_lowercase();
+    if matches!(
+        scheme_lower.as_str(),
+        "javascript" | "data" | "file" | "vbscript"
+    ) {
+        return Err(invalid());
+    }
+
+    if matches!(scheme_lower.as_str(), "http" | "https") {
+        return validate_http_url(key, raw, true);
+    }
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains('\\')
+        || authority.contains('@')
+    {
+        return Err(invalid());
+    }
+
+    let parsed = Url::parse(raw).map_err(|_| invalid())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
+        || parsed.host().is_none()
+    {
+        return Err(invalid());
+    }
+
+    Ok(parsed.as_str().to_string())
+}
+
+fn validate_url_host(url: &Url) -> Option<()> {
+    match url.host()? {
+        Host::Domain(domain) => is_valid_domain_host(domain).then_some(()),
+        Host::Ipv4(_) | Host::Ipv6(_) => Some(()),
+    }
+}
+
+fn is_valid_domain_host(domain: &str) -> bool {
+    // Allow at most one trailing DNS root dot (e.g. `dispatch.example.org.`).
+    let without_root = domain.strip_suffix('.').unwrap_or(domain);
+    if without_root.is_empty() || without_root.starts_with('.') || without_root.ends_with('.') {
         return false;
     }
-    host.split('.').all(|label| {
+    without_root.split('.').all(|label| {
         !label.is_empty()
             && !label.starts_with('-')
             && !label.ends_with('-')
@@ -386,43 +535,6 @@ fn is_valid_host(host: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
-}
-
-fn get_non_empty(env: &HashMap<String, String>, key: &str) -> Option<String> {
-    env.get(key)
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn get_or(env: &HashMap<String, String>, key: &str, default: &str) -> String {
-    get_non_empty(env, key).unwrap_or_else(|| default.to_string())
-}
-
-fn parse_u64(
-    env: &HashMap<String, String>,
-    key: &'static str,
-    default: u64,
-) -> Result<u64, ConfigError> {
-    match get_non_empty(env, key) {
-        Some(raw) => raw
-            .parse::<u64>()
-            .map_err(|_| ConfigError::InvalidValue { key, value: raw }),
-        None => Ok(default),
-    }
-}
-
-fn parse_u32(
-    env: &HashMap<String, String>,
-    key: &'static str,
-    default: u32,
-) -> Result<u32, ConfigError> {
-    match get_non_empty(env, key) {
-        Some(raw) => raw
-            .parse::<u32>()
-            .map_err(|_| ConfigError::InvalidValue { key, value: raw }),
-        None => Ok(default),
-    }
 }
 
 #[cfg(test)]
@@ -433,6 +545,7 @@ mod tests {
     fn defaults_parse_from_empty_env() {
         let cfg = ServerConfig::from_map(&HashMap::new()).expect("default config");
         assert_eq!(cfg.bind_addr, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(cfg.public_url, "http://localhost:8080");
         assert_eq!(
             cfg.web_origins,
             vec![
@@ -443,6 +556,7 @@ mod tests {
         );
         assert_eq!(cfg.object_store.backend, ObjectStoreBackend::Memory);
         assert_eq!(cfg.object_store.log_retention_days, 90);
+        assert_eq!(cfg.oidc.redirect_uri, "http://localhost:5173/auth/callback");
         assert_eq!(cfg.oidc.desktop_redirect_uri, "dispatch://auth/callback");
     }
 
@@ -464,6 +578,10 @@ mod tests {
         let cfg = ServerConfig::from_map(&env).expect("parse s3 + oidc");
         assert_eq!(cfg.object_store.backend, ObjectStoreBackend::S3);
         assert_eq!(
+            cfg.object_store.endpoint.as_deref(),
+            Some("https://s3.us-west-004.backblazeb2.com")
+        );
+        assert_eq!(
             cfg.object_store.bucket.as_deref(),
             Some("dispatch-artifacts")
         );
@@ -474,11 +592,11 @@ mod tests {
     }
 
     #[test]
-    fn canonicalizes_origin_case_default_ports_and_ipv6() {
+    fn canonicalizes_origin_case_default_ports_fqdn_trailing_dot_and_whatwg_ipv6() {
         let mut env = HashMap::new();
         env.insert(
             "DISPATCH_WEB_ORIGIN".into(),
-            "HTTPS://Example.COM:443, http://LOCALHOST:80, http://[0:0:0:0:0:0:0:1]:5173".into(),
+            "HTTPS://Example.COM:443, http://LOCALHOST:80, http://[0:0:0:0:0:0:0:1]:5173, https://Dispatch.Example.Org., http://[::ffff:127.0.0.1]:8080, TAURI://LOCALHOST, tauri://localhost:80".into(),
         );
         let cfg = ServerConfig::from_map(&env).expect("canonicalized origins");
         assert_eq!(
@@ -487,6 +605,10 @@ mod tests {
                 "https://example.com".to_string(),
                 "http://localhost".to_string(),
                 "http://[::1]:5173".to_string(),
+                "https://dispatch.example.org.".to_string(),
+                "http://[::ffff:7f00:1]:8080".to_string(),
+                "tauri://localhost".to_string(),
+                "tauri://localhost:80".to_string(),
             ]
         );
     }
@@ -497,26 +619,152 @@ mod tests {
             "*",
             "http://localhost:5173/",
             "http://localhost:5173/app",
+            "http://localhost:5173\\app",
             "https://example.com?foo=bar",
+            "https://example.com#frag",
             "ftp://example.com",
             "http://user:pass@localhost:5173",
             "http://localhost:5173\r\nX-Injected: 1",
             "http://localhost:0",
+            "http://localhost:",
             "http://localhost:5173,",
             "http://[abcd]",
             "http://bad..host",
+            "https://dispatch.example.org..",
+            "http://.example.com",
+            "http://999.999.999.999",
+            "https://999.999.999.999.",
+            "tauri://999.999.999.999",
+            "http://-bad.example.com",
         ] {
             let mut env = HashMap::new();
             env.insert("DISPATCH_WEB_ORIGIN".into(), bad.into());
             let err = ServerConfig::from_map(&env).expect_err(bad);
-            assert!(matches!(
-                err,
-                ConfigError::InvalidValue {
-                    key: "DISPATCH_WEB_ORIGIN",
-                    ..
-                }
-            ));
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidValue {
+                        key: "DISPATCH_WEB_ORIGIN",
+                        ..
+                    }
+                ),
+                "unexpected error for {bad}: {err:?}"
+            );
         }
+    }
+
+    #[test]
+    fn validates_public_oidc_and_object_store_urls() {
+        for (key, bad) in [
+            ("DISPATCH_PUBLIC_URL", "http://999.999.999.999"),
+            ("DISPATCH_PUBLIC_URL", "ftp://dispatch.example.org"),
+            (
+                "DISPATCH_PUBLIC_URL",
+                "https://user:pass@dispatch.example.org",
+            ),
+            ("DISPATCH_PUBLIC_URL", "https://dispatch.example.org?a=1"),
+            ("DISPATCH_PUBLIC_URL", "https://dispatch.example.org#frag"),
+            ("DISPATCH_PUBLIC_URL", "https://dispatch.example.org:0"),
+            ("OIDC_ISSUER_URL", "not-a-url"),
+            ("OIDC_ISSUER_URL", "https://999.999.999.999"),
+            ("OIDC_ISSUER_URL", "https://id.example.org?query=1"),
+            ("OIDC_REDIRECT_URI", "https://app.example.org/cb#frag"),
+            ("OIDC_REDIRECT_URI", "ftp://app.example.org/cb"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "javascript://alert(1)"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "dispatch://auth/callback#frag"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "not-a-uri"),
+            ("OBJECT_STORE_ENDPOINT", "https://999.999.999.999"),
+            ("OBJECT_STORE_ENDPOINT", "s3://bucket-only"),
+            ("OBJECT_STORE_ENDPOINT", "https://key:secret@s3.example.org"),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(key.into(), bad.into());
+            let err = ServerConfig::from_map(&env).expect_err(bad);
+            assert!(
+                matches!(err, ConfigError::InvalidValue { key: err_key, .. } if err_key == key),
+                "expected InvalidValue for {key}={bad}, got {err:?}"
+            );
+        }
+
+        let mut valid = HashMap::new();
+        valid.insert(
+            "DISPATCH_PUBLIC_URL".into(),
+            "HTTPS://Dispatch.Example.Org.:443".into(),
+        );
+        valid.insert(
+            "OIDC_ISSUER_URL".into(),
+            "https://[::ffff:127.0.0.1]:8443/oidc".into(),
+        );
+        valid.insert(
+            "OIDC_REDIRECT_URI".into(),
+            "https://dispatch.example.org/auth/callback?provider=oidc".into(),
+        );
+        valid.insert(
+            "OIDC_DESKTOP_REDIRECT_URI".into(),
+            "http://127.0.0.1:41234/auth/callback".into(),
+        );
+        valid.insert(
+            "OBJECT_STORE_ENDPOINT".into(),
+            "https://s3.us-west-004.backblazeb2.com.".into(),
+        );
+
+        let cfg = ServerConfig::from_map(&valid).expect("valid urls");
+        assert_eq!(cfg.public_url, "https://dispatch.example.org.");
+        assert_eq!(
+            cfg.oidc.issuer_url.as_deref(),
+            Some("https://[::ffff:7f00:1]:8443/oidc")
+        );
+        assert_eq!(
+            cfg.oidc.redirect_uri,
+            "https://dispatch.example.org/auth/callback?provider=oidc"
+        );
+        assert_eq!(
+            cfg.oidc.desktop_redirect_uri,
+            "http://127.0.0.1:41234/auth/callback"
+        );
+        assert_eq!(
+            cfg.object_store.endpoint.as_deref(),
+            Some("https://s3.us-west-004.backblazeb2.com.")
+        );
+    }
+
+    #[test]
+    fn from_os_lookup_and_from_map_share_the_exact_same_key_set() {
+        let mut map = HashMap::new();
+        map.insert("DISPATCH_BIND_ADDR".into(), "0.0.0.0:9090".into());
+        map.insert(
+            "DISPATCH_PUBLIC_URL".into(),
+            "https://dispatch.example.org".into(),
+        );
+        map.insert("DISPATCH_STALL_TIMEOUT_SECS".into(), "300".into());
+        map.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "20".into());
+
+        let from_map = ServerConfig::from_map(&map).expect("from_map");
+        let from_os = ServerConfig::from_os_lookup(|key| map.get(key).map(OsString::from))
+            .expect("from_os_lookup");
+        assert_eq!(from_map, from_os);
+    }
+
+    #[test]
+    fn guardrail_env_vars_reject_negative_and_out_of_range_integers() {
+        let mut neg = HashMap::new();
+        neg.insert("DISPATCH_STALL_TIMEOUT_SECS".into(), "-10".into());
+        assert_eq!(
+            ServerConfig::from_map(&neg),
+            Err(ConfigError::Guardrails(
+                GuardrailError::InvalidExecutionOrdering
+            ))
+        );
+
+        let mut overflow = HashMap::new();
+        overflow.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "2147483648".into());
+        assert_eq!(
+            ServerConfig::from_map(&overflow),
+            Err(ConfigError::InvalidValue {
+                key: "DISPATCH_GOAL_MAX_ATTEMPTS",
+                value: "2147483648".to_string(),
+            })
+        );
     }
 
     #[test]

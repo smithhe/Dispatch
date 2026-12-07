@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// First-class agent execution runtimes supported by Dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
     Codex,
@@ -20,7 +20,7 @@ impl RuntimeKind {
 }
 
 /// Consolidated pull-request review verdicts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReviewVerdict {
     Approve,
@@ -29,27 +29,112 @@ pub enum ReviewVerdict {
 }
 
 /// Scope of an operator stop request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopScope {
     Goal,
     Ticket,
 }
 
-/// Honest execution outcome state; unknown outcomes hold for reconciliation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Canonical action types governed by project policy scopes and agent permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionType {
+    ReadRepo,
+    CreateBranch,
+    PushCode,
+    OpenPullRequest,
+    CommentPullRequest,
+    MergePullRequest,
+    RunTests,
+    DeployStaging,
+    DeployProduction,
+    ModifyInfrastructure,
+    ManageTickets,
+}
+
+impl ActionType {
+    /// Returns true when this action mutates infrastructure and requires exact-plan SHA approval.
+    pub const fn requires_exact_plan_approval(self) -> bool {
+        matches!(self, Self::ModifyInfrastructure)
+    }
+
+    /// Returns true when this action mutates code, infrastructure, or deployment state.
+    pub const fn is_mutating(self) -> bool {
+        !matches!(self, Self::ReadRepo | Self::RunTests)
+    }
+}
+
+/// Confirmed terminal execution outcomes that safely release ownership locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl From<TerminalOutcome> for ExecutionOutcome {
+    fn from(value: TerminalOutcome) -> Self {
+        match value {
+            TerminalOutcome::Completed => Self::Completed,
+            TerminalOutcome::Failed => Self::Failed,
+            TerminalOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// Honest execution outcome state; `Cancelling` and `UnknownHold` retain ownership locks
+/// and never auto-replay until reconciled to a confirmed terminal outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionOutcome {
     Running,
+    Cancelling,
     Completed,
+    Failed,
     Cancelled,
     UnknownHold,
 }
 
 impl ExecutionOutcome {
-    /// Returns true when Dispatch may safely release the agent's active execution slot.
+    pub const ALL: [Self; 6] = [
+        Self::Running,
+        Self::Cancelling,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelled,
+        Self::UnknownHold,
+    ];
+
+    /// Returns true when Dispatch may safely release the agent's active execution slot
+    /// and any shared-host lock.
     pub const fn allows_slot_release(self) -> bool {
-        matches!(self, Self::Completed | Self::Cancelled)
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    /// Returns true when the execution still holds its agent and shared-host ownership locks.
+    pub const fn holds_ownership_lock(self) -> bool {
+        !self.allows_slot_release()
+    }
+
+    /// Returns true when the execution has reached a confirmed terminal state.
+    pub const fn is_terminal(self) -> bool {
+        self.allows_slot_release()
+    }
+
+    /// Returns true when Dispatch may automatically replay this execution.
+    ///
+    /// Safety invariant: `Running`, `Cancelling`, `UnknownHold`, `Completed`, and `Cancelled`
+    /// never auto-replay; in particular, `Cancelling` and `UnknownHold` are strictly forbidden
+    /// from auto-replay to prevent duplicate side effects while remote state is unconfirmed.
+    pub const fn allows_auto_replay(self) -> bool {
+        false
+    }
+
+    /// Returns true when explicit reconciliation is required before releasing locks.
+    pub const fn requires_reconciliation(self) -> bool {
+        matches!(self, Self::UnknownHold)
     }
 }
 
@@ -58,16 +143,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_outcome_never_releases_slot() {
+    fn only_confirmed_terminal_outcomes_release_slot() {
         assert!(!ExecutionOutcome::Running.allows_slot_release());
+        assert!(!ExecutionOutcome::Cancelling.allows_slot_release());
         assert!(!ExecutionOutcome::UnknownHold.allows_slot_release());
+        assert!(ExecutionOutcome::Running.holds_ownership_lock());
+        assert!(ExecutionOutcome::Cancelling.holds_ownership_lock());
+        assert!(ExecutionOutcome::UnknownHold.holds_ownership_lock());
+
         assert!(ExecutionOutcome::Completed.allows_slot_release());
+        assert!(ExecutionOutcome::Failed.allows_slot_release());
         assert!(ExecutionOutcome::Cancelled.allows_slot_release());
+        assert!(!ExecutionOutcome::Completed.holds_ownership_lock());
+        assert!(!ExecutionOutcome::Failed.holds_ownership_lock());
+        assert!(!ExecutionOutcome::Cancelled.holds_ownership_lock());
+    }
+
+    #[test]
+    fn cancelling_and_unknown_hold_never_auto_replay() {
+        for outcome in ExecutionOutcome::ALL {
+            assert!(!outcome.allows_auto_replay());
+        }
+        assert!(ExecutionOutcome::UnknownHold.requires_reconciliation());
+        assert!(!ExecutionOutcome::Cancelling.requires_reconciliation());
     }
 
     #[test]
     fn all_four_runtimes_serialize_cleanly() {
         let json = serde_json::to_string(&RuntimeKind::ALL).expect("serialize runtimes");
         assert_eq!(json, r#"["codex","hermes","cursor_cloud","antigravity"]"#);
+    }
+
+    #[test]
+    fn all_six_execution_outcomes_serialize_cleanly() {
+        let json = serde_json::to_string(&ExecutionOutcome::ALL).expect("serialize outcomes");
+        assert_eq!(
+            json,
+            r#"["running","cancelling","completed","failed","cancelled","unknown_hold"]"#
+        );
     }
 }

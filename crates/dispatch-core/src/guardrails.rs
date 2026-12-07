@@ -1,15 +1,25 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[derive(Deserialize)]
+struct RawExecutionGuardrails {
+    stall_timeout_secs: i64,
+    soft_checkpoint_secs: i64,
+    hard_ceiling_secs: i64,
+}
+
 /// Per-execution time guardrails (waiting time excluded; branch/session preserved).
+///
+/// Uses signed `i64` seconds so all validated values fit natively in PostgreSQL `BIGINT` / SQLx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawExecutionGuardrails")]
 pub struct ExecutionGuardrails {
     /// Cancel after zero heartbeats/events for this duration (default: 10m).
-    pub stall_timeout_secs: u64,
+    stall_timeout_secs: i64,
     /// Soft checkpoint/yield threshold for auto-continuation (default: 45m).
-    pub soft_checkpoint_secs: u64,
+    soft_checkpoint_secs: i64,
     /// Hard ceiling to force-stop runaway loops (default: 90m).
-    pub hard_ceiling_secs: u64,
+    hard_ceiling_secs: i64,
 }
 
 impl Default for ExecutionGuardrails {
@@ -22,15 +32,37 @@ impl Default for ExecutionGuardrails {
     }
 }
 
+impl TryFrom<RawExecutionGuardrails> for ExecutionGuardrails {
+    type Error = GuardrailError;
+
+    fn try_from(raw: RawExecutionGuardrails) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.stall_timeout_secs,
+            raw.soft_checkpoint_secs,
+            raw.hard_ceiling_secs,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct RawGoalGuardrails {
+    max_active_secs: i64,
+    max_attempts: i32,
+    max_review_rounds: i32,
+}
+
 /// Goal-wide default allowances before pausing to the Decision Inbox.
+///
+/// Uses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawGoalGuardrails")]
 pub struct GoalGuardrails {
     /// Maximum active execution time across subtasks (default: 4h).
-    pub max_active_secs: u64,
+    max_active_secs: i64,
     /// Maximum scheduled execution attempts across subtasks (default: 15).
-    pub max_attempts: u32,
+    max_attempts: i32,
     /// Maximum unsuccessful review-and-fix rounds before escalation (default: 3).
-    pub max_review_rounds: u32,
+    max_review_rounds: i32,
 }
 
 impl Default for GoalGuardrails {
@@ -43,17 +75,90 @@ impl Default for GoalGuardrails {
     }
 }
 
+impl TryFrom<RawGoalGuardrails> for GoalGuardrails {
+    type Error = GuardrailError;
+
+    fn try_from(raw: RawGoalGuardrails) -> Result<Self, Self::Error> {
+        Self::new(raw.max_active_secs, raw.max_attempts, raw.max_review_rounds)
+    }
+}
+
+/// Result of evaluating an active execution's timers against [`ExecutionGuardrails`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionGuardrailStatus {
+    Healthy,
+    SoftCheckpointReached,
+    Stalled,
+    HardCeilingReached,
+}
+
+/// Cumulative active usage recorded for a goal across all subtasks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalUsage {
+    pub active_secs: i64,
+    pub attempts: i32,
+    pub review_rounds: i32,
+}
+
+/// Individual goal guardrail limit reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalLimitExceeded {
+    MaxActiveSecs,
+    MaxAttempts,
+    MaxReviewRounds,
+}
+
+/// Result of evaluating cumulative goal usage against [`GoalGuardrails`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GoalGuardrailStatus {
+    WithinAllowance,
+    Exceeded { reasons: Vec<GoalLimitExceeded> },
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GuardrailError {
     #[error("execution guardrail durations must be positive and ordered: stall < soft <= hard")]
     InvalidExecutionOrdering,
     #[error("goal guardrail allowances must all be greater than zero")]
     InvalidGoalAllowances,
+    #[error("guardrail usage measurements must not be negative")]
+    NegativeMeasurement,
 }
 
 impl ExecutionGuardrails {
+    pub fn new(
+        stall_timeout_secs: i64,
+        soft_checkpoint_secs: i64,
+        hard_ceiling_secs: i64,
+    ) -> Result<Self, GuardrailError> {
+        let candidate = Self {
+            stall_timeout_secs,
+            soft_checkpoint_secs,
+            hard_ceiling_secs,
+        };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
+    pub const fn stall_timeout_secs(self) -> i64 {
+        self.stall_timeout_secs
+    }
+
+    pub const fn soft_checkpoint_secs(self) -> i64 {
+        self.soft_checkpoint_secs
+    }
+
+    pub const fn hard_ceiling_secs(self) -> i64 {
+        self.hard_ceiling_secs
+    }
+
     pub fn validate(self) -> Result<(), GuardrailError> {
-        if self.stall_timeout_secs == 0
+        if self.stall_timeout_secs <= 0
+            || self.soft_checkpoint_secs <= 0
+            || self.hard_ceiling_secs <= 0
             || self.stall_timeout_secs >= self.soft_checkpoint_secs
             || self.soft_checkpoint_secs > self.hard_ceiling_secs
         {
@@ -61,14 +166,87 @@ impl ExecutionGuardrails {
         }
         Ok(())
     }
+
+    /// Evaluates active and idle elapsed seconds against this guardrail policy.
+    ///
+    /// Priority: `HardCeilingReached` > `Stalled` > `SoftCheckpointReached` > `Healthy`.
+    pub fn evaluate(
+        self,
+        idle_secs: i64,
+        active_secs: i64,
+    ) -> Result<ExecutionGuardrailStatus, GuardrailError> {
+        if idle_secs < 0 || active_secs < 0 {
+            return Err(GuardrailError::NegativeMeasurement);
+        }
+        if active_secs >= self.hard_ceiling_secs {
+            return Ok(ExecutionGuardrailStatus::HardCeilingReached);
+        }
+        if idle_secs >= self.stall_timeout_secs {
+            return Ok(ExecutionGuardrailStatus::Stalled);
+        }
+        if active_secs >= self.soft_checkpoint_secs {
+            return Ok(ExecutionGuardrailStatus::SoftCheckpointReached);
+        }
+        Ok(ExecutionGuardrailStatus::Healthy)
+    }
 }
 
 impl GoalGuardrails {
+    pub fn new(
+        max_active_secs: i64,
+        max_attempts: i32,
+        max_review_rounds: i32,
+    ) -> Result<Self, GuardrailError> {
+        let candidate = Self {
+            max_active_secs,
+            max_attempts,
+            max_review_rounds,
+        };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
+    pub const fn max_active_secs(self) -> i64 {
+        self.max_active_secs
+    }
+
+    pub const fn max_attempts(self) -> i32 {
+        self.max_attempts
+    }
+
+    pub const fn max_review_rounds(self) -> i32 {
+        self.max_review_rounds
+    }
+
     pub fn validate(self) -> Result<(), GuardrailError> {
-        if self.max_active_secs == 0 || self.max_attempts == 0 || self.max_review_rounds == 0 {
+        if self.max_active_secs <= 0 || self.max_attempts <= 0 || self.max_review_rounds <= 0 {
             return Err(GuardrailError::InvalidGoalAllowances);
         }
         Ok(())
+    }
+
+    /// Evaluates cumulative goal usage against configured goal-wide allowances.
+    pub fn evaluate(self, usage: GoalUsage) -> Result<GoalGuardrailStatus, GuardrailError> {
+        if usage.active_secs < 0 || usage.attempts < 0 || usage.review_rounds < 0 {
+            return Err(GuardrailError::NegativeMeasurement);
+        }
+
+        let mut reasons = Vec::new();
+        if usage.active_secs >= self.max_active_secs {
+            reasons.push(GoalLimitExceeded::MaxActiveSecs);
+        }
+        if usage.attempts >= self.max_attempts {
+            reasons.push(GoalLimitExceeded::MaxAttempts);
+        }
+        if usage.review_rounds >= self.max_review_rounds {
+            reasons.push(GoalLimitExceeded::MaxReviewRounds);
+        }
+
+        if reasons.is_empty() {
+            Ok(GoalGuardrailStatus::WithinAllowance)
+        } else {
+            Ok(GoalGuardrailStatus::Exceeded { reasons })
+        }
     }
 }
 
@@ -79,38 +257,116 @@ mod tests {
     #[test]
     fn default_guardrails_match_spec_and_validate() {
         let exec = ExecutionGuardrails::default();
-        assert_eq!(exec.stall_timeout_secs, 600);
-        assert_eq!(exec.soft_checkpoint_secs, 2_700);
-        assert_eq!(exec.hard_ceiling_secs, 5_400);
+        assert_eq!(exec.stall_timeout_secs(), 600);
+        assert_eq!(exec.soft_checkpoint_secs(), 2_700);
+        assert_eq!(exec.hard_ceiling_secs(), 5_400);
         exec.validate().expect("default execution guardrails valid");
 
         let goal = GoalGuardrails::default();
-        assert_eq!(goal.max_active_secs, 14_400);
-        assert_eq!(goal.max_attempts, 15);
-        assert_eq!(goal.max_review_rounds, 3);
+        assert_eq!(goal.max_active_secs(), 14_400);
+        assert_eq!(goal.max_attempts(), 15);
+        assert_eq!(goal.max_review_rounds(), 3);
         goal.validate().expect("default goal guardrails valid");
     }
 
     #[test]
-    fn invalid_guardrails_fail_validation() {
-        let bad_exec = ExecutionGuardrails {
-            stall_timeout_secs: 3_000,
-            soft_checkpoint_secs: 2_700,
-            hard_ceiling_secs: 5_400,
-        };
+    fn invalid_guardrails_fail_construction_and_deserialization() {
         assert_eq!(
-            bad_exec.validate(),
+            ExecutionGuardrails::new(3_000, 2_700, 5_400),
             Err(GuardrailError::InvalidExecutionOrdering)
         );
-
-        let bad_goal = GoalGuardrails {
-            max_active_secs: 14_400,
-            max_attempts: 0,
-            max_review_rounds: 3,
-        };
         assert_eq!(
-            bad_goal.validate(),
+            ExecutionGuardrails::new(-10, 2_700, 5_400),
+            Err(GuardrailError::InvalidExecutionOrdering)
+        );
+        assert_eq!(
+            GoalGuardrails::new(14_400, 0, 3),
             Err(GuardrailError::InvalidGoalAllowances)
+        );
+        assert_eq!(
+            GoalGuardrails::new(14_400, -1, 3),
+            Err(GuardrailError::InvalidGoalAllowances)
+        );
+
+        let bad_exec_json =
+            r#"{"stall_timeout_secs":3000,"soft_checkpoint_secs":2700,"hard_ceiling_secs":5400}"#;
+        assert!(serde_json::from_str::<ExecutionGuardrails>(bad_exec_json).is_err());
+
+        let neg_exec_json =
+            r#"{"stall_timeout_secs":-5,"soft_checkpoint_secs":2700,"hard_ceiling_secs":5400}"#;
+        assert!(serde_json::from_str::<ExecutionGuardrails>(neg_exec_json).is_err());
+
+        let overflow_exec_json = r#"{"stall_timeout_secs":600,"soft_checkpoint_secs":2700,"hard_ceiling_secs":9223372036854775808}"#;
+        assert!(serde_json::from_str::<ExecutionGuardrails>(overflow_exec_json).is_err());
+
+        let bad_goal_json = r#"{"max_active_secs":14400,"max_attempts":0,"max_review_rounds":3}"#;
+        assert!(serde_json::from_str::<GoalGuardrails>(bad_goal_json).is_err());
+
+        let overflow_goal_json =
+            r#"{"max_active_secs":14400,"max_attempts":2147483648,"max_review_rounds":3}"#;
+        assert!(serde_json::from_str::<GoalGuardrails>(overflow_goal_json).is_err());
+    }
+
+    #[test]
+    fn valid_guardrails_roundtrip_json() {
+        let exec = ExecutionGuardrails::default();
+        let json = serde_json::to_string(&exec).expect("serialize exec");
+        let parsed: ExecutionGuardrails = serde_json::from_str(&json).expect("deserialize exec");
+        assert_eq!(parsed, exec);
+
+        let goal = GoalGuardrails::default();
+        let json = serde_json::to_string(&goal).expect("serialize goal");
+        let parsed: GoalGuardrails = serde_json::from_str(&json).expect("deserialize goal");
+        assert_eq!(parsed, goal);
+    }
+
+    #[test]
+    fn execution_and_goal_guardrail_evaluation_prioritizes_correctly() {
+        let exec = ExecutionGuardrails::default();
+        assert_eq!(
+            exec.evaluate(100, 1_000).expect("healthy"),
+            ExecutionGuardrailStatus::Healthy
+        );
+        assert_eq!(
+            exec.evaluate(100, 2_700).expect("soft checkpoint"),
+            ExecutionGuardrailStatus::SoftCheckpointReached
+        );
+        assert_eq!(
+            exec.evaluate(600, 3_000).expect("stalled beats soft"),
+            ExecutionGuardrailStatus::Stalled
+        );
+        assert_eq!(
+            exec.evaluate(600, 5_400).expect("hard ceiling beats stall"),
+            ExecutionGuardrailStatus::HardCeilingReached
+        );
+        assert_eq!(
+            exec.evaluate(-1, 0),
+            Err(GuardrailError::NegativeMeasurement)
+        );
+
+        let goal = GoalGuardrails::default();
+        assert_eq!(
+            goal.evaluate(GoalUsage {
+                active_secs: 100,
+                attempts: 2,
+                review_rounds: 1,
+            })
+            .expect("within"),
+            GoalGuardrailStatus::WithinAllowance
+        );
+        assert_eq!(
+            goal.evaluate(GoalUsage {
+                active_secs: 14_400,
+                attempts: 15,
+                review_rounds: 2,
+            })
+            .expect("exceeded"),
+            GoalGuardrailStatus::Exceeded {
+                reasons: vec![
+                    GoalLimitExceeded::MaxActiveSecs,
+                    GoalLimitExceeded::MaxAttempts,
+                ],
+            }
         );
     }
 }

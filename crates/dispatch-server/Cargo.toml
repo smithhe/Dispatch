@@ -3,6 +3,7 @@ name = "dispatch-server"
 default-run = "dispatch-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Dispatch HTTP API, orchestration coordinator, and integration server."
