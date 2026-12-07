@@ -234,6 +234,8 @@ def step_execution(+rec: SlotRecord, ev: ExecutionEvent) -> SlotRecord:
           rec
         case Failed{} AttemptAutoReplay{}:
           replay_if_not_cancelled(cancel_req, rec)
+        case Failed{} RequestCancel{}:
+          SlotRecord{Failed{}, Released{}, True{}, False{}}
         case Failed{} _:
           rec
         case Completed{} _:

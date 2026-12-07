@@ -48,7 +48,7 @@ fi
 
 export BEND_NO_TELEMETRY=1
 
-expected_laws="$(grep -c '^law ' "$SCRIPT_DIR/LAWS.bend")"
+expected_laws="$(awk '/^law / { c++ } END { print c + 0 }' "$SCRIPT_DIR/LAWS.bend")"
 if [[ "$expected_laws" -eq 0 ]]; then
   echo "error: no laws found in LAWS.bend" >&2
   exit 1

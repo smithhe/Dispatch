@@ -198,6 +198,34 @@ law cancel_requested_is_monotonic:
   for cancelled: {Hold.record_cancel_requested(rec) == True{} : Bool}
   {Hold.record_cancel_requested(Hold.step_execution(rec, ev)) == True{} : Bool}
 
+# RequestCancel latches cancel_requested = True (and clears auto_replay) from
+# Running, UnknownHold, and Failed records.
+law request_cancel_latches_intent:
+  for ownership: Hold.OwnershipStatus
+  for cancel_req: Bool
+  for auto_replay: Bool
+  {Bool.and(
+    Hold.record_cancel_requested(
+      Hold.step_execution(
+        Hold.SlotRecord{Hold.Running{}, ownership, cancel_req, auto_replay},
+        Hold.RequestCancel{})),
+    Bool.and(
+      Hold.record_cancel_requested(
+        Hold.step_execution(
+          Hold.SlotRecord{Hold.UnknownHold{}, ownership, cancel_req, auto_replay},
+          Hold.RequestCancel{})),
+      Bool.and(
+        Hold.record_cancel_requested(
+          Hold.step_execution(
+            Hold.SlotRecord{Hold.Failed{}, ownership, cancel_req, auto_replay},
+            Hold.RequestCancel{})),
+        Bool.not(
+          Hold.record_auto_replay(
+            Hold.step_execution(
+              Hold.SlotRecord{Hold.Failed{}, ownership, cancel_req, auto_replay},
+              Hold.RequestCancel{}))))))
+    == True{} : Bool}
+
 # Once cancellation has been requested on any safe record (e.g. Cancelling or
 # UnknownHold after RequestCancel), no arbitrary sequence of supervisor events
 # — including Cancelling -> TransportLost -> UnknownHold -> ReconcileFailed ->
@@ -402,6 +430,38 @@ law duplicate_fresh_approval_idempotent:
     sha,
     gen) == Gate.count_fresh_approvals(reviews, sha, gen) : Nat}
 
+# Ingesting an in-range review (rev.head_gen <= pr.head_gen) prepends it with
+# its original head_gen intact while preserving current_sha and head_gen.
+law record_review_accepts_in_range_gen:
+  for sha: Nat
+  for +gen: Nat
+  for reviews: List<&2, Gate.ReviewRecord>
+  for +rid: Nat
+  for +rsha: Nat
+  for +rgen: Nat
+  for +verdict: Gate.ReviewVerdict
+  for valid: {Nat.is_le(rgen, gen) == True{} : Bool}
+  {Gate.record_review(
+    Gate.PrState{sha, gen, reviews},
+    Gate.ReviewRecord{rid, rsha, rgen, verdict})
+    == Gate.PrState{sha, gen, Con{Gate.ReviewRecord{rid, rsha, rgen, verdict}, reviews}}
+    : Gate.PrState}
+
+# Ingesting a future-generation review (rev.head_gen > pr.head_gen) leaves pr unchanged.
+law record_review_rejects_future_gen:
+  for sha: Nat
+  for +gen: Nat
+  for reviews: List<&2, Gate.ReviewRecord>
+  for +rid: Nat
+  for +rsha: Nat
+  for +rgen: Nat
+  for +verdict: Gate.ReviewVerdict
+  for future: {Nat.is_le(rgen, gen) == False{} : Bool}
+  {Gate.record_review(
+    Gate.PrState{sha, gen, reviews},
+    Gate.ReviewRecord{rid, rsha, rgen, verdict})
+    == Gate.PrState{sha, gen, reviews} : Gate.PrState}
+
 # Ingesting a review record preserves the head_gen freshness bound invariant
 # (future-generation records are rejected; in-range/delayed records keep their
 # original generation <= pr.head_gen).
@@ -446,19 +506,24 @@ law delayed_review_after_revert_stays_stale:
       Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}),
     1n) == False{} : Bool}
 
-# Non-vacuity witness: fresh Approve on (SHA 10n, gen 1n) opens gate; pushing
-# SHA 11n (gen 2n) closes gate; reverting back to SHA 10n (gen 3n) keeps gate
-# closed; fresh Approve on (SHA 10n, gen 3n) re-opens gate.
+# Non-vacuity witness routed through record_review and push_new_head: fresh
+# Approve on (SHA 10n, gen 1n) opens gate; pushing SHA 11n (gen 2n) closes gate;
+# reverting back to SHA 10n (gen 3n) keeps gate closed; fresh Approve on
+# (SHA 10n, gen 3n) re-opens gate.
 law valid_fresh_approval_satisfies_then_push_invalidates:
   {Bool.and(
     Gate.merge_gate_satisfied(
-      Gate.PrState{10n, 1n, Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}},
+      Gate.record_review(
+        Gate.PrState{10n, 1n, Nil{}},
+        Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}),
       1n),
     Bool.and(
       Bool.not(
         Gate.merge_gate_satisfied(
           Gate.push_new_head(
-            Gate.PrState{10n, 1n, Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}},
+            Gate.record_review(
+              Gate.PrState{10n, 1n, Nil{}},
+              Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}),
             11n),
           1n)),
       Bool.and(
@@ -466,15 +531,21 @@ law valid_fresh_approval_satisfies_then_push_invalidates:
           Gate.merge_gate_satisfied(
             Gate.push_new_head(
               Gate.push_new_head(
-                Gate.PrState{10n, 1n, Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}},
+                Gate.record_review(
+                  Gate.PrState{10n, 1n, Nil{}},
+                  Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}),
                 11n),
               10n),
             1n)),
         Gate.merge_gate_satisfied(
-          Gate.PrState{
-            10n,
-            3n,
-            Con{Gate.ReviewRecord{1n, 10n, 3n, Gate.Approve{}},
-              Con{Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}, Nil{}}}},
+          Gate.record_review(
+            Gate.push_new_head(
+              Gate.push_new_head(
+                Gate.record_review(
+                  Gate.PrState{10n, 1n, Nil{}},
+                  Gate.ReviewRecord{1n, 10n, 1n, Gate.Approve{}}),
+                11n),
+              10n),
+            Gate.ReviewRecord{1n, 10n, 3n, Gate.Approve{}}),
           1n))))
     == True{} : Bool}

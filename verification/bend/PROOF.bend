@@ -763,7 +763,7 @@ def Laws.step_preserves_record_safety(rec, ev, safe):
             Hold.SlotRecord{Hold.Failed{}, ownership, cancel_req, auto_replay},
             safe)
         case Hold.Failed{} Hold.RequestCancel{}:
-          safe
+          {==}
         case Hold.Failed{} Hold.TransportLost{}:
           safe
         case Hold.Failed{} Hold.ConfirmCompleted{}:
@@ -911,6 +911,9 @@ def Laws.cancel_requested_is_monotonic(rec, ev, cancelled):
             false_ne_true(cancelled))
         case True{}:
           cancel_monotonic_true(state, ownership, auto_replay, ev)
+
+def Laws.request_cancel_latches_intent(ownership, cancel_req, auto_replay):
+  {==}
 
 def safe_cancelled_true_auto_replay_absurd(
   state: Hold.ExecutionState,
@@ -1614,6 +1617,21 @@ def Laws.duplicate_fresh_approval_idempotent(reviews, rid, sha, gen, already):
       Gate.is_fresh_approval(Gate.ReviewRecord{rid, sha, gen, Gate.Approve{}}, sha, gen)))
   %and_f : {Gate.add_if_approval(_, Gate.count_fresh_approvals(reviews, sha, gen))
     == Gate.count_fresh_approvals(reviews, sha, gen) : Nat}
+  {==}
+
+def Laws.record_review_accepts_in_range_gen(sha, gen, reviews, rid, rsha, rgen, verdict, valid):
+  v_sym = Equal.sym(Bool, Nat.is_le(rgen, gen), True{}, valid)
+  %v_sym : {Gate.prepend_review_if(
+    _, sha, gen, Gate.ReviewRecord{rid, rsha, rgen, verdict}, reviews)
+    == Gate.PrState{sha, gen, Con{Gate.ReviewRecord{rid, rsha, rgen, verdict}, reviews}}
+    : Gate.PrState}
+  {==}
+
+def Laws.record_review_rejects_future_gen(sha, gen, reviews, rid, rsha, rgen, verdict, future):
+  f_sym = Equal.sym(Bool, Nat.is_le(rgen, gen), False{}, future)
+  %f_sym : {Gate.prepend_review_if(
+    _, sha, gen, Gate.ReviewRecord{rid, rsha, rgen, verdict}, reviews)
+    == Gate.PrState{sha, gen, reviews} : Gate.PrState}
   {==}
 
 def record_review_gen_case(
