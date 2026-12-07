@@ -18,6 +18,11 @@ pub enum DecisionError {
     IncompatibleResolution,
     #[error("action {0:?} requires an InfraExactPlanApproval card rather than PlanActionApproval")]
     ExactPlanApprovalRequired(ActionType),
+    #[error("plan/action approval for {action:?} requires a {target}")]
+    MissingApprovalTarget {
+        action: ActionType,
+        target: &'static str,
+    },
     #[error("operator identity is required for this decision resolution")]
     OperatorApprovalRequired,
     #[error("decision card {card_id} cannot be self-resolved by requester {actor}")]
@@ -46,15 +51,38 @@ pub enum DecisionError {
     MissingExecutionIdForHold,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "actor_kind", content = "id", rename_all = "snake_case")]
+enum RawDecisionActor {
+    Operator(String),
+    Agent(AgentId),
+}
+
 /// Typed actor resolving a Decision Inbox card.
 ///
 /// Approvals, clarifications, rejections, and unknown-outcome hold reconciliations strictly
 /// require a human [`DecisionActor::Operator`]; agents cannot approve or reconcile cards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "actor_kind", content = "id", rename_all = "snake_case")]
+#[serde(
+    tag = "actor_kind",
+    content = "id",
+    rename_all = "snake_case",
+    try_from = "RawDecisionActor"
+)]
 pub enum DecisionActor {
     Operator(String),
     Agent(AgentId),
+}
+
+impl TryFrom<RawDecisionActor> for DecisionActor {
+    type Error = DecisionError;
+
+    fn try_from(raw: RawDecisionActor) -> Result<Self, Self::Error> {
+        match raw {
+            RawDecisionActor::Operator(id) => Self::operator(id),
+            RawDecisionActor::Agent(id) => Ok(Self::Agent(id)),
+        }
+    }
 }
 
 impl DecisionActor {
@@ -75,7 +103,7 @@ impl DecisionActor {
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Operator(id) => id.as_str(),
             Self::Agent(id) => id.as_str(),
@@ -131,11 +159,26 @@ impl DecisionCardKind {
                 }
             }
             Self::PlanActionApproval {
-                summary, action, ..
+                summary,
+                action,
+                target_environment,
+                repository,
             } => {
                 validate_non_empty("plan/action summary", summary)?;
                 if action.requires_exact_plan_approval() {
                     return Err(DecisionError::ExactPlanApprovalRequired(*action));
+                }
+                if action.requires_repository() && repository.is_none() {
+                    return Err(DecisionError::MissingApprovalTarget {
+                        action: *action,
+                        target: "repository",
+                    });
+                }
+                if action.requires_environment() && target_environment.is_none() {
+                    return Err(DecisionError::MissingApprovalTarget {
+                        action: *action,
+                        target: "target_environment",
+                    });
                 }
             }
             Self::InfraExactPlanApproval {
@@ -286,16 +329,23 @@ impl DecisionCard {
         })
     }
 
+    /// Attaches goal, ticket, and requesting-agent context to a pending card.
+    ///
+    /// Returns [`DecisionError::AlreadyResolved`] if called after resolution so requester
+    /// attribution cannot be altered post-approval.
     pub fn with_context(
         mut self,
         goal_id: Option<GoalId>,
         ticket_id: Option<TicketId>,
         requested_by: Option<AgentId>,
-    ) -> Self {
+    ) -> Result<Self, DecisionError> {
+        if self.resolution.is_some() {
+            return Err(DecisionError::AlreadyResolved(self.id));
+        }
         self.goal_id = goal_id;
         self.ticket_id = ticket_id;
         self.requested_by = requested_by;
-        self
+        Ok(self)
     }
 
     pub fn id(&self) -> &DecisionCardId {
@@ -545,11 +595,11 @@ impl DecisionCard {
                 match actor {
                     DecisionActor::Operator(op) => {
                         if let Some(ref req) = self.requested_by
-                            && req.as_str() == op.as_str()
+                            && req.as_str() == op.trim()
                         {
                             return Err(DecisionError::SelfResolutionForbidden {
                                 card_id: self.id.clone(),
-                                actor: actor.as_str().to_string(),
+                                actor: op.trim().to_string(),
                             });
                         }
                     }
@@ -708,7 +758,8 @@ mod tests {
             },
         )
         .unwrap()
-        .with_context(None, None, Some(AgentId::new("agent_infra").unwrap()));
+        .with_context(None, None, Some(AgentId::new("agent_infra").unwrap()))
+        .unwrap();
 
         // Pending card cannot pass execution-time verification.
         assert_eq!(
@@ -783,9 +834,13 @@ mod tests {
             })
         );
 
-        // Once resolved, card is immutable.
+        // Once resolved, card is immutable (including context metadata).
         assert_eq!(
             card.reject("too late", "owner"),
+            Err(DecisionError::AlreadyResolved(id.clone()))
+        );
+        assert_eq!(
+            card.with_context(None, None, Some(AgentId::new("owner").unwrap())),
             Err(DecisionError::AlreadyResolved(id))
         );
     }
@@ -925,6 +980,51 @@ mod tests {
             "a".repeat(64)
         );
         assert!(serde_json::from_str::<DecisionCard>(&agent_approved_json).is_err());
+
+        // Whitespace-padded operator ID matching requested_by is normalized and rejected on deserialize.
+        let padded_self_json = format!(
+            r#"{{
+                "id": "card_z",
+                "org_id": "org_1",
+                "project_id": "proj_1",
+                "requested_by": "agent_infra",
+                "title": "Apply infra",
+                "kind": {{
+                    "kind": "infra_exact_plan_approval",
+                    "summary": "apply",
+                    "target_environment": "staging",
+                    "plan_sha256": "{0}"
+                }},
+                "resolution": {{
+                    "kind": "exact_plan_approved",
+                    "approved_plan_sha256": "{0}",
+                    "resolved_by": {{"actor_kind": "operator", "id": "  agent_infra  "}}
+                }}
+            }}"#,
+            "a".repeat(64)
+        );
+        assert!(serde_json::from_str::<DecisionCard>(&padded_self_json).is_err());
+
+        // PlanActionApproval enforces required targets (e.g. DeployProduction requires environment).
+        let (id, org, proj) = base_ids();
+        assert_eq!(
+            DecisionCard::new(
+                id.clone(),
+                org.clone(),
+                proj.clone(),
+                "Deploy without env",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "deploy".into(),
+                    action: ActionType::DeployProduction,
+                    target_environment: None,
+                    repository: None,
+                },
+            ),
+            Err(DecisionError::MissingApprovalTarget {
+                action: ActionType::DeployProduction,
+                target: "target_environment",
+            })
+        );
 
         // Valid infra card round-trips cleanly with flat resolution JSON.
         let (id, org, proj) = base_ids();

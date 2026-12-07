@@ -70,6 +70,7 @@ impl ActionType {
                 | Self::OpenPullRequest
                 | Self::CommentPullRequest
                 | Self::MergePullRequest
+                | Self::RunTests
         )
     }
 

@@ -20,6 +20,11 @@ pub enum ReviewGateError {
     EmptyIdentity { field: &'static str },
     #[error("duplicate review ID: {0}")]
     DuplicateReviewId(ReviewId),
+    #[error("duplicate submission sequence {submitted_seq} for reviewer {reviewer}")]
+    DuplicateSubmissionSequence {
+        reviewer: String,
+        submitted_seq: i64,
+    },
     #[error("review {review_id} belongs to PR {actual:?}, expected {expected:?}")]
     PullRequestMismatch {
         review_id: ReviewId,
@@ -380,54 +385,60 @@ impl ReviewGate {
         if self.reviews.iter().any(|existing| existing.id == review.id) {
             return Err(ReviewGateError::DuplicateReviewId(review.id));
         }
+        if self.reviews.iter().any(|existing| {
+            existing.reviewer == review.reviewer && existing.submitted_seq == review.submitted_seq
+        }) {
+            return Err(ReviewGateError::DuplicateSubmissionSequence {
+                reviewer: review.reviewer,
+                submitted_seq: review.submitted_seq,
+            });
+        }
         self.reviews.push(review);
         Ok(())
     }
 
-    /// Returns unique reviewer identities whose latest decisive verdict is `Approve` bound to
-    /// the current `head_sha`.
+    /// Returns unique reviewer identities whose standing verdict is `Approve` bound to
+    /// the current `head_sha` (with no unaddressed `RequestChanges`).
     pub fn active_approvers_for_head(&self) -> Vec<&str> {
-        self.latest_decisive_per_reviewer()
+        self.reviewer_standings()
             .into_iter()
-            .filter_map(|(reviewer, review)| {
-                (review.verdict == ReviewVerdict::Approve && review.commit_sha == self.head_sha)
-                    .then_some(reviewer)
+            .filter_map(|(reviewer, standing)| {
+                matches!(standing, ReviewerStanding::ApprovedOnHead).then_some(reviewer)
             })
             .collect()
     }
 
-    /// Returns the latest unsuperseded approval records for reviewers whose latest decisive
-    /// verdict is an `Approve` on a commit other than `self.head_sha`.
+    /// Returns the latest unsuperseded approval records for reviewers whose standing is a stale
+    /// approval on a commit other than `self.head_sha`.
     pub fn stale_approvals(&self) -> Vec<&ReviewRecord> {
-        self.latest_decisive_per_reviewer()
+        self.reviewer_standings()
             .into_values()
-            .filter(|review| {
-                review.verdict == ReviewVerdict::Approve && review.commit_sha != self.head_sha
+            .filter_map(|standing| match standing {
+                ReviewerStanding::StaleApproval(record) => Some(record),
+                _ => None,
             })
             .collect()
     }
 
     /// Evaluates whether merge is currently unlocked for `self.head_sha`.
     pub fn evaluate(&self) -> ReviewGateDecision {
-        let latest = self.latest_decisive_per_reviewer();
+        let standings = self.reviewer_standings();
 
         let mut approvals: i32 = 0;
         let mut stale_approvals: i32 = 0;
         let mut change_requesters = Vec::new();
 
-        for (reviewer, review) in latest {
-            match review.verdict {
-                ReviewVerdict::Approve => {
-                    if review.commit_sha == self.head_sha {
-                        approvals = approvals.saturating_add(1);
-                    } else {
-                        stale_approvals = stale_approvals.saturating_add(1);
-                    }
+        for (reviewer, standing) in standings {
+            match standing {
+                ReviewerStanding::ApprovedOnHead => {
+                    approvals = approvals.saturating_add(1);
                 }
-                ReviewVerdict::RequestChanges => {
+                ReviewerStanding::StaleApproval(_) => {
+                    stale_approvals = stale_approvals.saturating_add(1);
+                }
+                ReviewerStanding::ChangesRequested => {
                     change_requesters.push(reviewer.to_string());
                 }
-                ReviewVerdict::Comment => {}
             }
         }
 
@@ -479,30 +490,67 @@ impl ReviewGate {
         }
     }
 
-    /// Returns each non-author reviewer's latest decisive review (`Approve` or `RequestChanges`)
-    /// across the pull request, ordered strictly by `(submitted_seq, insertion_index)`.
-    fn latest_decisive_per_reviewer(&self) -> BTreeMap<&str, &ReviewRecord> {
-        let mut latest: BTreeMap<&str, (i64, usize, &ReviewRecord)> = BTreeMap::new();
-        for (idx, review) in self.reviews.iter().enumerate() {
+    /// Computes each non-author reviewer's standing strictly from `submitted_seq`:
+    /// - Any `RequestChanges` (on any commit) remains blocking until that reviewer submits a
+    ///   strictly newer `Approve` on `self.head_sha` (an `Approve` on a stale commit can never
+    ///   clear `RequestChanges`).
+    /// - Otherwise, if the reviewer's latest decisive review on `self.head_sha` is `Approve`,
+    ///   they are `ApprovedOnHead`.
+    /// - Otherwise, if their latest decisive review across prior commits is `Approve`, they are
+    ///   `StaleApproval`.
+    fn reviewer_standings(&self) -> BTreeMap<&str, ReviewerStanding<'_>> {
+        let mut by_reviewer: BTreeMap<&str, Vec<&ReviewRecord>> = BTreeMap::new();
+        for review in &self.reviews {
             if review.reviewer == self.author || review.verdict == ReviewVerdict::Comment {
                 continue;
             }
-            let key = (review.submitted_seq, idx);
-            match latest.get(review.reviewer.as_str()) {
-                Some(&(prev_seq, prev_idx, _)) if (prev_seq, prev_idx) >= key => {}
-                _ => {
-                    latest.insert(
-                        review.reviewer.as_str(),
-                        (review.submitted_seq, idx, review),
-                    );
+            by_reviewer
+                .entry(review.reviewer.as_str())
+                .or_default()
+                .push(review);
+        }
+
+        let mut standings = BTreeMap::new();
+        for (reviewer, records) in by_reviewer {
+            let latest_rc_seq = records
+                .iter()
+                .filter(|r| r.verdict == ReviewVerdict::RequestChanges)
+                .map(|r| r.submitted_seq)
+                .max();
+            let latest_head_approve = records
+                .iter()
+                .filter(|r| r.commit_sha == self.head_sha && r.verdict == ReviewVerdict::Approve)
+                .max_by_key(|r| r.submitted_seq)
+                .copied();
+
+            if let Some(rc_seq) = latest_rc_seq {
+                match latest_head_approve {
+                    Some(approve) if approve.submitted_seq > rc_seq => {
+                        standings.insert(reviewer, ReviewerStanding::ApprovedOnHead);
+                    }
+                    _ => {
+                        standings.insert(reviewer, ReviewerStanding::ChangesRequested);
+                    }
                 }
+            } else if latest_head_approve.is_some() {
+                standings.insert(reviewer, ReviewerStanding::ApprovedOnHead);
+            } else if let Some(stale) = records
+                .iter()
+                .filter(|r| r.verdict == ReviewVerdict::Approve)
+                .max_by_key(|r| r.submitted_seq)
+                .copied()
+            {
+                standings.insert(reviewer, ReviewerStanding::StaleApproval(stale));
             }
         }
-        latest
-            .into_iter()
-            .map(|(reviewer, (_, _, record))| (reviewer, record))
-            .collect()
+        standings
     }
+}
+
+enum ReviewerStanding<'a> {
+    ApprovedOnHead,
+    StaleApproval(&'a ReviewRecord),
+    ChangesRequested,
 }
 
 #[cfg(test)]
@@ -718,14 +766,43 @@ mod tests {
             }
         );
 
-        // Bob re-reviews and approves on sha2 (seq 12) -> clears block and unlocks merge.
+        // A newer Approve from Bob on OLD `sha1` (seq 12) MUST NOT clear Bob's sticky RequestChanges!
+        gate.record_review(review("r3b", 42, "bob", sha1, ReviewVerdict::Approve, 12))
+            .unwrap();
+        assert_eq!(
+            gate.evaluate(),
+            ReviewGateDecision::Locked {
+                head_sha: sha2.clone(),
+                reasons: vec![ReviewGateBlockReason::ChangesRequested {
+                    reviewers: vec!["bob".to_string()],
+                }],
+            }
+        );
+
+        // Duplicate submitted_seq for the same reviewer is rejected rather than arrival-order tied.
+        assert_eq!(
+            gate.record_review(review(
+                "r_dup_seq",
+                42,
+                "bob",
+                sha2.clone(),
+                ReviewVerdict::Approve,
+                12,
+            )),
+            Err(ReviewGateError::DuplicateSubmissionSequence {
+                reviewer: "bob".to_string(),
+                submitted_seq: 12,
+            })
+        );
+
+        // Bob re-reviews and approves on `sha2` (seq 13) -> clears block and unlocks merge.
         gate.record_review(review(
             "r4",
             42,
             "bob",
             sha2.clone(),
             ReviewVerdict::Approve,
-            12,
+            13,
         ))
         .unwrap();
         assert_eq!(

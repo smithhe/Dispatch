@@ -248,7 +248,7 @@ impl ServerConfig {
             &redirect_uri_raw,
             HttpUrlOptions {
                 allow_query: true,
-                require_https_non_loopback: false,
+                require_https_non_loopback: true,
                 preserve_exact: true,
             },
         )?;
@@ -462,7 +462,7 @@ fn validate_http_url(
         value: sanitize_url_for_error(raw),
     };
 
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
+    if raw.is_empty() || raw.contains('\\') || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(invalid());
     }
 
@@ -526,7 +526,7 @@ fn validate_desktop_redirect_uri(key: &'static str, raw: &str) -> Result<String,
         value: sanitize_url_for_error(raw),
     };
 
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
+    if raw.is_empty() || raw.contains('\\') || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(invalid());
     }
 
@@ -804,9 +804,12 @@ mod tests {
             ("OIDC_ISSUER_URL", "http://id.example.org"),
             ("OIDC_ISSUER_URL", "https://999.999.999.999"),
             ("OIDC_ISSUER_URL", "https://id.example.org?query=1"),
+            ("OIDC_ISSUER_URL", "https://id.example.org/oidc\\v1"),
             ("OIDC_REDIRECT_URI", "https://app.example.org/cb#frag"),
+            ("OIDC_REDIRECT_URI", "http://app.example.org/cb"),
             ("OIDC_REDIRECT_URI", "ftp://app.example.org/cb"),
             ("OIDC_DESKTOP_REDIRECT_URI", "javascript://alert(1)"),
+            ("OIDC_DESKTOP_REDIRECT_URI", "dispatch://auth\\callback"),
             ("OIDC_DESKTOP_REDIRECT_URI", "ws://localhost:8080/cb"),
             ("OIDC_DESKTOP_REDIRECT_URI", "http://remote.example.org/cb"),
             ("OIDC_DESKTOP_REDIRECT_URI", "dispatch://999.999.999.999/cb"),

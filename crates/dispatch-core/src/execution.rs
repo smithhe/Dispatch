@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -63,23 +63,34 @@ pub enum ExecutionError {
     EmptyReason { field: &'static str },
     #[error("execution record in UnknownHold requires a non-empty hold_reason")]
     MissingHoldReason,
+    #[error("execution record in Running cannot carry a hold_reason")]
+    UnexpectedHoldReason,
+    #[error("non-terminal execution record cannot carry a reconciliation_note")]
+    UnexpectedReconciliationNote,
 }
 
-/// Request to acquire execution ownership for a ticket run on an agent (and optional shared host).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Authoritative request to acquire execution ownership for a ticket run.
+///
+/// Fields are private and constructible only via [`Self::for_subtask_and_agent`], guaranteeing
+/// that `goal_id`, `ticket_id`, `parent_ticket_id`, `agent_id`, and `host_id` always come from
+/// authoritative domain objects rather than untrusted caller inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecutionRequest {
-    pub execution_id: ExecutionId,
-    pub goal_id: GoalId,
-    pub ticket_id: TicketId,
-    pub agent_id: AgentId,
+    execution_id: ExecutionId,
+    goal_id: GoalId,
+    ticket_id: TicketId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_id: Option<HostId>,
+    parent_ticket_id: Option<TicketId>,
+    agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_id: Option<HostId>,
 }
 
 impl ExecutionRequest {
     /// Builds an authoritative execution request from a validated [`SubtaskScope`] and roster
-    /// [`Agent`], deriving `goal_id`, `ticket_id`, `agent_id`, and `host_id` directly from
-    /// domain state so shared-host locking and `Stop Goal` checks cannot be bypassed.
+    /// [`Agent`], deriving `goal_id`, `ticket_id`, `parent_ticket_id`, `agent_id`, and `host_id`
+    /// directly from domain state so shared-host locking, `Stop Goal`, and ancestor `Stop Ticket`
+    /// controls cannot be bypassed.
     pub fn for_subtask_and_agent(
         execution_id: ExecutionId,
         subtask: &SubtaskScope,
@@ -95,9 +106,34 @@ impl ExecutionRequest {
             execution_id,
             goal_id: subtask.goal_id().clone(),
             ticket_id: subtask.ticket_id().clone(),
+            parent_ticket_id: subtask.parent_ticket_id().cloned(),
             agent_id: agent.id().clone(),
             host_id: agent.host_id().cloned(),
         })
+    }
+
+    pub fn execution_id(&self) -> &ExecutionId {
+        &self.execution_id
+    }
+
+    pub fn goal_id(&self) -> &GoalId {
+        &self.goal_id
+    }
+
+    pub fn ticket_id(&self) -> &TicketId {
+        &self.ticket_id
+    }
+
+    pub fn parent_ticket_id(&self) -> Option<&TicketId> {
+        self.parent_ticket_id.as_ref()
+    }
+
+    pub fn agent_id(&self) -> &AgentId {
+        &self.agent_id
+    }
+
+    pub fn host_id(&self) -> Option<&HostId> {
+        self.host_id.as_ref()
     }
 }
 
@@ -163,12 +199,18 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
         if raw.outcome == ExecutionOutcome::UnknownHold && raw.hold_reason.is_none() {
             return Err(ExecutionError::MissingHoldReason);
         }
+        if raw.outcome == ExecutionOutcome::Running && raw.hold_reason.is_some() {
+            return Err(ExecutionError::UnexpectedHoldReason);
+        }
         if let Some(ref note) = raw.reconciliation_note
             && note.trim().is_empty()
         {
             return Err(ExecutionError::EmptyReason {
                 field: "reconciliation note",
             });
+        }
+        if !raw.outcome.is_terminal() && raw.reconciliation_note.is_some() {
+            return Err(ExecutionError::UnexpectedReconciliationNote);
         }
         Ok(Self {
             execution_id: raw.execution_id,
@@ -235,6 +277,7 @@ impl ExecutionRecord {
 /// - Only confirmed terminal outcomes (`Completed`, `Failed`, `Cancelled`) release locks.
 /// - `Stop Goal` blocks all child/subtask dispatches under that goal and transitions `Running`
 ///   work cleanly to `Cancelling`.
+/// - Stopping a parent ticket blocks both existing and newly derived descendant subtasks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionLocks {
     executions: BTreeMap<ExecutionId, ExecutionRecord>,
@@ -242,6 +285,7 @@ pub struct ExecutionLocks {
     ticket_locks: BTreeMap<TicketId, ExecutionId>,
     host_locks: BTreeMap<HostId, ExecutionId>,
     ticket_goals: BTreeMap<TicketId, GoalId>,
+    ticket_parents: BTreeMap<TicketId, TicketId>,
     stopped_goals: BTreeMap<GoalId, StopControl>,
     stopped_tickets: BTreeMap<TicketId, StopControl>,
 }
@@ -273,7 +317,8 @@ impl ExecutionLocks {
     }
 
     /// Resolves the agent from `roster` and derives authoritative `goal_id`, `ticket_id`,
-    /// `agent_id`, and `host_id` from `subtask` and `roster` before acquiring ownership locks.
+    /// `parent_ticket_id`, `agent_id`, and `host_id` from `subtask` and `roster` before
+    /// acquiring ownership locks.
     pub fn acquire_slot_verified(
         &mut self,
         execution_id: ExecutionId,
@@ -288,7 +333,8 @@ impl ExecutionLocks {
         self.acquire_slot(request)
     }
 
-    /// Acquires the agent, ticket, and (when present) shared-host ownership locks for a run.
+    /// Acquires the agent, ticket, and (when present) shared-host ownership locks for an
+    /// authoritative [`ExecutionRequest`] built via [`ExecutionRequest::for_subtask_and_agent`].
     pub fn acquire_slot(
         &mut self,
         request: ExecutionRequest,
@@ -310,6 +356,11 @@ impl ExecutionLocks {
         }
         if self.stopped_tickets.contains_key(&request.ticket_id) {
             return Err(ExecutionError::TicketStopped(request.ticket_id));
+        }
+        if let Some(stopped_ancestor) =
+            self.find_stopped_ancestor(request.parent_ticket_id.as_ref())
+        {
+            return Err(ExecutionError::TicketStopped(stopped_ancestor));
         }
         if let Some(held_by) = self.ticket_locks.get(&request.ticket_id) {
             return Err(ExecutionError::TicketSlotOccupied {
@@ -336,6 +387,10 @@ impl ExecutionLocks {
         self.ticket_goals
             .entry(request.ticket_id.clone())
             .or_insert_with(|| request.goal_id.clone());
+        if let Some(parent_ticket_id) = request.parent_ticket_id {
+            self.ticket_parents
+                .insert(request.ticket_id.clone(), parent_ticket_id);
+        }
         self.ticket_locks
             .insert(request.ticket_id.clone(), exec_id.clone());
         self.agent_locks
@@ -357,6 +412,21 @@ impl ExecutionLocks {
         };
         self.executions.insert(exec_id.clone(), record);
         Ok(&self.executions[&exec_id])
+    }
+
+    fn find_stopped_ancestor(&self, direct_parent: Option<&TicketId>) -> Option<TicketId> {
+        let mut cursor = direct_parent;
+        let mut visited = BTreeSet::new();
+        while let Some(ancestor) = cursor {
+            if !visited.insert(ancestor) {
+                break;
+            }
+            if self.stopped_tickets.contains_key(ancestor) {
+                return Some(ancestor.clone());
+            }
+            cursor = self.ticket_parents.get(ancestor);
+        }
+        None
     }
 
     /// Transitions a `Running` execution into `Cancelling` while retaining all ownership locks.
@@ -508,11 +578,8 @@ impl ExecutionLocks {
         Ok(())
     }
 
-    /// Activates `Stop Ticket` for a single ticket: blocks future dispatches for `ticket_id` and
-    /// transitions any `Running` execution for that ticket to `Cancelling` without prematurely
-    /// releasing locks.
-    ///
-    /// To stop a parent ticket together with nested child subtasks, use [`Self::stop_ticket_tree`].
+    /// Activates `Stop Ticket` for `ticket_id` (and automatically blocks any existing or future
+    /// descendant subtasks whose parent chain passes through `ticket_id`).
     pub fn stop_ticket(
         &mut self,
         ticket_id: TicketId,
@@ -521,8 +588,8 @@ impl ExecutionLocks {
         self.stop_ticket_tree(ticket_id, std::iter::empty(), reason)
     }
 
-    /// Activates `Stop Ticket` atomically for `root_ticket_id` and all supplied descendant subtask
-    /// ticket IDs.
+    /// Activates `Stop Ticket` atomically for `root_ticket_id`, all supplied descendant subtask
+    /// ticket IDs, and any already-tracked descendants in `ticket_parents`.
     pub fn stop_ticket_tree(
         &mut self,
         root_ticket_id: TicketId,
@@ -536,9 +603,22 @@ impl ExecutionLocks {
             });
         }
 
-        let mut target_tickets = Vec::new();
-        target_tickets.push(root_ticket_id);
+        let mut target_tickets = BTreeSet::new();
+        target_tickets.insert(root_ticket_id);
         target_tickets.extend(descendant_ticket_ids);
+
+        // Include any already-observed descendant tickets whose ancestor is in `target_tickets`.
+        loop {
+            let mut added = false;
+            for (child, parent) in &self.ticket_parents {
+                if target_tickets.contains(parent) && target_tickets.insert(child.clone()) {
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
 
         for ticket_id in &target_tickets {
             self.stopped_tickets.insert(
@@ -733,32 +813,105 @@ mod tests {
     use crate::org::{Organization, Team};
     use crate::policy::{GoalScope, PolicyScope, ProjectPolicy, RepoIdentifier};
 
-    fn req(
-        exec: &str,
-        goal: &str,
-        ticket: &str,
-        agent: &str,
-        host: Option<&str>,
-    ) -> ExecutionRequest {
-        ExecutionRequest {
-            execution_id: ExecutionId::new(exec).unwrap(),
-            goal_id: GoalId::new(goal).unwrap(),
-            ticket_id: TicketId::new(ticket).unwrap(),
-            agent_id: AgentId::new(agent).unwrap(),
-            host_id: host.map(|h| HostId::new(h).unwrap()),
+    struct TestFixture {
+        roster: OrgRoster,
+        project: ProjectPolicy,
+    }
+
+    impl TestFixture {
+        fn new() -> Self {
+            let mut roster = OrgRoster::new();
+            let org = OrgId::new("org_1").unwrap();
+            let team = TeamId::new("team_1").unwrap();
+            roster
+                .register_organization(Organization::new(org.clone(), "Acme", "acme").unwrap())
+                .unwrap();
+            roster
+                .register_team(Team::new(team.clone(), org.clone(), "Core", "CORE").unwrap())
+                .unwrap();
+
+            let shared_host = HostId::new("host_shared").unwrap();
+            for (id, runtime, host) in [
+                ("hermes_a", RuntimeKind::Hermes, Some(shared_host.clone())),
+                ("hermes_b", RuntimeKind::Hermes, Some(shared_host)),
+                ("codex_1", RuntimeKind::Codex, None),
+                ("codex_free", RuntimeKind::Codex, None),
+                ("agent_1", RuntimeKind::Codex, None),
+                ("agent_2", RuntimeKind::Codex, None),
+                ("agent_3", RuntimeKind::Codex, None),
+                ("agent_4", RuntimeKind::Codex, None),
+            ] {
+                let mut agent = Agent::new(
+                    AgentId::new(id).unwrap(),
+                    org.clone(),
+                    team.clone(),
+                    id,
+                    "eng",
+                    runtime,
+                )
+                .unwrap();
+                if let Some(h) = host {
+                    agent = agent.with_host(h);
+                }
+                roster.register_agent(agent).unwrap();
+            }
+
+            let project = ProjectPolicy::new(
+                ProjectId::new("proj_1").unwrap(),
+                PolicyScope::new(
+                    [RepoIdentifier::parse("acme/dispatch").unwrap()],
+                    [],
+                    [ActionType::ReadRepo],
+                ),
+            );
+            Self { roster, project }
+        }
+
+        fn goal(&self, id: &str) -> GoalScope {
+            GoalScope::derive(
+                GoalId::new(id).unwrap(),
+                &self.project,
+                self.project.scope.clone(),
+            )
+            .unwrap()
+        }
+
+        fn subtask(&self, goal: &GoalScope, ticket: &str) -> SubtaskScope {
+            SubtaskScope::derive(
+                TicketId::new(ticket).unwrap(),
+                goal,
+                self.project.scope.clone(),
+            )
+            .unwrap()
         }
     }
 
     #[test]
     fn enforces_single_slot_per_agent_ticket_and_serialized_shared_host_locks() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("g1");
+        let t1 = fx.subtask(&g1, "t1");
+        let t2 = fx.subtask(&g1, "t2");
+        let t3 = fx.subtask(&g1, "t3");
+
         let mut locks = ExecutionLocks::new();
         locks
-            .acquire_slot(req("run_1", "g1", "t1", "hermes_a", Some("host_shared")))
+            .acquire_slot_verified(
+                ExecutionId::new("run_1").unwrap(),
+                &t1,
+                &AgentId::new("hermes_a").unwrap(),
+                &fx.roster,
+            )
             .expect("first run acquires agent + ticket + shared host");
 
         // Same agent cannot acquire a second concurrent slot.
         assert_eq!(
-            locks.acquire_slot(req("run_2", "g1", "t2", "hermes_a", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_2").unwrap(),
+                &t2,
+                &AgentId::new("hermes_a").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::AgentSlotOccupied {
                 agent_id: AgentId::new("hermes_a").unwrap(),
                 held_by: ExecutionId::new("run_1").unwrap(),
@@ -767,7 +920,12 @@ mod tests {
 
         // Same ticket cannot be dispatched onto a different agent/host while `run_1` holds it.
         assert_eq!(
-            locks.acquire_slot(req("run_dup_ticket", "g1", "t1", "codex_1", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_dup_ticket").unwrap(),
+                &t1,
+                &AgentId::new("codex_1").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::TicketSlotOccupied {
                 ticket_id: TicketId::new("t1").unwrap(),
                 held_by: ExecutionId::new("run_1").unwrap(),
@@ -776,7 +934,12 @@ mod tests {
 
         // Different Hermes profile on the same shared host is serialized behind `run_1`.
         assert_eq!(
-            locks.acquire_slot(req("run_3", "g1", "t2", "hermes_b", Some("host_shared"))),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_3").unwrap(),
+                &t2,
+                &AgentId::new("hermes_b").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::SharedHostLocked {
                 host_id: HostId::new("host_shared").unwrap(),
                 held_by: ExecutionId::new("run_1").unwrap(),
@@ -785,7 +948,12 @@ mod tests {
 
         // Agent on a different host (or cloud without shared host) proceeds concurrently.
         locks
-            .acquire_slot(req("run_4", "g1", "t3", "codex_1", None))
+            .acquire_slot_verified(
+                ExecutionId::new("run_4").unwrap(),
+                &t3,
+                &AgentId::new("codex_1").unwrap(),
+                &fx.roster,
+            )
             .expect("independent agent runs concurrently");
 
         // Finishing `run_1` as Failed releases agent, ticket, and host locks.
@@ -798,12 +966,22 @@ mod tests {
 
         // Now `hermes_b` can acquire the shared host lock for `t1`.
         locks
-            .acquire_slot(req("run_5", "g1", "t1", "hermes_b", Some("host_shared")))
+            .acquire_slot_verified(
+                ExecutionId::new("run_5").unwrap(),
+                &t1,
+                &AgentId::new("hermes_b").unwrap(),
+                &fx.roster,
+            )
             .expect("shared host and ticket now available");
     }
 
     #[test]
     fn cancelling_and_unknown_hold_retain_all_locks_and_never_auto_replay() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("g1");
+        let t1 = fx.subtask(&g1, "t1");
+        let t2 = fx.subtask(&g1, "t2");
+
         let mut locks = ExecutionLocks::new();
         let run1 = ExecutionId::new("run_1").unwrap();
         let agent = AgentId::new("hermes_a").unwrap();
@@ -811,7 +989,7 @@ mod tests {
         let host = HostId::new("host_shared").unwrap();
 
         locks
-            .acquire_slot(req("run_1", "g1", "t1", "hermes_a", Some("host_shared")))
+            .acquire_slot_verified(run1.clone(), &t1, &agent, &fx.roster)
             .unwrap();
 
         // Transition to Cancelling: agent, ticket, and host locks stay held; no auto-replay.
@@ -826,7 +1004,12 @@ mod tests {
 
         // Another agent cannot redispatch `t1` while `run_1` is still Cancelling.
         assert_eq!(
-            locks.acquire_slot(req("run_redispatch", "g1", "t1", "codex_free", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_redispatch").unwrap(),
+                &t1,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::TicketSlotOccupied {
                 ticket_id: ticket.clone(),
                 held_by: run1.clone(),
@@ -844,11 +1027,21 @@ mod tests {
 
         // Neither sibling Hermes profile on shared host nor another agent for `t1` may start.
         assert!(matches!(
-            locks.acquire_slot(req("run_2", "g1", "t2", "hermes_b", Some("host_shared"))),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_2").unwrap(),
+                &t2,
+                &AgentId::new("hermes_b").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::SharedHostLocked { .. })
         ));
         assert!(matches!(
-            locks.acquire_slot(req("run_3", "g1", "t1", "codex_free", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_3").unwrap(),
+                &t1,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::TicketSlotOccupied { .. })
         ));
 
@@ -878,15 +1071,40 @@ mod tests {
 
     #[test]
     fn stop_goal_blocks_all_child_subtask_dispatches_and_transitions_active_work() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_1");
+        let g2 = fx.goal("goal_2");
+        let sub1 = fx.subtask(&g1, "sub_1");
+        let sub2 = fx.subtask(&g1, "sub_2");
+        let sub3 = fx.subtask(&g1, "sub_3");
+        let sub4 = fx.subtask(&g1, "sub_4");
+        let sub9 = fx.subtask(&g2, "sub_9");
+        let sub1_wrong_goal = fx.subtask(&g2, "sub_1");
+
         let mut locks = ExecutionLocks::new();
         locks
-            .acquire_slot(req("run_a", "goal_1", "sub_1", "agent_1", None))
+            .acquire_slot_verified(
+                ExecutionId::new("run_a").unwrap(),
+                &sub1,
+                &AgentId::new("agent_1").unwrap(),
+                &fx.roster,
+            )
             .unwrap();
         locks
-            .acquire_slot(req("run_b", "goal_1", "sub_2", "agent_2", None))
+            .acquire_slot_verified(
+                ExecutionId::new("run_b").unwrap(),
+                &sub2,
+                &AgentId::new("agent_2").unwrap(),
+                &fx.roster,
+            )
             .unwrap();
         locks
-            .acquire_slot(req("run_other", "goal_2", "sub_9", "agent_3", None))
+            .acquire_slot_verified(
+                ExecutionId::new("run_other").unwrap(),
+                &sub9,
+                &AgentId::new("agent_3").unwrap(),
+                &fx.roster,
+            )
             .unwrap();
 
         locks
@@ -926,13 +1144,23 @@ mod tests {
 
         // Any new subtask dispatch under goal_1 is blocked immediately.
         assert_eq!(
-            locks.acquire_slot(req("run_c", "goal_1", "sub_3", "agent_4", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_c").unwrap(),
+                &sub3,
+                &AgentId::new("agent_4").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::GoalStopped(GoalId::new("goal_1").unwrap()))
         );
 
         // Smuggling `sub_1` under a different goal_id is rejected by ticket-goal binding.
         assert_eq!(
-            locks.acquire_slot(req("run_smuggle", "goal_2", "sub_1", "agent_4", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_smuggle").unwrap(),
+                &sub1_wrong_goal,
+                &AgentId::new("agent_4").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::TicketGoalMismatch {
                 ticket_id: TicketId::new("sub_1").unwrap(),
                 expected_goal_id: GoalId::new("goal_1").unwrap(),
@@ -945,12 +1173,21 @@ mod tests {
         assert!(locks.is_agent_locked(&AgentId::new("agent_1").unwrap()));
         assert!(locks.is_agent_locked(&AgentId::new("agent_2").unwrap()));
         assert!(matches!(
-            locks.acquire_slot(req("run_d", "goal_1", "sub_4", "agent_1", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_d").unwrap(),
+                &sub4,
+                &AgentId::new("agent_1").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::AgentSlotOccupied { .. })
         ));
-        // Even on a free agent, `sub_1` stays locked while `run_a` is Cancelling!
         assert!(matches!(
-            locks.acquire_slot(req("run_e", "goal_1", "sub_1", "agent_4", None)),
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_e").unwrap(),
+                &sub1,
+                &AgentId::new("agent_4").unwrap(),
+                &fx.roster,
+            ),
             Err(ExecutionError::TicketSlotOccupied { .. })
         ));
 
@@ -966,70 +1203,12 @@ mod tests {
     }
 
     #[test]
-    fn stop_ticket_and_verified_roster_dispatch_enforce_authoritative_host_and_tree() {
-        let mut roster = OrgRoster::new();
-        let org = OrgId::new("org_1").unwrap();
-        let team = TeamId::new("team_1").unwrap();
-        roster
-            .register_organization(Organization::new(org.clone(), "Acme", "acme").unwrap())
-            .unwrap();
-        roster
-            .register_team(Team::new(team.clone(), org.clone(), "Core", "CORE").unwrap())
-            .unwrap();
-        let host = HostId::new("host_hermes_1").unwrap();
-        let a1 = AgentId::new("hermes_1").unwrap();
-        let a2 = AgentId::new("hermes_2").unwrap();
-        roster
-            .register_agent(
-                Agent::new(
-                    a1.clone(),
-                    org.clone(),
-                    team.clone(),
-                    "Hermes 1",
-                    "eng",
-                    RuntimeKind::Hermes,
-                )
-                .unwrap()
-                .with_host(host.clone()),
-            )
-            .unwrap();
-        roster
-            .register_agent(
-                Agent::new(
-                    a2.clone(),
-                    org,
-                    team,
-                    "Hermes 2",
-                    "eng",
-                    RuntimeKind::Hermes,
-                )
-                .unwrap()
-                .with_host(host.clone()),
-            )
-            .unwrap();
-
-        let project = ProjectPolicy::new(
-            ProjectId::new("proj_1").unwrap(),
-            PolicyScope::new(
-                [RepoIdentifier::parse("acme/dispatch").unwrap()],
-                [],
-                [ActionType::ReadRepo],
-            ),
-        );
-        let goal = GoalScope::derive(
-            GoalId::new("goal_1").unwrap(),
-            &project,
-            project.scope.clone(),
-        )
-        .unwrap();
-        let parent_subtask = SubtaskScope::derive(
-            TicketId::new("t_parent").unwrap(),
-            &goal,
-            project.scope.clone(),
-        )
-        .unwrap();
+    fn stop_ticket_blocks_existing_and_newly_derived_descendant_subtasks() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_1");
+        let parent_subtask = fx.subtask(&g1, "t_parent");
         let child_subtask = parent_subtask
-            .narrow_child(TicketId::new("t_child").unwrap(), project.scope.clone())
+            .narrow_child(TicketId::new("t_child").unwrap(), fx.project.scope.clone())
             .unwrap();
 
         let mut locks = ExecutionLocks::new();
@@ -1037,30 +1216,15 @@ mod tests {
             .acquire_slot_verified(
                 ExecutionId::new("run_1").unwrap(),
                 &parent_subtask,
-                &a1,
-                &roster,
+                &AgentId::new("agent_1").unwrap(),
+                &fx.roster,
             )
-            .expect("verified dispatch acquires authoritative shared host lock");
+            .unwrap();
 
-        // Second Hermes profile on the same roster host is serialized automatically.
-        assert_eq!(
-            locks.acquire_slot_verified(
-                ExecutionId::new("run_2").unwrap(),
-                &child_subtask,
-                &a2,
-                &roster,
-            ),
-            Err(ExecutionError::SharedHostLocked {
-                host_id: host,
-                held_by: ExecutionId::new("run_1").unwrap(),
-            })
-        );
-
-        // `stop_ticket_tree` blocks both parent and child subtasks atomically.
+        // Stop `t_parent` before `t_child_late` is even derived.
         let report = locks
-            .stop_ticket_tree(
+            .stop_ticket(
                 TicketId::new("t_parent").unwrap(),
-                [TicketId::new("t_child").unwrap()],
                 "parent ticket cancelled",
             )
             .unwrap();
@@ -1068,12 +1232,41 @@ mod tests {
             report.transitioned_to_cancelling,
             vec![ExecutionId::new("run_1").unwrap()]
         );
-        assert!(locks.is_ticket_stopped(&TicketId::new("t_parent").unwrap()));
-        assert!(locks.is_ticket_stopped(&TicketId::new("t_child").unwrap()));
+
+        // Both pre-existing child AND newly derived child of stopped `t_parent` are blocked.
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_2").unwrap(),
+                &child_subtask,
+                &AgentId::new("agent_2").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketStopped(
+                TicketId::new("t_parent").unwrap()
+            ))
+        );
+
+        let late_child = parent_subtask
+            .narrow_child(
+                TicketId::new("t_child_late").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_3").unwrap(),
+                &late_child,
+                &AgentId::new("agent_2").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketStopped(
+                TicketId::new("t_parent").unwrap()
+            ))
+        );
     }
 
     #[test]
-    fn execution_record_deserialize_requires_hold_reason_for_unknown_hold() {
+    fn execution_record_deserialize_enforces_hold_and_reconciliation_invariants() {
         let missing_reason = r#"{
             "execution_id": "run_1",
             "goal_id": "goal_1",
@@ -1082,5 +1275,25 @@ mod tests {
             "outcome": "unknown_hold"
         }"#;
         assert!(serde_json::from_str::<ExecutionRecord>(missing_reason).is_err());
+
+        let running_with_hold = r#"{
+            "execution_id": "run_1",
+            "goal_id": "goal_1",
+            "ticket_id": "t1",
+            "agent_id": "a1",
+            "outcome": "running",
+            "hold_reason": "stale reason"
+        }"#;
+        assert!(serde_json::from_str::<ExecutionRecord>(running_with_hold).is_err());
+
+        let cancelling_with_reconciliation = r#"{
+            "execution_id": "run_1",
+            "goal_id": "goal_1",
+            "ticket_id": "t1",
+            "agent_id": "a1",
+            "outcome": "cancelling",
+            "reconciliation_note": "premature note"
+        }"#;
+        assert!(serde_json::from_str::<ExecutionRecord>(cancelling_with_reconciliation).is_err());
     }
 }
