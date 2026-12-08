@@ -395,6 +395,7 @@ pub fn canonicalize_strict_origin(origin: &str) -> Option<String> {
         || authority.contains('?')
         || authority.contains('#')
         || authority.contains('@')
+        || authority.contains('%')
     {
         return None;
     }
@@ -480,6 +481,7 @@ fn validate_http_url(
         || authority.ends_with(':')
         || authority.contains('\\')
         || authority.contains('@')
+        || authority.contains('%')
     {
         return Err(invalid());
     }
@@ -579,6 +581,7 @@ fn validate_desktop_redirect_uri(key: &'static str, raw: &str) -> Result<String,
             || authority.contains('*')
             || authority.contains('\\')
             || authority.contains('@')
+            || authority.contains('%')
         {
             return Err(invalid());
         }
@@ -978,5 +981,32 @@ mod tests {
                 value: "<non-utf8>".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn rejects_percent_encoded_hosts_across_url_validators() {
+        assert_eq!(canonicalize_strict_origin("http://%6cocalhost:8081"), None);
+        assert_eq!(canonicalize_strict_origin("https://%65xample.com"), None);
+
+        let mut bad_public = HashMap::new();
+        bad_public.insert(
+            "DISPATCH_PUBLIC_URL".into(),
+            "https://%65xample.com/app".into(),
+        );
+        assert!(ServerConfig::from_map(&bad_public).is_err());
+
+        let mut bad_http_redirect = HashMap::new();
+        bad_http_redirect.insert(
+            "OIDC_DESKTOP_REDIRECT_URI".into(),
+            "http://%6cocalhost:8081/callback".into(),
+        );
+        assert!(ServerConfig::from_map(&bad_http_redirect).is_err());
+
+        let mut bad_custom_redirect = HashMap::new();
+        bad_custom_redirect.insert(
+            "OIDC_DESKTOP_REDIRECT_URI".into(),
+            "dispatch://%61uth/callback".into(),
+        );
+        assert!(ServerConfig::from_map(&bad_custom_redirect).is_err());
     }
 }

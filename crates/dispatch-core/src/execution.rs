@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::{ExecutionOutcome, StopScope, TerminalOutcome};
+use crate::domain::{ExecutionOutcome, RuntimeKind, StopScope, TerminalOutcome};
 use crate::ids::{AgentId, ExecutionId, GoalId, HostId, TicketId};
 use crate::org::{Agent, AgentStatus, OrgRoster};
 use crate::policy::SubtaskScope;
@@ -21,6 +21,11 @@ pub enum ExecutionError {
     AgentNotActive {
         agent_id: AgentId,
         status: AgentStatus,
+    },
+    #[error("agent {agent_id} with runtime {runtime:?} requires a host_id before dispatch")]
+    MissingRequiredHost {
+        agent_id: AgentId,
+        runtime: RuntimeKind,
     },
     #[error("ticket {ticket_id} is already bound to goal {expected_goal_id}, not {actual_goal_id}")]
     TicketGoalMismatch {
@@ -82,6 +87,8 @@ pub enum ExecutionError {
     UnexpectedHoldReason,
     #[error("execution record in Running cannot carry stop_requested")]
     UnexpectedStopRequested,
+    #[error("execution record in Cancelling requires stop_requested")]
+    MissingStopRequested,
     #[error("non-terminal execution record cannot carry a reconciliation_note")]
     UnexpectedReconciliationNote,
     #[error(
@@ -122,6 +129,12 @@ impl ExecutionRequest {
             return Err(ExecutionError::AgentNotActive {
                 agent_id: agent.id().clone(),
                 status: agent.status(),
+            });
+        }
+        if agent.runtime().requires_host() && agent.host_id().is_none() {
+            return Err(ExecutionError::MissingRequiredHost {
+                agent_id: agent.id().clone(),
+                runtime: agent.runtime(),
             });
         }
         Ok(Self {
@@ -180,6 +193,7 @@ pub struct StopReport {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawExecutionRecord {
     execution_id: ExecutionId,
     goal_id: GoalId,
@@ -228,6 +242,9 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
         }
         if raw.outcome == ExecutionOutcome::Running && raw.stop_requested.is_some() {
             return Err(ExecutionError::UnexpectedStopRequested);
+        }
+        if raw.outcome == ExecutionOutcome::Cancelling && raw.stop_requested.is_none() {
+            return Err(ExecutionError::MissingStopRequested);
         }
         if let Some(ref reason) = raw.hold_reason
             && reason.trim().is_empty()
@@ -615,6 +632,10 @@ impl ExecutionLocks {
     }
 
     /// Transitions a `Running` execution into `Cancelling` while retaining all ownership locks.
+    ///
+    /// For `UnknownHold` executions, preserves `UnknownHold` (never releasing locks) while
+    /// recording or upgrading `stop_requested` (`None -> Some(scope)`, `Ticket -> Goal`), matching
+    /// `stop_goal` and `stop_ticket`.
     pub fn request_cancel(
         &mut self,
         execution_id: &ExecutionId,
@@ -636,6 +657,12 @@ impl ExecutionLocks {
                     record.stop_requested = Some(scope);
                 }
                 Ok(ExecutionOutcome::Cancelling)
+            }
+            ExecutionOutcome::UnknownHold => {
+                if record.stop_requested.is_none() || scope == StopScope::Goal {
+                    record.stop_requested = Some(scope);
+                }
+                Ok(ExecutionOutcome::UnknownHold)
             }
             other => Err(ExecutionError::InvalidTransition {
                 execution_id: execution_id.clone(),
@@ -1969,5 +1996,109 @@ mod tests {
             "outcome": "running"
         }"#;
         assert!(serde_json::from_str::<ExecutionRecord>(duplicate_ancestors).is_err());
+
+        // Cancelling without stop_requested and unknown fields must be rejected.
+        let cancelling_without_stop = r#"{
+            "execution_id": "run_1",
+            "goal_id": "goal_1",
+            "ticket_id": "t1",
+            "agent_id": "a1",
+            "outcome": "cancelling"
+        }"#;
+        assert!(serde_json::from_str::<ExecutionRecord>(cancelling_without_stop).is_err());
+
+        let unknown_field = r#"{
+            "execution_id": "run_1",
+            "goal_id": "goal_1",
+            "ticket_id": "t1",
+            "agent_id": "a1",
+            "outcome": "running",
+            "extra": true
+        }"#;
+        assert!(serde_json::from_str::<ExecutionRecord>(unknown_field).is_err());
+    }
+
+    #[test]
+    fn request_cancel_on_unknown_hold_preserves_hold_and_records_stop_scope() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_hold_cancel");
+        let t1 = fx.subtask(&g1, "t_hold_cancel");
+        let mut locks = ExecutionLocks::new();
+
+        let run_id = ExecutionId::new("run_hold_cancel").unwrap();
+        locks
+            .acquire_slot_verified(
+                run_id.clone(),
+                &t1,
+                &AgentId::new("hermes_a").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+        locks
+            .mark_unknown_hold(&run_id, "worker heartbeat lost")
+            .unwrap();
+        assert_eq!(locks.execution(&run_id).unwrap().stop_requested(), None);
+
+        // Requesting ticket cancel on UnknownHold keeps UnknownHold + locks and sets Ticket scope.
+        assert_eq!(
+            locks.request_cancel(&run_id, StopScope::Ticket),
+            Ok(ExecutionOutcome::UnknownHold)
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().outcome(),
+            ExecutionOutcome::UnknownHold
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().stop_requested(),
+            Some(StopScope::Ticket)
+        );
+        assert!(locks.is_agent_locked(&AgentId::new("hermes_a").unwrap()));
+        assert!(locks.is_ticket_locked(&TicketId::new("t_hold_cancel").unwrap()));
+        assert!(locks.is_host_locked(&HostId::new("host_shared").unwrap()));
+
+        // Upgrading to Goal scope upgrades stop_requested; subsequent Ticket does not downgrade.
+        assert_eq!(
+            locks.request_cancel(&run_id, StopScope::Goal),
+            Ok(ExecutionOutcome::UnknownHold)
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().stop_requested(),
+            Some(StopScope::Goal)
+        );
+        assert_eq!(
+            locks.request_cancel(&run_id, StopScope::Ticket),
+            Ok(ExecutionOutcome::UnknownHold)
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().stop_requested(),
+            Some(StopScope::Goal)
+        );
+    }
+
+    #[test]
+    fn hostless_hermes_agent_is_rejected_before_dispatch() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_hermes_host");
+        let t1 = fx.subtask(&g1, "t_hermes_host");
+        let bad_hermes = Agent::new(
+            AgentId::new("hermes_unhosted").unwrap(),
+            OrgId::new("org_1").unwrap(),
+            TeamId::new("team_1").unwrap(),
+            "Unhosted Hermes",
+            "engineer",
+            RuntimeKind::Hermes,
+        )
+        .unwrap();
+        assert_eq!(
+            ExecutionRequest::for_subtask_and_agent(
+                ExecutionId::new("run_bad_hermes").unwrap(),
+                &t1,
+                &bad_hermes,
+            ),
+            Err(ExecutionError::MissingRequiredHost {
+                agent_id: AgentId::new("hermes_unhosted").unwrap(),
+                runtime: RuntimeKind::Hermes,
+            })
+        );
     }
 }

@@ -245,6 +245,7 @@ fn is_prod_segment(seg: &str) -> bool {
 
 /// Policy scope boundary governing allowed repositories, target environments, and action types.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyScope {
     #[serde(default)]
     repositories: BTreeSet<RepoIdentifier>,
@@ -410,6 +411,7 @@ impl ProjectPolicy {
 ///
 /// Invariant: a goal's scope must always be a subset of (or equal to) its parent project's scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GoalScope {
     goal_id: GoalId,
     project_id: ProjectId,
@@ -1084,6 +1086,15 @@ mod tests {
         assert_eq!(
             intersection.actions(),
             &BTreeSet::from([ActionType::ReadRepo])
+        );
+
+        // PolicyScope and GoalScope reject unknown fields on deserialization.
+        assert!(serde_json::from_str::<PolicyScope>(r#"{"actions":[],"extra":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<GoalScope>(
+                r#"{"goal_id":"g1","project_id":"p1","scope":{},"extra":1}"#
+            )
+            .is_err()
         );
     }
 }

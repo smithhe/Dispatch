@@ -348,7 +348,7 @@ impl TicketWorkflow {
     /// - [`TicketKind::Code`] tickets must be in `InReview` and satisfy `pr_merged && verified`.
     /// - [`TicketKind::NonCode`] tickets may complete from `InProgress` or `InReview` when
     ///   `verified` is true without requiring `pr_merged`.
-    pub fn complete(&mut self, pr_merged: bool, verified: bool) -> Result<(), WorkflowError> {
+    fn complete(&mut self, pr_merged: bool, verified: bool) -> Result<(), WorkflowError> {
         if self.stage == TicketStage::Blocked {
             return Err(WorkflowError::MustUnblockFirst);
         }
