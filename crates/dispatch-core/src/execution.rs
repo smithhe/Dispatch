@@ -29,12 +29,19 @@ pub enum ExecutionError {
         actual_goal_id: GoalId,
     },
     #[error(
-        "ticket {ticket_id} is already bound to parent {expected_parent_id:?}, not {actual_parent_id:?}"
+        "ticket {ticket_id} is already bound to parent {expected_parent_id}, not {actual_parent_id:?}"
     )]
     TicketParentMismatch {
         ticket_id: TicketId,
-        expected_parent_id: Option<TicketId>,
+        expected_parent_id: TicketId,
         actual_parent_id: Option<TicketId>,
+    },
+    #[error(
+        "ticket {ticket_id} cannot declare ancestor {ancestor_ticket_id} because it would form a cycle"
+    )]
+    TicketParentCycle {
+        ticket_id: TicketId,
+        ancestor_ticket_id: TicketId,
     },
     #[error("dispatch blocked because goal {0} is stopped")]
     GoalStopped(GoalId),
@@ -333,7 +340,6 @@ pub struct ExecutionLocks {
     host_locks: BTreeMap<HostId, ExecutionId>,
     ticket_goals: BTreeMap<TicketId, GoalId>,
     ticket_parents: BTreeMap<TicketId, TicketId>,
-    known_root_tickets: BTreeSet<TicketId>,
     stopped_goals: BTreeMap<GoalId, StopControl>,
     stopped_tickets: BTreeMap<TicketId, StopControl>,
 }
@@ -403,25 +409,25 @@ impl ExecutionLocks {
             }
         }
 
-        // Validate every edge in the supplied ancestry chain and require the terminal ticket
-        // (asserted root) to have no existing parent, preventing truncated chains, cycles, and
-        // retrofitting previously top-level root tickets under a new parent.
+        // Validate every edge in the supplied ancestry chain against `ticket_parents`, reject
+        // cycles via an explicit upward walk, and require the terminal ticket (asserted root)
+        // to have no existing parent so truncated chains cannot diverge from recorded hierarchy
+        // while previously terminal tickets can still learn a newly observed parent edge.
         let mut child_cursor = &request.ticket_id;
         for ancestor in &request.ancestor_ticket_ids {
-            if self.known_root_tickets.contains(child_cursor) {
-                return Err(ExecutionError::TicketParentMismatch {
-                    ticket_id: child_cursor.clone(),
-                    expected_parent_id: None,
-                    actual_parent_id: Some(ancestor.clone()),
-                });
-            }
             if let Some(existing_parent) = self.ticket_parents.get(child_cursor)
                 && existing_parent != ancestor
             {
                 return Err(ExecutionError::TicketParentMismatch {
                     ticket_id: child_cursor.clone(),
-                    expected_parent_id: Some(existing_parent.clone()),
+                    expected_parent_id: existing_parent.clone(),
                     actual_parent_id: Some(ancestor.clone()),
+                });
+            }
+            if self.has_recorded_ancestor(ancestor, child_cursor) {
+                return Err(ExecutionError::TicketParentCycle {
+                    ticket_id: child_cursor.clone(),
+                    ancestor_ticket_id: ancestor.clone(),
                 });
             }
             child_cursor = ancestor;
@@ -429,7 +435,7 @@ impl ExecutionLocks {
         if let Some(existing_parent) = self.ticket_parents.get(child_cursor) {
             return Err(ExecutionError::TicketParentMismatch {
                 ticket_id: child_cursor.clone(),
-                expected_parent_id: Some(existing_parent.clone()),
+                expected_parent_id: existing_parent.clone(),
                 actual_parent_id: None,
             });
         }
@@ -481,7 +487,6 @@ impl ExecutionLocks {
                 .or_insert_with(|| ancestor.clone());
             child_cursor = ancestor;
         }
-        self.known_root_tickets.insert(child_cursor.clone());
 
         self.ticket_locks
             .insert(request.ticket_id.clone(), exec_id.clone());
@@ -896,6 +901,21 @@ impl ExecutionLocks {
         self.executions
             .get(execution_id)
             .is_some_and(|record| record.outcome.allows_auto_replay())
+    }
+
+    fn has_recorded_ancestor(&self, start: &TicketId, target: &TicketId) -> bool {
+        let mut cursor = Some(start);
+        let mut visited = BTreeSet::new();
+        while let Some(current) = cursor {
+            if current == target {
+                return true;
+            }
+            if !visited.insert(current) {
+                break;
+            }
+            cursor = self.ticket_parents.get(current);
+        }
+        false
     }
 
     fn release_locks(
@@ -1463,7 +1483,7 @@ mod tests {
             ),
             Err(ExecutionError::TicketParentMismatch {
                 ticket_id: TicketId::new("t_leaf_late").unwrap(),
-                expected_parent_id: Some(TicketId::new("t_mid").unwrap()),
+                expected_parent_id: TicketId::new("t_mid").unwrap(),
                 actual_parent_id: None,
             })
         );
@@ -1486,7 +1506,7 @@ mod tests {
             ),
             Err(ExecutionError::TicketParentMismatch {
                 ticket_id: TicketId::new("t_mid").unwrap(),
-                expected_parent_id: Some(TicketId::new("t_gp").unwrap()),
+                expected_parent_id: TicketId::new("t_gp").unwrap(),
                 actual_parent_id: None,
             })
         );
@@ -1502,11 +1522,90 @@ mod tests {
                 &AgentId::new("codex_free").unwrap(),
                 &fx.roster,
             ),
-            Err(ExecutionError::TicketParentMismatch {
+            Err(ExecutionError::TicketParentCycle {
                 ticket_id: TicketId::new("t_gp").unwrap(),
-                expected_parent_id: None,
-                actual_parent_id: Some(TicketId::new("t_mid").unwrap()),
+                ancestor_ticket_id: TicketId::new("t_mid").unwrap(),
             })
+        );
+
+        // A first-seen truncated chain does NOT freeze `t_mid_learn` as an immutable root: a later
+        // full chain `[t_mid_learn, t_gp_learn]` is accepted, records `t_mid_learn -> t_gp_learn`,
+        // rejects subsequent truncated chains, and propagates `stop_ticket(t_gp_learn)`.
+        let t_mid_learn_trunc = fx.subtask(&g1, "t_mid_learn");
+        let t_leaf_learn_1 = t_mid_learn_trunc
+            .narrow_child(
+                TicketId::new("t_leaf_learn_1").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let run_learn_1 = ExecutionId::new("run_learn_1").unwrap();
+        locks
+            .acquire_slot_verified(
+                run_learn_1.clone(),
+                &t_leaf_learn_1,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+        locks
+            .finish(&run_learn_1, TerminalOutcome::Completed)
+            .unwrap();
+
+        let t_gp_learn = fx.subtask(&g1, "t_gp_learn");
+        let t_mid_learn_full = t_gp_learn
+            .narrow_child(
+                TicketId::new("t_mid_learn").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let t_leaf_learn_2 = t_mid_learn_full
+            .narrow_child(
+                TicketId::new("t_leaf_learn_2").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let run_learn_2 = ExecutionId::new("run_learn_2").unwrap();
+        locks
+            .acquire_slot_verified(
+                run_learn_2.clone(),
+                &t_leaf_learn_2,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+        locks
+            .finish(&run_learn_2, TerminalOutcome::Completed)
+            .unwrap();
+
+        // Now that `t_mid_learn -> t_gp_learn` is learned, truncated `[t_mid_learn]` is rejected
+        // and stopping `t_gp_learn` blocks `t_mid_learn` and its children.
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_learn_trunc_after").unwrap(),
+                &t_leaf_learn_1,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketParentMismatch {
+                ticket_id: TicketId::new("t_mid_learn").unwrap(),
+                expected_parent_id: TicketId::new("t_gp_learn").unwrap(),
+                actual_parent_id: None,
+            })
+        );
+        locks
+            .stop_ticket(TicketId::new("t_gp_learn").unwrap(), "stop learned gp")
+            .unwrap();
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_mid_learn").unwrap()));
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_learn_stopped").unwrap(),
+                &t_leaf_learn_2,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketStopped(
+                TicketId::new("t_gp_learn").unwrap()
+            ))
         );
 
         // Even when NEITHER `t_mid_fresh` nor any sibling ever ran before `stop_ticket(t_gp_fresh)`,
