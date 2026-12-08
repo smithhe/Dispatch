@@ -451,17 +451,24 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                 // - Omitted `Approve` records only arise on multi-head histories when `commit_sha`
                 //   is already present in `head_history` (live stale/revisited approval or
                 //   re-serialized legacy multi-head gate), so single-head omitted approvals are
-                //   rejected. Once an `ActiveHead` entry has appeared in `reviews`, any subsequent
-                //   omitted approval must have come from live `record_review()` (where
-                //   `seen_earlier` requires `current_epoch >= first_pos + 1`), so we require
-                //   `first_pos + 1 < head_history.len()` and advance `min_current_epoch` to at
-                //   least `first_pos + 1`; before any `ActiveHead` entry, `first_pos.max(1)`
-                //   preserves legacy multi-head round-trips.
+                //   rejected. We track `max_legacy_len`, an upper bound on the length `L` of any
+                //   hypothetical multi-head legacy prefix (`L >= 2`):
+                //   - `ActiveHead` cannot survive legacy multi-head import (`max_legacy_len = 0`).
+                //   - `BackfilledHead { epoch }` requires `commit_sha` untracked at import (`L <= epoch`).
+                //   - `RequestChanges` with `Some(rc_epoch)` that recurs later at `next_occ`
+                //     requires `L <= next_occ`.
+                //   - Any omitted `Approve` with `max_legacy_len <= 1 || first_pos >= max_legacy_len`
+                //     must come from live `record_review()` (where `seen_earlier` requires
+                //     `current_epoch >= first_pos + 1`), so we require
+                //     `first_pos + 1 < head_history.len()`, advance `min_current_epoch` to at
+                //     least `first_pos + 1`, and set `max_legacy_len = 0`; otherwise we advance
+                //     `min_current_epoch` to `first_pos.max(1)` to preserve legacy multi-head
+                //     round-trips.
                 // - `RequestChanges` epochs cannot regress below the latest visit to `commit_sha`
                 //   already present in `head_history[..=min_current_epoch]`, and non-first-visit
                 //   `RequestChanges` epochs advance `min_current_epoch`.
                 let mut min_current_epoch: usize = 0;
-                let mut seen_active_head = false;
+                let mut max_legacy_len: usize = gate.head_history.len();
                 for record in &gate.reviews {
                     match record.verdict {
                         ReviewVerdict::Approve => {
@@ -474,7 +481,7 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                             );
                                         }
                                         min_current_epoch = *epoch;
-                                        seen_active_head = true;
+                                        max_legacy_len = 0;
                                     }
                                     ApprovalHeadStatus::BackfilledHead { epoch } => {
                                         if *epoch <= min_current_epoch {
@@ -482,6 +489,7 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                                 ReviewGateError::InvalidReviewEpochMetadata,
                                             );
                                         }
+                                        max_legacy_len = max_legacy_len.min(*epoch);
                                     }
                                     ApprovalHeadStatus::PendingUntracked => {}
                                 }
@@ -496,12 +504,13 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                 else {
                                     return Err(ReviewGateError::InvalidReviewEpochMetadata);
                                 };
-                                if seen_active_head {
+                                if max_legacy_len <= 1 || first_pos >= max_legacy_len {
                                     let next_epoch = first_pos + 1;
                                     if next_epoch >= gate.head_history.len() {
                                         return Err(ReviewGateError::InvalidReviewEpochMetadata);
                                     }
                                     min_current_epoch = min_current_epoch.max(next_epoch);
+                                    max_legacy_len = 0;
                                 } else {
                                     min_current_epoch = min_current_epoch.max(first_pos.max(1));
                                 }
@@ -515,6 +524,13 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                     && *rc_epoch < latest_at_min
                                 {
                                     return Err(ReviewGateError::InvalidReviewEpochMetadata);
+                                }
+                                if let Some(next_offset) = gate.head_history[*rc_epoch + 1..]
+                                    .iter()
+                                    .position(|h| h == &record.commit_sha)
+                                {
+                                    max_legacy_len =
+                                        max_legacy_len.min(*rc_epoch + 1 + next_offset);
                                 }
                                 let first_pos = gate
                                     .head_history
@@ -1676,6 +1692,75 @@ mod tests {
             }}"#
         );
         assert!(serde_json::from_str::<ReviewGate>(&post_active_omitted_tip).is_err());
+
+        // `BackfilledHead { epoch: 1 }` rules out any multi-head legacy prefix (`L >= 2`), so
+        // a subsequent omitted approval on `sha2` must enforce the live `first_pos + 1` floor.
+        let backfilled_bounds_legacy_forged = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha2}",
+                "head_history": ["{sha1}", "{sha2}", "{sha1}", "{sha2}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"app_alice_b","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"rc_bob_b","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha2}","verdict":"REQUEST_CHANGES","submitted_seq":1}},
+                    {{"id":"app_carol_b_omitted","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"carol","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"app_bob_b_forged","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":2}}
+                ],
+                "head_targeted_approvals": {{
+                    "app_alice_b": {{"kind":"backfilled_head","epoch":1}},
+                    "app_bob_b_forged": {{"kind":"active_head","epoch":1}}
+                }},
+                "request_changes_epochs": {{"rc_bob_b": 1}}
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&backfilled_bounds_legacy_forged).is_err());
+
+        let backfilled_bounds_rc_forged = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha1}",
+                "head_history": ["{sha1}", "{sha2}", "{sha1}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"app_bob_b","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":2}},
+                    {{"id":"app_carol_b_omitted","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"carol","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"rc_bob_a","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha1}","verdict":"REQUEST_CHANGES","submitted_seq":1}},
+                    {{"id":"app_alice_a_omitted","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}}
+                ],
+                "head_targeted_approvals": {{
+                    "app_bob_b": {{"kind":"backfilled_head","epoch":1}}
+                }},
+                "request_changes_epochs": {{"rc_bob_a": 0}}
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&backfilled_bounds_rc_forged).is_err());
+
+        // Non-final `RequestChanges` `rc_alice_a: 0` on `[A, B, A, C, A]` bounds `max_legacy_len <= 2`,
+        // so a later omitted `Approve(C)` at `first_pos = 3` is proven live (`min_current_epoch = 4`)
+        // and rejects a subsequent forged `ActiveHead { epoch: 3 }`.
+        let sha_mid_c = sha('e');
+        let non_final_rc_bounds_legacy = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha1}",
+                "head_history": ["{sha1}", "{sha2}", "{sha1}", "{sha_mid_c}", "{sha1}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"rc_alice_a","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"REQUEST_CHANGES","submitted_seq":1}},
+                    {{"id":"app_c_omitted","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"carol","commit_sha":"{sha_mid_c}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"app_alice_c_forged","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha_mid_c}","verdict":"APPROVE","submitted_seq":2}}
+                ],
+                "head_targeted_approvals": {{
+                    "app_alice_c_forged": {{"kind":"active_head","epoch":3}}
+                }},
+                "request_changes_epochs": {{"rc_alice_a": 0}}
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&non_final_rc_bounds_legacy).is_err());
 
         // Unreachable `BackfilledHead { epoch: 0 }` must be rejected because `head_history[0]`
         // always exists before any review can be recorded.
