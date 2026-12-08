@@ -451,13 +451,17 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                 // - Omitted `Approve` records only arise on multi-head histories when `commit_sha`
                 //   is already present in `head_history` (live stale/revisited approval or
                 //   re-serialized legacy multi-head gate), so single-head omitted approvals are
-                //   rejected and multi-head omitted approvals advance `min_current_epoch` to at
-                //   least `first_pos.max(1)` (closing epoch-0 forgery while preserving legacy
-                //   round-trips that also retain `PendingUntracked` -> `BackfilledHead`).
+                //   rejected. Once an `ActiveHead` entry has appeared in `reviews`, any subsequent
+                //   omitted approval must have come from live `record_review()` (where
+                //   `seen_earlier` requires `current_epoch >= first_pos + 1`), so we require
+                //   `first_pos + 1 < head_history.len()` and advance `min_current_epoch` to at
+                //   least `first_pos + 1`; before any `ActiveHead` entry, `first_pos.max(1)`
+                //   preserves legacy multi-head round-trips.
                 // - `RequestChanges` epochs cannot regress below the latest visit to `commit_sha`
                 //   already present in `head_history[..=min_current_epoch]`, and non-first-visit
                 //   `RequestChanges` epochs advance `min_current_epoch`.
                 let mut min_current_epoch: usize = 0;
+                let mut seen_active_head = false;
                 for record in &gate.reviews {
                     match record.verdict {
                         ReviewVerdict::Approve => {
@@ -470,6 +474,7 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                             );
                                         }
                                         min_current_epoch = *epoch;
+                                        seen_active_head = true;
                                     }
                                     ApprovalHeadStatus::BackfilledHead { epoch } => {
                                         if *epoch <= min_current_epoch {
@@ -491,7 +496,15 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                 else {
                                     return Err(ReviewGateError::InvalidReviewEpochMetadata);
                                 };
-                                min_current_epoch = min_current_epoch.max(first_pos.max(1));
+                                if seen_active_head {
+                                    let next_epoch = first_pos + 1;
+                                    if next_epoch >= gate.head_history.len() {
+                                        return Err(ReviewGateError::InvalidReviewEpochMetadata);
+                                    }
+                                    min_current_epoch = min_current_epoch.max(next_epoch);
+                                } else {
+                                    min_current_epoch = min_current_epoch.max(first_pos.max(1));
+                                }
                             }
                         }
                         ReviewVerdict::RequestChanges => {
@@ -1618,6 +1631,51 @@ mod tests {
             }}"#
         );
         assert!(serde_json::from_str::<ReviewGate>(&single_head_omitted).is_err());
+
+        // Once an `ActiveHead` entry has appeared in `reviews`, any later omitted approval came
+        // from live `record_review()` (requiring `current_epoch >= first_pos + 1`), so forging
+        // `ActiveHead { epoch: first_pos }` after it (or omitting an approval on the final
+        // non-revisited tip commit) must be rejected.
+        let post_active_omitted_forged = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha1}",
+                "head_history": ["{sha1}", "{sha2}", "{sha1}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"app_alice_a","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"rc_bob_b","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha2}","verdict":"REQUEST_CHANGES","submitted_seq":1}},
+                    {{"id":"app_carol_b_omitted","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"carol","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"app_bob_b_forged","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":2}}
+                ],
+                "head_targeted_approvals": {{
+                    "app_alice_a": {{"kind":"active_head","epoch":0}},
+                    "app_bob_b_forged": {{"kind":"active_head","epoch":1}}
+                }},
+                "request_changes_epochs": {{"rc_bob_b": 1}}
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&post_active_omitted_forged).is_err());
+
+        let post_active_omitted_tip = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha2}",
+                "head_history": ["{sha1}", "{sha2}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"app_alice_a","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"app_bob_b_omitted","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":1}}
+                ],
+                "head_targeted_approvals": {{
+                    "app_alice_a": {{"kind":"active_head","epoch":0}}
+                }},
+                "request_changes_epochs": {{}}
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&post_active_omitted_tip).is_err());
 
         // Unreachable `BackfilledHead { epoch: 0 }` must be rejected because `head_history[0]`
         // always exists before any review can be recorded.
