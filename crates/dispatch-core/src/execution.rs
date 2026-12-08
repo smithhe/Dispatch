@@ -444,31 +444,42 @@ impl ExecutionLocks {
             });
         }
 
-        // Commit validated goal bindings and parent edges.
+        // Commit validated goal bindings and parent edges, recording the child endpoints of
+        // newly added parent edges so stop propagation targets only newly linked subtrees.
         for ticket in std::iter::once(ticket_id).chain(ancestor_ticket_ids.iter()) {
             self.ticket_goals
                 .entry(ticket.clone())
                 .or_insert_with(|| goal_id.clone());
         }
+        let mut newly_added_children = BTreeSet::new();
         let mut child_cursor = ticket_id;
         for ancestor in ancestor_ticket_ids {
-            self.ticket_parents
-                .entry(child_cursor.clone())
-                .or_insert_with(|| ancestor.clone());
+            if !self.ticket_parents.contains_key(child_cursor) {
+                self.ticket_parents
+                    .insert(child_cursor.clone(), ancestor.clone());
+                newly_added_children.insert(child_cursor.clone());
+            }
             child_cursor = ancestor;
         }
 
-        // If any ticket in the newly linked chain (or its ancestors) is already stopped,
-        // immediately propagate the stop to any in-flight descendants linked under it.
-        let mut stopped_roots = BTreeSet::new();
-        for ticket in std::iter::once(ticket_id).chain(ancestor_ticket_ids.iter()) {
+        // Walk top-down from the terminal root: because the terminal ticket has no parent in
+        // `ticket_parents`, every ancestor of every ticket in the chain is already in `chain`.
+        // Seed stop propagation only with newly linked child endpoints beneath a stopped ancestor
+        // so unrelated pre-existing sibling branches under that ancestor are not re-reported.
+        let chain: Vec<&TicketId> = std::iter::once(ticket_id)
+            .chain(ancestor_ticket_ids.iter())
+            .collect();
+        let mut newly_stopped_roots = BTreeSet::new();
+        let mut stopped_above = false;
+        for &ticket in chain.iter().rev() {
+            if stopped_above && newly_added_children.contains(ticket) {
+                newly_stopped_roots.insert(ticket.clone());
+            }
             if self.stopped_tickets.contains_key(ticket) {
-                stopped_roots.insert(ticket.clone());
-            } else if let Some(stopped_ancestor) = self.find_stopped_ancestor(ticket, &[]) {
-                stopped_roots.insert(stopped_ancestor);
+                stopped_above = true;
             }
         }
-        if stopped_roots.is_empty() {
+        if newly_stopped_roots.is_empty() {
             Ok(StopReport {
                 scope: StopScope::Ticket,
                 transitioned_to_cancelling: Vec::new(),
@@ -476,13 +487,19 @@ impl ExecutionLocks {
                 held_in_unknown: Vec::new(),
             })
         } else {
-            Ok(self.propagate_ticket_stop_to_executions(stopped_roots))
+            Ok(self.propagate_ticket_stop_to_executions(newly_stopped_roots))
         }
     }
 
     /// Resolves the agent authoritatively from `roster` and derives `goal_id`, `ticket_id`,
     /// `ancestor_ticket_ids`, `agent_id`, and `host_id` from `subtask` and `roster` before
     /// acquiring agent, ticket, and shared-host ownership locks.
+    ///
+    /// Note: validated hierarchy edges on `subtask` are persisted before stop/lock rejections, so
+    /// even a call rejected with `TicketStopped` may transition newly linked in-flight descendants
+    /// to `Cancelling`. Callers that dispatch remote cancel signals should either register
+    /// hierarchy upfront with [`Self::bind_ticket_hierarchy`] (which returns a [`StopReport`]) or
+    /// inspect [`Self::cancelling_executions`].
     pub fn acquire_slot_verified(
         &mut self,
         execution_id: ExecutionId,
@@ -958,6 +975,24 @@ impl ExecutionLocks {
     pub fn is_ticket_stopped(&self, ticket_id: &TicketId) -> bool {
         self.stopped_tickets.contains_key(ticket_id)
             || self.find_stopped_ancestor(ticket_id, &[]).is_some()
+    }
+
+    /// Returns all executions currently in `Cancelling` (awaiting confirmed remote cancellation),
+    /// ordered deterministically by `ExecutionId`.
+    pub fn cancelling_executions(&self) -> Vec<&ExecutionRecord> {
+        self.executions
+            .values()
+            .filter(|record| record.outcome == ExecutionOutcome::Cancelling)
+            .collect()
+    }
+
+    /// Returns all executions currently in `UnknownHold` (awaiting explicit operator
+    /// reconciliation), ordered deterministically by `ExecutionId`.
+    pub fn held_executions(&self) -> Vec<&ExecutionRecord> {
+        self.executions
+            .values()
+            .filter(|record| record.outcome == ExecutionOutcome::UnknownHold)
+            .collect()
     }
 
     /// Returns true if an execution may be automatically replayed.
@@ -1729,10 +1764,17 @@ mod tests {
                 TicketId::new("t_gp_stl").unwrap()
             ))
         );
-        // `t_mid_stl -> t_gp_stl` was persisted and propagated the active stop to `run_stl_1`!
+        // `t_mid_stl -> t_gp_stl` was persisted and propagated the active stop to `run_stl_1`,
+        // which callers can enumerate via `cancelling_executions()`!
         assert_eq!(
             locks.execution(&run_stl_1).unwrap().outcome,
             ExecutionOutcome::Cancelling
+        );
+        assert!(
+            locks
+                .cancelling_executions()
+                .iter()
+                .any(|record| record.execution_id == run_stl_1)
         );
         assert!(locks.is_ticket_stopped(&TicketId::new("t_mid_stl").unwrap()));
         // A subsequent truncated dispatch under `t_mid_stl` is now rejected.
@@ -1759,8 +1801,26 @@ mod tests {
             .finish(&run_stl_1, TerminalOutcome::Cancelled)
             .unwrap();
 
-        // Independent authoritative registration via `bind_ticket_hierarchy` propagates stops and
-        // returns a StopReport directly.
+        // Independent authoritative registration via `bind_ticket_hierarchy` propagates stops
+        // strictly to the newly linked descendant subtree (not pre-existing already-cancelling
+        // sibling branches under the same stopped ancestor) and returns a StopReport directly.
+        let t_gp_bind = fx.subtask(&g1, "t_gp_bind");
+        let t_sib_bind = t_gp_bind
+            .narrow_child(
+                TicketId::new("t_sib_bind").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let run_sib_bind = ExecutionId::new("run_sib_bind").unwrap();
+        locks
+            .acquire_slot_verified(
+                run_sib_bind.clone(),
+                &t_sib_bind,
+                &AgentId::new("codex_1").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+
         let t_mid_bind_trunc = fx.subtask(&g1, "t_mid_bind");
         let t_leaf_bind = t_mid_bind_trunc
             .narrow_child(
@@ -1777,9 +1837,13 @@ mod tests {
                 &fx.roster,
             )
             .unwrap();
-        locks
+        let stop_gp_report = locks
             .stop_ticket(TicketId::new("t_gp_bind").unwrap(), "stop gp for bind")
             .unwrap();
+        assert_eq!(
+            stop_gp_report.transitioned_to_cancelling,
+            vec![run_sib_bind.clone()]
+        );
         let report = locks
             .bind_ticket_hierarchy(
                 g1.goal_id().clone(),
@@ -1788,11 +1852,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.transitioned_to_cancelling, vec![run_bind.clone()]);
+        assert!(
+            report.already_cancelling.is_empty(),
+            "unrelated pre-existing sibling run should not be re-reported"
+        );
         assert_eq!(
             locks.execution(&run_bind).unwrap().outcome,
             ExecutionOutcome::Cancelling
         );
         locks.finish(&run_bind, TerminalOutcome::Cancelled).unwrap();
+        locks
+            .finish(&run_sib_bind, TerminalOutcome::Cancelled)
+            .unwrap();
 
         // Even when NEITHER `t_mid_fresh` nor any sibling ever ran before `stop_ticket(t_gp_fresh)`,
         // `t_leaf_fresh` carries the full ancestor chain `[t_mid_fresh, t_gp_fresh]` and is blocked!
