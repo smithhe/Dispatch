@@ -12,6 +12,8 @@ use crate::policy::{RepoIdentifier, TargetEnvironment};
 pub enum DecisionError {
     #[error("{field} must not be empty")]
     EmptyField { field: &'static str },
+    #[error("operator identity must not contain control characters")]
+    InvalidOperatorId,
     #[error("decision card {0} is already resolved")]
     AlreadyResolved(DecisionCardId),
     #[error("resolution does not match decision card kind")]
@@ -58,10 +60,54 @@ pub enum DecisionError {
     MissingExecutionIdForHold,
 }
 
+/// Validated, trimmed human operator identifier (non-empty and free of control characters).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct OperatorId(String);
+
+impl OperatorId {
+    pub fn new(raw: impl Into<String>) -> Result<Self, DecisionError> {
+        let raw = raw.into();
+        if raw.chars().any(char::is_control) {
+            return Err(DecisionError::InvalidOperatorId);
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(DecisionError::EmptyField {
+                field: "resolved_by",
+            });
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OperatorId {
+    type Error = DecisionError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl std::fmt::Display for OperatorId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(tag = "actor_kind", content = "id", rename_all = "snake_case")]
+#[serde(
+    tag = "actor_kind",
+    content = "id",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 enum RawDecisionActor {
-    Operator(String),
+    Operator(OperatorId),
     Agent(AgentId),
 }
 
@@ -77,7 +123,7 @@ enum RawDecisionActor {
     try_from = "RawDecisionActor"
 )]
 pub enum DecisionActor {
-    Operator(String),
+    Operator(OperatorId),
     Agent(AgentId),
 }
 
@@ -86,7 +132,7 @@ impl TryFrom<RawDecisionActor> for DecisionActor {
 
     fn try_from(raw: RawDecisionActor) -> Result<Self, Self::Error> {
         match raw {
-            RawDecisionActor::Operator(id) => Self::operator(id),
+            RawDecisionActor::Operator(id) => Ok(Self::Operator(id)),
             RawDecisionActor::Agent(id) => Ok(Self::Agent(id)),
         }
     }
@@ -94,9 +140,7 @@ impl TryFrom<RawDecisionActor> for DecisionActor {
 
 impl DecisionActor {
     pub fn operator(id: impl Into<String>) -> Result<Self, DecisionError> {
-        let id = id.into();
-        validate_non_empty("resolved_by", &id)?;
-        Ok(Self::Operator(id.trim().to_string()))
+        Ok(Self::Operator(OperatorId::new(id)?))
     }
 
     pub fn agent(id: AgentId) -> Self {
@@ -105,8 +149,7 @@ impl DecisionActor {
 
     fn validate(&self) -> Result<(), DecisionError> {
         match self {
-            Self::Operator(id) => validate_non_empty("resolved_by", id),
-            Self::Agent(_) => Ok(()),
+            Self::Operator(_) | Self::Agent(_) => Ok(()),
         }
     }
 
@@ -597,7 +640,7 @@ impl DecisionCard {
 
         match &record.resolution {
             DecisionResolution::Expired => {
-                if self.kind.is_unknown_outcome_hold() {
+                if self.kind.is_unknown_outcome_hold() || record.resolved_by.is_some() {
                     return Err(DecisionError::IncompatibleResolution);
                 }
                 return Ok(());
@@ -622,11 +665,11 @@ impl DecisionCard {
                 match actor {
                     DecisionActor::Operator(op) => {
                         if let Some(ref req) = self.requested_by
-                            && req.as_str() == op.trim()
+                            && req.as_str().eq_ignore_ascii_case(op.as_str())
                         {
                             return Err(DecisionError::SelfResolutionForbidden {
                                 card_id: self.id.clone(),
-                                actor: op.trim().to_string(),
+                                actor: op.as_str().to_string(),
                             });
                         }
                     }
@@ -1134,5 +1177,55 @@ mod tests {
         assert!(serialized.contains(r#""kind":"exact_plan_approved""#));
         let roundtripped: DecisionCard = serde_json::from_str(&serialized).expect("roundtrip card");
         assert_eq!(roundtripped, card);
+
+        // Case-insensitive self-resolution bypass must be rejected.
+        let (id2, org2, proj2) = base_ids();
+        let sha2 = Sha256Digest::parse("d".repeat(64)).unwrap();
+        let mut self_card = DecisionCard::new(
+            id2.clone(),
+            org2,
+            proj2,
+            "Apply prod plan",
+            DecisionCardKind::InfraExactPlanApproval {
+                summary: "Rotate cert".into(),
+                target_environment: TargetEnvironment::production(),
+                plan_sha256: sha2.clone(),
+                artifact_ref: None,
+            },
+        )
+        .unwrap()
+        .with_context(None, None, Some(AgentId::new("agent_infra").unwrap()))
+        .unwrap();
+        assert_eq!(
+            self_card.approve_infra_exact_plan(sha2, None, "AGENT_INFRA"),
+            Err(DecisionError::SelfResolutionForbidden {
+                card_id: id2,
+                actor: "AGENT_INFRA".to_string(),
+            })
+        );
+
+        // OperatorId trims whitespace on construction and rejects control chars.
+        let op = DecisionActor::operator("  alice  ").unwrap();
+        assert_eq!(op.as_str(), "alice");
+        let op_json = serde_json::to_string(&op).unwrap();
+        assert_eq!(serde_json::from_str::<DecisionActor>(&op_json).unwrap(), op);
+        assert_eq!(
+            DecisionActor::operator("alice\n"),
+            Err(DecisionError::InvalidOperatorId)
+        );
+
+        // Expired resolution carrying `resolved_by` must be rejected on deserialization.
+        let expired_with_actor = r#"{
+            "id": "card_exp",
+            "org_id": "org_1",
+            "project_id": "proj_1",
+            "title": "Clarify",
+            "kind": { "kind": "clarification_question", "question": "Which branch?" },
+            "resolution": {
+                "kind": "expired",
+                "resolved_by": { "actor_kind": "operator", "id": "owner" }
+            }
+        }"#;
+        assert!(serde_json::from_str::<DecisionCard>(expired_with_actor).is_err());
     }
 }

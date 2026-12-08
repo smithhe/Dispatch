@@ -16,7 +16,7 @@ pub mod workflow;
 pub use config::{ConfigError, ObjectStoreBackend, ObjectStoreConfig, OidcConfig, ServerConfig};
 pub use decision::{
     DecisionActor, DecisionCard, DecisionCardKind, DecisionError, DecisionResolution,
-    DecisionResolutionRecord,
+    DecisionResolutionRecord, OperatorId,
 };
 pub use domain::{
     ActionType, ExecutionOutcome, ReviewVerdict, RuntimeKind, StopScope, TerminalOutcome,
@@ -38,7 +38,7 @@ pub use policy::{
     TargetEnvironment,
 };
 pub use review::{
-    PullRequestRef, ReviewGate, ReviewGateBlockReason, ReviewGateDecision, ReviewGateError,
-    ReviewPolicy, ReviewRecord,
+    PullRequestRef, RecordedReview, ReviewGate, ReviewGateBlockReason, ReviewGateDecision,
+    ReviewGateError, ReviewPolicy, ReviewRecord,
 };
 pub use workflow::{BlockerState, TicketKind, TicketStage, TicketWorkflow, WorkflowError};

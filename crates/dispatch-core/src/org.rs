@@ -71,6 +71,13 @@ pub enum RosterError {
         agent_id: AgentId,
         action: ActionType,
     },
+    #[error(
+        "agent {agent_id} with runtime {runtime:?} requires a host_id for shared-host serialization"
+    )]
+    MissingRequiredHost {
+        agent_id: AgentId,
+        runtime: RuntimeKind,
+    },
 }
 
 fn validate_non_empty(field: &'static str, value: &str) -> Result<(), RosterError> {
@@ -95,6 +102,7 @@ fn validate_slug(slug: &str) -> Result<(), RosterError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawOrganization {
     id: OrgId,
     name: String,
@@ -145,6 +153,7 @@ impl Organization {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawTeam {
     id: TeamId,
     org_id: OrgId,
@@ -217,6 +226,7 @@ pub enum AgentStatus {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawAgent {
     id: AgentId,
     org_id: OrgId,
@@ -269,6 +279,12 @@ impl TryFrom<RawAgent> for Agent {
             raw.role,
             raw.runtime,
         )?;
+        if raw.runtime.requires_host() && raw.host_id.is_none() {
+            return Err(RosterError::MissingRequiredHost {
+                agent_id: agent.id,
+                runtime: raw.runtime,
+            });
+        }
         agent.host_id = raw.host_id;
         if let Some(manager) = raw.reports_to {
             if manager == agent.id {
@@ -385,6 +401,7 @@ impl Agent {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawOrgRoster {
     #[serde(default)]
     organizations: Vec<Organization>,
@@ -488,6 +505,12 @@ impl OrgRoster {
     }
 
     pub fn register_agent(&mut self, agent: Agent) -> Result<(), RosterError> {
+        if agent.runtime.requires_host() && agent.host_id.is_none() {
+            return Err(RosterError::MissingRequiredHost {
+                agent_id: agent.id,
+                runtime: agent.runtime,
+            });
+        }
         if self.agents.contains_key(&agent.id) {
             return Err(RosterError::DuplicateAgent(agent.id));
         }
@@ -1003,7 +1026,7 @@ mod tests {
             "organizations": [{"id": "org_1", "name": "Org", "slug": "org"}],
             "teams": [{"id": "team_1", "org_id": "org_1", "name": "Team", "key": "T"}],
             "agents": [
-                {"id": "sub", "org_id": "org_1", "team_id": "team_1", "name": "Sub", "role": "eng", "runtime": "hermes", "reports_to": "mgr"},
+                {"id": "sub", "org_id": "org_1", "team_id": "team_1", "name": "Sub", "role": "eng", "runtime": "hermes", "host_id": "host_1", "reports_to": "mgr"},
                 {"id": "mgr", "org_id": "org_1", "team_id": "team_1", "name": "Mgr", "role": "lead", "runtime": "codex"}
             ]
         }"#;
@@ -1017,5 +1040,49 @@ mod tests {
         let serialized = serde_json::to_string(&roster).expect("serialize roster");
         let roundtripped: OrgRoster = serde_json::from_str(&serialized).expect("roundtrip roster");
         assert_eq!(roundtripped, roster);
+
+        // Hermes agents without a host_id are rejected on deserialization and registration.
+        let hostless_hermes = r#"{
+            "id": "sub_no_host",
+            "org_id": "org_1",
+            "team_id": "team_1",
+            "name": "Sub",
+            "role": "eng",
+            "runtime": "hermes"
+        }"#;
+        assert!(serde_json::from_str::<Agent>(hostless_hermes).is_err());
+
+        let mut roster = roster;
+        let bad_hermes = Agent::new(
+            AgentId::new("hermes_no_host").unwrap(),
+            OrgId::new("org_1").unwrap(),
+            TeamId::new("team_1").unwrap(),
+            "Hermes No Host",
+            "engineer",
+            RuntimeKind::Hermes,
+        )
+        .unwrap();
+        assert_eq!(
+            roster.register_agent(bad_hermes),
+            Err(RosterError::MissingRequiredHost {
+                agent_id: AgentId::new("hermes_no_host").unwrap(),
+                runtime: RuntimeKind::Hermes,
+            })
+        );
+
+        // Unknown fields on Organization, Team, Agent, and OrgRoster are rejected.
+        let unknown_agent_field = r#"{
+            "id": "a_extra",
+            "org_id": "org_1",
+            "team_id": "team_1",
+            "name": "Extra",
+            "role": "eng",
+            "runtime": "codex",
+            "unknown_flag": true
+        }"#;
+        assert!(serde_json::from_str::<Agent>(unknown_agent_field).is_err());
+        let unknown_roster_field =
+            r#"{"organizations": [], "teams": [], "agents": [], "extra": 1}"#;
+        assert!(serde_json::from_str::<OrgRoster>(unknown_roster_field).is_err());
     }
 }

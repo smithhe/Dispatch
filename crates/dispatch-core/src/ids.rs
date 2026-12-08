@@ -13,7 +13,9 @@ pub enum IdError {
     Empty { kind: &'static str },
     #[error("{kind} must not have leading or trailing whitespace")]
     SurroundingWhitespace { kind: &'static str },
-    #[error("{kind} must contain only printable ASCII without whitespace or control characters")]
+    #[error(
+        "{kind} must contain only ASCII alphanumeric characters, '.', '_', or '-' (no leading/trailing '.' or '..')"
+    )]
     InvalidCharacters { kind: &'static str },
     #[error("{kind} exceeds maximum length of {max} characters")]
     TooLong { kind: &'static str, max: usize },
@@ -35,14 +37,22 @@ fn validate_id(kind: &'static str, raw: &str) -> Result<(), IdError> {
     if raw != raw.trim() {
         return Err(IdError::SurroundingWhitespace { kind });
     }
+    if raw == "."
+        || raw == ".."
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(IdError::InvalidCharacters { kind });
+    }
     if raw.len() > MAX_ID_LEN {
         return Err(IdError::TooLong {
             kind,
             max: MAX_ID_LEN,
         });
-    }
-    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(IdError::InvalidCharacters { kind });
     }
     Ok(())
 }
@@ -235,7 +245,10 @@ pub struct GitCommitSha(String);
 impl GitCommitSha {
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, DigestError> {
         let s = raw.as_ref();
-        if !matches!(s.len(), 40 | 64) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !matches!(s.len(), 40 | 64)
+            || !s.bytes().all(|b| b.is_ascii_hexdigit())
+            || s.bytes().all(|b| b == b'0')
+        {
             return Err(DigestError::InvalidGitCommitSha);
         }
         Ok(Self(s.to_ascii_lowercase()))
@@ -305,6 +318,13 @@ mod tests {
         assert!(OrgId::new(" org_acme").is_err());
         assert!(OrgId::new("org acme").is_err());
         assert!(OrgId::new("org\nacme").is_err());
+        assert!(OrgId::new("../../etc/passwd").is_err());
+        assert!(OrgId::new(".").is_err());
+        assert!(OrgId::new("..").is_err());
+        assert!(OrgId::new(".hidden").is_err());
+        assert!(OrgId::new("org..acme").is_err());
+        assert!(OrgId::new("org/acme").is_err());
+        assert!(OrgId::new("org?q=1").is_err());
         assert!(OrgId::new("a".repeat(MAX_ID_LEN + 1)).is_err());
         assert!(serde_json::from_str::<AgentId>(r#""""#).is_err());
     }
@@ -327,6 +347,8 @@ mod tests {
         assert_eq!(commit_sha256.as_str(), "f".repeat(64));
 
         assert!(GitCommitSha::parse("abc123").is_err());
+        assert!(GitCommitSha::parse("0".repeat(40)).is_err());
+        assert!(GitCommitSha::parse("0".repeat(64)).is_err());
         assert!(serde_json::from_str::<GitCommitSha>(r#""not-a-sha""#).is_err());
     }
 }

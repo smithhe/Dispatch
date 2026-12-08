@@ -17,6 +17,12 @@ impl RuntimeKind {
         Self::CursorCloud,
         Self::Antigravity,
     ];
+
+    /// Returns true when agents running on this runtime require an explicit [`crate::HostId`]
+    /// so shared-host execution serialization cannot be bypassed.
+    pub const fn requires_host(self) -> bool {
+        matches!(self, Self::Hermes)
+    }
 }
 
 /// Consolidated pull-request review verdicts.
