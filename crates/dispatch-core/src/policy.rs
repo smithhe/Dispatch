@@ -190,24 +190,18 @@ impl TargetEnvironment {
         &self.0
     }
 
-    /// Returns true when this environment name designates a production tier
-    /// (matching delimiter-separated `prod` / `production` segments such as `prod`,
-    /// `production`, `us-east-prod`, `eu-production`, `app.prod`, `prod1`, while excluding
-    /// explicit non-production markers such as `non-prod`, `nonprod`, `pre-prod`, `preprod`).
+    /// Returns true when this environment name designates a production tier: any
+    /// delimiter-separated `prod` / `production` (or numbered `prod1` / `production2`) segment
+    /// not immediately preceded by `non`, `pre`, or `not` (with consecutive delimiters collapsed).
     pub fn is_production_like(&self) -> bool {
-        let segments: Vec<&str> = self.0.split(['-', '_', '.']).collect();
-        if segments
-            .iter()
-            .any(|&seg| matches!(seg, "nonprod" | "preprod"))
-        {
-            return false;
-        }
-        for pair in segments.windows(2) {
-            if matches!(pair[0], "non" | "pre" | "not") && is_prod_segment(pair[1]) {
-                return false;
-            }
-        }
-        segments.iter().any(|&seg| is_prod_segment(seg))
+        let segments: Vec<&str> = self
+            .0
+            .split(['-', '_', '.'])
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        segments.iter().enumerate().any(|(i, &seg)| {
+            is_prod_segment(seg) && (i == 0 || !matches!(segments[i - 1], "non" | "pre" | "not"))
+        })
     }
 }
 
@@ -987,14 +981,19 @@ mod tests {
             ))
         );
 
-        // Production-like detection covers prefixes, suffixes, infixes, and numbered tiers while
-        // excluding explicit non-production names (`non-prod`, `pre-prod`, `nonprod`, `preprod`).
+        // Production-like detection covers prefixes, suffixes, infixes, numbered tiers, and
+        // compound names containing an unnegated prod segment, while excluding explicit
+        // non-production names (including repeated delimiters like `non--prod` / `pre-.production`).
         let prod_eu = TargetEnvironment::parse("production-eu").unwrap();
         let prod_short = TargetEnvironment::parse("prod").unwrap();
         let us_east_prod = TargetEnvironment::parse("us-east-prod").unwrap();
         let app_prod = TargetEnvironment::parse("app.prod").unwrap();
         let prod1 = TargetEnvironment::parse("prod1").unwrap();
+        let prod_preprod_sync = TargetEnvironment::parse("production-preprod-sync").unwrap();
+        let non_prod_prod = TargetEnvironment::parse("non-prod-prod").unwrap();
         let non_prod = TargetEnvironment::parse("non-prod").unwrap();
+        let non_double_prod = TargetEnvironment::parse("non--prod").unwrap();
+        let pre_dot_production = TargetEnvironment::parse("pre-.production").unwrap();
         let pre_prod = TargetEnvironment::parse("pre-prod").unwrap();
         let wide_deploy = PolicyScope::new(
             [],
@@ -1006,7 +1005,11 @@ mod tests {
                 us_east_prod.clone(),
                 app_prod.clone(),
                 prod1.clone(),
+                prod_preprod_sync.clone(),
+                non_prod_prod.clone(),
                 non_prod.clone(),
+                non_double_prod.clone(),
+                pre_dot_production.clone(),
                 pre_prod.clone(),
             ],
             [ActionType::DeployStaging, ActionType::DeployProduction],
@@ -1018,6 +1021,8 @@ mod tests {
             us_east_prod,
             app_prod,
             prod1,
+            prod_preprod_sync,
+            non_prod_prod,
         ] {
             assert_eq!(
                 wide_deploy.authorizes(&ScopeCheck {
@@ -1038,7 +1043,13 @@ mod tests {
                 })
                 .expect("DeployProduction allowed for production-like environment");
         }
-        for non_prod_env in [TargetEnvironment::staging(), non_prod, pre_prod] {
+        for non_prod_env in [
+            TargetEnvironment::staging(),
+            non_prod,
+            non_double_prod,
+            pre_dot_production,
+            pre_prod,
+        ] {
             wide_deploy
                 .authorizes(&ScopeCheck {
                     action: ActionType::DeployStaging,
