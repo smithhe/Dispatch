@@ -374,10 +374,12 @@ impl TryFrom<RawReviewGate> for ReviewGate {
             }
             (None, None) => {
                 // Legacy/minimal payloads omitting both epoch maps only have unambiguous
-                // head-targeting provenance on a single-commit history; multi-head payloads
-                // fail closed instead of promoting replayed approvals to the tip epoch.
+                // head-targeting provenance on a single-commit history; on multi-head histories,
+                // keep only unambiguous `PendingUntracked` approvals for commits not yet in
+                // `head_history` and fail closed for all approvals targeting tracked commits.
                 if gate.head_history.len() > 1 {
-                    gate.head_targeted_approvals.clear();
+                    gate.head_targeted_approvals
+                        .retain(|_, status| matches!(status, ApprovalHeadStatus::PendingUntracked));
                 }
             }
             (Some(supplied_approvals), Some(supplied_rc_epochs)) => {
@@ -441,30 +443,35 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                     }
                 }
 
-                // Enforce append-order epoch chronology: `ActiveHead` epochs must be monotonically
-                // non-decreasing, `BackfilledHead` epochs must strictly exceed prior active epochs
-                // (since the commit was untracked when appended), and non-first-visit
-                // `RequestChanges` epochs advance the minimum observed head epoch.
-                let mut min_current_epoch: Option<usize> = None;
+                // Enforce append-order epoch chronology starting from `min_current_epoch = 0`
+                // (`head_history[0]` always exists before any review is recorded):
+                // - `ActiveHead` epochs must be monotonically non-decreasing.
+                // - `BackfilledHead` epochs must strictly exceed `min_current_epoch` (rejecting
+                //   unreachable `BackfilledHead { epoch: 0 }` and any commit already tracked).
+                // - Omitted `Approve` records only arise when `commit_sha` is already present in
+                //   `head_history` (live stale/revisited approval or re-serialized legacy gate),
+                //   so they must target a tracked commit and advance `min_current_epoch` to at
+                //   least `first_pos` (preserving round-trip compatibility when a legacy gate
+                //   also retains a `PendingUntracked` approval that later backfills on `advance_head`).
+                // - `RequestChanges` epochs cannot regress below the latest visit to `commit_sha`
+                //   already present in `head_history[..=min_current_epoch]`, and non-first-visit
+                //   `RequestChanges` epochs advance `min_current_epoch`.
+                let mut min_current_epoch: usize = 0;
                 for record in &gate.reviews {
                     match record.verdict {
                         ReviewVerdict::Approve => {
                             if let Some(status) = supplied_approvals.get(&record.id) {
                                 match status {
                                     ApprovalHeadStatus::ActiveHead { epoch } => {
-                                        if let Some(min_epoch) = min_current_epoch
-                                            && *epoch < min_epoch
-                                        {
+                                        if *epoch < min_current_epoch {
                                             return Err(
                                                 ReviewGateError::InvalidReviewEpochMetadata,
                                             );
                                         }
-                                        min_current_epoch = Some(*epoch);
+                                        min_current_epoch = *epoch;
                                     }
                                     ApprovalHeadStatus::BackfilledHead { epoch } => {
-                                        if let Some(min_epoch) = min_current_epoch
-                                            && *epoch <= min_epoch
-                                        {
+                                        if *epoch <= min_current_epoch {
                                             return Err(
                                                 ReviewGateError::InvalidReviewEpochMetadata,
                                             );
@@ -472,14 +479,22 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                     }
                                     ApprovalHeadStatus::PendingUntracked => {}
                                 }
+                            } else {
+                                let Some(first_pos) = gate
+                                    .head_history
+                                    .iter()
+                                    .position(|h| h == &record.commit_sha)
+                                else {
+                                    return Err(ReviewGateError::InvalidReviewEpochMetadata);
+                                };
+                                min_current_epoch = min_current_epoch.max(first_pos);
                             }
                         }
                         ReviewVerdict::RequestChanges => {
                             if let Some(Some(rc_epoch)) = supplied_rc_epochs.get(&record.id) {
-                                if let Some(min_epoch) = min_current_epoch
-                                    && let Some(latest_at_min) = gate.head_history[..=min_epoch]
-                                        .iter()
-                                        .rposition(|h| h == &record.commit_sha)
+                                if let Some(latest_at_min) = gate.head_history[..=min_current_epoch]
+                                    .iter()
+                                    .rposition(|h| h == &record.commit_sha)
                                     && *rc_epoch < latest_at_min
                                 {
                                     return Err(ReviewGateError::InvalidReviewEpochMetadata);
@@ -489,9 +504,7 @@ impl TryFrom<RawReviewGate> for ReviewGate {
                                     .iter()
                                     .position(|h| h == &record.commit_sha);
                                 if first_pos != Some(*rc_epoch) {
-                                    min_current_epoch = Some(
-                                        min_current_epoch.map_or(*rc_epoch, |m| m.max(*rc_epoch)),
-                                    );
+                                    min_current_epoch = min_current_epoch.max(*rc_epoch);
                                 }
                             }
                         }
@@ -1541,6 +1554,79 @@ mod tests {
         );
         assert!(serde_json::from_str::<ReviewGate>(&decreasing_epochs).is_err());
 
+        // Deleting an earlier `ActiveHead` entry (omitting `app_sha2`) cannot erase the epoch
+        // floor to forge a later repeated-SHA `Approve(sha1)` as `ActiveHead { epoch: 0 }`.
+        let omitted_floor_forged = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha1}",
+                "head_history": ["{sha1}", "{sha2}", "{sha1}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"app_sha2","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":2}},
+                    {{"id":"rc_sha1","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha1}","verdict":"REQUEST_CHANGES","submitted_seq":1}},
+                    {{"id":"app_sha1","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":3}}
+                ],
+                "head_targeted_approvals": {{
+                    "app_sha1": {{"kind":"active_head","epoch":0}}
+                }},
+                "request_changes_epochs": {{"rc_sha1": 0}}
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&omitted_floor_forged).is_err());
+
+        // Unreachable `BackfilledHead { epoch: 0 }` must be rejected because `head_history[0]`
+        // always exists before any review can be recorded.
+        let backfilled_epoch_zero = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha1}",
+                "head_history": ["{sha1}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"app0","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}}
+                ],
+                "head_targeted_approvals": {{
+                    "app0": {{"kind":"backfilled_head","epoch":0}}
+                }},
+                "request_changes_epochs": {{}}
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&backfilled_epoch_zero).is_err());
+
+        // Legacy multi-head payload omitting both epoch maps retains unambiguous `PendingUntracked`
+        // approvals for commits not yet in `head_history` so a subsequent `advance_head` backfills
+        // them cleanly, while re-serialization round-trips cleanly.
+        let sha_future = sha('d');
+        let legacy_pending = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":42}},
+                "author": "author_agent",
+                "head_sha": "{sha2}",
+                "head_history": ["{sha1}", "{sha2}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": [
+                    {{"id":"app_b_legacy","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"alice","commit_sha":"{sha2}","verdict":"APPROVE","submitted_seq":1}},
+                    {{"id":"rc_b","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha2}","verdict":"REQUEST_CHANGES","submitted_seq":1}},
+                    {{"id":"app_c","pr":{{"repository":"acme/dispatch","number":42}},"reviewer":"bob","commit_sha":"{sha_future}","verdict":"APPROVE","submitted_seq":2}}
+                ]
+            }}"#
+        );
+        let mut decoded_legacy_pending: ReviewGate = serde_json::from_str(&legacy_pending)
+            .expect("valid legacy payload with future approve");
+        assert!(decoded_legacy_pending.can_merge(&sha2).is_err());
+        decoded_legacy_pending.advance_head(sha_future.clone());
+        decoded_legacy_pending
+            .can_merge(&sha_future)
+            .expect("retained PendingUntracked backfills on advance_head");
+        let reencoded =
+            serde_json::to_string(&decoded_legacy_pending).expect("re-serialize legacy gate");
+        let redecoded: ReviewGate =
+            serde_json::from_str(&reencoded).expect("re-deserialize legacy gate");
+        assert_eq!(redecoded, decoded_legacy_pending);
+
         // Legacy multi-head payload omitting epoch metadata on a revert history MUST fail closed
         // instead of promoting stale `Approve(sha1)` to epoch 2 to clear `RequestChanges(sha2)`.
         let legacy_revert = format!(
@@ -1558,6 +1644,11 @@ mod tests {
         );
         let decoded_legacy_revert: ReviewGate =
             serde_json::from_str(&legacy_revert).expect("valid legacy payload");
+        let legacy_revert_reencoded =
+            serde_json::to_string(&decoded_legacy_revert).expect("re-serialize legacy revert");
+        let legacy_revert_redecoded: ReviewGate = serde_json::from_str(&legacy_revert_reencoded)
+            .expect("re-serialized legacy revert gate round-trips cleanly");
+        assert_eq!(legacy_revert_redecoded, decoded_legacy_revert);
         assert_eq!(
             decoded_legacy_revert.evaluate(),
             ReviewGateDecision::Locked {
