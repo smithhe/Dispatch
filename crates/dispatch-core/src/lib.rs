@@ -13,6 +13,9 @@ pub mod policy;
 pub mod review;
 pub mod workflow;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 pub use config::{ConfigError, ObjectStoreBackend, ObjectStoreConfig, OidcConfig, ServerConfig};
 pub use decision::{
     DecisionActor, DecisionCard, DecisionCardKind, DecisionError, DecisionResolution,
