@@ -29,11 +29,11 @@ pub enum ExecutionError {
         actual_goal_id: GoalId,
     },
     #[error(
-        "ticket {ticket_id} is already bound to parent {expected_parent_id}, not {actual_parent_id:?}"
+        "ticket {ticket_id} is already bound to parent {expected_parent_id:?}, not {actual_parent_id:?}"
     )]
     TicketParentMismatch {
         ticket_id: TicketId,
-        expected_parent_id: TicketId,
+        expected_parent_id: Option<TicketId>,
         actual_parent_id: Option<TicketId>,
     },
     #[error("dispatch blocked because goal {0} is stopped")]
@@ -333,6 +333,7 @@ pub struct ExecutionLocks {
     host_locks: BTreeMap<HostId, ExecutionId>,
     ticket_goals: BTreeMap<TicketId, GoalId>,
     ticket_parents: BTreeMap<TicketId, TicketId>,
+    known_root_tickets: BTreeSet<TicketId>,
     stopped_goals: BTreeMap<GoalId, StopControl>,
     stopped_tickets: BTreeMap<TicketId, StopControl>,
 }
@@ -402,30 +403,35 @@ impl ExecutionLocks {
             }
         }
 
-        // Validate parent edges against previously recorded hierarchy so conflicting or stripped
-        // ancestry cannot diverge from `ticket_parents` or evade a parent stop.
-        if request.ancestor_ticket_ids.is_empty() {
-            if let Some(existing_parent) = self.ticket_parents.get(&request.ticket_id) {
+        // Validate every edge in the supplied ancestry chain and require the terminal ticket
+        // (asserted root) to have no existing parent, preventing truncated chains, cycles, and
+        // retrofitting previously top-level root tickets under a new parent.
+        let mut child_cursor = &request.ticket_id;
+        for ancestor in &request.ancestor_ticket_ids {
+            if self.known_root_tickets.contains(child_cursor) {
                 return Err(ExecutionError::TicketParentMismatch {
-                    ticket_id: request.ticket_id,
-                    expected_parent_id: existing_parent.clone(),
-                    actual_parent_id: None,
+                    ticket_id: child_cursor.clone(),
+                    expected_parent_id: None,
+                    actual_parent_id: Some(ancestor.clone()),
                 });
             }
-        } else {
-            let mut child_cursor = &request.ticket_id;
-            for ancestor in &request.ancestor_ticket_ids {
-                if let Some(existing_parent) = self.ticket_parents.get(child_cursor)
-                    && existing_parent != ancestor
-                {
-                    return Err(ExecutionError::TicketParentMismatch {
-                        ticket_id: child_cursor.clone(),
-                        expected_parent_id: existing_parent.clone(),
-                        actual_parent_id: Some(ancestor.clone()),
-                    });
-                }
-                child_cursor = ancestor;
+            if let Some(existing_parent) = self.ticket_parents.get(child_cursor)
+                && existing_parent != ancestor
+            {
+                return Err(ExecutionError::TicketParentMismatch {
+                    ticket_id: child_cursor.clone(),
+                    expected_parent_id: Some(existing_parent.clone()),
+                    actual_parent_id: Some(ancestor.clone()),
+                });
             }
+            child_cursor = ancestor;
+        }
+        if let Some(existing_parent) = self.ticket_parents.get(child_cursor) {
+            return Err(ExecutionError::TicketParentMismatch {
+                ticket_id: child_cursor.clone(),
+                expected_parent_id: Some(existing_parent.clone()),
+                actual_parent_id: None,
+            });
         }
 
         if self.stopped_goals.contains_key(&request.goal_id) {
@@ -475,6 +481,7 @@ impl ExecutionLocks {
                 .or_insert_with(|| ancestor.clone());
             child_cursor = ancestor;
         }
+        self.known_root_tickets.insert(child_cursor.clone());
 
         self.ticket_locks
             .insert(request.ticket_id.clone(), exec_id.clone());
@@ -1456,8 +1463,49 @@ mod tests {
             ),
             Err(ExecutionError::TicketParentMismatch {
                 ticket_id: TicketId::new("t_leaf_late").unwrap(),
-                expected_parent_id: TicketId::new("t_mid").unwrap(),
+                expected_parent_id: Some(TicketId::new("t_mid").unwrap()),
                 actual_parent_id: None,
+            })
+        );
+
+        // Truncated ancestry (`t_leaf_late -> [t_mid]` omitting `t_gp`) is rejected because
+        // `t_mid` already has recorded parent `t_gp`.
+        let t_mid_fake_root = fx.subtask(&g1, "t_mid");
+        let t_leaf_truncated = t_mid_fake_root
+            .narrow_child(
+                TicketId::new("t_leaf_late").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_truncated_parent").unwrap(),
+                &t_leaf_truncated,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketParentMismatch {
+                ticket_id: TicketId::new("t_mid").unwrap(),
+                expected_parent_id: Some(TicketId::new("t_gp").unwrap()),
+                actual_parent_id: None,
+            })
+        );
+
+        // Cyclic parent inversion (`t_gp` claiming parent `t_mid` when `t_mid -> t_gp`) is rejected.
+        let t_gp_inverted = t_mid_fake_root
+            .narrow_child(TicketId::new("t_gp").unwrap(), fx.project.scope.clone())
+            .unwrap();
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_cyclic_parent").unwrap(),
+                &t_gp_inverted,
+                &AgentId::new("codex_free").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketParentMismatch {
+                ticket_id: TicketId::new("t_gp").unwrap(),
+                expected_parent_id: None,
+                actual_parent_id: Some(TicketId::new("t_mid").unwrap()),
             })
         );
 
