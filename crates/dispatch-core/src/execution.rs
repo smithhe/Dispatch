@@ -1196,8 +1196,16 @@ impl ExecutionLocks {
                 });
             }
 
+            // True iff `descendant` is durably beneath `root_ticket_id` or already owned by
+            // `root_ticket_id` or an active tree-stop root durably beneath it
+            // (`has_recorded_ancestor(x, x)` is `true`, so this includes `owner == root_ticket_id`).
+            let descendant_in_root_subtree = self.has_recorded_ancestor(descendant, root_ticket_id)
+                || self.stopped_ticket_trees.iter().any(|(owner, owned)| {
+                    owned.contains(descendant) && self.has_recorded_ancestor(owner, root_ticket_id)
+                });
+
             // Validate against every other active tree stop that already owns `descendant`:
-            // enforce org/goal compatibility and require nested (non-disjoint) subtrees.
+            // enforce org/goal compatibility and require durable, directional nested subtrees.
             for (other_root, other_descendants) in &self.stopped_ticket_trees {
                 if other_root == root_ticket_id || !other_descendants.contains(descendant) {
                     continue;
@@ -1232,15 +1240,11 @@ impl ExecutionLocks {
                 // Co-ownership of `descendant` across two active tree stops requires a durable
                 // `ticket_parents` nesting relationship and directionality: an outer root may
                 // co-own an inner root's descendant, and an inner root may co-own an outer root's
-                // descendant only if `descendant` is durably beneath it or already owned by it.
+                // descendant only if `descendant` is already anchored inside its durable subtree.
                 let root_is_outer = self.has_recorded_ancestor(other_root, root_ticket_id);
                 let root_is_inner_with_descendant = self
                     .has_recorded_ancestor(root_ticket_id, other_root)
-                    && (self.has_recorded_ancestor(descendant, root_ticket_id)
-                        || self
-                            .stopped_ticket_trees
-                            .get(root_ticket_id)
-                            .is_some_and(|existing| existing.contains(descendant)));
+                    && descendant_in_root_subtree;
                 if !(root_is_outer || root_is_inner_with_descendant) {
                     return Err(ExecutionError::InvalidTreeDescendant {
                         root_ticket_id: root_ticket_id.clone(),
@@ -3746,6 +3750,55 @@ mod tests {
             .unwrap();
         assert_eq!(outer_final, vec![outer, untracked.clone()]);
         assert!(!locks.is_ticket_stopped(&untracked));
+
+        // 4. 3-level durable hierarchy (`r3 -> r2 -> r1`) is call-order symmetric for untracked
+        //    co-ownership and no-op `resume_ticket_tree` on intermediate roots.
+        let l1 = TicketId::new("t_lvl_1").unwrap();
+        let l2 = TicketId::new("t_lvl_2").unwrap();
+        let l3 = TicketId::new("t_lvl_3").unwrap();
+        let ld = TicketId::new("t_lvl_d").unwrap();
+        locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                l3.clone(),
+                vec![l2.clone(), l1.clone()],
+            )
+            .unwrap();
+        locks
+            .stop_ticket_tree(l3.clone(), [ld.clone()], "l3 halt")
+            .unwrap();
+        assert_eq!(
+            locks.resume_ticket_tree(&l2, [ld.clone()]).unwrap(),
+            Vec::<TicketId>::new()
+        );
+        locks
+            .stop_ticket_tree(l1.clone(), [ld.clone()], "l1 halt")
+            .unwrap();
+        // No-op resume on intermediate `l2` stays `Ok(vec![])` even after `l1` co-owns `ld`.
+        assert_eq!(
+            locks.resume_ticket_tree(&l2, [ld.clone()]).unwrap(),
+            Vec::<TicketId>::new()
+        );
+        // Stopping intermediate `l2` after `l3` and `l1` succeeds symmetrically.
+        locks
+            .stop_ticket_tree(l2.clone(), [ld.clone()], "l2 halt")
+            .unwrap();
+        // Resuming in non-monotonic order (`l3`, then `l2`, then `l1`) succeeds cleanly.
+        assert_eq!(
+            locks.resume_ticket_tree(&l3, [ld.clone()]).unwrap(),
+            vec![l3]
+        );
+        assert!(locks.is_ticket_stopped(&ld));
+        assert_eq!(
+            locks.resume_ticket_tree(&l2, [ld.clone()]).unwrap(),
+            vec![l2]
+        );
+        assert!(locks.is_ticket_stopped(&ld));
+        assert_eq!(
+            locks.resume_ticket_tree(&l1, [ld.clone()]).unwrap(),
+            vec![l1, ld.clone()]
+        );
+        assert!(!locks.is_ticket_stopped(&ld));
     }
 
     #[test]
