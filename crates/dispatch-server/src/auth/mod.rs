@@ -21,11 +21,11 @@ use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{AgentId, CredentialId, OrgId, ServerConfig};
 use serde::Serialize;
 use thiserror::Error;
-use url::Url;
+use url::{Host, Url};
 
 pub use crypto::SecretToken;
 pub use extractors::{OwnerPrincipal, WorkerPrincipal};
-pub use oidc::{OidcAuthenticator, OidcFailure, VerifiedIdentity};
+pub use oidc::{MAX_PENDING_FLOWS, OidcAuthenticator, OidcFailure, VerifiedIdentity};
 pub use session::{AuthStoreError, InMemorySessionStore, OwnerSession, SessionKind, SessionStore};
 pub use worker::{
     InMemoryWorkerTokenStore, IssuedWorkerToken, WorkerTokenRecord, WorkerTokenStore,
@@ -54,10 +54,11 @@ pub fn system_clock() -> Clock {
     Arc::new(Utc::now)
 }
 
-/// Lifetime bounds for sessions, pending OIDC transactions, and worker tokens.
+/// Lifetime and capacity bounds for sessions, pending OIDC transactions, and worker tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthPolicy {
     pub pending_flow_ttl_secs: i64,
+    pub max_pending_flows: usize,
     pub web_session_ttl_secs: i64,
     pub native_session_ttl_secs: i64,
     pub default_worker_token_ttl_secs: i64,
@@ -68,6 +69,7 @@ impl Default for AuthPolicy {
     fn default() -> Self {
         Self {
             pending_flow_ttl_secs: 600,                // 10 minutes
+            max_pending_flows: MAX_PENDING_FLOWS,      // 512 active flows
             web_session_ttl_secs: 12 * 3600,           // 12 hours
             native_session_ttl_secs: 24 * 3600,        // 24 hours
             default_worker_token_ttl_secs: 24 * 3600,  // 24 hours
@@ -83,7 +85,7 @@ pub enum CookieSecurityPolicy {
     Secure,
     /// Loopback HTTP local development (`localhost`, `127.0.0.1`, `::1`) — omits `Secure`.
     LocalDevHttp,
-    /// Non-loopback plaintext HTTP — fails closed on web session cookie issuance.
+    /// Non-loopback plaintext HTTP or unrecognized scheme — fails closed on cookie issuance.
     InsecureNonLoopbackHttp,
 }
 
@@ -96,17 +98,14 @@ impl CookieSecurityPolicy {
             return Self::InsecureNonLoopbackHttp;
         };
 
-        if public_url.scheme() == "http" && !is_loopback_url(&public_url) {
-            return Self::InsecureNonLoopbackHttp;
-        }
-        if redirect_url.scheme() == "http" && !is_loopback_url(&redirect_url) {
-            return Self::InsecureNonLoopbackHttp;
-        }
-
-        if public_url.scheme() == "https" || redirect_url.scheme() == "https" {
-            Self::Secure
-        } else {
-            Self::LocalDevHttp
+        match (public_url.scheme(), redirect_url.scheme()) {
+            ("https", "https") => Self::Secure,
+            ("https", "http") if is_loopback_url(&redirect_url) => Self::Secure,
+            ("http", "https") if is_loopback_url(&public_url) => Self::Secure,
+            ("http", "http") if is_loopback_url(&public_url) && is_loopback_url(&redirect_url) => {
+                Self::LocalDevHttp
+            }
+            _ => Self::InsecureNonLoopbackHttp,
         }
     }
 
@@ -129,6 +128,8 @@ pub enum AuthError {
     AuthUnavailable,
     #[error("insecure non-localhost HTTP deployment cannot issue web session cookies")]
     InsecureDeployment,
+    #[error("too many pending authentication flows")]
+    TooManyRequests,
     #[error("invalid or expired OIDC callback parameters")]
     InvalidCallback,
     #[error("OIDC identity verification failed")]
@@ -176,6 +177,12 @@ impl IntoResponse for AuthError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "insecure_deployment",
                 "Web session cookies require HTTPS outside localhost development.",
+                false,
+            ),
+            Self::TooManyRequests => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "Too many authentication flows are currently in progress; retry shortly.",
                 false,
             ),
             Self::InvalidCallback => (
@@ -317,7 +324,7 @@ impl AuthService {
             policy,
             cookie_security,
             oidc,
-            pending_flows: Arc::new(PendingFlowStore::new()),
+            pending_flows: Arc::new(PendingFlowStore::with_capacity(policy.max_pending_flows)),
             sessions,
             worker_tokens,
             clock,
@@ -371,7 +378,8 @@ impl AuthService {
                 },
                 now,
             )
-            .await;
+            .await
+            .map_err(|_| AuthError::TooManyRequests)?;
 
         Ok(StartedWebLogin {
             authorization_url: started.authorization_url,
@@ -441,7 +449,8 @@ impl AuthService {
                 },
                 now,
             )
-            .await;
+            .await
+            .map_err(|_| AuthError::TooManyRequests)?;
 
         Ok(StartedDesktopLogin {
             authorization_url: started.authorization_url,
@@ -482,8 +491,31 @@ impl AuthService {
         self.create_native_session(identity).await
     }
 
-    pub async fn discard_pending_state(&self, state: &str) {
-        self.pending_flows.discard(state).await;
+    /// Discards a pending web flow only when `tx_cookie` matches its stored web-binding digest.
+    pub async fn discard_bound_web_state(&self, state: &str, tx_cookie: &str) -> bool {
+        self.pending_flows
+            .discard_web_if_bound(state, tx_cookie)
+            .await
+    }
+
+    /// Mints and binds a fresh CSRF token for an active `WebCookie` owner session, supporting
+    /// split-host same-site deployments where frontend JavaScript cannot read the API cookie.
+    pub async fn rotate_web_csrf_token(&self, session_id: &str) -> Result<SecretToken, AuthError> {
+        self.ensure_web_cookie_deployment_safe()?;
+        let now = (self.clock)();
+        let csrf_token =
+            generate_secret_token(CSRF_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+        let csrf_hash = hash_csrf_token(csrf_token.expose());
+
+        let updated = self
+            .sessions
+            .update_csrf_token_hash(session_id, csrf_hash, now)
+            .await
+            .map_err(|_| AuthError::Internal)?;
+        if !updated {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(csrf_token)
     }
 
     async fn create_web_session(
@@ -491,6 +523,7 @@ impl AuthService {
         identity: VerifiedIdentity,
     ) -> Result<IssuedWebSession, AuthError> {
         let now = (self.clock)();
+        let _ = self.sessions.purge_expired(now).await;
         let expires_at = now + ChronoDuration::seconds(self.policy.web_session_ttl_secs);
         let session_id = generate_public_id("sess_", 16).map_err(|_| AuthError::Internal)?;
         let session_token =
@@ -527,6 +560,7 @@ impl AuthService {
         identity: VerifiedIdentity,
     ) -> Result<IssuedNativeSession, AuthError> {
         let now = (self.clock)();
+        let _ = self.sessions.purge_expired(now).await;
         let expires_at = now + ChronoDuration::seconds(self.policy.native_session_ttl_secs);
         let session_id = generate_public_id("sess_", 16).map_err(|_| AuthError::Internal)?;
         let bearer_token = generate_secret_token(NATIVE_OWNER_TOKEN_PREFIX, 32)
@@ -644,6 +678,7 @@ impl AuthService {
         };
 
         let now = (self.clock)();
+        let _ = self.worker_tokens.purge_expired(now).await;
         let expires_at = now + ChronoDuration::seconds(ttl);
         let raw_id = generate_public_id("wtok_", 16).map_err(|_| AuthError::Internal)?;
         let token_id = CredentialId::new(raw_id).map_err(|_| AuthError::Internal)?;
@@ -707,16 +742,43 @@ impl AuthService {
     }
 
     pub(crate) fn post_login_redirect_url(&self) -> Result<String, AuthError> {
-        if let Some(http_origin) = self
-            .config
-            .web_origins
-            .iter()
-            .filter_map(|origin| canonicalize_strict_origin(origin))
-            .find(|origin| origin.starts_with("https://") || origin.starts_with("http://"))
-        {
-            return Ok(format!("{http_origin}/"));
+        self.ensure_web_cookie_deployment_safe()?;
+
+        match self.cookie_security {
+            CookieSecurityPolicy::Secure => {
+                if let Some(https_origin) = self
+                    .config
+                    .web_origins
+                    .iter()
+                    .filter_map(|origin| canonicalize_strict_origin(origin))
+                    .find(|origin| origin.starts_with("https://") && !is_tauri_origin(origin))
+                {
+                    return Ok(format!("{https_origin}/"));
+                }
+                if let Some(public_origin) = extract_origin_if_https(&self.config.public_url)
+                    && !is_tauri_origin(&public_origin)
+                {
+                    return Ok(format!("{public_origin}/"));
+                }
+                Ok("/".to_string())
+            }
+            CookieSecurityPolicy::LocalDevHttp => {
+                if let Some(browser_origin) = self
+                    .config
+                    .web_origins
+                    .iter()
+                    .filter_map(|origin| canonicalize_strict_origin(origin))
+                    .find(|origin| {
+                        (origin.starts_with("https://") || origin.starts_with("http://"))
+                            && !is_tauri_origin(origin)
+                    })
+                {
+                    return Ok(format!("{browser_origin}/"));
+                }
+                Ok("/".to_string())
+            }
+            CookieSecurityPolicy::InsecureNonLoopbackHttp => Err(AuthError::InsecureDeployment),
         }
-        Ok("/".to_string())
     }
 
     pub(crate) fn build_oidc_tx_cookie(&self, value: &str) -> Result<String, AuthError> {
@@ -792,5 +854,85 @@ impl AuthService {
             builder = builder.secure(true);
         }
         builder.build().to_string()
+    }
+}
+
+fn is_tauri_origin(origin: &str) -> bool {
+    let Ok(parsed) = Url::parse(origin) else {
+        return false;
+    };
+    if parsed.scheme() == "tauri" {
+        return true;
+    }
+    matches!(
+        parsed.host(),
+        Some(Host::Domain(domain))
+            if domain
+                .strip_suffix('.')
+                .unwrap_or(domain)
+                .eq_ignore_ascii_case("tauri.localhost")
+    )
+}
+
+fn extract_origin_if_https(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let origin = match parsed.port() {
+        Some(port) => format!("https://{host}:{port}"),
+        None => format!("https://{host}"),
+    };
+    canonicalize_strict_origin(&origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn cookie_security_policy_fails_closed_on_unrecognized_schemes() {
+        let mut config = ServerConfig::from_map(&HashMap::new()).expect("default config");
+        config.public_url = "ftp://localhost:8080".to_string();
+        config.oidc.redirect_uri = "tauri://localhost/callback".to_string();
+
+        let policy = CookieSecurityPolicy::from_server_config(&config);
+        assert_eq!(policy, CookieSecurityPolicy::InsecureNonLoopbackHttp);
+        assert!(policy.secure_flag());
+    }
+
+    #[test]
+    fn secure_post_login_redirect_skips_http_and_tauri_origins() {
+        let mut config = ServerConfig::from_map(&HashMap::new()).expect("default config");
+        config.public_url = "https://api.example.org".to_string();
+        config.oidc.redirect_uri = "https://api.example.org/api/v1/auth/callback".to_string();
+        config.web_origins = vec![
+            "http://localhost:5173".to_string(),
+            "http://tauri.localhost".to_string(),
+            "tauri://localhost".to_string(),
+            "https://app.example.org".to_string(),
+        ];
+
+        let auth = AuthService::in_memory(Arc::new(config));
+        assert_eq!(
+            auth.post_login_redirect_url().expect("redirect url"),
+            "https://app.example.org/"
+        );
+
+        // When no https web_origin is configured, fall back to https public_url origin, never http.
+        let mut fallback_config = ServerConfig::from_map(&HashMap::new()).expect("default config");
+        fallback_config.public_url = "https://dispatch.example.org".to_string();
+        fallback_config.oidc.redirect_uri =
+            "https://dispatch.example.org/api/v1/auth/callback".to_string();
+        let fallback_auth = AuthService::in_memory(Arc::new(fallback_config));
+        assert_eq!(
+            fallback_auth
+                .post_login_redirect_url()
+                .expect("fallback redirect url"),
+            "https://dispatch.example.org/"
+        );
     }
 }

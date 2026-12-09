@@ -2,7 +2,10 @@
 //!
 //! Pure-Rust TLS (`reqwest` with `rustls-tls`) — zero native OpenSSL dependencies.
 //! Enforces:
-//! - Strict HTTPS on discovered non-loopback OIDC endpoints.
+//! - Strict pre-dispatch transport validation on every outbound OIDC request (discovery,
+//!   JWKS fetch, and token exchange), permitting loopback `http://` endpoints ONLY when
+//!   `OIDC_ISSUER_URL` itself is loopback `http://`.
+//! - Single-flight coalescing and failure backoff on discovery/JWKS refreshes.
 //! - Asymmetric JWKS signature verification only (no `alg=none`, no symmetric HMAC).
 //! - Full claims verification: `iss`, `aud`, `exp`, `iat`, `nonce`, and exact `sub` match against
 //!   `OIDC_ALLOWED_SUBJECT` (failing closed if `OIDC_ALLOWED_SUBJECT` is unset).
@@ -11,6 +14,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,9 +25,9 @@ use openidconnect::core::{
     CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreJwsSigningAlgorithm, CoreProviderMetadata,
 };
 use openidconnect::{
-    AuthorizationCode, ClaimsVerificationError, ClientId, CsrfToken, IssuerUrl, Nonce,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, SignatureVerificationError,
-    TokenResponse as _,
+    AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId, CsrfToken,
+    HttpClientError, HttpRequest, HttpResponse, IssuerUrl, Nonce, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, Scope, SignatureVerificationError, TokenResponse as _,
 };
 use tokio::sync::{Mutex, RwLock};
 use url::{Host, Url};
@@ -33,9 +38,10 @@ use super::crypto::{
     hash_oidc_tx_cookie,
 };
 
-const MAX_PENDING_FLOWS: usize = 512;
+pub const MAX_PENDING_FLOWS: usize = 512;
 const METADATA_CACHE_TTL_SECS: i64 = 900; // 15 minutes
 const METADATA_MIN_REFRESH_INTERVAL_SECS: i64 = 5;
+const METADATA_FAILURE_BACKOFF_SECS: i64 = 5;
 const ID_TOKEN_MAX_CLOCK_SKEW_SECS: i64 = 60;
 const ID_TOKEN_MAX_AGE_SECS: i64 = 86_400; // 24 hours
 
@@ -109,10 +115,22 @@ impl fmt::Debug for PendingAuthFlow {
     }
 }
 
+/// Returned when [`PendingFlowStore`] is saturated with unexpired active login flows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingFlowCapacityError;
+
 /// Bounded in-memory store for in-flight PKCE transactions keyed by hashed `state`.
-#[derive(Default)]
+///
+/// Rejects new inserts when saturated rather than evicting active unexpired owner flows.
 pub struct PendingFlowStore {
+    max_flows: usize,
     flows: Mutex<HashMap<[u8; 32], PendingAuthFlow>>,
+}
+
+impl Default for PendingFlowStore {
+    fn default() -> Self {
+        Self::with_capacity(MAX_PENDING_FLOWS)
+    }
 }
 
 impl PendingFlowStore {
@@ -120,19 +138,27 @@ impl PendingFlowStore {
         Self::default()
     }
 
-    pub async fn insert(&self, state: &str, flow: PendingAuthFlow, now: DateTime<Utc>) {
+    pub fn with_capacity(max_flows: usize) -> Self {
+        Self {
+            max_flows: max_flows.max(1),
+            flows: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn insert(
+        &self,
+        state: &str,
+        flow: PendingAuthFlow,
+        now: DateTime<Utc>,
+    ) -> Result<(), PendingFlowCapacityError> {
         let key = hash_oidc_state(state);
         let mut guard = self.flows.lock().await;
         guard.retain(|_, existing| existing.expires_at > now);
-        if guard.len() >= MAX_PENDING_FLOWS
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, entry)| entry.created_at)
-                .map(|(k, _)| *k)
-        {
-            guard.remove(&oldest_key);
+        if guard.len() >= self.max_flows {
+            return Err(PendingFlowCapacityError);
         }
         guard.insert(key, flow);
+        Ok(())
     }
 
     /// Atomically removes and returns the pending flow for `state`, ensuring single-use replay
@@ -147,17 +173,27 @@ impl PendingFlowStore {
         Some(flow)
     }
 
-    /// Discards any pending flow for `state` without returning it (e.g., on IdP error redirect).
-    pub async fn discard(&self, state: &str) {
+    /// Discards a pending Web flow for `state` ONLY if the caller presents the matching
+    /// `dispatch_oidc_tx` binding cookie, preventing unauthenticated cancellation of
+    /// another browser's web flow or a native desktop flow.
+    pub async fn discard_web_if_bound(&self, state: &str, raw_tx_cookie: &str) -> bool {
         let key = hash_oidc_state(state);
         let mut guard = self.flows.lock().await;
-        guard.remove(&key);
+        let matches = guard
+            .get(&key)
+            .is_some_and(|flow| verify_web_tx_binding(flow.binding, raw_tx_cookie));
+        if matches {
+            guard.remove(&key);
+        }
+        matches
     }
 }
 
 impl fmt::Debug for PendingFlowStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingFlowStore").finish_non_exhaustive()
+        f.debug_struct("PendingFlowStore")
+            .field("max_flows", &self.max_flows)
+            .finish_non_exhaustive()
     }
 }
 
@@ -184,10 +220,54 @@ pub enum OidcFailure {
     ForbiddenSubject,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ValidatedHttpError {
+    #[error("outbound OIDC request violated transport security policy")]
+    InsecureTransport,
+    #[error(transparent)]
+    Client(#[from] HttpClientError<reqwest::Error>),
+}
+
+/// Pre-dispatch URL transport validator wrapping `reqwest::Client` for `openidconnect`.
+///
+/// Ensures `CoreProviderMetadata::discover_async` (including its internal `jwks_uri` fetch)
+/// and token exchange cannot send plaintext HTTP requests unless `allow_loopback_http` is true
+/// and the target host is loopback.
+struct ValidatedHttpClient<'a> {
+    inner: &'a reqwest::Client,
+    allow_loopback_http: bool,
+}
+
+impl<'c> AsyncHttpClient<'c> for ValidatedHttpClient<'_> {
+    type Error = ValidatedHttpError;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + Sync + 'c>>;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        let allow_loopback_http = self.allow_loopback_http;
+        let inner = self.inner;
+        Box::pin(async move {
+            let parsed = Url::parse(&request.uri().to_string())
+                .map_err(|_| ValidatedHttpError::InsecureTransport)?;
+            ensure_transport_allowed(&parsed, allow_loopback_http)
+                .map_err(|_| ValidatedHttpError::InsecureTransport)?;
+            AsyncHttpClient::call(inner, request)
+                .await
+                .map_err(ValidatedHttpError::Client)
+        })
+    }
+}
+
 #[derive(Clone)]
 struct CachedProviderMetadata {
     metadata: CoreProviderMetadata,
     fetched_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct MetadataCacheState {
+    cached: Option<CachedProviderMetadata>,
+    last_failure_at: Option<DateTime<Utc>>,
 }
 
 /// Manages OIDC provider discovery, PKCE authorization URL creation, code exchange,
@@ -196,7 +276,8 @@ struct CachedProviderMetadata {
 pub struct OidcAuthenticator {
     config: Arc<OidcConfig>,
     http_client: reqwest::Client,
-    metadata_cache: Arc<RwLock<Option<CachedProviderMetadata>>>,
+    metadata_cache: Arc<RwLock<MetadataCacheState>>,
+    refresh_lock: Arc<Mutex<()>>,
     clock: Clock,
 }
 
@@ -234,7 +315,8 @@ impl OidcAuthenticator {
         Ok(Self {
             config,
             http_client,
-            metadata_cache: Arc::new(RwLock::new(None)),
+            metadata_cache: Arc::new(RwLock::new(MetadataCacheState::default())),
+            refresh_lock: Arc::new(Mutex::new(())),
             clock,
         })
     }
@@ -259,45 +341,93 @@ impl OidcAuthenticator {
         Ok((issuer, client_id, allowed_subject))
     }
 
+    fn issuer_allows_loopback_http(issuer_raw: &str) -> Result<bool, OidcFailure> {
+        let parsed =
+            Url::parse(issuer_raw).map_err(|_| OidcFailure::InvalidConfig("OIDC_ISSUER_URL"))?;
+        match parsed.scheme() {
+            "https" => Ok(false),
+            "http" if is_loopback_url(&parsed) => Ok(true),
+            _ => Err(OidcFailure::InvalidConfig("OIDC_ISSUER_URL")),
+        }
+    }
+
     async fn get_provider_metadata(
         &self,
         issuer_raw: &str,
         force_refresh: bool,
     ) -> Result<CoreProviderMetadata, OidcFailure> {
-        let now = (self.clock)();
+        let allow_loopback_http = Self::issuer_allows_loopback_http(issuer_raw)?;
         let ttl = ChronoDuration::seconds(METADATA_CACHE_TTL_SECS);
         let min_refresh = ChronoDuration::seconds(METADATA_MIN_REFRESH_INTERVAL_SECS);
+        let failure_backoff = ChronoDuration::seconds(METADATA_FAILURE_BACKOFF_SECS);
 
+        // Fast path: return cached metadata without acquiring the single-flight refresh lock.
+        {
+            let now = (self.clock)();
+            let guard = self.metadata_cache.read().await;
+            if let Some(cached) = guard.cached.as_ref() {
+                let age = now - cached.fetched_at;
+                if (!force_refresh && age < ttl) || (force_refresh && age < min_refresh) {
+                    return Ok(cached.metadata.clone());
+                }
+            }
+            if let Some(last_failure) = guard.last_failure_at
+                && (now - last_failure) < failure_backoff
+            {
+                return Err(OidcFailure::DiscoveryFailed);
+            }
+        }
+
+        // Single-flight refresh lock prevents concurrent thundering-herd discovery/JWKS calls.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let now = (self.clock)();
         {
             let guard = self.metadata_cache.read().await;
-            if let Some(cached) = guard.as_ref() {
+            if let Some(cached) = guard.cached.as_ref() {
                 let age = now - cached.fetched_at;
-                if !force_refresh && age < ttl {
+                if (!force_refresh && age < ttl) || (force_refresh && age < min_refresh) {
                     return Ok(cached.metadata.clone());
                 }
-                if force_refresh && age < min_refresh {
-                    // Rate-limit forced refreshes to avoid JWKS refresh-flood DoS.
-                    return Ok(cached.metadata.clone());
-                }
+            }
+            if let Some(last_failure) = guard.last_failure_at
+                && (now - last_failure) < failure_backoff
+            {
+                return Err(OidcFailure::DiscoveryFailed);
             }
         }
 
         let issuer_url = IssuerUrl::new(issuer_raw.to_string())
             .map_err(|_| OidcFailure::InvalidConfig("OIDC_ISSUER_URL"))?;
-        let metadata = CoreProviderMetadata::discover_async(issuer_url, &self.http_client)
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "OIDC discovery failed");
-                OidcFailure::DiscoveryFailed
-            })?;
+        let validated_http = ValidatedHttpClient {
+            inner: &self.http_client,
+            allow_loopback_http,
+        };
 
-        validate_discovered_metadata(&metadata)?;
+        let discovery_result =
+            CoreProviderMetadata::discover_async(issuer_url, &validated_http).await;
+
+        let metadata = match discovery_result {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                tracing::warn!(error = %err, "OIDC discovery failed");
+                let mut guard = self.metadata_cache.write().await;
+                guard.last_failure_at = Some((self.clock)());
+                return Err(OidcFailure::DiscoveryFailed);
+            }
+        };
+
+        if let Err(err) = validate_discovered_metadata(&metadata, allow_loopback_http) {
+            let mut guard = self.metadata_cache.write().await;
+            guard.last_failure_at = Some((self.clock)());
+            return Err(err);
+        }
 
         let mut guard = self.metadata_cache.write().await;
-        *guard = Some(CachedProviderMetadata {
+        guard.cached = Some(CachedProviderMetadata {
             metadata: metadata.clone(),
-            fetched_at: now,
+            fetched_at: (self.clock)(),
         });
+        guard.last_failure_at = None;
         Ok(metadata)
     }
 
@@ -356,6 +486,7 @@ impl OidcAuthenticator {
         redirect_uri_raw: &str,
     ) -> Result<VerifiedIdentity, OidcFailure> {
         let (issuer_raw, client_id_raw, allowed_subject) = self.require_enabled()?;
+        let allow_loopback_http = Self::issuer_allows_loopback_http(issuer_raw)?;
         let metadata = self.get_provider_metadata(issuer_raw, false).await?;
         let redirect_url = RedirectUrl::new(redirect_uri_raw.to_string())
             .map_err(|_| OidcFailure::InvalidConfig("redirect_uri"))?;
@@ -367,11 +498,16 @@ impl OidcAuthenticator {
         )
         .set_redirect_uri(redirect_url.clone());
 
+        let validated_http = ValidatedHttpClient {
+            inner: &self.http_client,
+            allow_loopback_http,
+        };
+
         let token_response = client
             .exchange_code(AuthorizationCode::new(code))
             .map_err(|_| OidcFailure::InvalidConfig("token_endpoint"))?
             .set_pkce_verifier(pkce_verifier)
-            .request_async(&self.http_client)
+            .request_async(&validated_http)
             .await
             .map_err(|err| {
                 tracing::warn!(error_kind = ?std::mem::discriminant(&err), "OIDC token exchange failed");
@@ -527,20 +663,26 @@ pub fn verify_desktop_flow_binding(binding: PendingFlowBinding, raw_flow_verifie
     }
 }
 
-fn validate_discovered_metadata(metadata: &CoreProviderMetadata) -> Result<(), OidcFailure> {
-    ensure_https_or_loopback(metadata.authorization_endpoint().url())?;
-    ensure_https_or_loopback(metadata.jwks_uri().url())?;
+fn validate_discovered_metadata(
+    metadata: &CoreProviderMetadata,
+    allow_loopback_http: bool,
+) -> Result<(), OidcFailure> {
+    ensure_transport_allowed(metadata.authorization_endpoint().url(), allow_loopback_http)?;
+    ensure_transport_allowed(metadata.jwks_uri().url(), allow_loopback_http)?;
     let token_endpoint = metadata
         .token_endpoint()
         .ok_or(OidcFailure::InvalidConfig("token_endpoint"))?;
-    ensure_https_or_loopback(token_endpoint.url())?;
+    ensure_transport_allowed(token_endpoint.url(), allow_loopback_http)?;
     Ok(())
 }
 
-fn ensure_https_or_loopback(url: &Url) -> Result<(), OidcFailure> {
+pub(crate) fn ensure_transport_allowed(
+    url: &Url,
+    allow_loopback_http: bool,
+) -> Result<(), OidcFailure> {
     match url.scheme() {
         "https" => Ok(()),
-        "http" if is_loopback_url(url) => Ok(()),
+        "http" if allow_loopback_http && is_loopback_url(url) => Ok(()),
         _ => Err(OidcFailure::InsecureDiscoveredEndpoint),
     }
 }
@@ -554,5 +696,27 @@ pub(crate) fn is_loopback_url(url: &Url) -> bool {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_issuer_rejects_loopback_http_discovered_endpoints() {
+        let loopback = Url::parse("http://127.0.0.1:8081/token").unwrap();
+        let https = Url::parse("https://id.example.org/token").unwrap();
+
+        assert!(ensure_transport_allowed(&https, false).is_ok());
+        assert!(ensure_transport_allowed(&loopback, false).is_err());
+        assert!(ensure_transport_allowed(&loopback, true).is_ok());
+        assert!(
+            ensure_transport_allowed(
+                &Url::parse("http://remote.example.org/token").unwrap(),
+                true
+            )
+            .is_err()
+        );
     }
 }

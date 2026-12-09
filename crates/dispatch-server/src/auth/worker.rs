@@ -123,15 +123,33 @@ pub trait WorkerTokenStore: Send + Sync {
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, AuthStoreError>;
 }
 
+#[derive(Default)]
+struct InMemoryWorkerTokenIndex {
+    by_id: HashMap<CredentialId, WorkerTokenRecord>,
+    by_hash: HashMap<[u8; 32], CredentialId>,
+}
+
 /// Reference in-memory [`WorkerTokenStore`] for development and offline integration tests.
+///
+/// Uses an `O(1)` SHA-256 digest index paired with constant-time digest verification and
+/// prunes expired and revoked entries on [`WorkerTokenStore::purge_expired`].
 #[derive(Default)]
 pub struct InMemoryWorkerTokenStore {
-    tokens: RwLock<HashMap<CredentialId, WorkerTokenRecord>>,
+    inner: RwLock<InMemoryWorkerTokenIndex>,
 }
 
 impl InMemoryWorkerTokenStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the number of stored worker token records (intended for diagnostics and tests).
+    pub async fn len(&self) -> usize {
+        self.inner.read().await.by_id.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.read().await.by_id.is_empty()
     }
 }
 
@@ -145,11 +163,16 @@ impl fmt::Debug for InMemoryWorkerTokenStore {
 #[async_trait]
 impl WorkerTokenStore for InMemoryWorkerTokenStore {
     async fn insert(&self, record: WorkerTokenRecord) -> Result<(), AuthStoreError> {
-        let mut guard = self.tokens.write().await;
-        if guard.contains_key(&record.token_id) {
+        let mut guard = self.inner.write().await;
+        if guard.by_id.contains_key(&record.token_id)
+            || guard.by_hash.contains_key(record.token_hash())
+        {
             return Err(AuthStoreError::DuplicateId);
         }
-        guard.insert(record.token_id.clone(), record);
+        guard
+            .by_hash
+            .insert(*record.token_hash(), record.token_id.clone());
+        guard.by_id.insert(record.token_id.clone(), record);
         Ok(())
     }
 
@@ -157,22 +180,26 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<WorkerTokenRecord>, AuthStoreError> {
-        let guard = self.tokens.read().await;
-        let mut matched: Option<WorkerTokenRecord> = None;
-        for record in guard.values() {
-            if constant_time_eq_digest(record.token_hash(), token_hash) {
-                matched = Some(record.clone());
-            }
+        let guard = self.inner.read().await;
+        let Some(token_id) = guard.by_hash.get(token_hash) else {
+            return Ok(None);
+        };
+        let Some(record) = guard.by_id.get(token_id) else {
+            return Ok(None);
+        };
+        if constant_time_eq_digest(record.token_hash(), token_hash) {
+            Ok(Some(record.clone()))
+        } else {
+            Ok(None)
         }
-        Ok(matched)
     }
 
     async fn find_by_id(
         &self,
         token_id: &CredentialId,
     ) -> Result<Option<WorkerTokenRecord>, AuthStoreError> {
-        let guard = self.tokens.read().await;
-        Ok(guard.get(token_id).cloned())
+        let guard = self.inner.read().await;
+        Ok(guard.by_id.get(token_id).cloned())
     }
 
     async fn revoke(
@@ -180,15 +207,16 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
         token_id: &CredentialId,
         revoked_at: DateTime<Utc>,
     ) -> Result<bool, AuthStoreError> {
-        let mut guard = self.tokens.write().await;
-        if let Some(record) = guard.get_mut(token_id) {
-            if record.revoked_at.is_none() {
+        let mut guard = self.inner.write().await;
+        let token_hash = match guard.by_id.get_mut(token_id) {
+            Some(record) if record.revoked_at.is_none() => {
                 record.revoked_at = Some(revoked_at);
-                return Ok(true);
+                *record.token_hash()
             }
-            return Ok(false);
-        }
-        Ok(false)
+            _ => return Ok(false),
+        };
+        guard.by_hash.remove(&token_hash);
+        Ok(true)
     }
 
     async fn revoke_for_agent(
@@ -197,16 +225,20 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
         agent_id: &AgentId,
         revoked_at: DateTime<Utc>,
     ) -> Result<u64, AuthStoreError> {
-        let mut guard = self.tokens.write().await;
-        let mut count = 0u64;
-        for record in guard.values_mut() {
+        let mut guard = self.inner.write().await;
+        let mut hashes_to_remove = Vec::new();
+        for record in guard.by_id.values_mut() {
             if &record.org_id == org_id
                 && &record.agent_id == agent_id
                 && record.revoked_at.is_none()
             {
                 record.revoked_at = Some(revoked_at);
-                count += 1;
+                hashes_to_remove.push(*record.token_hash());
             }
+        }
+        let count = hashes_to_remove.len() as u64;
+        for hash in hashes_to_remove {
+            guard.by_hash.remove(&hash);
         }
         Ok(count)
     }
@@ -216,8 +248,9 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
         org_id: &OrgId,
         agent_id: &AgentId,
     ) -> Result<Vec<WorkerTokenRecord>, AuthStoreError> {
-        let guard = self.tokens.read().await;
+        let guard = self.inner.read().await;
         let mut out: Vec<WorkerTokenRecord> = guard
+            .by_id
             .values()
             .filter(|r| &r.org_id == org_id && &r.agent_id == agent_id)
             .cloned()
@@ -227,9 +260,19 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
     }
 
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, AuthStoreError> {
-        let mut guard = self.tokens.write().await;
-        let before = guard.len();
-        guard.retain(|_, record| record.expires_at > now);
-        Ok((before - guard.len()) as u64)
+        let mut guard = self.inner.write().await;
+        let before = guard.by_id.len();
+        let mut purged_hashes = Vec::new();
+        guard.by_id.retain(|_, record| {
+            let keep = record.is_active_at(now);
+            if !keep {
+                purged_hashes.push(*record.token_hash());
+            }
+            keep
+        });
+        for hash in purged_hashes {
+            guard.by_hash.remove(&hash);
+        }
+        Ok((before - guard.by_id.len()) as u64)
     }
 }

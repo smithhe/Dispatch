@@ -1,5 +1,5 @@
 //! Axum HTTP handlers for Web OIDC + PKCE sessions, Tauri/Android desktop PKCE exchange,
-//! owner identity/logout, revocable worker token management, and worker principal verification.
+//! owner identity/CSRF/logout, revocable worker token management, and worker principal verification.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -15,6 +15,11 @@ use crate::AppState;
 use super::extractors::{OwnerPrincipal, WorkerPrincipal, extract_unique_cookie};
 use super::session::SessionKind;
 use super::{AuthError, OIDC_TX_COOKIE_NAME};
+
+const MAX_AUTH_CODE_LEN: usize = 2048;
+const MAX_OIDC_STATE_LEN: usize = 256;
+const MAX_FLOW_VERIFIER_LEN: usize = 256;
+const MAX_TX_COOKIE_LEN: usize = 256;
 
 #[derive(Deserialize)]
 pub struct OidcCallbackQuery {
@@ -33,6 +38,11 @@ pub struct OwnerMeResponse {
     pub session_id: String,
     pub auth_method: SessionKind,
     pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+pub struct CsrfTokenResponse {
+    pub csrf_token: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,63 +149,111 @@ pub async fn web_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
-) -> Result<Response, AuthError> {
+) -> Response {
+    let raw_tx_cookie = match extract_unique_cookie(&headers, OIDC_TX_COOKIE_NAME) {
+        Ok(cookie) => cookie,
+        Err(err) => return err.into_response(),
+    };
+
     if query.error.is_some() {
-        if let Some(state_param) = query.state.as_deref() {
-            state.auth.discard_pending_state(state_param).await;
+        let mut cleared = false;
+        if let Some(state_param) = query
+            .state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_OIDC_STATE_LEN)
+            && let Some(tx_cookie) = raw_tx_cookie
+                .as_deref()
+                .filter(|s| !s.is_empty() && s.len() <= MAX_TX_COOKIE_LEN)
+        {
+            cleared = state
+                .auth
+                .discard_bound_web_state(state_param, tx_cookie)
+                .await;
         }
-        return Err(AuthError::OidcFailed);
+        let mut response = AuthError::OidcFailed.into_response();
+        if cleared || raw_tx_cookie.is_some() {
+            append_clear_tx_cookie(&mut response, &state);
+        }
+        return response;
     }
 
-    let code = query
+    let Some(code) = query
         .code
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(AuthError::InvalidCallback)?;
-    let state_param = query
+        .filter(|s| !s.is_empty() && s.len() <= MAX_AUTH_CODE_LEN)
+    else {
+        return AuthError::InvalidCallback.into_response();
+    };
+    let Some(state_param) = query
         .state
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(AuthError::InvalidCallback)?;
+        .filter(|s| !s.is_empty() && s.len() <= MAX_OIDC_STATE_LEN)
+    else {
+        return AuthError::InvalidCallback.into_response();
+    };
+    let Some(tx_cookie) = raw_tx_cookie
+        .as_deref()
+        .filter(|s| !s.is_empty() && s.len() <= MAX_TX_COOKIE_LEN)
+    else {
+        return AuthError::InvalidCallback.into_response();
+    };
 
-    let tx_cookie =
-        extract_unique_cookie(&headers, OIDC_TX_COOKIE_NAME)?.ok_or(AuthError::InvalidCallback)?;
-
-    let issued = state
+    let issued = match state
         .auth
-        .complete_web_callback(code, state_param, &tx_cookie)
-        .await?;
+        .complete_web_callback(code, state_param, tx_cookie)
+        .await
+    {
+        Ok(issued) => issued,
+        Err(err) => {
+            let mut response = err.into_response();
+            append_clear_tx_cookie(&mut response, &state);
+            return response;
+        }
+    };
 
-    let session_cookie = state
+    let session_cookie = match state
         .auth
-        .build_session_cookie(issued.session_token.expose())?;
-    let csrf_cookie = state.auth.build_csrf_cookie(issued.csrf_token.expose())?;
+        .build_session_cookie(issued.session_token.expose())
+    {
+        Ok(cookie) => cookie,
+        Err(err) => return err.into_response(),
+    };
+    let csrf_cookie = match state.auth.build_csrf_cookie(issued.csrf_token.expose()) {
+        Ok(cookie) => cookie,
+        Err(err) => return err.into_response(),
+    };
     let clear_tx_cookie = state.auth.build_clear_oidc_tx_cookie();
 
-    let redirect_target = state.auth.post_login_redirect_url()?;
-    let location = HeaderValue::from_str(&redirect_target).map_err(|_| AuthError::Internal)?;
+    let redirect_target = match state.auth.post_login_redirect_url() {
+        Ok(url) => url,
+        Err(err) => return err.into_response(),
+    };
+    let Ok(location) = HeaderValue::from_str(&redirect_target) else {
+        return AuthError::Internal.into_response();
+    };
+    let Ok(session_hdr) = HeaderValue::from_str(&session_cookie) else {
+        return AuthError::Internal.into_response();
+    };
+    let Ok(csrf_hdr) = HeaderValue::from_str(&csrf_cookie) else {
+        return AuthError::Internal.into_response();
+    };
+    let Ok(clear_tx_hdr) = HeaderValue::from_str(&clear_tx_cookie) else {
+        return AuthError::Internal.into_response();
+    };
 
     let mut response = StatusCode::SEE_OTHER.into_response();
     let resp_headers = response.headers_mut();
     resp_headers.insert(LOCATION, location);
-    resp_headers.append(
-        SET_COOKIE,
-        HeaderValue::from_str(&session_cookie).map_err(|_| AuthError::Internal)?,
-    );
-    resp_headers.append(
-        SET_COOKIE,
-        HeaderValue::from_str(&csrf_cookie).map_err(|_| AuthError::Internal)?,
-    );
-    resp_headers.append(
-        SET_COOKIE,
-        HeaderValue::from_str(&clear_tx_cookie).map_err(|_| AuthError::Internal)?,
-    );
+    resp_headers.append(SET_COOKIE, session_hdr);
+    resp_headers.append(SET_COOKIE, csrf_hdr);
+    resp_headers.append(SET_COOKIE, clear_tx_hdr);
     resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp_headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
     resp_headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    Ok(response)
+    response
 }
 
 /// `POST /api/v1/auth/desktop/start` — initiates a native Tauri/Android system-browser PKCE
@@ -220,7 +278,13 @@ pub async fn desktop_exchange(
     let code = payload.code.trim();
     let state_param = payload.state.trim();
     let flow_verifier = payload.flow_verifier.trim();
-    if code.is_empty() || state_param.is_empty() || flow_verifier.is_empty() {
+    if code.is_empty()
+        || code.len() > MAX_AUTH_CODE_LEN
+        || state_param.is_empty()
+        || state_param.len() > MAX_OIDC_STATE_LEN
+        || flow_verifier.is_empty()
+        || flow_verifier.len() > MAX_FLOW_VERIFIER_LEN
+    {
         return Err(AuthError::InvalidCallback);
     }
 
@@ -256,6 +320,33 @@ pub async fn auth_me(owner: OwnerPrincipal) -> Response {
             expires_at: owner.expires_at,
         },
     )
+}
+
+/// `GET /api/v1/auth/csrf` — rotates and returns a session-bound CSRF token for an active
+/// `WebCookie` owner session (CORS-restricted to configured `DISPATCH_WEB_ORIGIN` origins so
+/// split-host same-site web deployments can retrieve a fresh CSRF token without reading
+/// host-only API cookies).
+pub async fn auth_csrf(
+    State(state): State<AppState>,
+    owner: OwnerPrincipal,
+) -> Result<Response, AuthError> {
+    if owner.kind != SessionKind::WebCookie {
+        return Err(AuthError::BadRequest);
+    }
+    let csrf_token = state.auth.rotate_web_csrf_token(&owner.session_id).await?;
+    let csrf_cookie = state.auth.build_csrf_cookie(csrf_token.expose())?;
+
+    let mut response = no_store_json(
+        StatusCode::OK,
+        CsrfTokenResponse {
+            csrf_token: csrf_token.expose().to_string(),
+        },
+    );
+    response.headers_mut().append(
+        SET_COOKIE,
+        HeaderValue::from_str(&csrf_cookie).map_err(|_| AuthError::Internal)?,
+    );
+    Ok(response)
 }
 
 /// `POST /api/v1/auth/logout` — revokes the active owner session and clears browser cookies.
@@ -340,6 +431,13 @@ pub async fn worker_me(worker: WorkerPrincipal) -> Response {
             expires_at: worker.expires_at,
         },
     )
+}
+
+fn append_clear_tx_cookie(response: &mut Response, state: &AppState) {
+    let clear_tx_cookie = state.auth.build_clear_oidc_tx_cookie();
+    if let Ok(hdr) = HeaderValue::from_str(&clear_tx_cookie) {
+        response.headers_mut().append(SET_COOKIE, hdr);
+    }
 }
 
 fn no_store_json<T: Serialize>(status: StatusCode, body: T) -> Response {

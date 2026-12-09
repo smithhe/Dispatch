@@ -10,6 +10,7 @@ use rand::rngs::OsRng;
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 pub const WEB_SESSION_TOKEN_PREFIX: &str = "dsp_sess_";
 pub const NATIVE_OWNER_TOKEN_PREFIX: &str = "dsp_own_";
@@ -36,17 +37,18 @@ pub enum CryptoError {
 ///
 /// - Never renders secret bytes in [`fmt::Debug`].
 /// - Intentionally omits [`fmt::Display`] so callers cannot accidentally log it with `%`.
-/// - Overwrites its backing buffer on drop using safe Rust.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SecretToken(String);
+/// - Zeroizes backing memory on drop via `zeroize::Zeroizing` (preventing dead-store elimination).
+/// - Compares equality in constant time.
+#[derive(Clone)]
+pub struct SecretToken(Zeroizing<String>);
 
 impl SecretToken {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Zeroizing::new(value.into()))
     }
 
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -54,16 +56,17 @@ impl SecretToken {
     }
 }
 
-impl fmt::Debug for SecretToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
+impl PartialEq for SecretToken {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq_str(self.0.as_str(), other.0.as_str())
     }
 }
 
-impl Drop for SecretToken {
-    fn drop(&mut self) {
-        let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
+impl Eq for SecretToken {}
+
+impl fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
     }
 }
 
@@ -73,13 +76,15 @@ pub fn generate_secret_token(
     prefix: &str,
     random_bytes: usize,
 ) -> Result<SecretToken, CryptoError> {
-    let mut buf = vec![0u8; random_bytes];
+    let mut buf = Zeroizing::new(vec![0u8; random_bytes]);
     OsRng
         .try_fill_bytes(&mut buf)
         .map_err(|_| CryptoError::RngUnavailable)?;
-    let encoded = URL_SAFE_NO_PAD.encode(&buf);
-    buf.fill(0);
-    Ok(SecretToken::new(format!("{prefix}{encoded}")))
+    let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(&*buf));
+    let mut combined = Zeroizing::new(String::with_capacity(prefix.len() + encoded.len()));
+    combined.push_str(prefix);
+    combined.push_str(&encoded);
+    Ok(SecretToken(combined))
 }
 
 /// Generates a prefixed public identifier (`<prefix><lowercase hex>`) safe for domain IDs
@@ -153,8 +158,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secret_token_redacts_debug_output() {
+    fn secret_token_redacts_debug_output_and_compares_in_constant_time() {
         let token = SecretToken::new("dsp_wrk_super_secret_token_value");
+        let same = SecretToken::new("dsp_wrk_super_secret_token_value");
+        let diff = SecretToken::new("dsp_wrk_different_secret_value");
+        assert_eq!(token, same);
+        assert_ne!(token, diff);
+
         let rendered = format!("{token:?}");
         assert_eq!(rendered, "[REDACTED]");
         assert!(!rendered.contains("super_secret_token_value"));

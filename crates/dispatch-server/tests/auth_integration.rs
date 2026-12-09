@@ -191,7 +191,7 @@ impl MockOidcProvider {
         let state = params.get("state").expect("state").clone();
         let nonce = params.get("nonce").expect("nonce").clone();
 
-        let code = format!("mock_code_{}", state.len() + code_challenge.len());
+        let code = format!("mock_code_{state}");
         self.inner.lock().await.codes.insert(
             code.clone(),
             IssuedAuthCode {
@@ -941,7 +941,7 @@ async fn fail_closed_checks_for_oidc_claims_subject_config_and_alg_none() {
     local_dev_env.insert("OIDC_CLIENT_ID".into(), "dispatch-client".into());
     local_dev_env.insert(
         "OIDC_REDIRECT_URI".into(),
-        "http://localhost:5173/auth/callback".into(),
+        "http://localhost:5173/api/v1/auth/callback".into(),
     );
     local_dev_env.insert("OIDC_ALLOWED_SUBJECT".into(), "owner-sub-001".into());
     let (local_app, local_state) = build_test_app(local_dev_env, &clock, AuthPolicy::default());
@@ -1054,9 +1054,11 @@ async fn fail_closed_checks_for_oidc_claims_subject_config_and_alg_none() {
             .await
             .unwrap();
         assert_eq!(cb_res.status(), expected_status, "case `{label}`");
+        let err_cookies = extract_set_cookies(cb_res.headers());
         assert!(
-            cb_res.headers().get(header::SET_COOKIE).is_none(),
-            "case `{label}` must never issue cookies on failure"
+            err_cookies.iter().all(|c| c.name() == OIDC_TX_COOKIE_NAME
+                && c.max_age() == Some(cookie::time::Duration::ZERO)),
+            "case `{label}` must only clear tx cookie and never issue session/csrf cookies: {err_cookies:?}"
         );
         let (_, _, err_text) = read_json(cb_res).await;
         assert!(!err_text.contains(&code));
@@ -1654,4 +1656,422 @@ async fn rejects_cross_flow_state_expired_sessions_conflicting_cookies_and_idp_e
         .await
         .unwrap();
     assert_eq!(expired_session_res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_discard() {
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let config = Arc::new(ServerConfig::from_map(&https_env(&idp.issuer)).expect("valid config"));
+    let policy = AuthPolicy {
+        max_pending_flows: 2,
+        web_session_ttl_secs: 60,
+        native_session_ttl_secs: 60,
+        default_worker_token_ttl_secs: 60,
+        ..AuthPolicy::default()
+    };
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::clone(&session_store) as _,
+        Arc::clone(&worker_store) as _,
+        policy,
+        clock.as_clock(),
+    );
+    let state = AppState::with_auth(config, auth);
+    let app = build_router(state.clone()).expect("valid router");
+
+    // 1. Saturation returns 429 WITHOUT evicting the legitimate owner's active flow.
+    let owner_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_login.status(), StatusCode::FOUND);
+    let owner_auth_url = Url::parse(
+        owner_login
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let owner_tx = find_cookie(
+        &extract_set_cookies(owner_login.headers()),
+        OIDC_TX_COOKIE_NAME,
+    )
+    .value()
+    .to_string();
+    let (owner_code, owner_state) = idp.authorize_from_url(&owner_auth_url).await;
+
+    let second_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/start")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_start.status(), StatusCode::OK);
+    let (_, desktop_start_json, _) = read_json(second_start).await;
+    let desktop_state = desktop_start_json["state"].as_str().unwrap().to_string();
+    let desktop_verifier = desktop_start_json["flow_verifier"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let desktop_auth_url =
+        Url::parse(desktop_start_json["authorization_url"].as_str().unwrap()).unwrap();
+    let (desktop_code, _) = idp.authorize_from_url(&desktop_auth_url).await;
+
+    // 3rd concurrent pending flow is rejected with 429 rather than evicting slot 1.
+    let saturated_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saturated_res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Unbound web_callback error query CANNOT cancel the active Desktop flow or another Web flow.
+    let cancel_desktop_attempt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/callback?error=access_denied&state={desktop_state}"
+                ))
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}={owner_tx}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_desktop_attempt.status(), StatusCode::UNAUTHORIZED);
+    let cancel_cookies = extract_set_cookies(cancel_desktop_attempt.headers());
+    assert_eq!(
+        find_cookie(&cancel_cookies, OIDC_TX_COOKIE_NAME).max_age(),
+        Some(cookie::time::Duration::ZERO)
+    );
+
+    // Desktop flow is still intact and exchanges cleanly!
+    let desktop_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "code": desktop_code,
+                        "state": desktop_state,
+                        "flow_verifier": desktop_verifier
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, desktop_ex_json, _) = read_json(desktop_ok).await;
+    assert_eq!(status, StatusCode::OK);
+    let native_bearer = desktop_ex_json["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // NativeBearer calling GET /api/v1/auth/csrf is rejected with 400.
+    let native_csrf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/csrf")
+                .header(header::AUTHORIZATION, format!("Bearer {native_bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(native_csrf_res.status(), StatusCode::BAD_REQUEST);
+
+    // Owner's original web flow was NOT evicted during saturation and still completes!
+    let owner_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/callback?code={owner_code}&state={owner_state}"
+                ))
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}={owner_tx}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_cb.status(), StatusCode::SEE_OTHER);
+    let owner_cb_cookies = extract_set_cookies(owner_cb.headers());
+    let session_cookie = find_cookie(&owner_cb_cookies, SESSION_COOKIE_NAME)
+        .value()
+        .to_string();
+    let initial_csrf = find_cookie(&owner_cb_cookies, CSRF_COOKIE_NAME)
+        .value()
+        .to_string();
+
+    // 3. GET /api/v1/auth/csrf rotates the CSRF token (supporting split-host deployments).
+    let csrf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/csrf")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={session_cookie}"),
+                )
+                .header(header::ORIGIN, "https://dispatch.example.org")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, csrf_json, _) = read_json(csrf_res).await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated_csrf = csrf_json["csrf_token"].as_str().unwrap().to_string();
+    assert_ne!(rotated_csrf, initial_csrf);
+
+    // Old CSRF token is rejected; rotated CSRF token succeeds!
+    let old_csrf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/logout")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={session_cookie}"),
+                )
+                .header(header::ORIGIN, "https://dispatch.example.org")
+                .header(CSRF_HEADER_NAME, &initial_csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_csrf_res.status(), StatusCode::FORBIDDEN);
+
+    let new_csrf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/logout")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={session_cookie}"),
+                )
+                .header(header::ORIGIN, "https://dispatch.example.org")
+                .header(CSRF_HEADER_NAME, &rotated_csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_csrf_res.status(), StatusCode::OK);
+
+    // 4. Oversized code/state/flow_verifier rejected immediately with 400.
+    let huge = "a".repeat(3000);
+    let oversized_desktop = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "code": huge,
+                        "state": "short",
+                        "flow_verifier": "short"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized_desktop.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Opportunistic store pruning keeps InMemorySessionStore and InMemoryWorkerTokenStore bounded.
+    let t1 = state
+        .auth
+        .issue_worker_token(
+            OrgId::new("org_dispatch").unwrap(),
+            AgentId::new("agent_1").unwrap(),
+            None,
+            Some(30),
+        )
+        .await
+        .unwrap();
+    state
+        .auth
+        .revoke_worker_token(&t1.record.token_id)
+        .await
+        .unwrap();
+    clock.advance_secs(65);
+    // Issuing a fresh worker token prunes the expired/revoked entry automatically.
+    let _t2 = state
+        .auth
+        .issue_worker_token(
+            OrgId::new("org_dispatch").unwrap(),
+            AgentId::new("agent_2").unwrap(),
+            None,
+            Some(60),
+        )
+        .await
+        .unwrap();
+    assert_eq!(worker_store.len().await, 1);
+
+    // Creating a new session prunes the previously revoked/expired sessions automatically.
+    assert!(session_store.len().await >= 1);
+    let fresh_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/start")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, fresh_start_json, _) = read_json(fresh_start).await;
+    let fresh_url = Url::parse(fresh_start_json["authorization_url"].as_str().unwrap()).unwrap();
+    let (fresh_code, fresh_state) = idp.authorize_from_url(&fresh_url).await;
+    let fresh_ex = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "code": fresh_code,
+                        "state": fresh_state,
+                        "flow_verifier": fresh_start_json["flow_verifier"].as_str().unwrap()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh_ex.status(), StatusCode::OK);
+    // Both previous sessions (revoked web + expired desktop) were pruned, leaving only the new one.
+    assert_eq!(session_store.len().await, 1);
+}
+
+#[tokio::test]
+async fn oidc_discovery_coalesces_concurrent_requests_and_blocks_insecure_jwks_before_dispatch() {
+    let clock = TestClock::new(Utc::now());
+    let discovery_hits = Arc::new(AtomicI64::new(0));
+    let jwks_hits = Arc::new(AtomicI64::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+
+    let disc_hits_clone = Arc::clone(&discovery_hits);
+    let jwks_hits_clone = Arc::clone(&jwks_hits);
+    let issuer_for_disc = issuer.clone();
+    let mock_app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let hits = Arc::clone(&disc_hits_clone);
+                let iss = issuer_for_disc.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    Json(json!({
+                        "issuer": iss,
+                        "authorization_endpoint": format!("{iss}/authorize"),
+                        "token_endpoint": format!("{iss}/token"),
+                        // Non-loopback plaintext HTTP JWKS URL must be blocked BEFORE dispatch!
+                        "jwks_uri": "http://evil-remote.example.org/jwks",
+                        "response_types_supported": ["code"],
+                        "subject_types_supported": ["public"],
+                        "id_token_signing_alg_values_supported": ["EdDSA"],
+                        "code_challenge_methods_supported": ["S256"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/jwks",
+            get(move || {
+                let hits = Arc::clone(&jwks_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(CoreJsonWebKeySet::new(vec![]))
+                }
+            }),
+        );
+    let _handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let (app, _) = build_test_app(https_env(&issuer), &clock, AuthPolicy::default());
+
+    // Launch 5 concurrent /login calls: single-flight coalesces them into 1 discovery attempt,
+    // and ValidatedHttpClient rejects `http://evil-remote.example.org/jwks` before dispatching it.
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            app_clone
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(jwks_hits.load(Ordering::SeqCst), 0);
+
+    // Immediate retry within failure backoff window fails fast without hitting discovery again.
+    let backoff_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(backoff_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
 }

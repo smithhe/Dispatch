@@ -124,6 +124,7 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
             post(auth::handlers::desktop_exchange),
         )
         .route("/api/v1/auth/me", get(auth::handlers::auth_me))
+        .route("/api/v1/auth/csrf", get(auth::handlers::auth_csrf))
         .route("/api/v1/auth/logout", post(auth::handlers::auth_logout))
         .route(
             "/api/v1/auth/worker-tokens",

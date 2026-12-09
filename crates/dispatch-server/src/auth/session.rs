@@ -123,6 +123,13 @@ pub trait SessionStore: Send + Sync {
 
     async fn find_by_id(&self, session_id: &str) -> Result<Option<OwnerSession>, AuthStoreError>;
 
+    async fn update_csrf_token_hash(
+        &self,
+        session_id: &str,
+        csrf_token_hash: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<bool, AuthStoreError>;
+
     async fn revoke(
         &self,
         session_id: &str,
@@ -138,15 +145,33 @@ pub trait SessionStore: Send + Sync {
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, AuthStoreError>;
 }
 
+#[derive(Default)]
+struct InMemorySessionIndex {
+    by_id: HashMap<String, OwnerSession>,
+    by_hash: HashMap<[u8; 32], String>,
+}
+
 /// Reference in-memory [`SessionStore`] for development and offline integration tests.
+///
+/// Uses an `O(1)` SHA-256 digest index paired with constant-time digest verification and
+/// prunes expired and revoked entries on [`SessionStore::purge_expired`].
 #[derive(Default)]
 pub struct InMemorySessionStore {
-    sessions: RwLock<HashMap<String, OwnerSession>>,
+    inner: RwLock<InMemorySessionIndex>,
 }
 
 impl InMemorySessionStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the number of stored session records (intended for diagnostics and tests).
+    pub async fn len(&self) -> usize {
+        self.inner.read().await.by_id.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.read().await.by_id.is_empty()
     }
 }
 
@@ -160,11 +185,16 @@ impl fmt::Debug for InMemorySessionStore {
 #[async_trait]
 impl SessionStore for InMemorySessionStore {
     async fn create(&self, session: OwnerSession) -> Result<(), AuthStoreError> {
-        let mut guard = self.sessions.write().await;
-        if guard.contains_key(&session.session_id) {
+        let mut guard = self.inner.write().await;
+        if guard.by_id.contains_key(&session.session_id)
+            || guard.by_hash.contains_key(session.token_hash())
+        {
             return Err(AuthStoreError::DuplicateId);
         }
-        guard.insert(session.session_id.clone(), session);
+        guard
+            .by_hash
+            .insert(*session.token_hash(), session.session_id.clone());
+        guard.by_id.insert(session.session_id.clone(), session);
         Ok(())
     }
 
@@ -173,19 +203,40 @@ impl SessionStore for InMemorySessionStore {
         kind: SessionKind,
         token_hash: &[u8; 32],
     ) -> Result<Option<OwnerSession>, AuthStoreError> {
-        let guard = self.sessions.read().await;
-        let mut matched: Option<OwnerSession> = None;
-        for session in guard.values() {
-            if session.kind == kind && constant_time_eq_digest(session.token_hash(), token_hash) {
-                matched = Some(session.clone());
-            }
+        let guard = self.inner.read().await;
+        let Some(session_id) = guard.by_hash.get(token_hash) else {
+            return Ok(None);
+        };
+        let Some(session) = guard.by_id.get(session_id) else {
+            return Ok(None);
+        };
+        if session.kind == kind && constant_time_eq_digest(session.token_hash(), token_hash) {
+            Ok(Some(session.clone()))
+        } else {
+            Ok(None)
         }
-        Ok(matched)
     }
 
     async fn find_by_id(&self, session_id: &str) -> Result<Option<OwnerSession>, AuthStoreError> {
-        let guard = self.sessions.read().await;
-        Ok(guard.get(session_id).cloned())
+        let guard = self.inner.read().await;
+        Ok(guard.by_id.get(session_id).cloned())
+    }
+
+    async fn update_csrf_token_hash(
+        &self,
+        session_id: &str,
+        csrf_token_hash: [u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<bool, AuthStoreError> {
+        let mut guard = self.inner.write().await;
+        if let Some(session) = guard.by_id.get_mut(session_id)
+            && session.kind == SessionKind::WebCookie
+            && session.is_active_at(now)
+        {
+            session.csrf_token_hash = Some(csrf_token_hash);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn revoke(
@@ -193,15 +244,16 @@ impl SessionStore for InMemorySessionStore {
         session_id: &str,
         revoked_at: DateTime<Utc>,
     ) -> Result<bool, AuthStoreError> {
-        let mut guard = self.sessions.write().await;
-        if let Some(session) = guard.get_mut(session_id) {
-            if session.revoked_at.is_none() {
+        let mut guard = self.inner.write().await;
+        let token_hash = match guard.by_id.get_mut(session_id) {
+            Some(session) if session.revoked_at.is_none() => {
                 session.revoked_at = Some(revoked_at);
-                return Ok(true);
+                *session.token_hash()
             }
-            return Ok(false);
-        }
-        Ok(false)
+            _ => return Ok(false),
+        };
+        guard.by_hash.remove(&token_hash);
+        Ok(true)
     }
 
     async fn revoke_all_for_subject(
@@ -209,21 +261,35 @@ impl SessionStore for InMemorySessionStore {
         subject: &str,
         revoked_at: DateTime<Utc>,
     ) -> Result<u64, AuthStoreError> {
-        let mut guard = self.sessions.write().await;
-        let mut count = 0u64;
-        for session in guard.values_mut() {
+        let mut guard = self.inner.write().await;
+        let mut hashes_to_remove = Vec::new();
+        for session in guard.by_id.values_mut() {
             if session.subject == subject && session.revoked_at.is_none() {
                 session.revoked_at = Some(revoked_at);
-                count += 1;
+                hashes_to_remove.push(*session.token_hash());
             }
+        }
+        let count = hashes_to_remove.len() as u64;
+        for hash in hashes_to_remove {
+            guard.by_hash.remove(&hash);
         }
         Ok(count)
     }
 
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, AuthStoreError> {
-        let mut guard = self.sessions.write().await;
-        let before = guard.len();
-        guard.retain(|_, session| session.expires_at > now);
-        Ok((before - guard.len()) as u64)
+        let mut guard = self.inner.write().await;
+        let before = guard.by_id.len();
+        let mut expired_hashes = Vec::new();
+        guard.by_id.retain(|_, session| {
+            let keep = session.is_active_at(now);
+            if !keep {
+                expired_hashes.push(*session.token_hash());
+            }
+            keep
+        });
+        for hash in expired_hashes {
+            guard.by_hash.remove(&hash);
+        }
+        Ok((before - guard.by_id.len()) as u64)
     }
 }
