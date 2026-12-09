@@ -210,9 +210,7 @@ pub async fn web_callback(
         Err(err) => {
             let should_clear_tx = !matches!(
                 err,
-                AuthError::InvalidCallback
-                    | AuthError::AuthUnavailable
-                    | AuthError::InsecureDeployment
+                AuthError::InvalidCallback | AuthError::InsecureDeployment
             );
             let mut response = err.into_response();
             if should_clear_tx {
