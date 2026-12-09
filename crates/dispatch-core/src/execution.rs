@@ -613,12 +613,10 @@ impl ExecutionLocks {
                         });
                     }
                     // If `chain` assigns an explicit parent to `ticket`, that parent chain must
-                    // pass through `root` (or a node already inside `root`'s combined subtree).
-                    if let Some(&immediate_parent) = chain.get(idx + 1)
-                        && immediate_parent != root
-                        && !chain[idx + 1..].contains(&root)
-                        && !self.has_combined_ancestor(immediate_parent, root, chain)
-                    {
+                    // pass through `root` so durable `ticket_parents` writes always preserve
+                    // `has_recorded_ancestor(ticket, root)` without relying on ephemeral
+                    // `stopped_ticket_trees` memberships.
+                    if idx + 1 < chain.len() && !chain[idx + 1..].contains(&root) {
                         return Err(ExecutionError::InvalidTreeDescendant {
                             root_ticket_id: root.clone(),
                             ticket_id: ticket.clone(),
@@ -1231,9 +1229,19 @@ impl ExecutionLocks {
                         actual_goal_id: r_goal.clone(),
                     });
                 }
-                let nested = self.has_combined_ancestor(root_ticket_id, other_root, &[])
-                    || self.has_combined_ancestor(other_root, root_ticket_id, &[]);
-                if !nested {
+                // Co-ownership of `descendant` across two active tree stops requires a durable
+                // `ticket_parents` nesting relationship and directionality: an outer root may
+                // co-own an inner root's descendant, and an inner root may co-own an outer root's
+                // descendant only if `descendant` is durably beneath it or already owned by it.
+                let root_is_outer = self.has_recorded_ancestor(other_root, root_ticket_id);
+                let root_is_inner_with_descendant = self
+                    .has_recorded_ancestor(root_ticket_id, other_root)
+                    && (self.has_recorded_ancestor(descendant, root_ticket_id)
+                        || self
+                            .stopped_ticket_trees
+                            .get(root_ticket_id)
+                            .is_some_and(|existing| existing.contains(descendant)));
+                if !(root_is_outer || root_is_inner_with_descendant) {
                     return Err(ExecutionError::InvalidTreeDescendant {
                         root_ticket_id: root_ticket_id.clone(),
                         ticket_id: descendant.clone(),
@@ -3551,6 +3559,193 @@ mod tests {
             })
         );
         assert_eq!(locks, snap_chained);
+    }
+
+    #[test]
+    fn stopped_ticket_trees_require_durable_ancestry_for_bindings_and_coownership() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_durable");
+        let mut locks = ExecutionLocks::new();
+
+        // 1. Ephemeral `stopped_ticket_trees` memberships cannot authorize durable `ticket_parents`
+        //    edges that omit the tree-stop root: `stop_ticket_tree(r1, [d1, d2])` followed by
+        //    `bind_ticket_hierarchy(g1, d1, [d2])` must fail closed so `resume_ticket_tree` stays
+        //    symmetric.
+        let r1 = TicketId::new("t_dur_r1").unwrap();
+        let d1 = TicketId::new("t_dur_d1").unwrap();
+        let d2 = TicketId::new("t_dur_d2").unwrap();
+        locks
+            .bind_ticket_to_goal(r1.clone(), g1.goal_id().clone())
+            .unwrap();
+        locks
+            .stop_ticket_tree(r1.clone(), [d1.clone(), d2.clone()], "halt r1")
+            .unwrap();
+        let snap = locks.clone();
+        assert_eq!(
+            locks.bind_ticket_hierarchy(g1.goal_id().clone(), d1.clone(), vec![d2.clone()]),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: r1.clone(),
+                ticket_id: d1.clone(),
+            })
+        );
+        assert_eq!(locks, snap);
+        let resumed = locks
+            .resume_ticket_tree(&r1, [d1.clone(), d2.clone()])
+            .unwrap();
+        assert_eq!(resumed, vec![d1.clone(), d2.clone(), r1.clone()]);
+
+        // Disjoint sibling corruption guard: `r1 -> anc` and `r2 -> anc`, `r1` stops `[mid, d1]`,
+        // `mid` stops `[d2]` -> `bind_ticket_hierarchy(g1, d1, [d2])` must be rejected.
+        let anc = TicketId::new("t_dur_anc").unwrap();
+        let r2 = TicketId::new("t_dur_r2").unwrap();
+        let mid = TicketId::new("t_dur_mid").unwrap();
+        locks
+            .bind_ticket_hierarchy(g1.goal_id().clone(), r1.clone(), vec![anc.clone()])
+            .unwrap();
+        locks
+            .bind_ticket_hierarchy(g1.goal_id().clone(), r2.clone(), vec![anc])
+            .unwrap();
+        locks
+            .stop_ticket_tree(r1.clone(), [mid.clone(), d1.clone()], "halt r1")
+            .unwrap();
+        locks
+            .bind_ticket_to_goal(mid.clone(), g1.goal_id().clone())
+            .unwrap();
+        locks
+            .stop_ticket_tree(mid.clone(), [d2.clone()], "halt mid")
+            .unwrap();
+        let snap_mid = locks.clone();
+        assert_eq!(
+            locks.bind_ticket_hierarchy(g1.goal_id().clone(), d1.clone(), vec![d2.clone()]),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: r1.clone(),
+                ticket_id: d1.clone(),
+            })
+        );
+        assert_eq!(locks, snap_mid);
+        locks.resume_ticket(&mid);
+        locks.resume_ticket(&r1);
+
+        // 2. Ephemeral nesting cannot authorize co-ownership across roots (prevents 3-root
+        //    resume deadlock and eliminates batch-vs-sequential asymmetry).
+        let e1 = TicketId::new("t_eph_1").unwrap();
+        let e2 = TicketId::new("t_eph_2").unwrap();
+        let e3 = TicketId::new("t_eph_3").unwrap();
+        let ed = TicketId::new("t_eph_d").unwrap();
+        for t in [&e1, &e2, &e3] {
+            locks
+                .bind_ticket_to_goal(t.clone(), g1.goal_id().clone())
+                .unwrap();
+        }
+        locks
+            .stop_ticket_tree(e1.clone(), [e2.clone(), ed.clone()], "halt e1")
+            .unwrap();
+        assert_eq!(
+            locks.stop_ticket_tree(e2.clone(), [e3.clone(), ed.clone()], "co-own e2"),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: e2.clone(),
+                ticket_id: ed.clone(),
+            })
+        );
+        locks.resume_ticket(&e1);
+
+        // Batch vs. sequential symmetry: after `stop_ticket_tree(e2, [ed])`, both batch
+        // `stop_ticket_tree(e1, [e2, ed])` and sequential `stop_ticket_tree(e1, [e2])` +
+        // `stop_ticket_tree(e1, [ed])` reject `ed`.
+        locks
+            .stop_ticket_tree(e2.clone(), [ed.clone()], "halt e2")
+            .unwrap();
+        assert_eq!(
+            locks.stop_ticket_tree(e1.clone(), [e2.clone(), ed.clone()], "batch e1"),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: e1.clone(),
+                ticket_id: ed.clone(),
+            })
+        );
+        locks
+            .stop_ticket_tree(e1.clone(), [e2.clone()], "seq e1->e2")
+            .unwrap();
+        assert_eq!(
+            locks.stop_ticket_tree(e1.clone(), [ed.clone()], "seq e1->ed"),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: e1.clone(),
+                ticket_id: ed.clone(),
+            })
+        );
+        locks.resume_ticket(&e1);
+        locks.resume_ticket(&e2);
+
+        // 3. Inner nested root cannot pin an outer ancestor's untracked descendant, whereas
+        //    durable outer->inner and already-owned inner->outer co-ownership remain symmetric.
+        let outer = TicketId::new("t_nest_outer").unwrap();
+        let inner = TicketId::new("t_nest_inner").unwrap();
+        let untracked = TicketId::new("t_nest_untracked").unwrap();
+        let tracked_leaf = TicketId::new("t_nest_leaf").unwrap();
+        locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                tracked_leaf.clone(),
+                vec![inner.clone(), outer.clone()],
+            )
+            .unwrap();
+
+        // Outer stops untracked descendant -> inner cannot claim or resume it.
+        locks
+            .stop_ticket_tree(outer.clone(), [untracked.clone()], "outer halt")
+            .unwrap();
+        assert_eq!(
+            locks.stop_ticket_tree(inner.clone(), [untracked.clone()], "inner hijack"),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: inner.clone(),
+                ticket_id: untracked.clone(),
+            })
+        );
+        assert_eq!(
+            locks.resume_ticket_tree(&inner, [untracked.clone()]),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: inner.clone(),
+                ticket_id: untracked.clone(),
+            })
+        );
+        locks.resume_ticket(&outer);
+
+        // Durable tracked descendant (`tracked_leaf -> inner -> outer`) allows both outer and
+        // inner to co-own it and resume independently in any order.
+        locks
+            .stop_ticket_tree(outer.clone(), [tracked_leaf.clone()], "outer leaf halt")
+            .unwrap();
+        locks
+            .stop_ticket_tree(inner.clone(), [tracked_leaf.clone()], "inner leaf halt")
+            .unwrap();
+        let outer_resumed = locks
+            .resume_ticket_tree(&outer, [tracked_leaf.clone()])
+            .unwrap();
+        assert_eq!(outer_resumed, vec![outer.clone()]);
+        assert!(locks.is_ticket_stopped(&tracked_leaf));
+        let inner_resumed = locks
+            .resume_ticket_tree(&inner, [tracked_leaf.clone()])
+            .unwrap();
+        assert_eq!(inner_resumed, vec![inner.clone(), tracked_leaf]);
+        assert!(!locks.is_ticket_stopped(&inner));
+
+        // Inner owns untracked descendant first, then durable outer co-owns it -> both resume
+        // cleanly in either order without deadlock.
+        locks
+            .stop_ticket_tree(inner.clone(), [untracked.clone()], "inner untracked halt")
+            .unwrap();
+        locks
+            .stop_ticket_tree(outer.clone(), [untracked.clone()], "outer untracked halt")
+            .unwrap();
+        let inner_only = locks
+            .resume_ticket_tree(&inner, [untracked.clone()])
+            .unwrap();
+        assert_eq!(inner_only, vec![inner.clone()]);
+        assert!(locks.is_ticket_stopped(&untracked));
+        let outer_final = locks
+            .resume_ticket_tree(&outer, [untracked.clone()])
+            .unwrap();
+        assert_eq!(outer_final, vec![outer, untracked.clone()]);
+        assert!(!locks.is_ticket_stopped(&untracked));
     }
 
     #[test]
