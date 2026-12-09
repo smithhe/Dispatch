@@ -1129,6 +1129,29 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         Err(DbError::Conflict(_))
     ));
 
+    // 4b2. insert_execution_run rejects truncated ancestor_ticket_ids for nested child ticket.
+    let truncated_child_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_truncated_child").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos
+            .work()
+            .insert_execution_run(&truncated_child_run)
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+
     // 4c. Stale Completed write derived from an old Running snapshot cannot overwrite UnknownHold.
     let stale_complete = ExecutionRecord::from_persisted(
         active_hold.execution_id().clone(),

@@ -134,6 +134,13 @@ pub enum ExecutionError {
         expected: StopScope,
         actual: StopScope,
     },
+    #[error(
+        "ticket {ticket_id} is persisted as a root ticket and cannot be assigned parent {actual_parent_id}"
+    )]
+    UnexpectedTicketParent {
+        ticket_id: TicketId,
+        actual_parent_id: TicketId,
+    },
 }
 
 /// Authoritative request to acquire execution ownership for a ticket run.
@@ -547,6 +554,8 @@ impl ExecutionLocks {
             }
         }
 
+        let mut known_roots: BTreeSet<TicketId> = BTreeSet::new();
+
         for binding in state.tickets {
             if let Some(ref parent) = binding.parent_ticket_id
                 && parent == &binding.ticket_id
@@ -596,6 +605,14 @@ impl ExecutionLocks {
                     actual_parent_id: binding.parent_ticket_id,
                 });
             }
+            if let Some(ref parent_id) = binding.parent_ticket_id
+                && known_roots.contains(&binding.ticket_id)
+            {
+                return Err(ExecutionError::UnexpectedTicketParent {
+                    ticket_id: binding.ticket_id,
+                    actual_parent_id: parent_id.clone(),
+                });
+            }
 
             locks
                 .ticket_orgs
@@ -605,6 +622,8 @@ impl ExecutionLocks {
                 .insert(binding.ticket_id.clone(), binding.goal_id);
             if let Some(parent_id) = binding.parent_ticket_id {
                 locks.ticket_parents.insert(binding.ticket_id, parent_id);
+            } else {
+                known_roots.insert(binding.ticket_id);
             }
         }
 
@@ -714,6 +733,12 @@ impl ExecutionLocks {
 
             let mut child_cursor = &record.ticket_id;
             for ancestor in &record.ancestor_ticket_ids {
+                if known_roots.contains(child_cursor) {
+                    return Err(ExecutionError::UnexpectedTicketParent {
+                        ticket_id: child_cursor.clone(),
+                        actual_parent_id: ancestor.clone(),
+                    });
+                }
                 if let Some(existing_parent) = locks.ticket_parents.get(child_cursor)
                     && existing_parent != ancestor
                 {
@@ -795,6 +820,7 @@ impl ExecutionLocks {
                     .or_insert_with(|| ancestor.clone());
                 child_cursor = ancestor;
             }
+            known_roots.insert(child_cursor.clone());
 
             if record.outcome.holds_ownership_lock() {
                 locks
@@ -4597,8 +4623,8 @@ mod tests {
         let trunc_err = ExecutionLocks::from_persisted(PersistedExecutionState {
             tickets: vec![PersistedTicketBinding {
                 ticket_id: t_child.clone(),
-                org_id: org,
-                goal_id: goal,
+                org_id: org.clone(),
+                goal_id: goal.clone(),
                 parent_ticket_id: Some(t_parent.clone()),
             }],
             executions: vec![exec_trunc],
@@ -4611,6 +4637,86 @@ mod tests {
                 ticket_id: t_child,
                 expected_parent_id: t_parent,
                 actual_parent_id: None,
+            }
+        );
+
+        // Persisted root ticket (`parent_ticket_id: None`) cannot be assigned a parent by an execution.
+        let t_root_only = TicketId::new("t_root_only").unwrap();
+        let t_fake_parent = TicketId::new("t_fake_parent").unwrap();
+        let exec_fake_parent = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_fake_parent").unwrap(),
+            org.clone(),
+            goal.clone(),
+            t_root_only.clone(),
+            vec![t_fake_parent.clone()],
+            agent_b.clone(),
+            None,
+            ExecutionOutcome::Completed,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let root_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            tickets: vec![PersistedTicketBinding {
+                ticket_id: t_root_only.clone(),
+                org_id: org.clone(),
+                goal_id: goal.clone(),
+                parent_ticket_id: None,
+            }],
+            executions: vec![exec_fake_parent],
+            ..Default::default()
+        })
+        .expect_err("persisted root ticket must reject execution assigning a parent");
+        assert_eq!(
+            root_err,
+            ExecutionError::UnexpectedTicketParent {
+                ticket_id: t_root_only,
+                actual_parent_id: t_fake_parent,
+            }
+        );
+
+        // Order-independent truncated chain detection across executions without ticket rows.
+        let t_ord_child = TicketId::new("t_ord_child").unwrap();
+        let t_ord_parent = TicketId::new("t_ord_parent").unwrap();
+        let exec_no_anc = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_ord_1").unwrap(),
+            org.clone(),
+            goal.clone(),
+            t_ord_child.clone(),
+            vec![],
+            agent_b.clone(),
+            None,
+            ExecutionOutcome::Completed,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let exec_with_anc = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_ord_2").unwrap(),
+            org,
+            goal,
+            t_ord_child.clone(),
+            vec![t_ord_parent.clone()],
+            agent_b,
+            None,
+            ExecutionOutcome::Completed,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let order_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            executions: vec![exec_no_anc, exec_with_anc],
+            ..Default::default()
+        })
+        .expect_err("order-independent execution chain contradiction must fail closed");
+        assert_eq!(
+            order_err,
+            ExecutionError::UnexpectedTicketParent {
+                ticket_id: t_ord_child,
+                actual_parent_id: t_ord_parent,
             }
         );
     }
