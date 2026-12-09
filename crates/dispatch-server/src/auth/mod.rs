@@ -32,15 +32,13 @@ pub use worker::{
 };
 
 use crypto::{
-    CSRF_TOKEN_PREFIX, DESKTOP_FLOW_VERIFIER_PREFIX, NATIVE_OWNER_TOKEN_PREFIX,
-    OIDC_TX_COOKIE_PREFIX, WEB_SESSION_TOKEN_PREFIX, WORKER_TOKEN_PREFIX, constant_time_eq_digest,
-    generate_public_id, generate_secret_token, hash_csrf_token, hash_desktop_flow_verifier,
-    hash_native_owner_token, hash_oidc_tx_cookie, hash_web_session_token, hash_worker_token,
+    DESKTOP_FLOW_VERIFIER_PREFIX, NATIVE_OWNER_TOKEN_PREFIX, OIDC_TX_COOKIE_PREFIX,
+    WEB_SESSION_TOKEN_PREFIX, WORKER_TOKEN_PREFIX, constant_time_eq_digest,
+    derive_session_csrf_token, generate_public_id, generate_secret_token, hash_csrf_token,
+    hash_desktop_flow_verifier, hash_native_owner_token, hash_oidc_tx_cookie,
+    hash_web_session_token, hash_worker_token,
 };
-use oidc::{
-    PendingAuthFlow, PendingFlowBinding, PendingFlowStore, is_loopback_url,
-    verify_desktop_flow_binding, verify_web_tx_binding,
-};
+use oidc::{PendingAuthFlow, PendingFlowBinding, PendingFlowStore, is_loopback_url};
 
 pub const SESSION_COOKIE_NAME: &str = "dispatch_session";
 pub const CSRF_COOKIE_NAME: &str = "dispatch_csrf";
@@ -401,13 +399,9 @@ impl AuthService {
         let now = (self.clock)();
         let pending = self
             .pending_flows
-            .take(state, now)
+            .take_web_if_bound(state, tx_cookie, now)
             .await
             .ok_or(AuthError::InvalidCallback)?;
-
-        if !verify_web_tx_binding(pending.binding, tx_cookie) {
-            return Err(AuthError::InvalidCallback);
-        }
 
         let identity = self
             .oidc
@@ -470,13 +464,9 @@ impl AuthService {
         let now = (self.clock)();
         let pending = self
             .pending_flows
-            .take(state, now)
+            .take_desktop_if_bound(state, flow_verifier, now)
             .await
             .ok_or(AuthError::InvalidCallback)?;
-
-        if !verify_desktop_flow_binding(pending.binding, flow_verifier) {
-            return Err(AuthError::InvalidCallback);
-        }
 
         let identity = self
             .oidc
@@ -498,21 +488,20 @@ impl AuthService {
             .await
     }
 
-    /// Mints and binds a fresh CSRF token for an active `WebCookie` owner session, supporting
-    /// split-host same-site deployments where frontend JavaScript cannot read the API cookie.
-    pub async fn rotate_web_csrf_token(&self, session_id: &str) -> Result<SecretToken, AuthError> {
-        self.ensure_web_cookie_deployment_safe()?;
-        let now = (self.clock)();
-        let csrf_token =
-            generate_secret_token(CSRF_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
-        let csrf_hash = hash_csrf_token(csrf_token.expose());
-
-        let updated = self
-            .sessions
-            .update_csrf_token_hash(session_id, csrf_hash, now)
-            .await
-            .map_err(|_| AuthError::Internal)?;
-        if !updated {
+    /// Returns the stable, session-bound CSRF token for an active `WebCookie` owner session
+    /// without mutating session state (safe and idempotent across concurrent tabs and
+    /// split-host same-site deployments).
+    pub async fn web_csrf_token_for_cookie(
+        &self,
+        raw_session_cookie: &str,
+    ) -> Result<SecretToken, AuthError> {
+        let session = self
+            .authenticate_web_session_cookie(raw_session_cookie)
+            .await?;
+        let expected_hash = session.csrf_token_hash().ok_or(AuthError::Unauthorized)?;
+        let csrf_token = derive_session_csrf_token(&session.session_id, raw_session_cookie);
+        let candidate_hash = hash_csrf_token(csrf_token.expose());
+        if !constant_time_eq_digest(expected_hash, &candidate_hash) {
             return Err(AuthError::Unauthorized);
         }
         Ok(csrf_token)
@@ -528,8 +517,7 @@ impl AuthService {
         let session_id = generate_public_id("sess_", 16).map_err(|_| AuthError::Internal)?;
         let session_token =
             generate_secret_token(WEB_SESSION_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
-        let csrf_token =
-            generate_secret_token(CSRF_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+        let csrf_token = derive_session_csrf_token(&session_id, session_token.expose());
 
         let session = OwnerSession::new(
             session_id,

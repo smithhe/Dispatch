@@ -121,9 +121,12 @@ pub struct PendingFlowCapacityError;
 
 /// Bounded in-memory store for in-flight PKCE transactions keyed by hashed `state`.
 ///
-/// Rejects new inserts when saturated rather than evicting active unexpired owner flows.
+/// Rejects new inserts when saturated rather than evicting active unexpired owner flows, and
+/// partitions capacity between Web and Desktop flows so bursts on one initiation endpoint cannot
+/// starve the other. Deployments exposed beyond localhost should additionally apply reverse-proxy
+/// rate limiting to `/api/v1/auth/login` and `/api/v1/auth/desktop/start`.
 pub struct PendingFlowStore {
-    max_flows: usize,
+    max_flows_per_kind: usize,
     flows: Mutex<HashMap<[u8; 32], PendingAuthFlow>>,
 }
 
@@ -138,9 +141,9 @@ impl PendingFlowStore {
         Self::default()
     }
 
-    pub fn with_capacity(max_flows: usize) -> Self {
+    pub fn with_capacity(max_flows_per_kind: usize) -> Self {
         Self {
-            max_flows: max_flows.max(1),
+            max_flows_per_kind: max_flows_per_kind.max(1),
             flows: Mutex::new(HashMap::new()),
         }
     }
@@ -152,25 +155,62 @@ impl PendingFlowStore {
         now: DateTime<Utc>,
     ) -> Result<(), PendingFlowCapacityError> {
         let key = hash_oidc_state(state);
+        let is_web = matches!(flow.binding, PendingFlowBinding::Web { .. });
         let mut guard = self.flows.lock().await;
         guard.retain(|_, existing| existing.expires_at > now);
-        if guard.len() >= self.max_flows {
+        let active_for_kind = guard
+            .values()
+            .filter(|existing| matches!(existing.binding, PendingFlowBinding::Web { .. }) == is_web)
+            .count();
+        if active_for_kind >= self.max_flows_per_kind {
             return Err(PendingFlowCapacityError);
         }
         guard.insert(key, flow);
         Ok(())
     }
 
-    /// Atomically removes and returns the pending flow for `state`, ensuring single-use replay
-    /// protection even if downstream token exchange fails.
-    pub async fn take(&self, state: &str, now: DateTime<Utc>) -> Option<PendingAuthFlow> {
+    /// Atomically verifies the `Web` transaction cookie binding and expiration under the lock
+    /// BEFORE consuming the pending flow. Unbound callers cannot cancel an active web or desktop
+    /// flow by submitting a guessed/leaked `state`.
+    pub async fn take_web_if_bound(
+        &self,
+        state: &str,
+        raw_tx_cookie: &str,
+        now: DateTime<Utc>,
+    ) -> Option<PendingAuthFlow> {
         let key = hash_oidc_state(state);
         let mut guard = self.flows.lock().await;
-        let flow = guard.remove(&key)?;
-        if now >= flow.expires_at {
+        let is_expired = guard.get(&key).is_some_and(|flow| now >= flow.expires_at);
+        if is_expired {
+            guard.remove(&key);
             return None;
         }
-        Some(flow)
+        let matches = guard
+            .get(&key)
+            .is_some_and(|flow| verify_web_tx_binding(flow.binding, raw_tx_cookie));
+        if matches { guard.remove(&key) } else { None }
+    }
+
+    /// Atomically verifies the `Desktop` `flow_verifier` binding and expiration under the lock
+    /// BEFORE consuming the pending flow. Unbound callers cannot cancel an active desktop or web
+    /// flow by submitting a guessed/leaked `state`.
+    pub async fn take_desktop_if_bound(
+        &self,
+        state: &str,
+        raw_flow_verifier: &str,
+        now: DateTime<Utc>,
+    ) -> Option<PendingAuthFlow> {
+        let key = hash_oidc_state(state);
+        let mut guard = self.flows.lock().await;
+        let is_expired = guard.get(&key).is_some_and(|flow| now >= flow.expires_at);
+        if is_expired {
+            guard.remove(&key);
+            return None;
+        }
+        let matches = guard
+            .get(&key)
+            .is_some_and(|flow| verify_desktop_flow_binding(flow.binding, raw_flow_verifier));
+        if matches { guard.remove(&key) } else { None }
     }
 
     /// Discards a pending Web flow for `state` ONLY if the caller presents the matching
@@ -192,7 +232,7 @@ impl PendingFlowStore {
 impl fmt::Debug for PendingFlowStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingFlowStore")
-            .field("max_flows", &self.max_flows)
+            .field("max_flows_per_kind", &self.max_flows_per_kind)
             .finish_non_exhaustive()
     }
 }

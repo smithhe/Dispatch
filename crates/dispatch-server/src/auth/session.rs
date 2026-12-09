@@ -123,13 +123,6 @@ pub trait SessionStore: Send + Sync {
 
     async fn find_by_id(&self, session_id: &str) -> Result<Option<OwnerSession>, AuthStoreError>;
 
-    async fn update_csrf_token_hash(
-        &self,
-        session_id: &str,
-        csrf_token_hash: [u8; 32],
-        now: DateTime<Utc>,
-    ) -> Result<bool, AuthStoreError>;
-
     async fn revoke(
         &self,
         session_id: &str,
@@ -220,23 +213,6 @@ impl SessionStore for InMemorySessionStore {
     async fn find_by_id(&self, session_id: &str) -> Result<Option<OwnerSession>, AuthStoreError> {
         let guard = self.inner.read().await;
         Ok(guard.by_id.get(session_id).cloned())
-    }
-
-    async fn update_csrf_token_hash(
-        &self,
-        session_id: &str,
-        csrf_token_hash: [u8; 32],
-        now: DateTime<Utc>,
-    ) -> Result<bool, AuthStoreError> {
-        let mut guard = self.inner.write().await;
-        if let Some(session) = guard.by_id.get_mut(session_id)
-            && session.kind == SessionKind::WebCookie
-            && session.is_active_at(now)
-        {
-            session.csrf_token_hash = Some(csrf_token_hash);
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     async fn revoke(

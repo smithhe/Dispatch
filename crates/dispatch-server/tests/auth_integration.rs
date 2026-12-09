@@ -748,7 +748,7 @@ async fn desktop_deep_link_pkce_exchange_and_revocation() {
     let (code, state_param) = idp.authorize_from_url(&auth_url).await;
     assert_eq!(state_param, start_json["state"].as_str().unwrap());
 
-    // Wrong flow_verifier fails closed and consumes the pending state.
+    // Wrong flow_verifier fails closed WITHOUT destroying the legitimate owner's active flow.
     let bad_exchange_res = app
         .clone()
         .oneshot(
@@ -770,23 +770,7 @@ async fn desktop_deep_link_pkce_exchange_and_revocation() {
         .unwrap();
     assert_eq!(bad_exchange_res.status(), StatusCode::BAD_REQUEST);
 
-    // 2. Start a fresh flow and exchange with the legitimate flow_verifier.
-    let start_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/desktop/start")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let (_, start_json, _) = read_json(start_res).await;
-    let auth_url = Url::parse(start_json["authorization_url"].as_str().unwrap()).unwrap();
-    let flow_verifier = start_json["flow_verifier"].as_str().unwrap().to_string();
-    let (code, state_param) = idp.authorize_from_url(&auth_url).await;
-
+    // 2. The original flow is still intact and exchanges cleanly with the legitimate flow_verifier.
     let exchange_res = app
         .clone()
         .oneshot(
@@ -1683,7 +1667,8 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
     let state = AppState::with_auth(config, auth);
     let app = build_router(state.clone()).expect("valid router");
 
-    // 1. Saturation returns 429 WITHOUT evicting the legitimate owner's active flow.
+    // 1. Partitioned saturation: filling Web slots to max_pending_flows (2) returns 429 on
+    //    the 3rd Web login WITHOUT evicting slot 1 and WITHOUT starving Desktop starts.
     let owner_login = app
         .clone()
         .oneshot(
@@ -1712,7 +1697,34 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
     .to_string();
     let (owner_code, owner_state) = idp.authorize_from_url(&owner_auth_url).await;
 
-    let second_start = app
+    // Fill the 2nd Web slot.
+    let second_web_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_web_login.status(), StatusCode::FOUND);
+
+    // 3rd concurrent Web flow is rejected with 429 rather than evicting slot 1.
+    let saturated_web_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saturated_web_res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Desktop partition is isolated from Web bursts and still succeeds cleanly.
+    let desktop_start = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1723,8 +1735,8 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         )
         .await
         .unwrap();
-    assert_eq!(second_start.status(), StatusCode::OK);
-    let (_, desktop_start_json, _) = read_json(second_start).await;
+    assert_eq!(desktop_start.status(), StatusCode::OK);
+    let (_, desktop_start_json, _) = read_json(desktop_start).await;
     let desktop_state = desktop_start_json["state"].as_str().unwrap().to_string();
     let desktop_verifier = desktop_start_json["flow_verifier"]
         .as_str()
@@ -1734,21 +1746,9 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         Url::parse(desktop_start_json["authorization_url"].as_str().unwrap()).unwrap();
     let (desktop_code, _) = idp.authorize_from_url(&desktop_auth_url).await;
 
-    // 3rd concurrent pending flow is rejected with 429 rather than evicting slot 1.
-    let saturated_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/login")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(saturated_res.status(), StatusCode::TOO_MANY_REQUESTS);
-
-    // 2. Unbound web_callback error query CANNOT cancel the active Desktop flow or another Web flow.
-    let cancel_desktop_attempt = app
+    // 2. Unbound web_callback error OR code queries CANNOT cancel the active Desktop flow
+    //    AND must NOT wipe the browser's unrelated `dispatch_oidc_tx` cookie.
+    let cancel_desktop_err = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1761,11 +1761,35 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         )
         .await
         .unwrap();
-    assert_eq!(cancel_desktop_attempt.status(), StatusCode::UNAUTHORIZED);
-    let cancel_cookies = extract_set_cookies(cancel_desktop_attempt.headers());
-    assert_eq!(
-        find_cookie(&cancel_cookies, OIDC_TX_COOKIE_NAME).max_age(),
-        Some(cookie::time::Duration::ZERO)
+    assert_eq!(cancel_desktop_err.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        cancel_desktop_err
+            .headers()
+            .get(header::SET_COOKIE)
+            .is_none(),
+        "unbound error callback must not clear unrelated dispatch_oidc_tx cookie"
+    );
+
+    let cancel_desktop_code = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/callback?code=junk&state={desktop_state}"
+                ))
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}={owner_tx}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_desktop_code.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        cancel_desktop_code
+            .headers()
+            .get(header::SET_COOKIE)
+            .is_none(),
+        "unbound InvalidCallback must not clear unrelated dispatch_oidc_tx cookie"
     );
 
     // Desktop flow is still intact and exchanges cleanly!
@@ -1832,8 +1856,9 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         .value()
         .to_string();
 
-    // 3. GET /api/v1/auth/csrf rotates the CSRF token (supporting split-host deployments).
-    let csrf_res = app
+    // 3. GET /api/v1/auth/csrf is safe and idempotent (supporting split-host deployments
+    //    and concurrent browser tabs without mutating session state or invalidating tokens).
+    let csrf_res_1 = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1848,13 +1873,33 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         )
         .await
         .unwrap();
-    let (status, csrf_json, _) = read_json(csrf_res).await;
+    assert!(csrf_res_1.headers().get(header::SET_COOKIE).is_none());
+    let (status, csrf_json_1, _) = read_json(csrf_res_1).await;
     assert_eq!(status, StatusCode::OK);
-    let rotated_csrf = csrf_json["csrf_token"].as_str().unwrap().to_string();
-    assert_ne!(rotated_csrf, initial_csrf);
+    let fetched_csrf_1 = csrf_json_1["csrf_token"].as_str().unwrap().to_string();
+    assert_eq!(fetched_csrf_1, initial_csrf);
 
-    // Old CSRF token is rejected; rotated CSRF token succeeds!
-    let old_csrf_res = app
+    // Repeated / concurrent GET /api/v1/auth/csrf returns the exact same token without invalidation.
+    let csrf_res_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/csrf")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={session_cookie}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, csrf_json_2, _) = read_json(csrf_res_2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(csrf_json_2["csrf_token"].as_str().unwrap(), initial_csrf);
+
+    // Original tab's CSRF token remains valid on state-changing mutations.
+    let logout_res = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1865,32 +1910,13 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
                     format!("{SESSION_COOKIE_NAME}={session_cookie}"),
                 )
                 .header(header::ORIGIN, "https://dispatch.example.org")
-                .header(CSRF_HEADER_NAME, &initial_csrf)
+                .header(CSRF_HEADER_NAME, &fetched_csrf_1)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(old_csrf_res.status(), StatusCode::FORBIDDEN);
-
-    let new_csrf_res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/v1/auth/logout")
-                .header(
-                    header::COOKIE,
-                    format!("{SESSION_COOKIE_NAME}={session_cookie}"),
-                )
-                .header(header::ORIGIN, "https://dispatch.example.org")
-                .header(CSRF_HEADER_NAME, &rotated_csrf)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(new_csrf_res.status(), StatusCode::OK);
+    assert_eq!(logout_res.status(), StatusCode::OK);
 
     // 4. Oversized code/state/flow_verifier rejected immediately with 400.
     let huge = "a".repeat(3000);

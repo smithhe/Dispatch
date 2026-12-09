@@ -23,6 +23,7 @@ const DOMAIN_WEB_SESSION: &[u8] = b"dispatch:web-session:v1";
 const DOMAIN_NATIVE_OWNER: &[u8] = b"dispatch:native-owner-token:v1";
 const DOMAIN_WORKER_TOKEN: &[u8] = b"dispatch:worker-token:v1";
 const DOMAIN_CSRF_TOKEN: &[u8] = b"dispatch:csrf-token:v1";
+const DOMAIN_SESSION_CSRF_DERIVE: &[u8] = b"dispatch:session-csrf-derive:v1";
 const DOMAIN_OIDC_STATE: &[u8] = b"dispatch:oidc-state:v1";
 const DOMAIN_OIDC_TX: &[u8] = b"dispatch:oidc-tx:v1";
 const DOMAIN_DESKTOP_FLOW_VERIFIER: &[u8] = b"dispatch:desktop-flow-verifier:v1";
@@ -126,6 +127,29 @@ pub fn hash_worker_token(raw: &str) -> [u8; 32] {
 
 pub fn hash_csrf_token(raw: &str) -> [u8; 32] {
     hash_with_domain(DOMAIN_CSRF_TOKEN, raw)
+}
+
+/// Deterministically derives a stable, preimage-resistant CSRF token bound to a specific
+/// `(session_id, raw_session_token)` pair.
+///
+/// Because `raw_session_token` is a 256-bit CSPRNG secret held only in the `HttpOnly`
+/// session cookie, knowing the derived CSRF token reveals nothing about the session cookie
+/// while keeping `GET /api/v1/auth/csrf` completely safe, idempotent, and restart-stable.
+pub fn derive_session_csrf_token(session_id: &str, raw_session_token: &str) -> SecretToken {
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_SESSION_CSRF_DERIVE);
+    hasher.update(b"\x00");
+    hasher.update(session_id.as_bytes());
+    hasher.update(b"\x00");
+    hasher.update(raw_session_token.as_bytes());
+    let digest = Zeroizing::new(<[u8; 32]>::from(hasher.finalize()));
+    let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(digest.as_slice()));
+    let mut combined = Zeroizing::new(String::with_capacity(
+        CSRF_TOKEN_PREFIX.len() + encoded.len(),
+    ));
+    combined.push_str(CSRF_TOKEN_PREFIX);
+    combined.push_str(&encoded);
+    SecretToken(combined)
 }
 
 pub fn hash_oidc_state(raw: &str) -> [u8; 32] {

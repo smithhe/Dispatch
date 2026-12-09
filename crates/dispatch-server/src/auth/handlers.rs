@@ -14,7 +14,7 @@ use crate::AppState;
 
 use super::extractors::{OwnerPrincipal, WorkerPrincipal, extract_unique_cookie};
 use super::session::SessionKind;
-use super::{AuthError, OIDC_TX_COOKIE_NAME};
+use super::{AuthError, OIDC_TX_COOKIE_NAME, SESSION_COOKIE_NAME};
 
 const MAX_AUTH_CODE_LEN: usize = 2048;
 const MAX_OIDC_STATE_LEN: usize = 256;
@@ -172,7 +172,7 @@ pub async fn web_callback(
                 .await;
         }
         let mut response = AuthError::OidcFailed.into_response();
-        if cleared || raw_tx_cookie.is_some() {
+        if cleared {
             append_clear_tx_cookie(&mut response, &state);
         }
         return response;
@@ -208,8 +208,16 @@ pub async fn web_callback(
     {
         Ok(issued) => issued,
         Err(err) => {
+            let should_clear_tx = !matches!(
+                err,
+                AuthError::InvalidCallback
+                    | AuthError::AuthUnavailable
+                    | AuthError::InsecureDeployment
+            );
             let mut response = err.into_response();
-            append_clear_tx_cookie(&mut response, &state);
+            if should_clear_tx {
+                append_clear_tx_cookie(&mut response, &state);
+            }
             return response;
         }
     };
@@ -322,31 +330,31 @@ pub async fn auth_me(owner: OwnerPrincipal) -> Response {
     )
 }
 
-/// `GET /api/v1/auth/csrf` — rotates and returns a session-bound CSRF token for an active
-/// `WebCookie` owner session (CORS-restricted to configured `DISPATCH_WEB_ORIGIN` origins so
-/// split-host same-site web deployments can retrieve a fresh CSRF token without reading
-/// host-only API cookies).
+/// `GET /api/v1/auth/csrf` — safely and idempotently returns the session-bound CSRF token
+/// for an active `WebCookie` owner session without mutating session state (CORS-restricted to
+/// configured `DISPATCH_WEB_ORIGIN` origins so split-host same-site frontends and concurrent
+/// browser tabs can retrieve the token without invalidating each other).
 pub async fn auth_csrf(
     State(state): State<AppState>,
+    headers: HeaderMap,
     owner: OwnerPrincipal,
 ) -> Result<Response, AuthError> {
     if owner.kind != SessionKind::WebCookie {
         return Err(AuthError::BadRequest);
     }
-    let csrf_token = state.auth.rotate_web_csrf_token(&owner.session_id).await?;
-    let csrf_cookie = state.auth.build_csrf_cookie(csrf_token.expose())?;
+    let raw_session_cookie =
+        extract_unique_cookie(&headers, SESSION_COOKIE_NAME)?.ok_or(AuthError::Unauthorized)?;
+    let csrf_token = state
+        .auth
+        .web_csrf_token_for_cookie(&raw_session_cookie)
+        .await?;
 
-    let mut response = no_store_json(
+    Ok(no_store_json(
         StatusCode::OK,
         CsrfTokenResponse {
             csrf_token: csrf_token.expose().to_string(),
         },
-    );
-    response.headers_mut().append(
-        SET_COOKIE,
-        HeaderValue::from_str(&csrf_cookie).map_err(|_| AuthError::Internal)?,
-    );
-    Ok(response)
+    ))
 }
 
 /// `POST /api/v1/auth/logout` — revokes the active owner session and clears browser cookies.
