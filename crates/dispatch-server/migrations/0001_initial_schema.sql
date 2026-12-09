@@ -229,7 +229,10 @@ CREATE TABLE subtask_scopes (
         OR (
             parent_ticket_id IS NOT NULL
             AND cardinality(ancestor_ticket_ids) >= 1
+            AND array_lower(ancestor_ticket_ids, 1) = 1
+            AND ancestor_ticket_ids[1] IS NOT NULL
             AND ancestor_ticket_ids[1] = parent_ticket_id
+            AND array_position(ancestor_ticket_ids, NULL) IS NULL
         )
     )
 );
@@ -401,7 +404,8 @@ CREATE TABLE pending_questions (
             AND answered_by IS NULL
             AND answered_at IS NULL
         )
-    )
+    ),
+    CHECK (asked_by IS NULL OR answered_by IS NULL OR lower(asked_by) <> lower(answered_by))
 );
 
 CREATE INDEX idx_pending_questions_org_status

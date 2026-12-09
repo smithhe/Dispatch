@@ -247,12 +247,54 @@ impl RosterRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Updates an agent's host binding inside a transaction locking the agent `FOR NO KEY UPDATE`
+    /// and rejecting changes while the agent owns an active or held execution (`running`,
+    /// `cancelling`, or `unknown_hold`) so startup lock rehydration cannot fail with
+    /// [`dispatch_core::ExecutionError::AgentHostMismatch`].
     pub async fn update_agent_host(
         &self,
         org_id: &OrgId,
         agent_id: &AgentId,
         host_id: Option<&HostId>,
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        let locked = sqlx::query(
+            r#"
+            SELECT 1
+            FROM agents
+            WHERE org_id = $1 AND id = $2
+            FOR NO KEY UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(agent_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(false);
+        }
+
+        let has_active_run = sqlx::query(
+            r#"
+            SELECT 1
+            FROM execution_runs
+            WHERE org_id = $1
+              AND agent_id = $2
+              AND outcome IN ('running', 'cancelling', 'unknown_hold')
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(agent_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if has_active_run.is_some() {
+            return Err(DbError::Conflict(format!(
+                "cannot update host_id for agent `{agent_id}` while an active or held execution exists"
+            )));
+        }
+
         let result = sqlx::query(
             r#"
             UPDATE agents
@@ -263,10 +305,11 @@ impl RosterRepository {
         .bind(org_id.as_str())
         .bind(agent_id.as_str())
         .bind(host_id.map(HostId::as_str))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
 
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 

@@ -61,7 +61,7 @@ impl Default for DbPoolConfig {
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("database error: {0}")]
-    Sqlx(#[from] sqlx::Error),
+    Sqlx(sqlx::Error),
     #[error("database migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("record not found: {entity} `{id}`")]
@@ -96,12 +96,20 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
 }
 
-/// Allowed query parameter keys on PostgreSQL connection URLs.
+impl From<sqlx::Error> for DbError {
+    fn from(err: sqlx::Error) -> Self {
+        if let Some(reason) = retryable_sqlstate(&err) {
+            Self::Retryable(reason.to_string())
+        } else {
+            Self::Sqlx(err)
+        }
+    }
+}
+
+/// Allowed query parameter keys on PostgreSQL connection URLs (restricted to parameters actively
+/// parsed by `sqlx-postgres` without forwarding arbitrary runtime GUC flags).
 const ALLOWED_DATABASE_URL_QUERY_KEYS: &[&str] = &[
     "application_name",
-    "channel_binding",
-    "connect_timeout",
-    "options",
     "ssl-cert",
     "ssl-key",
     "ssl-mode",
@@ -111,7 +119,6 @@ const ALLOWED_DATABASE_URL_QUERY_KEYS: &[&str] = &[
     "sslmode",
     "sslrootcert",
     "statement-cache-capacity",
-    "target_session_attrs",
 ];
 
 /// Validates `database_url` syntax, scheme, and query parameters before handing it to SQLx.
@@ -468,14 +475,23 @@ mod tests {
 
     #[test]
     fn validate_database_url_rejects_unknown_query_param_without_leaking_credentials() {
-        let err = validate_database_url(
-            "postgres://user:supersecretpassword@localhost:5432/dispatch?sslmode=require&unknown_guc=badval",
-        )
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("unknown_guc"));
-        assert!(!msg.contains("supersecretpassword"));
-        assert!(!msg.contains("badval"));
+        for forbidden in [
+            "unknown_guc=badval",
+            "options=-csearch_path=evil",
+            "channel_binding=require",
+            "connect_timeout=5",
+            "target_session_attrs=read-write",
+        ] {
+            let err = validate_database_url(&format!(
+                "postgres://user:supersecretpassword@localhost:5432/dispatch?sslmode=require&{forbidden}"
+            ))
+            .unwrap_err();
+            let msg = err.to_string();
+            let key = forbidden.split('=').next().unwrap();
+            assert!(msg.contains(key), "error should name `{key}`: {msg}");
+            assert!(!msg.contains("supersecretpassword"));
+            assert!(!msg.contains("badval"));
+        }
     }
 
     #[test]
