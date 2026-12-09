@@ -20,6 +20,8 @@ use super::crypto::constant_time_eq_digest;
 pub enum AuthStoreError {
     #[error("record identifier already exists")]
     DuplicateId,
+    #[error("referenced {0} does not exist")]
+    InvalidReference(&'static str),
     #[error("auth store unavailable: {0}")]
     Storage(String),
 }

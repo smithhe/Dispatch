@@ -23,6 +23,7 @@ use dispatch_core::{
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use thiserror::Error;
+use url::Url;
 
 pub use artifacts::{ArtifactReference, ArtifactRepository};
 pub use auth::{PostgresSessionStore, PostgresWorkerTokenStore};
@@ -67,6 +68,8 @@ pub enum DbError {
     NotFound { entity: &'static str, id: String },
     #[error("active execution lock conflict on {constraint}")]
     ActiveExecutionConflict { constraint: String },
+    #[error("retryable database contention error: {0}")]
+    Retryable(String),
     #[error("constraint violation: {0}")]
     Conflict(String),
     #[error("corrupted or unrecognized persisted data: {0}")]
@@ -93,6 +96,48 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
 }
 
+/// Allowed query parameter keys on PostgreSQL connection URLs.
+const ALLOWED_DATABASE_URL_QUERY_KEYS: &[&str] = &[
+    "application_name",
+    "channel_binding",
+    "connect_timeout",
+    "options",
+    "ssl-cert",
+    "ssl-key",
+    "ssl-mode",
+    "ssl-root-cert",
+    "sslcert",
+    "sslkey",
+    "sslmode",
+    "sslrootcert",
+    "statement-cache-capacity",
+    "target_session_attrs",
+];
+
+/// Validates `database_url` syntax, scheme, and query parameters before handing it to SQLx.
+///
+/// Rejecting unknown query keys fails closed instead of forwarding arbitrary runtime GUC
+/// parameters or silently accepting mistyped TLS options. Error messages never include credentials
+/// or query values.
+pub fn validate_database_url(database_url: &str) -> Result<(), DbError> {
+    let parsed = Url::parse(database_url.trim())
+        .map_err(|_| DbError::InvalidData("invalid PostgreSQL connection URL".to_string()))?;
+    if !matches!(parsed.scheme(), "postgres" | "postgresql") {
+        return Err(DbError::InvalidData(format!(
+            "unsupported database URL scheme `{}` (expected postgres or postgresql)",
+            parsed.scheme()
+        )));
+    }
+    for (key, _) in parsed.query_pairs() {
+        if !ALLOWED_DATABASE_URL_QUERY_KEYS.contains(&key.as_ref()) {
+            return Err(DbError::InvalidData(format!(
+                "unsupported PostgreSQL connection URL query parameter `{key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Opens a PostgreSQL connection pool using [`DbPoolConfig::default`].
 pub async fn connect_pool(database_url: &str) -> Result<PgPool, DbError> {
     connect_pool_with_config(database_url, DbPoolConfig::default()).await
@@ -103,11 +148,13 @@ pub async fn connect_pool_with_config(
     database_url: &str,
     config: DbPoolConfig,
 ) -> Result<PgPool, DbError> {
+    let trimmed = database_url.trim();
+    validate_database_url(trimmed)?;
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
         .acquire_timeout(config.acquire_timeout)
-        .connect(database_url)
+        .connect(trimmed)
         .await?;
     Ok(pool)
 }
@@ -185,11 +232,23 @@ pub(crate) fn is_check_violation(err: &sqlx::Error) -> bool {
         .is_some_and(|e| e.code().as_deref() == Some("23514"))
 }
 
+pub(crate) fn retryable_sqlstate(err: &sqlx::Error) -> Option<&str> {
+    err.as_database_error()
+        .and_then(|e| match e.code().as_deref() {
+            Some("40001") => Some("serialization_failure (40001)"),
+            Some("40P01") => Some("deadlock_detected (40P01)"),
+            _ => None,
+        })
+}
+
 pub(crate) fn constraint_name(err: &sqlx::Error) -> Option<&str> {
     err.as_database_error().and_then(|e| e.constraint())
 }
 
 pub(crate) fn map_write_error(err: sqlx::Error) -> DbError {
+    if let Some(reason) = retryable_sqlstate(&err) {
+        return DbError::Retryable(reason.to_string());
+    }
     if is_unique_violation(&err) {
         let name = constraint_name(&err).unwrap_or("unique_constraint");
         if matches!(
@@ -390,5 +449,38 @@ pub(crate) fn review_verdict_from_str(raw: &str) -> Result<ReviewVerdict, DbErro
         other => Err(DbError::InvalidData(format!(
             "unknown review verdict `{other}`"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_database_url_accepts_allowed_postgres_params() {
+        validate_database_url(
+            "postgres://user:secret@localhost:5432/dispatch?sslmode=require&application_name=dispatch",
+        )
+        .unwrap();
+        validate_database_url("postgresql://localhost/dispatch?statement-cache-capacity=64")
+            .unwrap();
+    }
+
+    #[test]
+    fn validate_database_url_rejects_unknown_query_param_without_leaking_credentials() {
+        let err = validate_database_url(
+            "postgres://user:supersecretpassword@localhost:5432/dispatch?sslmode=require&unknown_guc=badval",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unknown_guc"));
+        assert!(!msg.contains("supersecretpassword"));
+        assert!(!msg.contains("badval"));
+    }
+
+    #[test]
+    fn validate_database_url_rejects_non_postgres_scheme() {
+        let err = validate_database_url("mysql://user:pass@localhost/dispatch").unwrap_err();
+        assert!(matches!(err, DbError::InvalidData(_)));
     }
 }

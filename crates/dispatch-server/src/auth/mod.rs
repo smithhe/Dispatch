@@ -731,7 +731,10 @@ impl AuthService {
         self.worker_tokens
             .insert(record.clone())
             .await
-            .map_err(|_| AuthError::Internal)?;
+            .map_err(|err| match err {
+                AuthStoreError::InvalidReference(_) => AuthError::BadRequest,
+                AuthStoreError::DuplicateId | AuthStoreError::Storage(_) => AuthError::Internal,
+            })?;
 
         Ok(IssuedWorkerToken {
             record,

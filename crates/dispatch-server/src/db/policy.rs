@@ -150,13 +150,14 @@ impl PolicyRepository {
 
     pub async fn get_project_policy(
         &self,
+        org_id: &OrgId,
         project_id: &ProjectId,
     ) -> Result<Option<ProjectPolicy>, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let policy = get_project_policy_in_tx(&mut tx, project_id, false).await?;
+        let policy = get_project_policy_in_tx(&mut tx, Some(org_id), project_id, false).await?;
         tx.commit().await?;
         Ok(policy)
     }
@@ -167,7 +168,7 @@ impl PolicyRepository {
     pub async fn upsert_goal_scope(&self, goal_scope: &GoalScope) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        let project = get_project_policy_in_tx(&mut tx, goal_scope.project_id(), true)
+        let project = get_project_policy_in_tx(&mut tx, None, goal_scope.project_id(), true)
             .await?
             .ok_or_else(|| DbError::NotFound {
                 entity: "project_policy",
@@ -275,12 +276,16 @@ impl PolicyRepository {
         Ok(())
     }
 
-    pub async fn get_goal_scope(&self, goal_id: &GoalId) -> Result<Option<GoalScope>, DbError> {
+    pub async fn get_goal_scope(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<Option<GoalScope>, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let scope = get_goal_scope_in_tx(&mut tx, goal_id, false).await?;
+        let scope = get_goal_scope_in_tx(&mut tx, org_id, goal_id, false).await?;
         tx.commit().await?;
         Ok(scope)
     }
@@ -292,7 +297,7 @@ impl PolicyRepository {
         let mut tx = self.pool.begin().await?;
 
         // Lock top-down: project_policies -> goal_scopes -> tickets -> ancestor subtask_scopes.
-        let project = get_project_policy_in_tx(&mut tx, subtask_scope.project_id(), true)
+        let project = get_project_policy_in_tx(&mut tx, None, subtask_scope.project_id(), true)
             .await?
             .ok_or_else(|| DbError::NotFound {
                 entity: "project_policy",
@@ -469,13 +474,14 @@ impl PolicyRepository {
 
     pub async fn get_subtask_scope(
         &self,
+        org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<Option<SubtaskScope>, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let scope = get_subtask_scope_in_tx(&mut tx, ticket_id).await?;
+        let scope = get_subtask_scope_in_tx(&mut tx, org_id, ticket_id).await?;
         tx.commit().await?;
         Ok(scope)
     }
@@ -483,48 +489,104 @@ impl PolicyRepository {
 
 async fn get_project_policy_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: Option<&OrgId>,
     project_id: &ProjectId,
     for_share: bool,
 ) -> Result<Option<ProjectPolicy>, DbError> {
-    let sql = if for_share {
-        r#"
-        SELECT
-            project_id,
-            org_id,
-            allowed_repositories,
-            allowed_actions,
-            stall_timeout_secs,
-            soft_checkpoint_secs,
-            hard_ceiling_secs,
-            max_active_secs,
-            max_attempts,
-            max_review_rounds
-        FROM project_policies
-        WHERE project_id = $1
-        FOR SHARE
-        "#
-    } else {
-        r#"
-        SELECT
-            project_id,
-            org_id,
-            allowed_repositories,
-            allowed_actions,
-            stall_timeout_secs,
-            soft_checkpoint_secs,
-            hard_ceiling_secs,
-            max_active_secs,
-            max_attempts,
-            max_review_rounds
-        FROM project_policies
-        WHERE project_id = $1
-        "#
+    let row = match (org_id, for_share) {
+        (Some(org_id), true) => {
+            sqlx::query(
+                r#"
+                SELECT
+                    project_id,
+                    org_id,
+                    allowed_repositories,
+                    allowed_actions,
+                    stall_timeout_secs,
+                    soft_checkpoint_secs,
+                    hard_ceiling_secs,
+                    max_active_secs,
+                    max_attempts,
+                    max_review_rounds
+                FROM project_policies
+                WHERE org_id = $1 AND project_id = $2
+                FOR SHARE
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(project_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await?
+        }
+        (Some(org_id), false) => {
+            sqlx::query(
+                r#"
+                SELECT
+                    project_id,
+                    org_id,
+                    allowed_repositories,
+                    allowed_actions,
+                    stall_timeout_secs,
+                    soft_checkpoint_secs,
+                    hard_ceiling_secs,
+                    max_active_secs,
+                    max_attempts,
+                    max_review_rounds
+                FROM project_policies
+                WHERE org_id = $1 AND project_id = $2
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(project_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await?
+        }
+        (None, true) => {
+            sqlx::query(
+                r#"
+                SELECT
+                    project_id,
+                    org_id,
+                    allowed_repositories,
+                    allowed_actions,
+                    stall_timeout_secs,
+                    soft_checkpoint_secs,
+                    hard_ceiling_secs,
+                    max_active_secs,
+                    max_attempts,
+                    max_review_rounds
+                FROM project_policies
+                WHERE project_id = $1
+                FOR SHARE
+                "#,
+            )
+            .bind(project_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await?
+        }
+        (None, false) => {
+            sqlx::query(
+                r#"
+                SELECT
+                    project_id,
+                    org_id,
+                    allowed_repositories,
+                    allowed_actions,
+                    stall_timeout_secs,
+                    soft_checkpoint_secs,
+                    hard_ceiling_secs,
+                    max_active_secs,
+                    max_attempts,
+                    max_review_rounds
+                FROM project_policies
+                WHERE project_id = $1
+                "#,
+            )
+            .bind(project_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await?
+        }
     };
-
-    let row = sqlx::query(sql)
-        .bind(project_id.as_str())
-        .fetch_optional(&mut **tx)
-        .await?;
 
     let Some(row) = row else {
         return Ok(None);
@@ -652,18 +714,21 @@ async fn get_goal_scope_with_project_in_tx(
 
 async fn get_goal_scope_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
     goal_id: &GoalId,
     for_share: bool,
 ) -> Result<Option<GoalScope>, DbError> {
-    let project_row = sqlx::query("SELECT project_id FROM goal_scopes WHERE goal_id = $1")
-        .bind(goal_id.as_str())
-        .fetch_optional(&mut **tx)
-        .await?;
+    let project_row =
+        sqlx::query("SELECT project_id FROM goal_scopes WHERE org_id = $1 AND goal_id = $2")
+            .bind(org_id.as_str())
+            .bind(goal_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await?;
     let Some(project_row) = project_row else {
         return Ok(None);
     };
     let project_id = ProjectId::new(project_row.try_get::<String, _>("project_id")?)?;
-    let project = get_project_policy_in_tx(tx, &project_id, for_share)
+    let project = get_project_policy_in_tx(tx, Some(org_id), &project_id, for_share)
         .await?
         .ok_or_else(|| DbError::NotFound {
             entity: "project_policy",
@@ -684,41 +749,55 @@ struct RawSubtaskRow {
 
 async fn fetch_subtask_row_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
     ticket_id: &TicketId,
     for_share: bool,
 ) -> Result<Option<RawSubtaskRow>, DbError> {
     let sql = if for_share {
         r#"
         SELECT
-            ticket_id,
-            org_id,
-            project_id,
-            goal_id,
-            parent_ticket_id,
-            ancestor_ticket_ids,
-            allowed_repositories,
-            allowed_actions
-        FROM subtask_scopes
-        WHERE ticket_id = $1
-        FOR SHARE
+            s.ticket_id,
+            s.org_id,
+            s.project_id,
+            s.goal_id,
+            s.parent_ticket_id,
+            t.parent_ticket_id AS ticket_parent_ticket_id,
+            s.ancestor_ticket_ids,
+            s.allowed_repositories,
+            s.allowed_actions
+        FROM subtask_scopes s
+        INNER JOIN tickets t
+            ON t.id = s.ticket_id
+           AND t.org_id = s.org_id
+           AND t.project_id = s.project_id
+           AND t.goal_id = s.goal_id
+        WHERE s.org_id = $1 AND s.ticket_id = $2
+        FOR SHARE OF s
         "#
     } else {
         r#"
         SELECT
-            ticket_id,
-            org_id,
-            project_id,
-            goal_id,
-            parent_ticket_id,
-            ancestor_ticket_ids,
-            allowed_repositories,
-            allowed_actions
-        FROM subtask_scopes
-        WHERE ticket_id = $1
+            s.ticket_id,
+            s.org_id,
+            s.project_id,
+            s.goal_id,
+            s.parent_ticket_id,
+            t.parent_ticket_id AS ticket_parent_ticket_id,
+            s.ancestor_ticket_ids,
+            s.allowed_repositories,
+            s.allowed_actions
+        FROM subtask_scopes s
+        INNER JOIN tickets t
+            ON t.id = s.ticket_id
+           AND t.org_id = s.org_id
+           AND t.project_id = s.project_id
+           AND t.goal_id = s.goal_id
+        WHERE s.org_id = $1 AND s.ticket_id = $2
         "#
     };
 
     let row = sqlx::query(sql)
+        .bind(org_id.as_str())
         .bind(ticket_id.as_str())
         .fetch_optional(&mut **tx)
         .await?;
@@ -739,10 +818,23 @@ async fn fetch_subtask_row_in_tx(
     .fetch_all(&mut **tx)
     .await?;
 
+    let parsed_ticket_id = TicketId::new(row.try_get::<String, _>("ticket_id")?)?;
     let parent_ticket_id = row
         .try_get::<Option<String>, _>("parent_ticket_id")?
         .map(TicketId::new)
         .transpose()?;
+    let ticket_parent_ticket_id = row
+        .try_get::<Option<String>, _>("ticket_parent_ticket_id")?
+        .map(TicketId::new)
+        .transpose()?;
+    if parent_ticket_id != ticket_parent_ticket_id {
+        return Err(PolicyError::ParentSubtaskMismatch {
+            ticket_id: parsed_ticket_id,
+            expected: ticket_parent_ticket_id,
+            actual: parent_ticket_id,
+        }
+        .into());
+    }
     let ancestor_raw: Vec<String> = row.try_get("ancestor_ticket_ids")?;
     let mut ancestor_ticket_ids = Vec::with_capacity(ancestor_raw.len());
     for anc in ancestor_raw {
@@ -755,7 +847,7 @@ async fn fetch_subtask_row_in_tx(
     )?;
 
     Ok(Some(RawSubtaskRow {
-        ticket_id: TicketId::new(row.try_get::<String, _>("ticket_id")?)?,
+        ticket_id: parsed_ticket_id,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
         project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
         goal_id: GoalId::new(row.try_get::<String, _>("goal_id")?)?,
@@ -774,7 +866,7 @@ async fn load_locked_ancestor_chain_top_down(
 ) -> Result<SubtaskScope, DbError> {
     let mut rows_top_down = Vec::with_capacity(ancestor_ticket_ids.len());
     for ancestor_id in ancestor_ticket_ids.iter().rev() {
-        let row = fetch_subtask_row_in_tx(tx, ancestor_id, true)
+        let row = fetch_subtask_row_in_tx(tx, goal_scope.org_id(), ancestor_id, true)
             .await?
             .ok_or_else(|| DbError::NotFound {
                 entity: "subtask_scope",
@@ -787,6 +879,7 @@ async fn load_locked_ancestor_chain_top_down(
 
 async fn get_subtask_scope_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
     ticket_id: &TicketId,
 ) -> Result<Option<SubtaskScope>, DbError> {
     let mut chain_bottom_up: Vec<RawSubtaskRow> = Vec::new();
@@ -797,7 +890,7 @@ async fn get_subtask_scope_in_tx(
         if !visited.insert(current_id.clone()) {
             return Err(PolicyError::SelfParentSubtask(current_id).into());
         }
-        let Some(parsed) = fetch_subtask_row_in_tx(tx, &current_id, false).await? else {
+        let Some(parsed) = fetch_subtask_row_in_tx(tx, org_id, &current_id, false).await? else {
             if chain_bottom_up.is_empty() {
                 return Ok(None);
             }
@@ -812,7 +905,7 @@ async fn get_subtask_scope_in_tx(
 
     chain_bottom_up.reverse();
     let root_goal_id = chain_bottom_up[0].goal_id.clone();
-    let goal_scope = get_goal_scope_in_tx(tx, &root_goal_id, false)
+    let goal_scope = get_goal_scope_in_tx(tx, org_id, &root_goal_id, false)
         .await?
         .ok_or_else(|| DbError::NotFound {
             entity: "goal_scope",

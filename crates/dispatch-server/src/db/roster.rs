@@ -83,14 +83,19 @@ impl RosterRepository {
         Ok(())
     }
 
-    pub async fn get_team(&self, team_id: &TeamId) -> Result<Option<Team>, DbError> {
+    pub async fn get_team(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+    ) -> Result<Option<Team>, DbError> {
         let row = sqlx::query(
             r#"
             SELECT id, org_id, name, team_key
             FROM teams
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(team_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
@@ -161,7 +166,11 @@ impl RosterRepository {
         Ok(())
     }
 
-    pub async fn get_agent(&self, agent_id: &AgentId) -> Result<Option<Agent>, DbError> {
+    pub async fn get_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<Agent>, DbError> {
         let row = sqlx::query(
             r#"
             SELECT
@@ -177,9 +186,10 @@ impl RosterRepository {
                 execution_permissions,
                 status
             FROM agents
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(agent_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
@@ -216,16 +226,18 @@ impl RosterRepository {
 
     pub async fn update_agent_status(
         &self,
+        org_id: &OrgId,
         agent_id: &AgentId,
         status: AgentStatus,
     ) -> Result<bool, DbError> {
         let result = sqlx::query(
             r#"
             UPDATE agents
-            SET status = $2, updated_at = NOW()
-            WHERE id = $1
+            SET status = $3, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(agent_id.as_str())
         .bind(agent_status_to_str(status))
         .execute(&self.pool)
@@ -237,16 +249,18 @@ impl RosterRepository {
 
     pub async fn update_agent_host(
         &self,
+        org_id: &OrgId,
         agent_id: &AgentId,
         host_id: Option<&HostId>,
     ) -> Result<bool, DbError> {
         let result = sqlx::query(
             r#"
             UPDATE agents
-            SET host_id = $2, updated_at = NOW()
-            WHERE id = $1
+            SET host_id = $3, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(agent_id.as_str())
         .bind(host_id.map(HostId::as_str))
         .execute(&self.pool)
@@ -260,32 +274,33 @@ impl RosterRepository {
     /// membership and reporting-tree acyclicity via [`OrgRoster`] before committing.
     pub async fn set_agent_manager(
         &self,
+        org_id: &OrgId,
         agent_id: &AgentId,
         manager_id: Option<&AgentId>,
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        // Read immutable `org_id` without a row lock first, then acquire locks strictly in
+        // Check org-scoped existence before locking, then acquire locks strictly in
         // deterministic order (`organizations` -> `agents ORDER BY id ASC`) to prevent deadlocks
         // under concurrent reporting updates within the same organization.
-        let org_row = sqlx::query("SELECT org_id FROM agents WHERE id = $1")
+        let exists = sqlx::query("SELECT 1 FROM agents WHERE org_id = $1 AND id = $2")
+            .bind(org_id.as_str())
             .bind(agent_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
-        let Some(org_row) = org_row else {
+        if exists.is_none() {
             return Err(DbError::NotFound {
                 entity: "agent",
                 id: agent_id.to_string(),
             });
-        };
-        let org_id = OrgId::new(org_row.try_get::<String, _>("org_id")?)?;
+        }
 
         sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
             .bind(org_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
 
-        let mut roster = load_org_roster_in_tx(&mut tx, &org_id, true).await?;
+        let mut roster = load_org_roster_in_tx(&mut tx, org_id, true).await?;
         if roster.agent(agent_id).is_none() {
             return Err(DbError::NotFound {
                 entity: "agent",
@@ -297,10 +312,11 @@ impl RosterRepository {
         sqlx::query(
             r#"
             UPDATE agents
-            SET reports_to = $2, updated_at = NOW()
-            WHERE id = $1
+            SET reports_to = $3, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(agent_id.as_str())
         .bind(manager_id.map(AgentId::as_str))
         .execute(&mut *tx)
