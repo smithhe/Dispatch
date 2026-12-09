@@ -4,7 +4,7 @@ set -euo pipefail
 # Run all Kani formal-verification proof harnesses in `crates/dispatch-core`.
 #
 # Usage:
-#   ./verification/kani/check.sh                   # parallel across available CPUs
+#   ./verification/kani/check.sh                   # parallel with -j ${KANI_JOBS:-2}
 #   ./verification/kani/check.sh --sequential      # single-threaded verbose output
 #   ./verification/kani/check.sh --harness <name>  # run a single harness filter
 
@@ -40,11 +40,11 @@ cargo kani --version
 
 if [[ "${SEQUENTIAL}" -eq 1 ]]; then
   echo "==> Running Kani proof harnesses sequentially (crates/dispatch-core)..."
-  cargo kani -p dispatch-core "${EXTRA_ARGS[@]}"
+  cargo kani -p dispatch-core ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 else
   # Default to 2 parallel jobs to bound peak CBMC solver memory on constrained hosts/runners;
   # callers may override via `KANI_JOBS=<n>`.
   JOBS="${KANI_JOBS:-2}"
   echo "==> Running Kani proof harnesses with -j ${JOBS} (crates/dispatch-core)..."
-  cargo kani -p dispatch-core -j "${JOBS}" --output-format terse "${EXTRA_ARGS[@]}"
+  cargo kani -p dispatch-core -j "${JOBS}" --output-format terse ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi

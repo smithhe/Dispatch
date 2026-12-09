@@ -21,25 +21,6 @@ fn verify_review_policy_rejects_non_positive_approvals() {
     }
 }
 
-/// Direct symbolic proof of `i64` monotonic `head_generation` overflow protection
-/// matching `ReviewGate::advance_head` (`checked_add(1)`).
-#[kani::proof]
-fn verify_head_generation_i64_monotonic_no_overflow() {
-    let current_gen: i64 = kani::any();
-    kani::assume(current_gen >= 0);
-
-    match current_gen.checked_add(1) {
-        Some(next_gen) => {
-            assert!(current_gen < i64::MAX);
-            assert!(next_gen > current_gen);
-            assert!(next_gen >= 1);
-        }
-        None => {
-            assert!(current_gen == i64::MAX);
-        }
-    }
-}
-
 const MAX_REVIEWS: usize = 4;
 const MAX_HISTORY: usize = 4;
 

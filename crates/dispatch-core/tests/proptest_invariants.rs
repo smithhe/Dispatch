@@ -11,20 +11,6 @@ use dispatch_core::{
 use proptest::prelude::*;
 use proptest::test_runner::Config as ProptestConfig;
 
-const ALL_ACTIONS: [ActionType; 11] = [
-    ActionType::ReadRepo,
-    ActionType::CreateBranch,
-    ActionType::PushCode,
-    ActionType::OpenPullRequest,
-    ActionType::CommentPullRequest,
-    ActionType::MergePullRequest,
-    ActionType::RunTests,
-    ActionType::DeployStaging,
-    ActionType::DeployProduction,
-    ActionType::ModifyInfrastructure,
-    ActionType::ManageTickets,
-];
-
 fn fast_config(cases: u32) -> ProptestConfig {
     ProptestConfig {
         cases,
@@ -42,7 +28,7 @@ fn stop_rank(stop: Option<StopScope>) -> u8 {
 }
 
 fn action_set_from_mask(mask: u16) -> BTreeSet<ActionType> {
-    ALL_ACTIONS
+    ActionType::ALL
         .iter()
         .enumerate()
         .filter_map(|(idx, &action)| ((mask & (1u16 << idx)) != 0).then_some(action))
@@ -472,7 +458,10 @@ proptest! {
                             } else {
                                 prop_assert_eq!(new_outcome, ExecutionOutcome::Cancelling);
                             }
-                            max_stop_rank.insert(exec_id, stop_rank(rec.stop_requested()));
+                            let rank = stop_rank(rec.stop_requested());
+                            let entry = max_stop_rank.entry(exec_id).or_insert(0);
+                            prop_assert!(rank >= *entry);
+                            *entry = (*entry).max(rank);
                         }
                         Err(_) => {
                             prop_assert_eq!(&locks, &before);
@@ -561,7 +550,10 @@ proptest! {
                     for id in report.transitioned_to_cancelling.iter().chain(&report.already_cancelling).chain(&report.held_in_unknown) {
                         let rec = locks.execution(id).unwrap();
                         prop_assert_eq!(rec.stop_requested(), Some(StopScope::Goal));
-                        max_stop_rank.insert(id.clone(), stop_rank(rec.stop_requested()));
+                        let rank = stop_rank(rec.stop_requested());
+                        let entry = max_stop_rank.entry(id.clone()).or_insert(0);
+                        prop_assert!(rank >= *entry);
+                        *entry = (*entry).max(rank);
                     }
                 }
                 ExecOp::ResumeGoal { goal_idx } => {
@@ -583,7 +575,10 @@ proptest! {
                     for id in report.transitioned_to_cancelling.iter().chain(&report.already_cancelling).chain(&report.held_in_unknown) {
                         let rec = locks.execution(id).unwrap();
                         prop_assert!(rec.stop_requested().is_some());
-                        max_stop_rank.insert(id.clone(), stop_rank(rec.stop_requested()));
+                        let rank = stop_rank(rec.stop_requested());
+                        let entry = max_stop_rank.entry(id.clone()).or_insert(0);
+                        prop_assert!(rank >= *entry);
+                        *entry = (*entry).max(rank);
                     }
                 }
                 ExecOp::ResumeTicket { ticket_idx } => {
@@ -706,7 +701,7 @@ proptest! {
         }
 
         // Action/Environment tier compatibility in PolicyScope::authorizes.
-        let action = ALL_ACTIONS[probe_action_idx];
+        let action = ActionType::ALL[probe_action_idx];
         let single_scope = PolicyScope::new(
             [RepoIdentifier::parse("acme/core").unwrap()],
             [env_a.clone()],

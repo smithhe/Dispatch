@@ -5,26 +5,12 @@ use crate::guardrails::{
 };
 use crate::policy::{EnvironmentTier, TargetEnvironment};
 
-const ALL_ACTIONS: [ActionType; 11] = [
-    ActionType::ReadRepo,
-    ActionType::CreateBranch,
-    ActionType::PushCode,
-    ActionType::OpenPullRequest,
-    ActionType::CommentPullRequest,
-    ActionType::MergePullRequest,
-    ActionType::RunTests,
-    ActionType::DeployStaging,
-    ActionType::DeployProduction,
-    ActionType::ModifyInfrastructure,
-    ActionType::ManageTickets,
-];
-
 /// Direct production proof over `crates/dispatch-core/src/domain.rs::ActionType`.
 #[kani::proof]
 fn verify_action_type_classification_invariants() {
     let idx: u8 = kani::any();
-    kani::assume((idx as usize) < ALL_ACTIONS.len());
-    let action = ALL_ACTIONS[idx as usize];
+    kani::assume((idx as usize) < ActionType::ALL.len());
+    let action = ActionType::ALL[idx as usize];
 
     if action.requires_exact_plan_approval() {
         assert!(action == ActionType::ModifyInfrastructure);
@@ -87,8 +73,8 @@ fn verify_target_environment_action_tier_matrix() {
     };
 
     let act_idx: u8 = kani::any();
-    kani::assume((act_idx as usize) < ALL_ACTIONS.len());
-    let action = ALL_ACTIONS[act_idx as usize];
+    kani::assume((act_idx as usize) < ActionType::ALL.len());
+    let action = ActionType::ALL[act_idx as usize];
 
     let allowed = env.allows_action(action);
     match action {

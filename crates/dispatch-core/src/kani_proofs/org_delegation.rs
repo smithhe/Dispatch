@@ -3,20 +3,6 @@ use crate::org::AgentStatus;
 
 const NUM_AGENTS: usize = 4;
 
-const ALL_ACTIONS: [ActionType; 11] = [
-    ActionType::ReadRepo,
-    ActionType::CreateBranch,
-    ActionType::PushCode,
-    ActionType::OpenPullRequest,
-    ActionType::CommentPullRequest,
-    ActionType::MergePullRequest,
-    ActionType::RunTests,
-    ActionType::DeployStaging,
-    ActionType::DeployProduction,
-    ActionType::ModifyInfrastructure,
-    ActionType::ManageTickets,
-];
-
 const fn action_bit(action: ActionType) -> u16 {
     match action {
         ActionType::ReadRepo => 1 << 0,
@@ -119,8 +105,8 @@ impl BoundedRoster {
         let can_supervise =
             is_manager && (req_agent.perms_mask & action_bit(ActionType::ManageTickets)) != 0;
         let mut i = 0usize;
-        while i < ALL_ACTIONS.len() {
-            let action = ALL_ACTIONS[i];
+        while i < ActionType::ALL.len() {
+            let action = ActionType::ALL[i];
             let bit = action_bit(action);
             if (req_actions & bit) != 0 {
                 let requester_allowed =
@@ -260,8 +246,8 @@ fn verify_delegation_confused_deputy_and_privileged_guard() {
         let has_manage = (req_agent.perms_mask & action_bit(ActionType::ManageTickets)) != 0;
 
         let probe_idx: u8 = kani::any();
-        kani::assume((probe_idx as usize) < ALL_ACTIONS.len());
-        let action = ALL_ACTIONS[probe_idx as usize];
+        kani::assume((probe_idx as usize) < ActionType::ALL.len());
+        let action = ActionType::ALL[probe_idx as usize];
         let bit = action_bit(action);
 
         if (req_actions & bit) != 0 {

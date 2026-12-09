@@ -11,6 +11,7 @@ fn verify_runtime_kind_requires_host_exhaustive() {
 }
 
 const MAX_SLOTS: usize = 3;
+const MAX_SEEN_EXEC_IDS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ActiveSlot {
@@ -23,6 +24,9 @@ struct ActiveSlot {
 #[derive(Clone, Copy)]
 struct SlotTable {
     entries: [Option<ActiveSlot>; MAX_SLOTS],
+    /// Historical execution IDs ever acquired (retained across release cycles, mirroring
+    /// `ExecutionLocks::executions` permanently rejecting reused `ExecutionId`s).
+    seen_exec_ids: [Option<u8>; MAX_SEEN_EXEC_IDS],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,7 @@ impl SlotTable {
     const fn empty() -> Self {
         Self {
             entries: [None; MAX_SLOTS],
+            seen_exec_ids: [None; MAX_SEEN_EXEC_IDS],
         }
     }
 
@@ -97,15 +102,39 @@ impl SlotTable {
         false
     }
 
+    fn has_seen_exec_id(&self, exec_id: u8) -> bool {
+        let mut i = 0;
+        while i < MAX_SEEN_EXEC_IDS {
+            if self.seen_exec_ids[i] == Some(exec_id) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn record_seen_exec_id(&mut self, exec_id: u8) -> bool {
+        let mut i = 0;
+        while i < MAX_SEEN_EXEC_IDS {
+            if self.seen_exec_ids[i].is_none() {
+                self.seen_exec_ids[i] = Some(exec_id);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn try_acquire(&mut self, req: ActiveSlot) -> Result<(), AcquireError> {
-        if self.has_exec_id(req.exec_id) {
+        if self.has_seen_exec_id(req.exec_id) {
             return Err(AcquireError::DuplicateExecId);
+        }
+        // Check TicketBusy before AgentBusy to match `ExecutionLocks::acquire_slot` precedence.
+        if self.count_ticket_slots(req.ticket_id) > 0 {
+            return Err(AcquireError::TicketBusy);
         }
         if self.count_agent_slots(req.agent_id) > 0 {
             return Err(AcquireError::AgentBusy);
-        }
-        if self.count_ticket_slots(req.ticket_id) > 0 {
-            return Err(AcquireError::TicketBusy);
         }
         if let Some(hid) = req.host_id {
             if self.count_host_slots(hid) > 0 {
@@ -115,6 +144,9 @@ impl SlotTable {
         let mut i = 0;
         while i < MAX_SLOTS {
             if self.entries[i].is_none() {
+                if !self.record_seen_exec_id(req.exec_id) {
+                    return Err(AcquireError::CapacityFull);
+                }
                 self.entries[i] = Some(req);
                 return Ok(());
             }
@@ -256,10 +288,10 @@ fn verify_busy_agent_ticket_and_exec_id_rejected() {
 
     if second.exec_id == first.exec_id {
         assert!(res == Err(AcquireError::DuplicateExecId));
-    } else if second.agent_id == first.agent_id {
-        assert!(res == Err(AcquireError::AgentBusy));
     } else if second.ticket_id == first.ticket_id {
         assert!(res == Err(AcquireError::TicketBusy));
+    } else if second.agent_id == first.agent_id {
+        assert!(res == Err(AcquireError::AgentBusy));
     } else if matches!((first.host_id, second.host_id), (Some(h1), Some(h2)) if h1 == h2) {
         assert!(res == Err(AcquireError::SharedHostLocked));
     } else {
@@ -313,8 +345,16 @@ fn verify_keyed_release_isolation() {
         assert!(table.count_ticket_slots(10) == 1);
         assert!(table.count_host_slots(1) == 1);
     }
-    // Duplicate release after a successful release is always a no-op.
+    // Duplicate release after a successful release is always a no-op, and reusing a released
+    // `exec_id` remains permanently rejected (matching `ExecutionLocks::executions`).
     if released {
         assert!(!table.release_keyed(rel_agent, rel_exec));
+        let reuse = table.try_acquire(ActiveSlot {
+            agent_id: rel_agent,
+            ticket_id: 99,
+            host_id: None,
+            exec_id: rel_exec,
+        });
+        assert!(reuse == Err(AcquireError::DuplicateExecId));
     }
 }
