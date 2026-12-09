@@ -1061,8 +1061,9 @@ impl WorkRepository {
 
         let mut tx = self.pool.begin().await?;
 
-        // Lock parent goal `FOR SHARE` first to match `insert_execution_run` / `set_goal_stop`
-        // top-down lock order (`goals` -> `tickets`).
+        // Lock parent goal `FOR NO KEY UPDATE` first to serialize against concurrent
+        // `insert_execution_run` (`FOR SHARE` on `goals`) before taking the recursive subtree
+        // snapshot, preventing both stale-subtree stop-bypass races and ticket lock-order deadlocks.
         let goal_row = sqlx::query(
             r#"
             SELECT goal_id
@@ -1087,7 +1088,7 @@ impl WorkRepository {
             SELECT id
             FROM goals
             WHERE org_id = $1 AND id = $2
-            FOR SHARE
+            FOR NO KEY UPDATE
             "#,
         )
         .bind(org_id.as_str())
@@ -1158,12 +1159,13 @@ impl WorkRepository {
                 stop_requested = COALESCE(stop_requested, 'ticket'),
                 updated_at = NOW()
             WHERE org_id = $1
-              AND ticket_id = ANY($2)
+              AND (ticket_id = ANY($2) OR $3 = ANY(ancestor_ticket_ids))
               AND outcome IN ('running', 'cancelling', 'unknown_hold')
             "#,
         )
         .bind(org_id.as_str())
         .bind(&subtree_ids)
+        .bind(ticket_id.as_str())
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;

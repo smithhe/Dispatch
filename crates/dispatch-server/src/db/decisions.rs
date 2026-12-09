@@ -252,6 +252,22 @@ impl DecisionRepository {
         &self,
         question: &PendingQuestionRecord,
     ) -> Result<(), DbError> {
+        if question.id.trim().is_empty() {
+            return Err(DecisionError::EmptyField { field: "id" }.into());
+        }
+        if question.question.trim().is_empty() {
+            return Err(DecisionError::EmptyField { field: "question" }.into());
+        }
+        validate_pending_question_answer_fields(
+            &question.id,
+            question.status,
+            question.asked_by.as_ref(),
+            question.answer.as_deref(),
+            question.answered_by.as_deref(),
+            question.answered_at,
+            false,
+        )?;
+
         sqlx::query(
             r#"
             INSERT INTO pending_questions (
@@ -495,22 +511,85 @@ fn map_decision_card_row(row: &sqlx::postgres::PgRow) -> Result<DecisionCard, Db
     Ok(serde_json::from_value(value)?)
 }
 
-fn map_pending_question_row(row: &sqlx::postgres::PgRow) -> Result<PendingQuestionRecord, DbError> {
-    let status = PendingQuestionStatus::parse(&row.try_get::<String, _>("status")?)?;
-    let answer: Option<String> = row.try_get("answer")?;
-    let answered_by: Option<String> = row.try_get("answered_by")?;
-    let answered_at: Option<DateTime<Utc>> = row.try_get("answered_at")?;
-
+fn validate_pending_question_answer_fields(
+    id: &str,
+    status: PendingQuestionStatus,
+    asked_by: Option<&AgentId>,
+    answer: Option<&str>,
+    answered_by: Option<&str>,
+    answered_at: Option<DateTime<Utc>>,
+    from_storage: bool,
+) -> Result<(), DbError> {
     match status {
         PendingQuestionStatus::Answered => {
-            let valid_answer = answer.as_deref().is_some_and(|a| !a.trim().is_empty());
-            let valid_operator = answered_by
-                .as_deref()
-                .is_some_and(|by| OperatorId::new(by).is_ok());
-            if !valid_answer || !valid_operator || answered_at.is_none() {
+            let Some(ans) = answer else {
+                return Err(if from_storage {
+                    DbError::InvalidData("answered pending_question row missing answer".to_string())
+                } else {
+                    DecisionError::EmptyField { field: "answer" }.into()
+                });
+            };
+            if ans.trim().is_empty() {
+                return Err(if from_storage {
+                    DbError::InvalidData(
+                        "answered pending_question row has blank answer".to_string(),
+                    )
+                } else {
+                    DecisionError::EmptyField { field: "answer" }.into()
+                });
+            }
+            let Some(by) = answered_by else {
+                return Err(if from_storage {
+                    DbError::InvalidData(
+                        "answered pending_question row missing answered_by".to_string(),
+                    )
+                } else {
+                    DecisionError::EmptyField {
+                        field: "answered_by",
+                    }
+                    .into()
+                });
+            };
+            let operator = match OperatorId::new(by) {
+                Ok(op) if by == op.as_str() => op,
+                Ok(_) => {
+                    return Err(if from_storage {
+                        DbError::InvalidData(
+                            "answered pending_question row has untrimmed answered_by".to_string(),
+                        )
+                    } else {
+                        DecisionError::InvalidOperatorId.into()
+                    });
+                }
+                Err(err) => {
+                    return Err(if from_storage {
+                        DbError::InvalidData(format!(
+                            "answered pending_question row has invalid answered_by: {err}"
+                        ))
+                    } else {
+                        err.into()
+                    });
+                }
+            };
+            if answered_at.is_none() {
                 return Err(DbError::InvalidData(
-                    "answered pending_question row missing valid answer, operator answered_by, or answered_at".to_string(),
+                    "answered pending_question missing answered_at".to_string(),
                 ));
+            }
+            if let Some(asker) = asked_by
+                && asker.as_str().eq_ignore_ascii_case(operator.as_str())
+            {
+                return Err(if from_storage {
+                    DbError::InvalidData(format!(
+                        "pending_question `{id}` was self-answered by requester `{}`",
+                        operator.as_str()
+                    ))
+                } else {
+                    DbError::Conflict(format!(
+                        "pending question `{id}` cannot be self-answered by requester `{}`",
+                        operator.as_str()
+                    ))
+                });
             }
         }
         PendingQuestionStatus::Pending
@@ -518,15 +597,38 @@ fn map_pending_question_row(row: &sqlx::postgres::PgRow) -> Result<PendingQuesti
         | PendingQuestionStatus::Expired => {
             if answer.is_some() || answered_by.is_some() || answered_at.is_some() {
                 return Err(DbError::InvalidData(
-                    "non-answered pending_question row unexpectedly contains answer metadata"
+                    "non-answered pending_question unexpectedly contains answer metadata"
                         .to_string(),
                 ));
             }
         }
     }
+    Ok(())
+}
+
+fn map_pending_question_row(row: &sqlx::postgres::PgRow) -> Result<PendingQuestionRecord, DbError> {
+    let id: String = row.try_get("id")?;
+    let status = PendingQuestionStatus::parse(&row.try_get::<String, _>("status")?)?;
+    let asked_by = row
+        .try_get::<Option<String>, _>("asked_by")?
+        .map(AgentId::new)
+        .transpose()?;
+    let answer: Option<String> = row.try_get("answer")?;
+    let answered_by: Option<String> = row.try_get("answered_by")?;
+    let answered_at: Option<DateTime<Utc>> = row.try_get("answered_at")?;
+
+    validate_pending_question_answer_fields(
+        &id,
+        status,
+        asked_by.as_ref(),
+        answer.as_deref(),
+        answered_by.as_deref(),
+        answered_at,
+        true,
+    )?;
 
     Ok(PendingQuestionRecord {
-        id: row.try_get("id")?,
+        id,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
         project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
         goal_id: row
@@ -545,10 +647,7 @@ fn map_pending_question_row(row: &sqlx::postgres::PgRow) -> Result<PendingQuesti
             .try_get::<Option<String>, _>("decision_card_id")?
             .map(DecisionCardId::new)
             .transpose()?,
-        asked_by: row
-            .try_get::<Option<String>, _>("asked_by")?
-            .map(AgentId::new)
-            .transpose()?,
+        asked_by,
         question: row.try_get("question")?,
         options: row.try_get("options")?,
         status,

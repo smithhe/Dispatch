@@ -571,6 +571,15 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
         Some(child_scope)
     );
 
+    // NULL element or non-1-based array in subtask_scopes.ancestor_ticket_ids must be rejected by CHECK.
+    let null_anc_res = sqlx::query(
+        "UPDATE subtask_scopes SET ancestor_ticket_ids = ARRAY[NULL]::TEXT[] WHERE ticket_id = $1",
+    )
+    .bind(child_ticket.as_str())
+    .execute(&db.pool)
+    .await;
+    assert!(null_anc_res.is_err());
+
     // If tickets.parent_ticket_id drifts out of sync with subtask_scopes.parent_ticket_id,
     // get_subtask_scope fails closed with PolicyError::ParentSubtaskMismatch.
     sqlx::query("UPDATE tickets SET parent_ticket_id = NULL WHERE id = $1")
@@ -1032,6 +1041,45 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         )
         .unwrap();
 
+    // Creating a pre-answered question with self-answer or untrimmed/invalid operator ID fails closed.
+    let self_answered_create = PendingQuestionRecord {
+        id: "pq_self_create".into(),
+        org_id: org_id.clone(),
+        project_id: project_id.clone(),
+        goal_id: Some(goal_id.clone()),
+        ticket_id: Some(ticket_id.clone()),
+        execution_id: None,
+        decision_card_id: Some(card_id.clone()),
+        asked_by: Some(agent_id.clone()),
+        question: "Self answered?".into(),
+        options: vec![],
+        status: PendingQuestionStatus::Answered,
+        answer: Some("yes".into()),
+        answered_by: Some("AGENT_OPS".into()),
+        answered_at: Some(now),
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(matches!(
+        repos
+            .decisions()
+            .create_pending_question(&self_answered_create)
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+    let untrimmed_answered_create = PendingQuestionRecord {
+        id: "pq_untrimmed_create".into(),
+        answered_by: Some(" owner_1 ".into()),
+        ..self_answered_create
+    };
+    assert!(matches!(
+        repos
+            .decisions()
+            .create_pending_question(&untrimmed_answered_create)
+            .await,
+        Err(DbError::Decision(_))
+    ));
+
     // Pending question
     let question = PendingQuestionRecord {
         id: "pq_1".into(),
@@ -1387,6 +1435,17 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         .insert_execution_run(&active_hold)
         .await
         .unwrap();
+
+    // 2b. update_agent_host rejects mutating host_id while an agent owns an active/held run
+    //     so startup rehydration cannot be poisoned with AgentHostMismatch.
+    let new_host = HostId::new("host_hermes_relocated").unwrap();
+    assert!(matches!(
+        repos
+            .roster()
+            .update_agent_host(&org_id, &hermes_a, Some(&new_host))
+            .await,
+        Err(DbError::Conflict(_))
+    ));
 
     // 3. Partial unique index rejects a second active run on the SAME shared host (hermes_b).
     let conflict_host = ExecutionRecord::from_persisted(
@@ -1887,6 +1946,15 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         repos.work().update_execution_run(&regress_running).await,
         Err(DbError::Execution(_))
     ));
+
+    // Once `hermes_a` has no active or held executions, updating its host_id succeeds cleanly.
+    assert!(
+        repos
+            .roster()
+            .update_agent_host(&org_id, &hermes_a, Some(&new_host))
+            .await
+            .unwrap()
+    );
 
     // Now a fresh active run on `host_shared` (using `hermes_b` on `t_free`) succeeds!
     let fresh_run = ExecutionRecord::from_persisted(

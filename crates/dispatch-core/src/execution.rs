@@ -155,6 +155,12 @@ pub enum ExecutionError {
         expected_host_id: Option<HostId>,
         actual_host_id: Option<HostId>,
     },
+    #[error("agent {agent_id} is bound to runtime {expected_runtime:?}, not {actual_runtime:?}")]
+    AgentRuntimeMismatch {
+        agent_id: AgentId,
+        expected_runtime: RuntimeKind,
+        actual_runtime: RuntimeKind,
+    },
     #[error("conflicting duplicate {scope:?} stop control for `{target_id}`")]
     ConflictingStopControl { scope: StopScope, target_id: String },
     #[error(
@@ -599,9 +605,10 @@ impl ExecutionLocks {
                     });
                 }
                 if existing.runtime != binding.runtime {
-                    return Err(ExecutionError::MissingRequiredHost {
+                    return Err(ExecutionError::AgentRuntimeMismatch {
                         agent_id: binding.agent_id,
-                        runtime: binding.runtime,
+                        expected_runtime: existing.runtime,
+                        actual_runtime: binding.runtime,
                     });
                 }
             } else {
@@ -5280,6 +5287,34 @@ mod tests {
                 agent_id: hermes_a,
                 expected_host_id: Some(host_1),
                 actual_host_id: Some(host_2),
+            }
+        );
+
+        // 8b. Duplicate PersistedAgentBinding disagreeing on runtime returns AgentRuntimeMismatch.
+        let runtime_mismatch_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            agents: vec![
+                PersistedAgentBinding {
+                    agent_id: agent_a.clone(),
+                    org_id: org_a.clone(),
+                    runtime: RuntimeKind::Codex,
+                    host_id: None,
+                },
+                PersistedAgentBinding {
+                    agent_id: agent_a.clone(),
+                    org_id: org_a.clone(),
+                    runtime: RuntimeKind::CursorCloud,
+                    host_id: None,
+                },
+            ],
+            ..Default::default()
+        })
+        .expect_err("duplicate agent bindings disagreeing on runtime must fail");
+        assert_eq!(
+            runtime_mismatch_err,
+            ExecutionError::AgentRuntimeMismatch {
+                agent_id: agent_a.clone(),
+                expected_runtime: RuntimeKind::Codex,
+                actual_runtime: RuntimeKind::CursorCloud,
             }
         );
 
