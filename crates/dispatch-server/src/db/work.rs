@@ -540,9 +540,53 @@ impl WorkRepository {
 
     /// Persists an updated [`ExecutionRecord`] transition (e.g. `Running -> Cancelling`,
     /// `UnknownHold`, or confirmed terminal completion/reconciliation).
+    ///
+    /// Locks the existing row `FOR UPDATE` inside a transaction and validates immutable identity
+    /// binding and legal [`dispatch_core::ExecutionOutcome`] state transitions:
+    /// - Rejects transitions out of terminal outcomes (`Completed`, `Failed`, `Cancelled`).
+    /// - Rejects regression from `Cancelling` or `UnknownHold` back to earlier states.
+    /// - Requires explicit reconciliation (`reconciliation_note` + preserved `hold_reason`) when
+    ///   transitioning out of `UnknownHold` to a terminal outcome.
+    /// - Enforces monotonic `stop_requested` (`None -> Some(Ticket/Goal)`, `Ticket -> Goal`).
     pub async fn update_execution_run(&self, record: &ExecutionRecord) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        let existing_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
+            FROM execution_runs
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(record.execution_id().as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(existing_row) = existing_row else {
+            return Ok(false);
+        };
+        let existing = map_execution_row(&existing_row)?;
+
+        if existing.org_id() != record.org_id()
+            || existing.goal_id() != record.goal_id()
+            || existing.ticket_id() != record.ticket_id()
+            || existing.agent_id() != record.agent_id()
+            || existing.host_id() != record.host_id()
+            || existing.ancestor_ticket_ids() != record.ancestor_ticket_ids()
+        {
+            return Err(DbError::Conflict(format!(
+                "execution `{}` identity columns do not match persisted row",
+                record.execution_id()
+            )));
+        }
+
+        validate_execution_transition(&existing, record)?;
+
         let finished_at: Option<DateTime<Utc>> = record.outcome().is_terminal().then(Utc::now);
-        let res = sqlx::query(
+        sqlx::query(
             r#"
             UPDATE execution_runs
             SET
@@ -550,7 +594,7 @@ impl WorkRepository {
                 stop_requested = $3,
                 hold_reason = $4,
                 reconciliation_note = $5,
-                finished_at = COALESCE(finished_at, $6),
+                finished_at = $6,
                 updated_at = NOW()
             WHERE id = $1
             "#,
@@ -561,10 +605,12 @@ impl WorkRepository {
         .bind(record.hold_reason())
         .bind(record.reconciliation_note())
         .bind(finished_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
-        Ok(res.rows_affected() > 0)
+
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn get_execution_run(
@@ -835,6 +881,84 @@ impl WorkRepository {
             stopped_goals: stop_controls.goals,
             stopped_tickets: stop_controls.tickets,
         })?)
+    }
+}
+
+fn stop_scope_monotonic(existing: Option<StopScope>, next: Option<StopScope>) -> bool {
+    matches!(
+        (existing, next),
+        (None, _)
+            | (
+                Some(StopScope::Ticket),
+                Some(StopScope::Ticket | StopScope::Goal)
+            )
+            | (Some(StopScope::Goal), Some(StopScope::Goal))
+    )
+}
+
+fn validate_execution_transition(
+    existing: &ExecutionRecord,
+    next: &ExecutionRecord,
+) -> Result<(), DbError> {
+    use dispatch_core::ExecutionOutcome::{
+        Cancelled, Cancelling, Completed, Failed, Running, UnknownHold,
+    };
+
+    if existing.outcome().is_terminal() {
+        return Err(ExecutionError::InvalidTransition {
+            execution_id: existing.execution_id().clone(),
+            from: existing.outcome(),
+            to: next.outcome(),
+        }
+        .into());
+    }
+
+    if !stop_scope_monotonic(existing.stop_requested(), next.stop_requested()) {
+        return Err(DbError::Conflict(format!(
+            "execution `{}` stop_requested cannot be cleared or downgraded",
+            existing.execution_id()
+        )));
+    }
+
+    match (existing.outcome(), next.outcome()) {
+        (Running, Cancelling | UnknownHold) => Ok(()),
+        (Running | Cancelling, Completed | Failed | Cancelled) => {
+            if next.hold_reason().is_some() || next.reconciliation_note().is_some() {
+                return Err(ExecutionError::InconsistentHoldReconciliation.into());
+            }
+            Ok(())
+        }
+        (Cancelling, Cancelling | UnknownHold) => Ok(()),
+        (UnknownHold, UnknownHold) => {
+            if existing.hold_reason() != next.hold_reason() {
+                return Err(DbError::Conflict(format!(
+                    "execution `{}` hold_reason cannot be overwritten in UnknownHold",
+                    existing.execution_id()
+                )));
+            }
+            Ok(())
+        }
+        (UnknownHold, Completed | Failed | Cancelled) => {
+            if next.reconciliation_note().is_none() {
+                return Err(ExecutionError::RequiresExplicitReconciliation(
+                    existing.execution_id().clone(),
+                )
+                .into());
+            }
+            if existing.hold_reason() != next.hold_reason() {
+                return Err(DbError::Conflict(format!(
+                    "execution `{}` reconciliation must preserve persisted hold_reason",
+                    existing.execution_id()
+                )));
+            }
+            Ok(())
+        }
+        (from, to) => Err(ExecutionError::InvalidTransition {
+            execution_id: existing.execution_id().clone(),
+            from,
+            to,
+        }
+        .into()),
     }
 }
 
