@@ -1083,7 +1083,7 @@ impl WorkRepository {
         };
         let goal_id: String = goal_row.try_get("goal_id")?;
 
-        sqlx::query(
+        let goal_locked = sqlx::query(
             r#"
             SELECT id
             FROM goals
@@ -1095,6 +1095,12 @@ impl WorkRepository {
         .bind(&goal_id)
         .fetch_optional(&mut *tx)
         .await?;
+        if goal_locked.is_none() {
+            return Err(DbError::NotFound {
+                entity: "ticket",
+                id: ticket_id.to_string(),
+            });
+        }
 
         // Lock the target ticket and all durable descendants in deterministic ID order so no
         // concurrent `insert_execution_run` can slip in underneath the stop.
@@ -1103,25 +1109,33 @@ impl WorkRepository {
             WITH RECURSIVE subtree(id) AS (
                 SELECT id
                 FROM tickets
-                WHERE org_id = $1 AND id = $2
+                WHERE org_id = $1 AND goal_id = $3 AND id = $2
                 UNION
                 SELECT t.id
                 FROM tickets t
                 INNER JOIN subtree s ON t.parent_ticket_id = s.id
-                WHERE t.org_id = $1
+                WHERE t.org_id = $1 AND t.goal_id = $3
             )
             SELECT t.id
             FROM tickets t
             INNER JOIN subtree s ON t.id = s.id
-            WHERE t.org_id = $1
+            WHERE t.org_id = $1 AND t.goal_id = $3
             ORDER BY t.id ASC
             FOR NO KEY UPDATE OF t
             "#,
         )
         .bind(org_id.as_str())
         .bind(ticket_id.as_str())
+        .bind(&goal_id)
         .fetch_all(&mut *tx)
         .await?;
+
+        if subtree_rows.is_empty() {
+            return Err(DbError::NotFound {
+                entity: "ticket",
+                id: ticket_id.to_string(),
+            });
+        }
 
         let mut subtree_ids = Vec::with_capacity(subtree_rows.len());
         for row in subtree_rows {
@@ -1159,6 +1173,7 @@ impl WorkRepository {
                 stop_requested = COALESCE(stop_requested, 'ticket'),
                 updated_at = NOW()
             WHERE org_id = $1
+              AND goal_id = $4
               AND (ticket_id = ANY($2) OR $3 = ANY(ancestor_ticket_ids))
               AND outcome IN ('running', 'cancelling', 'unknown_hold')
             "#,
@@ -1166,6 +1181,7 @@ impl WorkRepository {
         .bind(org_id.as_str())
         .bind(&subtree_ids)
         .bind(ticket_id.as_str())
+        .bind(&goal_id)
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;

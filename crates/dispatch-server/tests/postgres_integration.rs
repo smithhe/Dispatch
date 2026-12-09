@@ -719,6 +719,41 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
             .unwrap(),
         Some(mapping_backlog)
     );
+    let mapping_in_progress = LinearTeamStatusMapping {
+        org_id: org_id.clone(),
+        team_id: team_id.clone(),
+        stage: TicketStage::InProgress,
+        linear_state_id: "lin_state_in_progress".into(),
+        linear_state_name: "In Progress".into(),
+        linear_state_type: "started".into(),
+    };
+    repos
+        .linear_status_mappings()
+        .upsert_mapping(&mapping_in_progress)
+        .await
+        .unwrap();
+    assert_eq!(
+        repos
+            .linear_status_mappings()
+            .find_by_stage(&org_id, &team_id, TicketStage::InProgress)
+            .await
+            .unwrap(),
+        Some(mapping_in_progress)
+    );
+    assert!(matches!(
+        repos
+            .linear_status_mappings()
+            .upsert_mapping(&LinearTeamStatusMapping {
+                org_id: other_org.clone(),
+                team_id: team_id.clone(),
+                stage: TicketStage::Done,
+                linear_state_id: "lin_state_done".into(),
+                linear_state_name: "Done".into(),
+                linear_state_type: "completed".into(),
+            })
+            .await,
+        Err(DbError::NotFound { entity: "team", .. })
+    ));
 
     // Goal atomic additive usage deltas and negative-delta rejection
     let u1 = repos

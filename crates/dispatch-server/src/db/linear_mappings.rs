@@ -28,7 +28,30 @@ impl LinearStatusMappingRepository {
     }
 
     pub async fn upsert_mapping(&self, mapping: &LinearTeamStatusMapping) -> Result<(), DbError> {
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+
+        // Lock parent `teams` row `FOR SHARE` first so `upsert_mapping` obeys the same top-down
+        // lock order (`teams` -> `linear_team_status_mappings`) as `replace_team_mappings`.
+        let team_exists = sqlx::query(
+            r#"
+            SELECT id
+            FROM teams
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(mapping.org_id.as_str())
+        .bind(mapping.team_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if team_exists.is_none() {
+            return Err(DbError::NotFound {
+                entity: "team",
+                id: mapping.team_id.to_string(),
+            });
+        }
+
+        let res = sqlx::query(
             r#"
             INSERT INTO linear_team_status_mappings (
                 org_id,
@@ -53,19 +76,18 @@ impl LinearStatusMappingRepository {
         .bind(&mapping.linear_state_id)
         .bind(&mapping.linear_state_name)
         .bind(&mapping.linear_state_type)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(map_write_error)
-        .and_then(|res| {
-            if res.rows_affected() == 0 {
-                Err(DbError::Conflict(format!(
-                    "status mapping for team `{}` org mismatch",
-                    mapping.team_id
-                )))
-            } else {
-                Ok(())
-            }
-        })?;
+        .map_err(map_write_error)?;
+
+        if res.rows_affected() == 0 {
+            return Err(DbError::Conflict(format!(
+                "status mapping for team `{}` org mismatch",
+                mapping.team_id
+            )));
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 
