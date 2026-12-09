@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
+use utoipa::ToSchema;
 
 use super::crypto::constant_time_eq_digest;
 
@@ -32,7 +33,7 @@ pub enum AuthStoreError {
 pub struct ParseSessionKindError(pub String);
 
 /// Transport mechanism used to present an owner session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
     /// Browser session authenticated via an `HttpOnly` cookie and protected by CSRF checks.

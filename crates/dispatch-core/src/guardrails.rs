@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use utoipa::ToSchema;
 
 #[derive(Deserialize)]
 struct RawExecutionGuardrails {
@@ -11,7 +12,7 @@ struct RawExecutionGuardrails {
 /// Per-execution time guardrails (waiting time excluded; branch/session preserved).
 ///
 /// Uses signed `i64` seconds so all validated values fit natively in PostgreSQL `BIGINT` / SQLx.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "RawExecutionGuardrails")]
 pub struct ExecutionGuardrails {
     /// Cancel after zero heartbeats/events for this duration (default: 10m).
@@ -54,7 +55,7 @@ struct RawGoalGuardrails {
 /// Goal-wide default allowances before pausing to the Decision Inbox.
 ///
 /// Uses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "RawGoalGuardrails")]
 pub struct GoalGuardrails {
     /// Maximum active execution time across subtasks (default: 4h).
@@ -84,7 +85,7 @@ impl TryFrom<RawGoalGuardrails> for GoalGuardrails {
 }
 
 /// Result of evaluating an active execution's timers against [`ExecutionGuardrails`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionGuardrailStatus {
     Healthy,
@@ -94,7 +95,7 @@ pub enum ExecutionGuardrailStatus {
 }
 
 /// Cumulative active usage recorded for a goal across all subtasks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GoalUsage {
     pub active_secs: i64,
     pub attempts: i32,
@@ -102,7 +103,7 @@ pub struct GoalUsage {
 }
 
 /// Individual goal guardrail limit reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalLimitExceeded {
     MaxActiveSecs,
@@ -111,7 +112,7 @@ pub enum GoalLimitExceeded {
 }
 
 /// Result of evaluating cumulative goal usage against [`GoalGuardrails`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum GoalGuardrailStatus {
     WithinAllowance,

@@ -1,11 +1,10 @@
-//! Dispatch Axum HTTP server, PostgreSQL/SQLx persistence layer, and integration endpoints.
-//!
-//! Subsequent phases layer `object_store` artifact storage, OpenAPI (`utoipa`) generation,
-//! and Linear/GitHub sync adapters onto this router.
+//! Dispatch Axum HTTP server, OpenAPI specification, PostgreSQL/SQLx persistence layer,
+//! and integration endpoints.
 
 pub mod auth;
 pub mod db;
 pub mod linear_subscriptions;
+pub mod openapi;
 
 use std::sync::Arc;
 
@@ -21,6 +20,7 @@ use dispatch_core::{
 use serde::Serialize;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
+use utoipa::ToSchema;
 
 use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
@@ -70,14 +70,16 @@ impl AppState {
     }
 }
 
-#[derive(Debug, Serialize)]
+/// Liveness health check response payload.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct HealthResponse {
     pub status: &'static str,
     pub service: &'static str,
     pub version: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+/// Public server architecture capabilities, defaults, and guardrails metadata.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct MetaResponse {
     pub service: &'static str,
     pub version: &'static str,
@@ -169,7 +171,16 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
         .with_state(state))
 }
 
-async fn healthz() -> Json<HealthResponse> {
+/// `GET /healthz` — unauthenticated liveness check.
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    tag = "system",
+    responses(
+        (status = 200, description = "Service is healthy", body = HealthResponse)
+    )
+)]
+pub(crate) async fn healthz() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         service: "dispatch-server",
@@ -177,7 +188,16 @@ async fn healthz() -> Json<HealthResponse> {
     })
 }
 
-async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
+/// `GET /api/v1/meta` — returns secret-free server metadata, supported stages/runtimes, and guardrail defaults.
+#[utoipa::path(
+    get,
+    path = "/api/v1/meta",
+    tag = "system",
+    responses(
+        (status = 200, description = "Secret-free server capabilities and defaults", body = MetaResponse)
+    )
+)]
+pub(crate) async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
     let cfg = &state.config;
     Json(MetaResponse {
         service: "dispatch-server",

@@ -10,48 +10,60 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use dispatch_core::{AgentId, CredentialId, OrgId};
 use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 
 use super::extractors::{OwnerPrincipal, WorkerPrincipal, extract_unique_cookie};
 use super::session::SessionKind;
-use super::{AuthError, OIDC_TX_COOKIE_NAME, SESSION_COOKIE_NAME};
+use super::{AuthError, ErrorResponse, OIDC_TX_COOKIE_NAME, SESSION_COOKIE_NAME};
 
 const MAX_AUTH_CODE_LEN: usize = 2048;
 const MAX_OIDC_STATE_LEN: usize = 256;
 const MAX_FLOW_VERIFIER_LEN: usize = 256;
 const MAX_TX_COOKIE_LEN: usize = 256;
 
-#[derive(Deserialize)]
+/// Query parameters received from the OIDC identity provider on web login callback.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct OidcCallbackQuery {
+    /// Authorization code returned by the identity provider.
     pub code: Option<String>,
+    /// Opaque anti-CSRF state value issued during `/api/v1/auth/login`.
     pub state: Option<String>,
+    /// OAuth 2.0 / OIDC error code if the identity provider rejected authentication.
     pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+/// Summary of the currently authenticated owner session.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct OwnerMeResponse {
     pub subject: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     pub session_id: String,
     pub auth_method: SessionKind,
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Serialize)]
+/// Session-bound CSRF token returned for browser cookie sessions.
+#[derive(Serialize, ToSchema)]
 pub struct CsrfTokenResponse {
     pub csrf_token: String,
 }
 
-#[derive(Debug, Serialize)]
+/// Confirmation returned when revoking the active owner session.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct LogoutResponse {
     pub revoked: bool,
 }
 
-#[derive(Serialize)]
+/// Parameters returned to initiate a native desktop or mobile OIDC + PKCE login flow.
+#[derive(Serialize, ToSchema)]
 pub struct DesktopStartResponse {
     pub authorization_url: String,
     pub state: String,
@@ -59,23 +71,28 @@ pub struct DesktopStartResponse {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Deserialize)]
+/// Payload submitted by a native desktop or mobile client to exchange an OIDC authorization code.
+#[derive(Deserialize, ToSchema)]
 pub struct DesktopExchangeRequest {
     pub code: String,
     pub state: String,
     pub flow_verifier: String,
 }
 
-#[derive(Debug, Serialize)]
+/// Identity claims summary for the authenticated owner on native exchange.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct DesktopOwnerSummary {
     pub subject: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
 }
 
-#[derive(Serialize)]
+/// Issued native owner bearer token and session metadata.
+#[derive(Serialize, ToSchema)]
 pub struct DesktopExchangeResponse {
     pub access_token: String,
     pub token_type: &'static str,
@@ -84,7 +101,8 @@ pub struct DesktopExchangeResponse {
     pub owner: DesktopOwnerSummary,
 }
 
-#[derive(Debug, Deserialize)]
+/// Request payload to issue a revocable worker bearer token bound to an organization and agent.
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct IssueWorkerTokenRequest {
     pub org_id: OrgId,
     pub agent_id: AgentId,
@@ -94,12 +112,14 @@ pub struct IssueWorkerTokenRequest {
     pub ttl_secs: Option<i64>,
 }
 
-#[derive(Serialize)]
+/// One-time response containing the newly issued worker bearer token and its metadata.
+#[derive(Serialize, ToSchema)]
 pub struct IssueWorkerTokenResponse {
     pub token_id: CredentialId,
     pub org_id: OrgId,
     pub agent_id: AgentId,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub label: Option<String>,
     pub bearer_token: String,
     pub token_type: &'static str,
@@ -107,23 +127,43 @@ pub struct IssueWorkerTokenResponse {
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Serialize)]
+/// Confirmation returned after revoking a worker bearer token.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct RevokeWorkerTokenResponse {
     pub token_id: CredentialId,
     pub revoked: bool,
 }
 
-#[derive(Debug, Serialize)]
+/// Authenticated worker principal metadata returned by `/api/v1/worker/me`.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct WorkerMeResponse {
     pub token_id: CredentialId,
     pub org_id: OrgId,
     pub agent_id: AgentId,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub label: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
 /// `GET /api/v1/auth/login` — starts a browser OIDC + PKCE (S256) flow and redirects to the IdP.
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/login",
+    tag = "auth",
+    responses(
+        (
+            status = 302,
+            description = "Redirects to the OIDC identity provider authorization URL and sets the login-binding transaction cookie.",
+            headers(
+                ("Location" = String, description = "OIDC identity provider authorization URL"),
+                ("Set-Cookie" = String, description = "HttpOnly OIDC login transaction binding cookie")
+            )
+        ),
+        (status = 429, description = "Too many pending authentication flows", body = ErrorResponse),
+        (status = 503, description = "OIDC authentication unavailable or insecure deployment", body = ErrorResponse)
+    )
+)]
 pub async fn web_login(State(state): State<AppState>) -> Result<Response, AuthError> {
     let started = state.auth.start_web_login().await?;
     let tx_cookie = state
@@ -146,6 +186,26 @@ pub async fn web_login(State(state): State<AppState>) -> Result<Response, AuthEr
 /// `GET /api/v1/auth/callback` — completes Web OIDC + PKCE login, verifies ID token + nonce +
 /// `OIDC_ALLOWED_SUBJECT`, creates a server-side session, and sets `HttpOnly; SameSite=Strict`
 /// session cookies.
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/callback",
+    tag = "auth",
+    params(OidcCallbackQuery),
+    responses(
+        (
+            status = 303,
+            description = "Redirects to the configured web application origin after setting session and CSRF cookies.",
+            headers(
+                ("Location" = String, description = "Post-login web application URL"),
+                ("Set-Cookie" = String, description = "Session, CSRF, and cleared transaction cookies")
+            )
+        ),
+        (status = 400, description = "Invalid or expired OIDC callback parameters", body = ErrorResponse),
+        (status = 401, description = "OIDC identity verification failed", body = ErrorResponse),
+        (status = 403, description = "Authenticated subject is not permitted", body = ErrorResponse),
+        (status = 503, description = "OIDC authentication unavailable or insecure deployment", body = ErrorResponse)
+    )
+)]
 pub async fn web_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -268,6 +328,16 @@ pub async fn web_callback(
 
 /// `POST /api/v1/auth/desktop/start` — initiates a native Tauri/Android system-browser PKCE
 /// flow targeting `OIDC_DESKTOP_REDIRECT_URI` (e.g. `dispatch://auth/callback`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/desktop/start",
+    tag = "auth",
+    responses(
+        (status = 200, description = "Native PKCE authorization flow initialized", body = DesktopStartResponse),
+        (status = 429, description = "Too many pending authentication flows", body = ErrorResponse),
+        (status = 503, description = "OIDC authentication unavailable or insecure deployment", body = ErrorResponse)
+    )
+)]
 pub async fn desktop_start(State(state): State<AppState>) -> Result<Response, AuthError> {
     let started = state.auth.start_desktop_login().await?;
     let body = DesktopStartResponse {
@@ -281,6 +351,19 @@ pub async fn desktop_start(State(state): State<AppState>) -> Result<Response, Au
 
 /// `POST /api/v1/auth/desktop/exchange` — exchanges a native/desktop authorization code + state +
 /// one-time `flow_verifier` for a revocable owner bearer token.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/desktop/exchange",
+    tag = "auth",
+    request_body = DesktopExchangeRequest,
+    responses(
+        (status = 200, description = "Native owner bearer token issued", body = DesktopExchangeResponse),
+        (status = 400, description = "Invalid request payload or expired callback flow", body = ErrorResponse),
+        (status = 401, description = "OIDC identity verification failed", body = ErrorResponse),
+        (status = 403, description = "Authenticated subject is not permitted", body = ErrorResponse),
+        (status = 503, description = "OIDC authentication unavailable or insecure deployment", body = ErrorResponse)
+    )
+)]
 pub async fn desktop_exchange(
     State(state): State<AppState>,
     payload: Result<Json<DesktopExchangeRequest>, JsonRejection>,
@@ -319,6 +402,19 @@ pub async fn desktop_exchange(
 }
 
 /// `GET /api/v1/auth/me` — returns the authenticated owner summary without leaking secrets.
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/me",
+    tag = "auth",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    responses(
+        (status = 200, description = "Authenticated owner session summary", body = OwnerMeResponse),
+        (status = 401, description = "Authentication required", body = ErrorResponse)
+    )
+)]
 pub async fn auth_me(owner: OwnerPrincipal) -> Response {
     no_store_json(
         StatusCode::OK,
@@ -337,6 +433,19 @@ pub async fn auth_me(owner: OwnerPrincipal) -> Response {
 /// for an active `WebCookie` owner session without mutating session state (CORS-restricted to
 /// configured `DISPATCH_WEB_ORIGIN` origins so split-host same-site frontends and concurrent
 /// browser tabs can retrieve the token without invalidating each other).
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/csrf",
+    tag = "auth",
+    security(
+        ("owner_cookie" = [])
+    ),
+    responses(
+        (status = 200, description = "Session-bound CSRF token for browser cookie requests", body = CsrfTokenResponse),
+        (status = 400, description = "CSRF tokens are only issued for browser cookie sessions", body = ErrorResponse),
+        (status = 401, description = "Authentication required", body = ErrorResponse)
+    )
+)]
 pub async fn auth_csrf(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -363,6 +472,20 @@ pub async fn auth_csrf(
 /// `POST /api/v1/auth/logout` — revokes the active owner session and clears browser cookies.
 ///
 /// Cookie-authenticated requests are automatically CSRF-verified by [`OwnerPrincipal`].
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/logout",
+    tag = "auth",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    responses(
+        (status = 200, description = "Active owner session revoked", body = LogoutResponse),
+        (status = 401, description = "Authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse)
+    )
+)]
 pub async fn auth_logout(
     State(state): State<AppState>,
     owner: OwnerPrincipal,
@@ -388,6 +511,22 @@ pub async fn auth_logout(
 }
 
 /// `POST /api/v1/auth/worker-tokens` — owner-only endpoint issuing a revocable worker bearer token.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/worker-tokens",
+    tag = "auth",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = IssueWorkerTokenRequest,
+    responses(
+        (status = 201, description = "Revocable worker bearer token issued", body = IssueWorkerTokenResponse),
+        (status = 400, description = "Invalid worker token parameters or unknown organization/agent reference", body = ErrorResponse),
+        (status = 401, description = "Authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse)
+    )
+)]
 pub async fn issue_worker_token(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
@@ -418,6 +557,24 @@ pub async fn issue_worker_token(
 }
 
 /// `POST /api/v1/auth/worker-tokens/{token_id}/revoke` — owner-only immediate worker token revocation.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/worker-tokens/{token_id}/revoke",
+    tag = "auth",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("token_id" = CredentialId, Path, description = "Worker token credential identifier to revoke")
+    ),
+    responses(
+        (status = 200, description = "Worker token revocation status", body = RevokeWorkerTokenResponse),
+        (status = 400, description = "Invalid worker token credential identifier", body = ErrorResponse),
+        (status = 401, description = "Authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse)
+    )
+)]
 pub async fn revoke_worker_token(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
@@ -433,6 +590,18 @@ pub async fn revoke_worker_token(
 }
 
 /// `GET /api/v1/worker/me` — worker-only endpoint confirming `WorkerPrincipal` authentication.
+#[utoipa::path(
+    get,
+    path = "/api/v1/worker/me",
+    tag = "worker",
+    security(
+        ("worker_bearer" = [])
+    ),
+    responses(
+        (status = 200, description = "Authenticated worker token principal metadata", body = WorkerMeResponse),
+        (status = 401, description = "Worker bearer authentication required", body = ErrorResponse)
+    )
+)]
 pub async fn worker_me(worker: WorkerPrincipal) -> Response {
     no_store_json(
         StatusCode::OK,

@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use utoipa::ToSchema;
 
 use crate::ids::GitCommitSha;
 use crate::review::{PullRequestRef, ReviewGate, ReviewGateError, ReviewPolicy};
 
 /// Canonical 6-column workflow stages synchronized with per-team issue tracker states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketStage {
     Backlog,
@@ -40,7 +41,7 @@ impl TicketStage {
 
 /// Distinguishes code-delivering tickets (which require merged PR + verification) from
 /// non-code tickets (which require verification without requiring a merged PR).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketKind {
     #[default]
@@ -49,7 +50,7 @@ pub enum TicketKind {
 }
 
 /// Blocker metadata retained while a ticket occupies the dedicated `Blocked` column.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BlockerState {
     pub reason: String,
     pub owner: String,
@@ -136,7 +137,7 @@ struct RawTicketWorkflow {
 ///
 /// Invariant: `stage == TicketStage::Blocked` if and only if `blocker.is_some()` with valid
 /// non-empty metadata and a non-Blocked, non-Done `prior_stage`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "RawTicketWorkflow")]
 pub struct TicketWorkflow {
     stage: TicketStage,
