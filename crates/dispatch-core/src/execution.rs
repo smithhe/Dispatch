@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -533,24 +533,49 @@ impl ExecutionLocks {
         Ok(self.commit_validated_hierarchy(&goal_id, &ticket_id, &ancestor_ticket_ids))
     }
 
-    fn would_become_ancestor_in_chain(
+    /// Returns true if `target` is reachable from `start` in one or more upward steps across the
+    /// combined ancestor graph (`ticket_parents`, active `stopped_ticket_trees` memberships
+    /// `descendant -> root`, and proposed `chain` edges `chain[i] -> chain[i + 1]`).
+    fn has_combined_ancestor(
         &self,
         start: &TicketId,
-        candidate_ancestor: &TicketId,
-        chain: &[&TicketId],
+        target: &TicketId,
+        proposed_chain: &[&TicketId],
     ) -> bool {
-        let mut cursor = Some(start);
+        let mut queue = VecDeque::new();
         let mut visited = BTreeSet::new();
-        while let Some(current) = cursor {
-            if !visited.insert(current) {
-                break;
+        queue.push_back(start);
+        visited.insert(start);
+
+        while let Some(current) = queue.pop_front() {
+            if let Some(parent) = self.ticket_parents.get(current) {
+                if parent == target {
+                    return true;
+                }
+                if visited.insert(parent) {
+                    queue.push_back(parent);
+                }
             }
-            if let Some(pos) = chain.iter().position(|&t| t == current)
-                && chain[pos + 1..].contains(&candidate_ancestor)
+            for (tree_root, descendants) in &self.stopped_ticket_trees {
+                if descendants.contains(current) {
+                    if tree_root == target {
+                        return true;
+                    }
+                    if visited.insert(tree_root) {
+                        queue.push_back(tree_root);
+                    }
+                }
+            }
+            if let Some(pos) = proposed_chain.iter().position(|&t| t == current)
+                && let Some(&next) = proposed_chain.get(pos + 1)
             {
-                return true;
+                if next == target {
+                    return true;
+                }
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
             }
-            cursor = self.ticket_parents.get(current);
         }
         false
     }
@@ -587,15 +612,13 @@ impl ExecutionLocks {
                             actual_goal_id: goal_id.clone(),
                         });
                     }
-                    if self.would_become_ancestor_in_chain(root, ticket, chain) {
-                        return Err(ExecutionError::InvalidTreeDescendant {
-                            root_ticket_id: root.clone(),
-                            ticket_id: ticket.clone(),
-                        });
-                    }
                     // If `chain` assigns an explicit parent to `ticket`, that parent chain must
-                    // pass through `root` (keeping `ticket` inside `root`'s subtree).
-                    if idx + 1 < chain.len() && !chain[idx + 1..].contains(&root) {
+                    // pass through `root` (or a node already inside `root`'s combined subtree).
+                    if let Some(&immediate_parent) = chain.get(idx + 1)
+                        && immediate_parent != root
+                        && !chain[idx + 1..].contains(&root)
+                        && !self.has_combined_ancestor(immediate_parent, root, chain)
+                    {
                         return Err(ExecutionError::InvalidTreeDescendant {
                             root_ticket_id: root.clone(),
                             ticket_id: ticket.clone(),
@@ -604,11 +627,11 @@ impl ExecutionLocks {
                 }
             }
 
-            // Also reject binding edges that invert any stored descendant of `root` into an
-            // ancestor of `root` (even when `root` itself is not directly in `chain`, e.g. when
-            // binding a recorded ancestor of `root` beneath `descendant`).
+            // Reject any binding edge that would invert a stored descendant of `root` into an
+            // ancestor of `root` across the combined `ticket_parents` + `stopped_ticket_trees` +
+            // `chain` ancestor graph (including nested/chained tree stops).
             for desc in descendants {
-                if self.would_become_ancestor_in_chain(root, desc, chain) {
+                if self.has_combined_ancestor(root, desc, chain) {
                     return Err(ExecutionError::InvalidTreeDescendant {
                         root_ticket_id: root.clone(),
                         ticket_id: desc.clone(),
@@ -1132,7 +1155,8 @@ impl ExecutionLocks {
                     ticket_id: descendant.clone(),
                 });
             };
-            if self.has_recorded_ancestor(root_ticket_id, descendant) {
+            // Reject cycles across the combined `ticket_parents` + `stopped_ticket_trees` graph.
+            if self.has_combined_ancestor(root_ticket_id, descendant, &[]) {
                 return Err(ExecutionError::InvalidTreeDescendant {
                     root_ticket_id: root_ticket_id.clone(),
                     ticket_id: descendant.clone(),
@@ -1172,6 +1196,49 @@ impl ExecutionLocks {
                     root_ticket_id: root_ticket_id.clone(),
                     ticket_id: descendant.clone(),
                 });
+            }
+
+            // Validate against every other active tree stop that already owns `descendant`:
+            // enforce org/goal compatibility and require nested (non-disjoint) subtrees.
+            for (other_root, other_descendants) in &self.stopped_ticket_trees {
+                if other_root == root_ticket_id || !other_descendants.contains(descendant) {
+                    continue;
+                }
+                if let Some(other_org) = self.resolved_ticket_org(other_root) {
+                    match root_org {
+                        Some(r_org) if r_org != other_org => {
+                            return Err(ExecutionError::TicketOrgMismatch {
+                                ticket_id: descendant.clone(),
+                                expected_org_id: other_org.clone(),
+                                actual_org_id: r_org.clone(),
+                            });
+                        }
+                        None => {
+                            return Err(ExecutionError::InvalidTreeDescendant {
+                                root_ticket_id: root_ticket_id.clone(),
+                                ticket_id: descendant.clone(),
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if let Some(other_goal) = self.ticket_goals.get(other_root)
+                    && r_goal != other_goal
+                {
+                    return Err(ExecutionError::TicketGoalMismatch {
+                        ticket_id: descendant.clone(),
+                        expected_goal_id: other_goal.clone(),
+                        actual_goal_id: r_goal.clone(),
+                    });
+                }
+                let nested = self.has_combined_ancestor(root_ticket_id, other_root, &[])
+                    || self.has_combined_ancestor(other_root, root_ticket_id, &[]);
+                if !nested {
+                    return Err(ExecutionError::InvalidTreeDescendant {
+                        root_ticket_id: root_ticket_id.clone(),
+                        ticket_id: descendant.clone(),
+                    });
+                }
             }
         }
         Ok(())
@@ -3294,6 +3361,196 @@ mod tests {
             ))
         );
         let _ = run_child;
+    }
+
+    #[test]
+    fn stopped_ticket_trees_enforce_cross_tree_isolation_and_combined_acyclicity() {
+        let mut fx = TestFixture::new();
+        let org_2 = OrgId::new("org_2").unwrap();
+        let team_2 = TeamId::new("team_2").unwrap();
+        fx.roster
+            .register_organization(Organization::new(org_2.clone(), "Beta", "beta").unwrap())
+            .unwrap();
+        fx.roster
+            .register_team(Team::new(team_2.clone(), org_2.clone(), "Beta Team", "BETA").unwrap())
+            .unwrap();
+        let agent_org2 = AgentId::new("agent_org2").unwrap();
+        fx.roster
+            .register_agent(
+                Agent::new(
+                    agent_org2.clone(),
+                    org_2.clone(),
+                    team_2,
+                    "Beta Agent",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let org2_project = ProjectPolicy::new(
+            org_2.clone(),
+            ProjectId::new("proj_org2").unwrap(),
+            fx.project.scope.clone(),
+        );
+        let g1 = fx.goal("goal_comb_1");
+        let g2 = GoalScope::derive(
+            GoalId::new("goal_comb_2").unwrap(),
+            &org2_project,
+            org2_project.scope.clone(),
+        )
+        .unwrap();
+
+        let t_anc = fx.subtask(&g1, "t_comb_anc");
+        let t_root_1 = t_anc
+            .narrow_child(
+                TicketId::new("t_comb_root_1").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let t_root_2 = t_anc
+            .narrow_child(
+                TicketId::new("t_comb_root_2").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let t_org2_root = SubtaskScope::derive(
+            TicketId::new("t_comb_org2").unwrap(),
+            &g2,
+            org2_project.scope.clone(),
+        )
+        .unwrap();
+
+        let mut locks = ExecutionLocks::new();
+        locks
+            .acquire_slot_verified(
+                ExecutionId::new("run_comb_1").unwrap(),
+                &t_root_1,
+                &AgentId::new("agent_1").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+        locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                t_root_2.ticket_id().clone(),
+                t_root_2.ancestor_ticket_ids().to_vec(),
+            )
+            .unwrap();
+        locks
+            .acquire_slot_verified(
+                ExecutionId::new("run_comb_org2").unwrap(),
+                &t_org2_root,
+                &agent_org2,
+                &fx.roster,
+            )
+            .unwrap();
+
+        // 1. Cross-org stop/resume hijacking on an untracked descendant is rejected.
+        let t_untracked = TicketId::new("t_comb_untracked").unwrap();
+        locks
+            .stop_ticket_tree(
+                t_root_1.ticket_id().clone(),
+                [t_untracked.clone()],
+                "org1 halt",
+            )
+            .unwrap();
+        let snap = locks.clone();
+        assert_eq!(
+            locks.stop_ticket_tree(
+                t_org2_root.ticket_id().clone(),
+                [t_untracked.clone()],
+                "org2 hijack",
+            ),
+            Err(ExecutionError::TicketOrgMismatch {
+                ticket_id: t_untracked.clone(),
+                expected_org_id: OrgId::new("org_1").unwrap(),
+                actual_org_id: org_2.clone(),
+            })
+        );
+        assert_eq!(
+            locks.resume_ticket_tree(t_org2_root.ticket_id(), [t_untracked.clone()]),
+            Err(ExecutionError::TicketOrgMismatch {
+                ticket_id: t_untracked.clone(),
+                expected_org_id: OrgId::new("org_1").unwrap(),
+                actual_org_id: org_2,
+            })
+        );
+
+        // 2. Disjoint sibling root (`t_root_2 -> t_anc`) cannot also claim `t_untracked`.
+        assert_eq!(
+            locks.stop_ticket_tree(
+                t_root_2.ticket_id().clone(),
+                [t_untracked.clone()],
+                "sibling conflict",
+            ),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: t_root_2.ticket_id().clone(),
+                ticket_id: t_untracked.clone(),
+            })
+        );
+        assert_eq!(locks, snap);
+
+        // 3. Cycles across `stopped_ticket_trees` and `ticket_parents` are rejected.
+        let t_a = TicketId::new("t_cyc_a").unwrap();
+        let t_b = TicketId::new("t_cyc_b").unwrap();
+        locks
+            .bind_ticket_to_goal(t_a.clone(), g1.goal_id().clone())
+            .unwrap();
+        locks
+            .bind_ticket_to_goal(t_b.clone(), g1.goal_id().clone())
+            .unwrap();
+        locks
+            .stop_ticket_tree(t_a.clone(), [t_b.clone()], "stop a->b")
+            .unwrap();
+        assert_eq!(
+            locks.stop_ticket_tree(t_b.clone(), [t_a.clone()], "cycle b->a"),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: t_b.clone(),
+                ticket_id: t_a,
+            })
+        );
+
+        // Mixed cycle: `t_root_1 -> t_anc`, `t_root_1` stops `[t_untracked]`, then `t_untracked`
+        // bound to `g1` cannot stop `[t_anc]`.
+        locks
+            .bind_ticket_to_goal(t_untracked.clone(), g1.goal_id().clone())
+            .unwrap();
+        assert_eq!(
+            locks.stop_ticket_tree(
+                t_untracked.clone(),
+                [t_anc.ticket_id().clone()],
+                "mixed cycle",
+            ),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: t_untracked.clone(),
+                ticket_id: t_anc.ticket_id().clone(),
+            })
+        );
+
+        // 4. Chained tree stops (`t_root_1 -> t_anc`, `t_root_1` stops `[t_untracked]`,
+        //    `t_untracked` stops `[t_grandchild]`) reject `bind_ticket_hierarchy(g1, t_anc, [t_grandchild])`.
+        let t_grandchild = TicketId::new("t_comb_grandchild").unwrap();
+        locks
+            .stop_ticket_tree(
+                t_untracked.clone(),
+                [t_grandchild.clone()],
+                "nested tree stop",
+            )
+            .unwrap();
+        let snap_chained = locks.clone();
+        assert_eq!(
+            locks.bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                t_anc.ticket_id().clone(),
+                vec![t_grandchild],
+            ),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: t_root_1.ticket_id().clone(),
+                ticket_id: t_untracked,
+            })
+        );
+        assert_eq!(locks, snap_chained);
     }
 
     #[test]
