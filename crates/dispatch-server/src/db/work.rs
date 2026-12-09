@@ -913,22 +913,14 @@ fn validate_execution_transition(
         .into());
     }
 
-    if !stop_scope_monotonic(existing.stop_requested(), next.stop_requested()) {
-        return Err(DbError::Conflict(format!(
-            "execution `{}` stop_requested cannot be cleared or downgraded",
-            existing.execution_id()
-        )));
-    }
-
     match (existing.outcome(), next.outcome()) {
-        (Running, Cancelling | UnknownHold) => Ok(()),
+        (Running, Cancelling | UnknownHold) => {}
         (Running | Cancelling, Completed | Failed | Cancelled) => {
             if next.hold_reason().is_some() || next.reconciliation_note().is_some() {
                 return Err(ExecutionError::InconsistentHoldReconciliation.into());
             }
-            Ok(())
         }
-        (Cancelling, Cancelling | UnknownHold) => Ok(()),
+        (Cancelling, Cancelling | UnknownHold) => {}
         (UnknownHold, UnknownHold) => {
             if existing.hold_reason() != next.hold_reason() {
                 return Err(DbError::Conflict(format!(
@@ -936,7 +928,6 @@ fn validate_execution_transition(
                     existing.execution_id()
                 )));
             }
-            Ok(())
         }
         (UnknownHold, Completed | Failed | Cancelled) => {
             if next.reconciliation_note().is_none() {
@@ -951,15 +942,25 @@ fn validate_execution_transition(
                     existing.execution_id()
                 )));
             }
-            Ok(())
         }
-        (from, to) => Err(ExecutionError::InvalidTransition {
-            execution_id: existing.execution_id().clone(),
-            from,
-            to,
+        (from, to) => {
+            return Err(ExecutionError::InvalidTransition {
+                execution_id: existing.execution_id().clone(),
+                from,
+                to,
+            }
+            .into());
         }
-        .into()),
     }
+
+    if !stop_scope_monotonic(existing.stop_requested(), next.stop_requested()) {
+        return Err(DbError::Conflict(format!(
+            "execution `{}` stop_requested cannot be cleared or downgraded",
+            existing.execution_id()
+        )));
+    }
+
+    Ok(())
 }
 
 fn split_blocker(
