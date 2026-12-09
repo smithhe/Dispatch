@@ -62,7 +62,8 @@ pub enum DecisionError {
     MissingExecutionIdForHold,
 }
 
-/// Validated, trimmed human operator identifier (non-empty and free of control characters).
+/// Validated, trimmed human operator identifier (printable ASCII without control characters,
+/// interior whitespace, or non-ASCII characters).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct OperatorId(String);

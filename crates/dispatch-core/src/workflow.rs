@@ -654,7 +654,7 @@ mod tests {
             ))
         ));
 
-        gate.record_review(
+        gate.record_review_for_current_generation(
             ReviewRecord::new(
                 ReviewId::new("rev_1").unwrap(),
                 pr.clone(),
