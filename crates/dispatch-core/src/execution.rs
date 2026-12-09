@@ -43,9 +43,9 @@ pub enum ExecutionError {
         actual_org_id: OrgId,
     },
     #[error(
-        "ticket {ticket_id} cannot be resumed as a descendant of {root_ticket_id} (conflicts with recorded hierarchy)"
+        "ticket {ticket_id} is not a valid descendant of {root_ticket_id} (conflicts with recorded hierarchy)"
     )]
-    InvalidResumeDescendant {
+    InvalidTreeDescendant {
         root_ticket_id: TicketId,
         ticket_id: TicketId,
     },
@@ -451,11 +451,30 @@ pub struct ExecutionLocks {
     ticket_parents: BTreeMap<TicketId, TicketId>,
     stopped_goals: BTreeMap<GoalId, StopControl>,
     stopped_tickets: BTreeMap<TicketId, StopControl>,
+    /// Explicit descendant stop memberships keyed by `stop_ticket_tree` root ticket ID so tree
+    /// stops never overwrite or clear independent direct `stopped_tickets` entries.
+    stopped_ticket_trees: BTreeMap<TicketId, BTreeSet<TicketId>>,
 }
 
 impl ExecutionLocks {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn resolved_ticket_org(&self, ticket_id: &TicketId) -> Option<&OrgId> {
+        self.ticket_orgs.get(ticket_id).or_else(|| {
+            self.ticket_goals
+                .get(ticket_id)
+                .and_then(|goal_id| self.goal_orgs.get(goal_id))
+        })
+    }
+
+    fn is_ticket_explicitly_stopped(&self, ticket_id: &TicketId) -> bool {
+        self.stopped_tickets.contains_key(ticket_id)
+            || self
+                .stopped_ticket_trees
+                .values()
+                .any(|descendants| descendants.contains(ticket_id))
     }
 
     /// Registers the authoritative `ticket_id -> goal_id` mapping ahead of dispatch so a ticket
@@ -467,7 +486,7 @@ impl ExecutionLocks {
     ) -> Result<(), ExecutionError> {
         if let (Some(goal_org), Some(ticket_org)) = (
             self.goal_orgs.get(&goal_id),
-            self.ticket_orgs.get(&ticket_id),
+            self.resolved_ticket_org(&ticket_id),
         ) && goal_org != ticket_org
         {
             return Err(ExecutionError::TicketOrgMismatch {
@@ -483,6 +502,9 @@ impl ExecutionLocks {
                     expected_goal_id: existing.clone(),
                     actual_goal_id: goal_id,
                 });
+            }
+            if let Some(goal_org) = self.goal_orgs.get(&goal_id).cloned() {
+                self.ticket_orgs.entry(ticket_id).or_insert(goal_org);
             }
             return Ok(());
         }
@@ -529,7 +551,7 @@ impl ExecutionLocks {
         // Validate organization binding consistency across goal and every ticket in the chain.
         let mut chain_org = self.goal_orgs.get(goal_id);
         for ticket in std::iter::once(ticket_id).chain(ancestor_ticket_ids.iter()) {
-            if let Some(ticket_org) = self.ticket_orgs.get(ticket) {
+            if let Some(ticket_org) = self.resolved_ticket_org(ticket) {
                 if let Some(expected_org) = chain_org {
                     if ticket_org != expected_org {
                         return Err(ExecutionError::TicketOrgMismatch {
@@ -601,7 +623,7 @@ impl ExecutionLocks {
         let inferred_org = self.goal_orgs.get(goal_id).cloned().or_else(|| {
             std::iter::once(ticket_id)
                 .chain(ancestor_ticket_ids.iter())
-                .find_map(|ticket| self.ticket_orgs.get(ticket).cloned())
+                .find_map(|ticket| self.resolved_ticket_org(ticket).cloned())
         });
         if let Some(ref org_id) = inferred_org {
             self.goal_orgs
@@ -642,7 +664,7 @@ impl ExecutionLocks {
             if stopped_above && newly_added_children.contains(ticket) {
                 newly_stopped_roots.insert(ticket.clone());
             }
-            if self.stopped_tickets.contains_key(ticket) {
+            if self.is_ticket_explicitly_stopped(ticket) {
                 stopped_above = true;
             }
         }
@@ -703,7 +725,7 @@ impl ExecutionLocks {
         }
         for ticket in std::iter::once(&request.ticket_id).chain(request.ancestor_ticket_ids.iter())
         {
-            if let Some(expected_org) = self.ticket_orgs.get(ticket)
+            if let Some(expected_org) = self.resolved_ticket_org(ticket)
                 && expected_org != &request.org_id
             {
                 return Err(ExecutionError::TicketOrgMismatch {
@@ -722,7 +744,7 @@ impl ExecutionLocks {
         if self.stopped_goals.contains_key(&request.goal_id) {
             return Err(ExecutionError::GoalStopped(request.goal_id));
         }
-        if self.stopped_tickets.contains_key(&request.ticket_id) {
+        if self.is_ticket_explicitly_stopped(&request.ticket_id) {
             return Err(ExecutionError::TicketStopped(request.ticket_id));
         }
         if let Some(stopped_ancestor) =
@@ -818,7 +840,7 @@ impl ExecutionLocks {
                 if !visited.insert(current) {
                     break;
                 }
-                if self.stopped_tickets.contains_key(current) {
+                if self.is_ticket_explicitly_stopped(current) {
                     return Some(current.clone());
                 }
                 cursor = self.ticket_parents.get(current);
@@ -996,8 +1018,63 @@ impl ExecutionLocks {
         self.stop_ticket_tree(ticket_id, std::iter::empty(), reason)
     }
 
-    /// Activates `Stop Ticket` atomically for `root_ticket_id`, all supplied descendant subtask
+    fn validate_tree_descendants(
+        &self,
+        root_ticket_id: &TicketId,
+        descendants: &BTreeSet<TicketId>,
+    ) -> Result<(), ExecutionError> {
+        let root_org = self.resolved_ticket_org(root_ticket_id);
+        let root_goal = self.ticket_goals.get(root_ticket_id);
+
+        for descendant in descendants {
+            if descendant == root_ticket_id {
+                continue;
+            }
+            if self.has_recorded_ancestor(root_ticket_id, descendant) {
+                return Err(ExecutionError::InvalidTreeDescendant {
+                    root_ticket_id: root_ticket_id.clone(),
+                    ticket_id: descendant.clone(),
+                });
+            }
+            if let (Some(r_org), Some(d_org)) = (root_org, self.resolved_ticket_org(descendant))
+                && r_org != d_org
+            {
+                return Err(ExecutionError::TicketOrgMismatch {
+                    ticket_id: descendant.clone(),
+                    expected_org_id: d_org.clone(),
+                    actual_org_id: r_org.clone(),
+                });
+            }
+            if let (Some(r_goal), Some(d_goal)) = (root_goal, self.ticket_goals.get(descendant))
+                && r_goal != d_goal
+            {
+                return Err(ExecutionError::TicketGoalMismatch {
+                    ticket_id: descendant.clone(),
+                    expected_goal_id: d_goal.clone(),
+                    actual_goal_id: r_goal.clone(),
+                });
+            }
+            if self.ticket_parents.contains_key(descendant)
+                && !self.has_recorded_ancestor(descendant, root_ticket_id)
+            {
+                return Err(ExecutionError::InvalidTreeDescendant {
+                    root_ticket_id: root_ticket_id.clone(),
+                    ticket_id: descendant.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Activates `Stop Ticket` atomically for `root_ticket_id`, all validated descendant subtask
     /// ticket IDs, and any already-tracked descendants in `ticket_parents`.
+    ///
+    /// Fail-closed invariants:
+    /// - Rejects blank stop reasons and invalid `descendant_ticket_ids` (recorded ancestors of
+    ///   `root_ticket_id`, cross-org/cross-goal tickets, or tracked tickets outside
+    ///   `root_ticket_id`'s subtree) before mutating any state.
+    /// - Records descendant stops under `root_ticket_id`'s tree-stop provenance so independent
+    ///   direct stops placed via [`Self::stop_ticket`] are never overwritten.
     pub fn stop_ticket_tree(
         &mut self,
         root_ticket_id: TicketId,
@@ -1006,19 +1083,23 @@ impl ExecutionLocks {
     ) -> Result<StopReport, ExecutionError> {
         let control = StopControl::new(StopScope::Ticket, reason)?;
 
-        let mut explicit_stops = BTreeSet::new();
-        explicit_stops.insert(root_ticket_id);
-        explicit_stops.extend(descendant_ticket_ids);
+        let supplied_descendants: BTreeSet<TicketId> = descendant_ticket_ids
+            .into_iter()
+            .filter(|ticket_id| ticket_id != &root_ticket_id)
+            .collect();
+        self.validate_tree_descendants(&root_ticket_id, &supplied_descendants)?;
 
-        // Record only the explicitly requested stops in `stopped_tickets` so `resume_ticket()` /
-        // `resume_ticket_tree()` symmetrically unblock inherited descendants without leaving hidden
-        // stop entries behind.
-        for ticket_id in &explicit_stops {
-            self.stopped_tickets
-                .insert(ticket_id.clone(), control.clone());
+        self.stopped_tickets.insert(root_ticket_id.clone(), control);
+        if !supplied_descendants.is_empty() {
+            self.stopped_ticket_trees
+                .entry(root_ticket_id.clone())
+                .or_default()
+                .extend(supplied_descendants.iter().cloned());
         }
 
-        Ok(self.propagate_ticket_stop_to_executions(explicit_stops))
+        let mut propagation_roots = supplied_descendants;
+        propagation_roots.insert(root_ticket_id);
+        Ok(self.propagate_ticket_stop_to_executions(propagation_roots))
     }
 
     fn collect_tracked_descendants(&self, mut roots: BTreeSet<TicketId>) -> BTreeSet<TicketId> {
@@ -1142,86 +1223,38 @@ impl ExecutionLocks {
         self.stopped_tickets.remove(ticket_id).is_some()
     }
 
-    /// Symmetrically clears `Stop Ticket` blocks created by [`Self::stop_ticket_tree`] for
-    /// `root_ticket_id`, validated caller-supplied descendant ticket IDs, and tracked descendants
-    /// in `ticket_parents` (never releases held locks).
+    /// Symmetrically clears the `Stop Ticket` block and descendant stop memberships created by
+    /// [`Self::stop_ticket_tree`] for `root_ticket_id` (never releases held locks).
     ///
     /// Fail-closed invariants:
-    /// - Rejects any caller-supplied `descendant_ticket_id` that is a recorded ancestor of
-    ///   `root_ticket_id`, belongs to a different recorded goal, or has a recorded parent chain
-    ///   that does not pass through `root_ticket_id` (mutating no state on error).
-    /// - If `root_ticket_id` itself is not currently stopped, returns `Ok(Vec::new())` without
-    ///   clearing stops on tracked children.
-    /// - Descendant stop controls are cleared only when they match `root_ticket_id`'s
-    ///   [`StopControl`], preserving independent stop controls placed on child tickets.
+    /// - Validates caller-supplied `descendant_ticket_ids` with the exact same org/goal/hierarchy
+    ///   rules as [`Self::stop_ticket_tree`] before mutating any state.
+    /// - Only clears `root_ticket_id`'s direct stop and tree-stop descendant memberships owned by
+    ///   `root_ticket_id`; independent direct stops placed on descendants (even with an identical
+    ///   reason string) and stops owned by other tree roots or unrelated tickets are never cleared.
     ///
-    /// Returns the deterministically sorted list of ticket IDs whose explicit stop controls were
-    /// removed.
+    /// Returns the deterministically sorted list of ticket IDs whose explicit stop state was
+    /// fully cleared by this call.
     pub fn resume_ticket_tree(
         &mut self,
         root_ticket_id: &TicketId,
         descendant_ticket_ids: impl IntoIterator<Item = TicketId>,
     ) -> Result<Vec<TicketId>, ExecutionError> {
         let supplied: BTreeSet<TicketId> = descendant_ticket_ids.into_iter().collect();
-        let root_org = self.ticket_orgs.get(root_ticket_id);
-        let root_goal = self.ticket_goals.get(root_ticket_id);
+        self.validate_tree_descendants(root_ticket_id, &supplied)?;
 
-        for descendant in &supplied {
-            if descendant == root_ticket_id {
-                continue;
-            }
-            if self.has_recorded_ancestor(root_ticket_id, descendant) {
-                return Err(ExecutionError::InvalidResumeDescendant {
-                    root_ticket_id: root_ticket_id.clone(),
-                    ticket_id: descendant.clone(),
-                });
-            }
-            if let (Some(expected_org), Some(actual_org)) =
-                (root_org, self.ticket_orgs.get(descendant))
-                && expected_org != actual_org
-            {
-                return Err(ExecutionError::TicketOrgMismatch {
-                    ticket_id: descendant.clone(),
-                    expected_org_id: expected_org.clone(),
-                    actual_org_id: actual_org.clone(),
-                });
-            }
-            if let (Some(expected_goal), Some(actual_goal)) =
-                (root_goal, self.ticket_goals.get(descendant))
-                && expected_goal != actual_goal
-            {
-                return Err(ExecutionError::TicketGoalMismatch {
-                    ticket_id: descendant.clone(),
-                    expected_goal_id: expected_goal.clone(),
-                    actual_goal_id: actual_goal.clone(),
-                });
-            }
-            if self.ticket_parents.contains_key(descendant)
-                && !self.has_recorded_ancestor(descendant, root_ticket_id)
-            {
-                return Err(ExecutionError::InvalidResumeDescendant {
-                    root_ticket_id: root_ticket_id.clone(),
-                    ticket_id: descendant.clone(),
-                });
-            }
+        let mut cleared_candidates = BTreeSet::new();
+        if self.stopped_tickets.remove(root_ticket_id).is_some() {
+            cleared_candidates.insert(root_ticket_id.clone());
+        }
+        if let Some(tree_descendants) = self.stopped_ticket_trees.remove(root_ticket_id) {
+            cleared_candidates.extend(tree_descendants);
         }
 
-        let Some(root_control) = self.stopped_tickets.get(root_ticket_id).cloned() else {
-            return Ok(Vec::new());
-        };
-
-        let mut to_resume =
-            self.collect_tracked_descendants(BTreeSet::from([root_ticket_id.clone()]));
-        to_resume.extend(supplied);
-
-        let mut resumed = Vec::new();
-        for ticket_id in to_resume {
-            let should_remove = &ticket_id == root_ticket_id
-                || self.stopped_tickets.get(&ticket_id) == Some(&root_control);
-            if should_remove && self.stopped_tickets.remove(&ticket_id).is_some() {
-                resumed.push(ticket_id);
-            }
-        }
+        let resumed = cleared_candidates
+            .into_iter()
+            .filter(|ticket_id| !self.is_ticket_explicitly_stopped(ticket_id))
+            .collect();
         Ok(resumed)
     }
 
@@ -1263,7 +1296,7 @@ impl ExecutionLocks {
     }
 
     pub fn is_ticket_stopped(&self, ticket_id: &TicketId) -> bool {
-        self.stopped_tickets.contains_key(ticket_id)
+        self.is_ticket_explicitly_stopped(ticket_id)
             || self.find_stopped_ancestor(ticket_id, &[]).is_some()
     }
 
@@ -2533,10 +2566,55 @@ mod tests {
             Err(ExecutionError::TicketOrgMismatch {
                 ticket_id: TicketId::new("t_busy").unwrap(),
                 expected_org_id: OrgId::new("org_1").unwrap(),
-                actual_org_id: org_2,
+                actual_org_id: org_2.clone(),
             })
         );
         assert_eq!(locks, snap);
+
+        // 1c. Pre-bound ticket (`bind_ticket_to_goal` before any dispatch populates `goal_orgs`)
+        //     still resolves its org through `goal_orgs` once another ticket in that goal runs,
+        //     surfacing `TicketOrgMismatch` instead of `TicketGoalMismatch` on cross-org collision.
+        let mut order_locks = ExecutionLocks::new();
+        let g_pre = fx.goal("goal_prebound");
+        let t_pre = TicketId::new("t_prebound").unwrap();
+        order_locks
+            .bind_ticket_to_goal(t_pre.clone(), g_pre.goal_id().clone())
+            .unwrap();
+        order_locks
+            .acquire_slot_verified(
+                ExecutionId::new("run_prebound_sibling").unwrap(),
+                &fx.subtask(&g_pre, "t_prebound_sibling"),
+                &AgentId::new("agent_1").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+        let org2_pre_collision = SubtaskScope::derive(
+            t_pre.clone(),
+            &org2_distinct_goal,
+            org2_project.scope.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            order_locks.acquire_slot_verified(
+                ExecutionId::new("run_prebound_org2").unwrap(),
+                &org2_pre_collision,
+                &foreign_agent,
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketOrgMismatch {
+                ticket_id: t_pre.clone(),
+                expected_org_id: OrgId::new("org_1").unwrap(),
+                actual_org_id: org_2,
+            })
+        );
+        // Repeating `bind_ticket_to_goal` idempotently backfills `ticket_orgs`.
+        order_locks
+            .bind_ticket_to_goal(t_pre.clone(), g_pre.goal_id().clone())
+            .unwrap();
+        assert_eq!(
+            order_locks.ticket_orgs.get(&t_pre),
+            Some(&OrgId::new("org_1").unwrap())
+        );
 
         // 2. Agent slot occupied leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
         assert_eq!(
@@ -2687,11 +2765,12 @@ mod tests {
             .bind_ticket_to_goal(t_other_goal.ticket_id().clone(), g2.goal_id().clone())
             .unwrap();
 
-        // Calling `resume_ticket_tree` on a non-stopped root does NOT clear an independent child stop.
+        // Calling `resume_ticket_tree` on a non-stopped root does NOT clear an independent child stop,
+        // and even an identical reason string or overlapping `stop_ticket_tree` preserves it.
         locks
             .stop_ticket(
                 TicketId::new("t_independent_child").unwrap(),
-                "independent child issue",
+                "halt subtree",
             )
             .unwrap();
         assert_eq!(
@@ -2702,12 +2781,118 @@ mod tests {
         );
         assert!(locks.is_ticket_stopped(&TicketId::new("t_independent_child").unwrap()));
 
+        // `stop_ticket_tree` rejects ancestors, siblings, cross-goal, and cross-org tickets
+        // before mutating any state (mirroring `resume_ticket_tree`).
+        let mut fx_org2 = TestFixture::new();
+        let org_2 = OrgId::new("org_2").unwrap();
+        let team_2 = TeamId::new("team_2").unwrap();
+        fx_org2
+            .roster
+            .register_organization(Organization::new(org_2.clone(), "Beta", "beta").unwrap())
+            .unwrap();
+        fx_org2
+            .roster
+            .register_team(Team::new(team_2.clone(), org_2.clone(), "Beta Team", "BETA").unwrap())
+            .unwrap();
+        let agent_org2 = AgentId::new("agent_org2").unwrap();
+        fx_org2
+            .roster
+            .register_agent(
+                Agent::new(
+                    agent_org2.clone(),
+                    org_2.clone(),
+                    team_2,
+                    "Beta Agent",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let org2_project = ProjectPolicy::new(
+            org_2.clone(),
+            ProjectId::new("proj_org2").unwrap(),
+            fx.project.scope.clone(),
+        );
+        let g_org2 = GoalScope::derive(
+            GoalId::new("goal_org2_tree").unwrap(),
+            &org2_project,
+            org2_project.scope.clone(),
+        )
+        .unwrap();
+        let t_other_org = SubtaskScope::derive(
+            TicketId::new("t_other_org").unwrap(),
+            &g_org2,
+            org2_project.scope.clone(),
+        )
+        .unwrap();
+        locks
+            .acquire_slot_verified(
+                ExecutionId::new("run_other_org").unwrap(),
+                &t_other_org,
+                &agent_org2,
+                &fx_org2.roster,
+            )
+            .unwrap();
+
+        let snap_before_bad_stop = locks.clone();
+        assert_eq!(
+            locks.stop_ticket_tree(
+                TicketId::new("t_root").unwrap(),
+                [TicketId::new("t_anc").unwrap()],
+                "bad ancestor stop",
+            ),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: TicketId::new("t_root").unwrap(),
+                ticket_id: TicketId::new("t_anc").unwrap(),
+            })
+        );
+        assert_eq!(
+            locks.stop_ticket_tree(
+                TicketId::new("t_root").unwrap(),
+                [TicketId::new("t_sibling").unwrap()],
+                "bad sibling stop",
+            ),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: TicketId::new("t_root").unwrap(),
+                ticket_id: TicketId::new("t_sibling").unwrap(),
+            })
+        );
+        assert_eq!(
+            locks.stop_ticket_tree(
+                TicketId::new("t_root").unwrap(),
+                [TicketId::new("t_other_goal").unwrap()],
+                "bad goal stop",
+            ),
+            Err(ExecutionError::TicketGoalMismatch {
+                ticket_id: TicketId::new("t_other_goal").unwrap(),
+                expected_goal_id: g2.goal_id().clone(),
+                actual_goal_id: g1.goal_id().clone(),
+            })
+        );
+        assert_eq!(
+            locks.stop_ticket_tree(
+                TicketId::new("t_root").unwrap(),
+                [TicketId::new("t_other_org").unwrap()],
+                "bad org stop",
+            ),
+            Err(ExecutionError::TicketOrgMismatch {
+                ticket_id: TicketId::new("t_other_org").unwrap(),
+                expected_org_id: org_2.clone(),
+                actual_org_id: OrgId::new("org_1").unwrap(),
+            })
+        );
+        assert_eq!(locks, snap_before_bad_stop);
+
+        // Even when `stop_ticket_tree` includes `t_independent_child` with the EXACT SAME reason
+        // as `t_independent_child`'s direct stop, provenance separation preserves the direct stop.
         locks
             .stop_ticket_tree(
                 TicketId::new("t_root").unwrap(),
                 [
                     TicketId::new("t_tracked_child").unwrap(),
                     TicketId::new("t_untracked_child").unwrap(),
+                    TicketId::new("t_independent_child").unwrap(),
                 ],
                 "halt subtree",
             )
@@ -2721,21 +2906,24 @@ mod tests {
         locks
             .stop_ticket(TicketId::new("t_other_goal").unwrap(), "halt other goal")
             .unwrap();
+        locks
+            .stop_ticket(TicketId::new("t_other_org").unwrap(), "halt subtree")
+            .unwrap();
         assert!(locks.is_ticket_stopped(&TicketId::new("t_root").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_tracked_child").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_untracked_child").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_sibling").unwrap()));
         assert!(locks.is_ticket_locked(&TicketId::new("t_tracked_child").unwrap()));
 
-        // Passing an ancestor, sibling, or cross-goal ticket in `descendant_ticket_ids` fails
-        // closed without mutating any stop state.
+        // Passing an ancestor, sibling, cross-goal, or cross-org ticket in `descendant_ticket_ids`
+        // fails closed without mutating any stop state.
         let snap_before_bad_resume = locks.clone();
         assert_eq!(
             locks.resume_ticket_tree(
                 &TicketId::new("t_root").unwrap(),
                 [TicketId::new("t_anc").unwrap()],
             ),
-            Err(ExecutionError::InvalidResumeDescendant {
+            Err(ExecutionError::InvalidTreeDescendant {
                 root_ticket_id: TicketId::new("t_root").unwrap(),
                 ticket_id: TicketId::new("t_anc").unwrap(),
             })
@@ -2745,7 +2933,7 @@ mod tests {
                 &TicketId::new("t_root").unwrap(),
                 [TicketId::new("t_sibling").unwrap()],
             ),
-            Err(ExecutionError::InvalidResumeDescendant {
+            Err(ExecutionError::InvalidTreeDescendant {
                 root_ticket_id: TicketId::new("t_root").unwrap(),
                 ticket_id: TicketId::new("t_sibling").unwrap(),
             })
@@ -2757,18 +2945,43 @@ mod tests {
             ),
             Err(ExecutionError::TicketGoalMismatch {
                 ticket_id: TicketId::new("t_other_goal").unwrap(),
-                expected_goal_id: g1.goal_id().clone(),
-                actual_goal_id: g2.goal_id().clone(),
+                expected_goal_id: g2.goal_id().clone(),
+                actual_goal_id: g1.goal_id().clone(),
+            })
+        );
+        assert_eq!(
+            locks.resume_ticket_tree(
+                &TicketId::new("t_root").unwrap(),
+                [TicketId::new("t_other_org").unwrap()],
+            ),
+            Err(ExecutionError::TicketOrgMismatch {
+                ticket_id: TicketId::new("t_other_org").unwrap(),
+                expected_org_id: org_2,
+                actual_org_id: OrgId::new("org_1").unwrap(),
             })
         );
         assert_eq!(locks, snap_before_bad_resume);
 
+        // An unbound root sharing the exact same stop reason cannot clear an unrelated top-level
+        // ticket in another org/goal by naming it in `descendant_ticket_ids`.
+        let t_unbound_root = TicketId::new("t_unbound_root").unwrap();
+        locks
+            .stop_ticket(t_unbound_root.clone(), "halt subtree")
+            .unwrap();
+        assert_eq!(
+            locks
+                .resume_ticket_tree(&t_unbound_root, [TicketId::new("t_other_org").unwrap()])
+                .unwrap(),
+            vec![t_unbound_root]
+        );
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_other_org").unwrap()));
+
         // Clear the ancestor stop first so `t_root` and its descendants are governed by `t_root`.
         assert!(locks.resume_ticket(&TicketId::new("t_anc").unwrap()));
 
-        // Resuming the tree clears root, tracked child, and explicitly passed untracked child
-        // matching root's StopControl, while preserving `t_independent_child`, `t_sibling`,
-        // `t_other_goal`, and `run_child`'s locks.
+        // Resuming the tree clears root and descendant memberships owned by `t_root`, while
+        // preserving `t_independent_child`'s independent direct stop (despite identical reason),
+        // `t_sibling`, `t_other_goal`, `t_other_org`, and `run_child`'s locks.
         let resumed = locks
             .resume_ticket_tree(
                 &TicketId::new("t_root").unwrap(),
@@ -2789,6 +3002,7 @@ mod tests {
         assert!(locks.is_ticket_stopped(&TicketId::new("t_independent_child").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_sibling").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_other_goal").unwrap()));
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_other_org").unwrap()));
         assert!(locks.is_ticket_locked(&TicketId::new("t_tracked_child").unwrap()));
 
         // Untracked child can now dispatch cleanly.
