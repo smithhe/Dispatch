@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -23,6 +24,11 @@ pub enum AuthStoreError {
     Storage(String),
 }
 
+/// Error returned when parsing an unrecognized [`SessionKind`] string representation.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("invalid session kind: {0}")]
+pub struct ParseSessionKindError(pub String);
+
 /// Transport mechanism used to present an owner session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +37,27 @@ pub enum SessionKind {
     WebCookie,
     /// Native desktop/mobile session authenticated via an `Authorization: Bearer` header.
     NativeBearer,
+}
+
+impl SessionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebCookie => "web_cookie",
+            Self::NativeBearer => "native_bearer",
+        }
+    }
+}
+
+impl FromStr for SessionKind {
+    type Err = ParseSessionKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "web_cookie" => Ok(Self::WebCookie),
+            "native_bearer" => Ok(Self::NativeBearer),
+            other => Err(ParseSessionKindError(other.to_string())),
+        }
+    }
 }
 
 /// Stored server-side owner session record.
@@ -74,6 +101,35 @@ impl OwnerSession {
             created_at,
             expires_at,
             revoked_at: None,
+        }
+    }
+
+    /// Reconstructs an [`OwnerSession`] from persisted storage fields (preserving `revoked_at`,
+    /// `token_hash`, and `csrf_token_hash`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_persisted(
+        session_id: String,
+        token_hash: [u8; 32],
+        kind: SessionKind,
+        subject: String,
+        email: Option<String>,
+        name: Option<String>,
+        csrf_token_hash: Option<[u8; 32]>,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        revoked_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            session_id,
+            token_hash,
+            kind,
+            subject,
+            email,
+            name,
+            csrf_token_hash,
+            created_at,
+            expires_at,
+            revoked_at,
         }
     }
 

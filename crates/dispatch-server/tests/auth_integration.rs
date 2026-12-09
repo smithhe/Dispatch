@@ -2463,7 +2463,7 @@ async fn oidc_discovery_coalesces_concurrent_requests_deterministically() {
 
     entered.notified().await;
     tokio::task::yield_now().await;
-    release.notify_waiters();
+    release.notify_one();
 
     for task in tasks {
         assert_eq!(task.await.unwrap(), StatusCode::FOUND);

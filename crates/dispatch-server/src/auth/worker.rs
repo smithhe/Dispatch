@@ -54,6 +54,31 @@ impl WorkerTokenRecord {
         }
     }
 
+    /// Reconstructs a [`WorkerTokenRecord`] from persisted storage fields (preserving `revoked_at`
+    /// and `token_hash`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_persisted(
+        token_id: CredentialId,
+        token_hash: [u8; 32],
+        org_id: OrgId,
+        agent_id: AgentId,
+        label: Option<String>,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        revoked_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            token_id,
+            token_hash,
+            org_id,
+            agent_id,
+            label,
+            created_at,
+            expires_at,
+            revoked_at,
+        }
+    }
+
     pub fn token_hash(&self) -> &[u8; 32] {
         &self.token_hash
     }

@@ -1,0 +1,1486 @@
+//! Live PostgreSQL 16 integration tests for migrations, core repositories,
+//! PostgreSQL-backed auth stores, active-execution partial unique indexes,
+//! cross-organization isolation, and startup `ExecutionLocks::from_persisted` recovery.
+//!
+//! Offline runs (`cargo test --workspace --locked`) skip cleanly when `TEST_DATABASE_URL`
+//! is unset. CI sets both `TEST_DATABASE_URL` and `REQUIRE_POSTGRES_TESTS=1` so a missing
+//! or unreachable database fails loudly.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use chrono::{Duration as ChronoDuration, Utc};
+use dispatch_core::{
+    ActionType, Agent, AgentId, AgentStatus, CredentialId, DecisionCard, DecisionCardId,
+    DecisionCardKind, EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionLocks,
+    ExecutionOutcome, ExecutionRecord, GitCommitSha, GoalGuardrails, GoalId, GoalScope, GoalUsage,
+    HostId, OrgId, Organization, PolicyScope, ProjectId, ProjectPolicy, PullRequestRef,
+    RepoIdentifier, ReviewGate, ReviewGateDecision, ReviewId, ReviewPolicy, ReviewRecord,
+    ReviewVerdict, RuntimeKind, ServerConfig, Sha256Digest, StopControl, StopScope, SubtaskScope,
+    TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
+    TicketWorkflow,
+};
+use dispatch_server::auth::{
+    AuthStoreError, OwnerSession, SessionKind, SessionStore, WorkerTokenRecord, WorkerTokenStore,
+};
+use dispatch_server::db::{
+    ArtifactReference, DbError, GoalRecord, GoalStatus, LinearTeamStatusMapping,
+    PendingQuestionRecord, PendingQuestionStatus, Repositories, RoutineRecord, TicketRecord,
+    run_migrations,
+};
+use dispatch_server::{AppState, build_router};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+
+fn test_database_url() -> Option<String> {
+    match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(url),
+        _ => {
+            if std::env::var("REQUIRE_POSTGRES_TESTS").as_deref() == Ok("1") {
+                panic!(
+                    "REQUIRE_POSTGRES_TESTS=1 is set, but TEST_DATABASE_URL is missing or empty"
+                );
+            }
+            None
+        }
+    }
+}
+
+struct TestDb {
+    admin_pool: PgPool,
+    pool: PgPool,
+    schema: String,
+}
+
+impl TestDb {
+    async fn setup() -> Option<Self> {
+        let url = test_database_url()?;
+        let schema = format!("dispatch_test_{:016x}", rand::random::<u64>());
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(&url)
+            .await
+            .expect("connect admin pool to TEST_DATABASE_URL");
+
+        sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test schema");
+
+        let schema_for_hook = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(6)
+            .acquire_timeout(Duration::from_secs(10))
+            .after_connect(move |conn, _meta| {
+                let stmt = format!(r#"SET search_path TO "{schema_for_hook}""#);
+                Box::pin(async move {
+                    sqlx::query(&stmt).execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("connect schema-scoped pool");
+
+        run_migrations(&pool)
+            .await
+            .expect("initial migrations must succeed on fresh schema");
+
+        Some(Self {
+            admin_pool,
+            pool,
+            schema,
+        })
+    }
+
+    fn repos(&self) -> Repositories {
+        Repositories::new(self.pool.clone())
+    }
+
+    async fn cleanup(self) {
+        self.pool.close().await;
+        let _ = sqlx::query(&format!(
+            r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
+            self.schema
+        ))
+        .execute(&self.admin_pool)
+        .await;
+        self.admin_pool.close().await;
+    }
+}
+
+fn sha_fill(hex_char: char) -> GitCommitSha {
+    GitCommitSha::parse(hex_char.to_string().repeat(40)).expect("valid git sha")
+}
+
+fn sha256_fill(hex_char: char) -> Sha256Digest {
+    Sha256Digest::parse(hex_char.to_string().repeat(64)).expect("valid sha256")
+}
+
+fn sample_project_policy(org_id: &OrgId, project_id: &ProjectId) -> ProjectPolicy {
+    let scope = PolicyScope::new(
+        [
+            RepoIdentifier::parse("example-org/dispatch").unwrap(),
+            RepoIdentifier::parse("example-org/infra").unwrap(),
+        ],
+        [
+            TargetEnvironment::new("dev-sandbox", EnvironmentTier::Development).unwrap(),
+            TargetEnvironment::new("staging-eu", EnvironmentTier::Staging).unwrap(),
+            TargetEnvironment::new("prod-primary", EnvironmentTier::Production).unwrap(),
+        ],
+        [
+            ActionType::ReadRepo,
+            ActionType::CreateBranch,
+            ActionType::PushCode,
+            ActionType::OpenPullRequest,
+            ActionType::RunTests,
+            ActionType::DeployStaging,
+            ActionType::DeployProduction,
+            ActionType::ModifyInfrastructure,
+        ],
+    )
+    .unwrap();
+    ProjectPolicy {
+        org_id: org_id.clone(),
+        project_id: project_id.clone(),
+        scope,
+        execution_guardrails: ExecutionGuardrails::new(300, 1_800, 3_600).unwrap(),
+        goal_guardrails: GoalGuardrails::new(7_200, 10, 4).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn migrations_are_idempotent_on_fresh_database() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    // Running migrations a second time against the same schema must succeed cleanly.
+    run_migrations(&db.pool)
+        .await
+        .expect("re-running migrations must be idempotent");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclicity() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let roster_repo = db.repos().roster();
+
+    let org_a = OrgId::new("org_alpha").unwrap();
+    let org_b = OrgId::new("org_beta").unwrap();
+    let team_a = TeamId::new("team_alpha").unwrap();
+    let team_b = TeamId::new("team_beta").unwrap();
+
+    roster_repo
+        .create_organization(&Organization::new(org_a.clone(), "Alpha Org", "alpha-org").unwrap())
+        .await
+        .unwrap();
+    roster_repo
+        .create_organization(&Organization::new(org_b.clone(), "Beta Org", "beta-org").unwrap())
+        .await
+        .unwrap();
+    roster_repo
+        .create_team(&Team::new(team_a.clone(), org_a.clone(), "Platform", "PLAT").unwrap())
+        .await
+        .unwrap();
+    roster_repo
+        .create_team(&Team::new(team_b.clone(), org_b.clone(), "Ops", "OPS").unwrap())
+        .await
+        .unwrap();
+
+    // Case-insensitive duplicate team key within the same org is rejected by Postgres index.
+    let dup_team = Team::new(
+        TeamId::new("team_alpha_2").unwrap(),
+        org_a.clone(),
+        "Duplicate Key",
+        "plat",
+    )
+    .unwrap();
+    assert!(matches!(
+        roster_repo.create_team(&dup_team).await,
+        Err(DbError::Conflict(_))
+    ));
+
+    // Cross-org team assignment is rejected by composite FK (org_id, team_id).
+    let cross_org_agent = Agent::new(
+        AgentId::new("agent_cross").unwrap(),
+        org_a.clone(),
+        team_b.clone(),
+        "Cross Agent",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap();
+    assert!(matches!(
+        roster_repo.create_agent(&cross_org_agent).await,
+        Err(DbError::Conflict(_))
+    ));
+
+    let mgr_id = AgentId::new("agent_mgr").unwrap();
+    let hermes_id = AgentId::new("agent_hermes").unwrap();
+    let host_id = HostId::new("host_worker_1").unwrap();
+
+    let manager = Agent::new(
+        mgr_id.clone(),
+        org_a.clone(),
+        team_a.clone(),
+        "Lead Engineer",
+        "lead",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_permissions([ActionType::ManageTickets, ActionType::ReadRepo]);
+
+    let hermes_worker = Agent::new_with_host(
+        hermes_id.clone(),
+        org_a.clone(),
+        team_a.clone(),
+        "Hermes Worker",
+        "builder",
+        RuntimeKind::Hermes,
+        host_id.clone(),
+    )
+    .unwrap()
+    .with_manager(mgr_id.clone())
+    .unwrap()
+    .with_credentials([CredentialId::new("cred_repo").unwrap()])
+    .with_permissions([ActionType::ReadRepo, ActionType::RunTests]);
+
+    roster_repo.create_agent(&manager).await.unwrap();
+    roster_repo.create_agent(&hermes_worker).await.unwrap();
+
+    // Clearing host_id on a Hermes agent violates DB CHECK constraint.
+    assert!(matches!(
+        roster_repo.update_agent_host(&hermes_id, None).await,
+        Err(DbError::Conflict(_))
+    ));
+
+    // Setting manager to create a reporting cycle fails closed transactionally.
+    let cycle_err = roster_repo
+        .set_agent_manager(&mgr_id, Some(&hermes_id))
+        .await
+        .expect_err("reporting cycle must be rejected");
+    assert!(matches!(cycle_err, DbError::Roster(_)));
+
+    // Updating status and hydrating the full OrgRoster succeeds.
+    assert!(
+        roster_repo
+            .update_agent_status(&hermes_id, AgentStatus::Paused)
+            .await
+            .unwrap()
+    );
+    let hydrated = roster_repo.load_org_roster(&org_a).await.unwrap();
+    assert_eq!(
+        hydrated.agent(&hermes_id).unwrap().status(),
+        AgentStatus::Paused
+    );
+    assert_eq!(
+        hydrated.agent(&hermes_id).unwrap().reports_to(),
+        Some(&mgr_id)
+    );
+    assert_eq!(
+        hydrated.agent(&hermes_id).unwrap().host_id(),
+        Some(&host_id)
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_block_widening() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+
+    let org_a = OrgId::new("org_policy_a").unwrap();
+    let org_b = OrgId::new("org_policy_b").unwrap();
+    let project_a = ProjectId::new("proj_policy_a").unwrap();
+    let goal_id = GoalId::new("goal_policy_1").unwrap();
+    let parent_ticket = TicketId::new("ticket_parent").unwrap();
+    let child_ticket = TicketId::new("ticket_child").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_a.clone(), "Policy A", "policy-a").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_b.clone(), "Policy B", "policy-b").unwrap())
+        .await
+        .unwrap();
+
+    let project_policy = sample_project_policy(&org_a, &project_a);
+    repos
+        .policy()
+        .upsert_project_policy(&project_policy)
+        .await
+        .unwrap();
+
+    let loaded_policy = repos
+        .policy()
+        .get_project_policy(&project_a)
+        .await
+        .unwrap()
+        .expect("project policy exists");
+    assert_eq!(loaded_policy, project_policy);
+
+    // Cross-org overwrite of existing project policy must fail closed.
+    let cross_org_policy = sample_project_policy(&org_b, &project_a);
+    assert!(matches!(
+        repos
+            .policy()
+            .upsert_project_policy(&cross_org_policy)
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+
+    let now = Utc::now();
+    repos
+        .work()
+        .create_goal(&GoalRecord {
+            id: goal_id.clone(),
+            org_id: org_a.clone(),
+            project_id: project_a.clone(),
+            title: "Ship DB persistence".into(),
+            description: "Persist policy scopes".into(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let goal_scope = GoalScope::derive(
+        goal_id.clone(),
+        &project_policy,
+        PolicyScope::new(
+            [RepoIdentifier::parse("example-org/dispatch").unwrap()],
+            [
+                TargetEnvironment::new("dev-sandbox", EnvironmentTier::Development).unwrap(),
+                TargetEnvironment::new("staging-eu", EnvironmentTier::Staging).unwrap(),
+            ],
+            [
+                ActionType::ReadRepo,
+                ActionType::CreateBranch,
+                ActionType::PushCode,
+                ActionType::RunTests,
+                ActionType::DeployStaging,
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    repos.policy().upsert_goal_scope(&goal_scope).await.unwrap();
+    assert_eq!(
+        repos.policy().get_goal_scope(&goal_id).await.unwrap(),
+        Some(goal_scope.clone())
+    );
+
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: parent_ticket.clone(),
+            org_id: org_a.clone(),
+            project_id: project_a.clone(),
+            goal_id: goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: None,
+            linear_issue_id: None,
+            title: "Parent ticket".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::Ready).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: child_ticket.clone(),
+            org_id: org_a.clone(),
+            project_id: project_a.clone(),
+            goal_id: goal_id.clone(),
+            parent_ticket_id: Some(parent_ticket.clone()),
+            assigned_agent_id: None,
+            linear_issue_id: None,
+            title: "Child ticket".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::Backlog).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let parent_scope = SubtaskScope::derive(
+        parent_ticket.clone(),
+        &goal_scope,
+        PolicyScope::new(
+            [RepoIdentifier::parse("example-org/dispatch").unwrap()],
+            [TargetEnvironment::new("staging-eu", EnvironmentTier::Staging).unwrap()],
+            [
+                ActionType::ReadRepo,
+                ActionType::PushCode,
+                ActionType::RunTests,
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    repos
+        .policy()
+        .upsert_subtask_scope(&parent_scope)
+        .await
+        .unwrap();
+
+    let child_scope = parent_scope
+        .narrow_child(
+            child_ticket.clone(),
+            PolicyScope::new(
+                [RepoIdentifier::parse("example-org/dispatch").unwrap()],
+                [],
+                [ActionType::ReadRepo, ActionType::RunTests],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    repos
+        .policy()
+        .upsert_subtask_scope(&child_scope)
+        .await
+        .unwrap();
+
+    let loaded_child = repos
+        .policy()
+        .get_subtask_scope(&child_ticket)
+        .await
+        .unwrap()
+        .expect("child subtask scope exists");
+    assert_eq!(loaded_child, child_scope);
+    assert_eq!(loaded_child.parent_ticket_id(), Some(&parent_ticket));
+
+    // Direct SQL check confirming explicit environment_tier values were stored.
+    let tiers: Vec<String> = sqlx::query_scalar(
+        "SELECT environment_tier FROM project_policy_environments WHERE project_id = $1 ORDER BY environment_tier",
+    )
+    .bind(project_a.as_str())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(tiers, vec!["development", "production", "staging"]);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn linear_status_mappings_routines_decisions_questions_and_artifacts_roundtrip() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let now = Utc::now();
+
+    let org_id = OrgId::new("org_ops").unwrap();
+    let team_id = TeamId::new("team_ops").unwrap();
+    let project_id = ProjectId::new("proj_ops").unwrap();
+    let agent_id = AgentId::new("agent_ops").unwrap();
+    let goal_id = GoalId::new("goal_ops").unwrap();
+    let ticket_id = TicketId::new("ticket_ops").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_id.clone(), "Ops", "ops").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_id.clone(), org_id.clone(), "Ops Team", "OPS").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "Ops Bot",
+                "operator",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .upsert_project_policy(&sample_project_policy(&org_id, &project_id))
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_goal(&GoalRecord {
+            id: goal_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            title: "Ops Goal".into(),
+            description: "Track mappings and decisions".into(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Linear team status mappings
+    let mapping_backlog = LinearTeamStatusMapping {
+        org_id: org_id.clone(),
+        team_id: team_id.clone(),
+        stage: TicketStage::Backlog,
+        linear_state_id: "lin_state_backlog".into(),
+        linear_state_name: "Backlog".into(),
+        linear_state_type: "backlog".into(),
+    };
+    let mapping_ready = LinearTeamStatusMapping {
+        org_id: org_id.clone(),
+        team_id: team_id.clone(),
+        stage: TicketStage::Ready,
+        linear_state_id: "lin_state_ready".into(),
+        linear_state_name: "Todo".into(),
+        linear_state_type: "unstarted".into(),
+    };
+    repos
+        .linear_status_mappings()
+        .replace_team_mappings(
+            &org_id,
+            &team_id,
+            &[mapping_backlog.clone(), mapping_ready.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        repos
+            .linear_status_mappings()
+            .find_by_stage(&team_id, TicketStage::Ready)
+            .await
+            .unwrap(),
+        Some(mapping_ready.clone())
+    );
+    assert_eq!(
+        repos
+            .linear_status_mappings()
+            .find_by_linear_state(&team_id, "lin_state_backlog")
+            .await
+            .unwrap(),
+        Some(mapping_backlog)
+    );
+
+    // Routines
+    let routine = RoutineRecord {
+        id: "routine_nightly".into(),
+        org_id: org_id.clone(),
+        project_id: project_id.clone(),
+        goal_id: Some(goal_id.clone()),
+        assigned_agent_id: Some(agent_id.clone()),
+        name: "Nightly audit".into(),
+        schedule_cron: "0 2 * * *".into(),
+        prompt_template: "Run nightly checks".into(),
+        enabled: true,
+        last_run_at: None,
+        next_run_at: Some(now + ChronoDuration::hours(2)),
+        created_at: now,
+        updated_at: now,
+    };
+    repos.work().create_routine(&routine).await.unwrap();
+    assert!(
+        repos
+            .work()
+            .set_routine_enabled("routine_nightly", false)
+            .await
+            .unwrap()
+    );
+    let loaded_routine = repos
+        .work()
+        .get_routine("routine_nightly")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!loaded_routine.enabled);
+
+    // Blocked ticket workflow roundtrip
+    let mut workflow =
+        TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::NonCode).unwrap();
+    workflow
+        .block(
+            "Awaiting operator confirmation",
+            "operator",
+            "Answer question",
+        )
+        .unwrap();
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: ticket_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            goal_id: goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(agent_id.clone()),
+            linear_issue_id: Some("lin_issue_1".into()),
+            title: "Verify infra plan".into(),
+            description: String::new(),
+            workflow: workflow.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let loaded_ticket = repos.work().get_ticket(&ticket_id).await.unwrap().unwrap();
+    assert_eq!(loaded_ticket.workflow, workflow);
+
+    // Decision card + exact-plan SHA approval roundtrip + atomic resolution
+    let plan_sha = sha256_fill('a');
+    let card_id = DecisionCardId::new("card_infra_1").unwrap();
+    let mut card = DecisionCard::new(
+        card_id.clone(),
+        org_id.clone(),
+        project_id.clone(),
+        "Approve Terraform plan",
+        DecisionCardKind::InfraExactPlanApproval {
+            summary: "Add read replica".into(),
+            target_environment: TargetEnvironment::new("prod-primary", EnvironmentTier::Production)
+                .unwrap(),
+            plan_sha256: plan_sha.clone(),
+            artifact_ref: Some("artifacts/plans/plan-1.tfplan".into()),
+        },
+    )
+    .unwrap()
+    .with_context(
+        Some(goal_id.clone()),
+        Some(ticket_id.clone()),
+        Some(agent_id.clone()),
+    )
+    .unwrap();
+    repos.decisions().create_decision_card(&card).await.unwrap();
+    assert_eq!(
+        repos
+            .decisions()
+            .list_pending_decision_cards(&org_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    card.approve_infra_exact_plan(plan_sha.clone(), Some("verified diff".into()), "owner_1")
+        .unwrap();
+    assert!(
+        repos
+            .decisions()
+            .resolve_decision_card(&card, now)
+            .await
+            .unwrap()
+    );
+    // Second concurrent resolution must be a no-op (returns false).
+    assert!(
+        !repos
+            .decisions()
+            .resolve_decision_card(&card, now)
+            .await
+            .unwrap()
+    );
+    let loaded_card = repos
+        .decisions()
+        .get_decision_card(&card_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_card, card);
+    loaded_card
+        .verify_infra_plan_approval(
+            &org_id,
+            &project_id,
+            &TargetEnvironment::new("prod-primary", EnvironmentTier::Production).unwrap(),
+            &plan_sha,
+        )
+        .unwrap();
+
+    // Pending question
+    let question = PendingQuestionRecord {
+        id: "pq_1".into(),
+        org_id: org_id.clone(),
+        project_id: project_id.clone(),
+        goal_id: Some(goal_id.clone()),
+        ticket_id: Some(ticket_id.clone()),
+        execution_id: None,
+        decision_card_id: Some(card_id),
+        asked_by: Some(agent_id),
+        question: "Proceed with maintenance window?".into(),
+        options: vec!["yes".into(), "defer".into()],
+        status: PendingQuestionStatus::Pending,
+        answer: None,
+        answered_by: None,
+        answered_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    repos
+        .decisions()
+        .create_pending_question(&question)
+        .await
+        .unwrap();
+    assert!(
+        repos
+            .decisions()
+            .answer_pending_question("pq_1", "yes", "owner_1", now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repos
+            .decisions()
+            .answer_pending_question("pq_1", "defer", "owner_1", now)
+            .await
+            .unwrap()
+    );
+    let loaded_q = repos
+        .decisions()
+        .get_pending_question("pq_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_q.status, PendingQuestionStatus::Answered);
+    assert_eq!(loaded_q.answer.as_deref(), Some("yes"));
+
+    // Artifact references + expiration purge
+    let expired_artifact = ArtifactReference {
+        id: "art_expired".into(),
+        org_id: org_id.clone(),
+        project_id: Some(project_id.clone()),
+        goal_id: Some(goal_id.clone()),
+        ticket_id: Some(ticket_id.clone()),
+        execution_id: None,
+        kind: "execution_log".into(),
+        object_key: "org_ops/logs/expired.log".into(),
+        content_type: "text/plain".into(),
+        size_bytes: 2048,
+        sha256: sha256_fill('b'),
+        metadata: json!({"retention": "short"}),
+        created_at: now - ChronoDuration::days(10),
+        expires_at: Some(now - ChronoDuration::seconds(1)),
+    };
+    let live_artifact = ArtifactReference {
+        id: "art_live".into(),
+        org_id,
+        project_id: Some(project_id),
+        goal_id: Some(goal_id),
+        ticket_id: Some(ticket_id.clone()),
+        execution_id: None,
+        kind: "plan".into(),
+        object_key: "org_ops/plans/plan-1.tfplan".into(),
+        content_type: "application/octet-stream".into(),
+        size_bytes: 4096,
+        sha256: plan_sha,
+        metadata: json!({"format": "tfplan"}),
+        created_at: now,
+        expires_at: Some(now + ChronoDuration::days(30)),
+    };
+    repos.artifacts().create(&expired_artifact).await.unwrap();
+    repos.artifacts().create(&live_artifact).await.unwrap();
+    assert_eq!(
+        repos
+            .artifacts()
+            .list_for_ticket(&ticket_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(repos.artifacts().purge_expired(now).await.unwrap(), 1);
+    assert!(
+        repos
+            .artifacts()
+            .get_by_id("art_expired")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        repos
+            .artifacts()
+            .get_by_object_key("org_ops/plans/plan-1.tfplan")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "art_live"
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_on_restart() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let now = Utc::now();
+
+    let org_id = OrgId::new("org_exec").unwrap();
+    let team_id = TeamId::new("team_exec").unwrap();
+    let project_id = ProjectId::new("proj_exec").unwrap();
+    let goal_active = GoalId::new("goal_exec_active").unwrap();
+    let goal_stopped = GoalId::new("goal_exec_stopped").unwrap();
+    let t_root = TicketId::new("ticket_exec_root").unwrap();
+    let t_child = TicketId::new("ticket_exec_child").unwrap();
+    let t_free = TicketId::new("ticket_exec_free").unwrap();
+    let host_shared = HostId::new("host_hermes_shared").unwrap();
+    let hermes_a = AgentId::new("agent_hermes_a").unwrap();
+    let hermes_b = AgentId::new("agent_hermes_b").unwrap();
+    let codex_1 = AgentId::new("agent_codex_1").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_id.clone(), "Exec", "exec").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_id.clone(), org_id.clone(), "Exec Team", "EXEC").unwrap())
+        .await
+        .unwrap();
+    for agent in [
+        Agent::new_with_host(
+            hermes_a.clone(),
+            org_id.clone(),
+            team_id.clone(),
+            "Hermes A",
+            "builder",
+            RuntimeKind::Hermes,
+            host_shared.clone(),
+        )
+        .unwrap(),
+        Agent::new_with_host(
+            hermes_b.clone(),
+            org_id.clone(),
+            team_id.clone(),
+            "Hermes B",
+            "builder",
+            RuntimeKind::Hermes,
+            host_shared.clone(),
+        )
+        .unwrap(),
+        Agent::new(
+            codex_1.clone(),
+            org_id.clone(),
+            team_id.clone(),
+            "Codex 1",
+            "builder",
+            RuntimeKind::Codex,
+        )
+        .unwrap(),
+    ] {
+        repos.roster().create_agent(&agent).await.unwrap();
+    }
+
+    let policy = sample_project_policy(&org_id, &project_id);
+    repos.policy().upsert_project_policy(&policy).await.unwrap();
+
+    for gid in [&goal_active, &goal_stopped] {
+        repos
+            .work()
+            .create_goal(&GoalRecord {
+                id: gid.clone(),
+                org_id: org_id.clone(),
+                project_id: project_id.clone(),
+                title: format!("Goal {gid}"),
+                description: String::new(),
+                status: GoalStatus::Active,
+                usage: GoalUsage::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+    for (tid, parent) in [
+        (&t_root, None),
+        (&t_child, Some(t_root.clone())),
+        (&t_free, None),
+    ] {
+        repos
+            .work()
+            .create_ticket(&TicketRecord {
+                id: tid.clone(),
+                org_id: org_id.clone(),
+                project_id: project_id.clone(),
+                goal_id: goal_active.clone(),
+                parent_ticket_id: parent,
+                assigned_agent_id: None,
+                linear_issue_id: None,
+                title: format!("Ticket {tid}"),
+                description: String::new(),
+                workflow: TicketWorkflow::new(TicketStage::Ready).unwrap(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1. Insert a completed historical run on t_root / hermes_a / host_shared (must NOT block new runs).
+    let archived_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_archived_1").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_root.clone(),
+        vec![],
+        hermes_a.clone(),
+        Some(host_shared.clone()),
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    repos
+        .work()
+        .insert_execution_run(&archived_run)
+        .await
+        .unwrap();
+
+    // 2. Insert an active UnknownHold run on t_free / hermes_a / host_shared.
+    let active_hold = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_hold_1").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_free.clone(),
+        vec![],
+        hermes_a.clone(),
+        Some(host_shared.clone()),
+        ExecutionOutcome::UnknownHold,
+        Some(StopScope::Ticket),
+        Some("worker disconnected during cancel".into()),
+        None,
+    )
+    .unwrap();
+    repos
+        .work()
+        .insert_execution_run(&active_hold)
+        .await
+        .unwrap();
+
+    // 3. Partial unique index rejects a second active run on the SAME shared host (hermes_b).
+    let conflict_host = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_conflict_host").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_root.clone(),
+        vec![],
+        hermes_b.clone(),
+        Some(host_shared.clone()),
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&conflict_host).await,
+        Err(DbError::ActiveExecutionConflict { constraint })
+            if constraint == "idx_execution_runs_active_host"
+    ));
+
+    // 4. Partial unique index rejects a second active run on the SAME ticket (codex_1 on t_free).
+    let conflict_ticket = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_conflict_ticket").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_free.clone(),
+        vec![],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&conflict_ticket).await,
+        Err(DbError::ActiveExecutionConflict { constraint })
+            if constraint == "idx_execution_runs_active_ticket"
+    ));
+
+    // 5. Persist goal stop and root ticket stop controls.
+    repos
+        .work()
+        .set_goal_stop(
+            &org_id,
+            &goal_stopped,
+            &StopControl::new(StopScope::Goal, "halt stopped goal").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .work()
+        .set_ticket_stop(
+            &org_id,
+            &t_root,
+            &StopControl::new(StopScope::Ticket, "halt root ticket").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 6. Simulate server restart by rehydrating `ExecutionLocks` directly from PostgreSQL.
+    let mut locks: ExecutionLocks = repos.work().rehydrate_execution_locks(true).await.unwrap();
+    assert_eq!(locks.executions().count(), 2);
+    assert_eq!(locks.active_executions().len(), 1);
+    assert_eq!(
+        locks.active_execution_for_agent(&hermes_a),
+        Some(active_hold.execution_id())
+    );
+    assert_eq!(
+        locks.active_execution_for_ticket(&t_free),
+        Some(active_hold.execution_id())
+    );
+    assert_eq!(
+        locks.active_execution_for_host(&host_shared),
+        Some(active_hold.execution_id())
+    );
+    // Archived completed run on t_root did not lock t_root, while durable ticket stop on t_root
+    // propagates to t_child via persisted `parent_ticket_id`.
+    assert!(!locks.is_ticket_locked(&t_root));
+    assert!(locks.is_goal_stopped(&goal_stopped));
+    assert!(locks.is_ticket_stopped(&t_root));
+    assert!(locks.is_ticket_stopped(&t_child));
+
+    // Reconcile hold in domain state machine, persist update, and verify host/ticket/agent unlock.
+    locks
+        .reconcile_hold(
+            active_hold.execution_id(),
+            TerminalOutcome::Cancelled,
+            "operator confirmed remote process exited",
+        )
+        .unwrap();
+    let reconciled = locks.execution(active_hold.execution_id()).unwrap().clone();
+    assert!(
+        repos
+            .work()
+            .update_execution_run(&reconciled)
+            .await
+            .unwrap()
+    );
+
+    // Now a fresh active run on `host_shared` (using `hermes_b` on `t_free`) succeeds!
+    let fresh_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_after_reconcile").unwrap(),
+        org_id,
+        goal_active,
+        t_free,
+        vec![],
+        hermes_b,
+        Some(host_shared),
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    repos.work().insert_execution_run(&fresh_run).await.unwrap();
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn review_gate_repository_persists_monotonic_head_generation_and_reviews() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+
+    let org_id = OrgId::new("org_rev").unwrap();
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_id.clone(), "Review Org", "review-org").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let pr =
+        PullRequestRef::new(RepoIdentifier::parse("example-org/dispatch").unwrap(), 42).unwrap();
+    let sha1 = sha_fill('1');
+    let sha2 = sha_fill('2');
+
+    let gate = ReviewGate::new(
+        pr.clone(),
+        "pr-author",
+        sha1.clone(),
+        ReviewPolicy::new(1, true).unwrap(),
+    )
+    .unwrap();
+    repos
+        .review_gates()
+        .create_gate(&org_id, None, &gate)
+        .await
+        .unwrap();
+
+    // Approve on generation 0 (sha1) -> unlocks merge on sha1.
+    let review_1 = ReviewRecord::new(
+        ReviewId::new("rev_1").unwrap(),
+        pr.clone(),
+        "reviewer-a",
+        sha1.clone(),
+        ReviewVerdict::Approve,
+        1,
+        "LGTM on sha1",
+    )
+    .unwrap();
+    let after_approve = repos
+        .review_gates()
+        .record_review(&pr, review_1, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        after_approve.evaluate(),
+        ReviewGateDecision::Unlocked {
+            valid_approvals: 1,
+            ..
+        }
+    ));
+
+    // Advance head to sha2 (generation 1), then revert back to sha1 (generation 2).
+    let (gen1, changed1) = repos
+        .review_gates()
+        .advance_head(&pr, sha2.clone())
+        .await
+        .unwrap();
+    assert!(changed1);
+    assert_eq!(gen1.head_generation(), 1);
+
+    let (gen2, changed2) = repos
+        .review_gates()
+        .advance_head(&pr, sha1.clone())
+        .await
+        .unwrap();
+    assert!(changed2);
+    assert_eq!(gen2.head_generation(), 2);
+
+    // Reload from Postgres: prior generation-0 approval on sha1 MUST remain stale after revert!
+    let reloaded = repos.review_gates().get_gate(&pr).await.unwrap().unwrap();
+    assert_eq!(reloaded.head_generation(), 2);
+    assert_eq!(reloaded.head_history(), &[sha1.clone(), sha2, sha1.clone()]);
+    assert!(matches!(
+        reloaded.evaluate(),
+        ReviewGateDecision::Locked { .. }
+    ));
+
+    // Fresh approval at generation 2 unlocks merge; self-review is still rejected.
+    let self_review = ReviewRecord::new(
+        ReviewId::new("rev_self").unwrap(),
+        pr.clone(),
+        "PR-AUTHOR",
+        sha1.clone(),
+        ReviewVerdict::Approve,
+        1,
+        "self approve",
+    )
+    .unwrap();
+    assert!(matches!(
+        repos
+            .review_gates()
+            .record_review(&pr, self_review, None)
+            .await,
+        Err(DbError::ReviewGate(_))
+    ));
+
+    let review_2 = ReviewRecord::new(
+        ReviewId::new("rev_2").unwrap(),
+        pr.clone(),
+        "reviewer-a",
+        sha1.clone(),
+        ReviewVerdict::Approve,
+        2,
+        "Re-approved after revert",
+    )
+    .unwrap();
+    let unlocked = repos
+        .review_gates()
+        .record_review(&pr, review_2, Some(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        unlocked.evaluate(),
+        ReviewGateDecision::Unlocked {
+            valid_approvals: 1,
+            ..
+        }
+    ));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_of_band() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let sessions = repos.sessions();
+    let worker_tokens = repos.worker_tokens();
+    let now = Utc::now();
+
+    // Seed org, team, and agent for worker token FK tests.
+    let org_a = OrgId::new("org_auth_a").unwrap();
+    let org_b = OrgId::new("org_auth_b").unwrap();
+    let team_a = TeamId::new("team_auth_a").unwrap();
+    let agent_a = AgentId::new("agent_auth_a").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_a.clone(), "Auth A", "auth-a").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_b.clone(), "Auth B", "auth-b").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_a.clone(), org_a.clone(), "Auth Team", "AUTH").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_a.clone(),
+                org_a.clone(),
+                team_a,
+                "Worker A",
+                "worker",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Owner sessions: create, duplicate check, kind separation, revoke preserves audit row,
+    //    out-of-band purge deletes only expired rows (`expires_at <= now`).
+    let hash_active = [0x11u8; 32];
+    let csrf_hash = [0x22u8; 32];
+    let hash_expired = [0x33u8; 32];
+    let hash_revoked_unexpired = [0x44u8; 32];
+
+    let s_active = OwnerSession::new(
+        "sess_active".into(),
+        hash_active,
+        SessionKind::WebCookie,
+        "owner-sub".into(),
+        Some("owner@example.test".into()),
+        Some("Owner".into()),
+        Some(csrf_hash),
+        now,
+        now + ChronoDuration::hours(12),
+    );
+    let s_expired = OwnerSession::new(
+        "sess_expired".into(),
+        hash_expired,
+        SessionKind::NativeBearer,
+        "owner-sub".into(),
+        None,
+        None,
+        None,
+        now - ChronoDuration::hours(2),
+        now - ChronoDuration::seconds(1),
+    );
+    let s_revoked = OwnerSession::new(
+        "sess_revoked".into(),
+        hash_revoked_unexpired,
+        SessionKind::NativeBearer,
+        "owner-sub".into(),
+        None,
+        None,
+        None,
+        now,
+        now + ChronoDuration::hours(6),
+    );
+
+    sessions.create(s_active.clone()).await.unwrap();
+    assert_eq!(
+        sessions.create(s_active).await,
+        Err(AuthStoreError::DuplicateId)
+    );
+    sessions.create(s_expired).await.unwrap();
+    sessions.create(s_revoked).await.unwrap();
+
+    // Wrong kind returns None; matching kind returns session with CSRF hash preserved.
+    assert!(
+        sessions
+            .find_by_token_hash(SessionKind::NativeBearer, &hash_active)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let found_active = sessions
+        .find_by_token_hash(SessionKind::WebCookie, &hash_active)
+        .await
+        .unwrap()
+        .expect("active web session");
+    assert_eq!(found_active.csrf_token_hash(), Some(&csrf_hash));
+
+    // Revoking hides from token-hash lookup while keeping the audit record in find_by_id.
+    assert!(sessions.revoke("sess_revoked", now).await.unwrap());
+    assert!(!sessions.revoke("sess_revoked", now).await.unwrap());
+    assert!(
+        sessions
+            .find_by_token_hash(SessionKind::NativeBearer, &hash_revoked_unexpired)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let audit_revoked = sessions
+        .find_by_id("sess_revoked")
+        .await
+        .unwrap()
+        .expect("revoked session retained until expiry");
+    assert!(audit_revoked.revoked_at.is_some());
+
+    // Out-of-band purge deletes ONLY expired rows, preserving unexpired revoked audit record.
+    assert_eq!(sessions.purge_expired(now).await.unwrap(), 1);
+    assert!(sessions.find_by_id("sess_expired").await.unwrap().is_none());
+    assert!(sessions.find_by_id("sess_revoked").await.unwrap().is_some());
+    assert_eq!(
+        sessions
+            .revoke_all_for_subject("owner-sub", now)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // 2. Worker tokens: cross-org rejection, lookup, revoke, out-of-band purge.
+    let cross_org_token = WorkerTokenRecord::new(
+        CredentialId::new("wtok_cross").unwrap(),
+        [0x55u8; 32],
+        org_b,
+        agent_a.clone(),
+        Some("invalid cross org".into()),
+        now,
+        now + ChronoDuration::hours(1),
+    );
+    assert!(matches!(
+        worker_tokens.insert(cross_org_token).await,
+        Err(AuthStoreError::Storage(_))
+    ));
+
+    let tok_live_id = CredentialId::new("wtok_live").unwrap();
+    let tok_live_hash = [0x66u8; 32];
+    let tok_expired_id = CredentialId::new("wtok_expired").unwrap();
+    worker_tokens
+        .insert(WorkerTokenRecord::new(
+            tok_live_id.clone(),
+            tok_live_hash,
+            org_a.clone(),
+            agent_a.clone(),
+            Some("bridge".into()),
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+    worker_tokens
+        .insert(WorkerTokenRecord::new(
+            tok_expired_id.clone(),
+            [0x77u8; 32],
+            org_a.clone(),
+            agent_a.clone(),
+            None,
+            now - ChronoDuration::hours(2),
+            now - ChronoDuration::seconds(5),
+        ))
+        .await
+        .unwrap();
+
+    assert!(
+        worker_tokens
+            .find_by_token_hash(&tok_live_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(worker_tokens.revoke(&tok_live_id, now).await.unwrap());
+    assert!(
+        worker_tokens
+            .find_by_token_hash(&tok_live_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(worker_tokens.purge_expired(now).await.unwrap(), 1);
+    assert!(
+        worker_tokens
+            .find_by_id(&tok_expired_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        worker_tokens
+            .find_by_id(&tok_live_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+
+    // 3. End-to-end Axum router smoke test wired with AppState::with_postgres.
+    let config = Arc::new(ServerConfig::from_map(&Default::default()).unwrap());
+    let state = AppState::with_postgres(config, db.pool.clone());
+    let issued = state
+        .auth
+        .issue_worker_token(org_a, agent_a.clone(), Some("e2e".into()), Some(3600))
+        .await
+        .unwrap();
+    let app = build_router(state).unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/worker/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", issued.bearer_token.expose()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["agent_id"], agent_a.as_str());
+
+    db.cleanup().await;
+}

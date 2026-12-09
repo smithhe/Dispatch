@@ -1,0 +1,1004 @@
+//! Goals, routines, tickets, execution runs, stop controls, and startup lock rehydration.
+
+use chrono::{DateTime, Utc};
+use dispatch_core::execution::{PersistedExecutionState, PersistedTicketBinding};
+use dispatch_core::{
+    AgentId, BlockerState, ExecutionError, ExecutionId, ExecutionLocks, ExecutionRecord, GoalId,
+    GoalUsage, HostId, OrgId, ProjectId, StopControl, StopScope, TicketId, TicketWorkflow,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
+
+use super::{
+    DbError, execution_outcome_from_str, execution_outcome_to_str, map_write_error,
+    stop_scope_from_str, stop_scope_to_str, ticket_kind_from_str, ticket_kind_to_str,
+    ticket_stage_from_str,
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    #[default]
+    Active,
+    Paused,
+    Completed,
+    Cancelled,
+}
+
+impl GoalStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DbError> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "paused" => Ok(Self::Paused),
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(DbError::InvalidData(format!(
+                "unknown goal status `{other}`"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalRecord {
+    pub id: GoalId,
+    pub org_id: OrgId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub description: String,
+    pub status: GoalStatus,
+    pub usage: GoalUsage,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRecord {
+    pub id: String,
+    pub org_id: OrgId,
+    pub project_id: ProjectId,
+    pub goal_id: Option<GoalId>,
+    pub assigned_agent_id: Option<AgentId>,
+    pub name: String,
+    pub schedule_cron: String,
+    pub prompt_template: String,
+    pub enabled: bool,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRecord {
+    pub id: TicketId,
+    pub org_id: OrgId,
+    pub project_id: ProjectId,
+    pub goal_id: GoalId,
+    pub parent_ticket_id: Option<TicketId>,
+    pub assigned_agent_id: Option<AgentId>,
+    pub linear_issue_id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub workflow: TicketWorkflow,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersistedStopControls {
+    pub goals: Vec<(GoalId, StopControl)>,
+    pub tickets: Vec<(TicketId, StopControl)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkRepository {
+    pool: PgPool,
+}
+
+impl WorkRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn create_goal(&self, goal: &GoalRecord) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO goals (
+                id,
+                org_id,
+                project_id,
+                title,
+                description,
+                status,
+                active_secs,
+                attempts,
+                review_rounds,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "#,
+        )
+        .bind(goal.id.as_str())
+        .bind(goal.org_id.as_str())
+        .bind(goal.project_id.as_str())
+        .bind(&goal.title)
+        .bind(&goal.description)
+        .bind(goal.status.as_str())
+        .bind(goal.usage.active_secs)
+        .bind(goal.usage.attempts)
+        .bind(goal.usage.review_rounds)
+        .bind(goal.created_at)
+        .bind(goal.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(())
+    }
+
+    pub async fn get_goal(&self, goal_id: &GoalId) -> Result<Option<GoalRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, title, description, status,
+                active_secs, attempts, review_rounds, created_at, updated_at
+            FROM goals
+            WHERE id = $1
+            "#,
+        )
+        .bind(goal_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(map_goal_row).transpose()
+    }
+
+    pub async fn list_goals_for_org(&self, org_id: &OrgId) -> Result<Vec<GoalRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, title, description, status,
+                active_secs, attempts, review_rounds, created_at, updated_at
+            FROM goals
+            WHERE org_id = $1
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_goal_row).collect()
+    }
+
+    pub async fn update_goal_status(
+        &self,
+        goal_id: &GoalId,
+        status: GoalStatus,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE goals
+            SET status = $2, updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(goal_id.as_str())
+        .bind(status.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn record_goal_usage(
+        &self,
+        goal_id: &GoalId,
+        usage: GoalUsage,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE goals
+            SET active_secs = $2, attempts = $3, review_rounds = $4, updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(goal_id.as_str())
+        .bind(usage.active_secs)
+        .bind(usage.attempts)
+        .bind(usage.review_rounds)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO routines (
+                id,
+                org_id,
+                project_id,
+                goal_id,
+                assigned_agent_id,
+                name,
+                schedule_cron,
+                prompt_template,
+                enabled,
+                last_run_at,
+                next_run_at,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            "#,
+        )
+        .bind(&routine.id)
+        .bind(routine.org_id.as_str())
+        .bind(routine.project_id.as_str())
+        .bind(routine.goal_id.as_ref().map(GoalId::as_str))
+        .bind(routine.assigned_agent_id.as_ref().map(AgentId::as_str))
+        .bind(&routine.name)
+        .bind(&routine.schedule_cron)
+        .bind(&routine.prompt_template)
+        .bind(routine.enabled)
+        .bind(routine.last_run_at)
+        .bind(routine.next_run_at)
+        .bind(routine.created_at)
+        .bind(routine.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(())
+    }
+
+    pub async fn get_routine(&self, routine_id: &str) -> Result<Option<RoutineRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, assigned_agent_id, name,
+                schedule_cron, prompt_template, enabled, last_run_at, next_run_at,
+                created_at, updated_at
+            FROM routines
+            WHERE id = $1
+            "#,
+        )
+        .bind(routine_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(map_routine_row).transpose()
+    }
+
+    pub async fn list_routines_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<RoutineRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, assigned_agent_id, name,
+                schedule_cron, prompt_template, enabled, last_run_at, next_run_at,
+                created_at, updated_at
+            FROM routines
+            WHERE org_id = $1
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_routine_row).collect()
+    }
+
+    pub async fn set_routine_enabled(
+        &self,
+        routine_id: &str,
+        enabled: bool,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE routines
+            SET enabled = $2, updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(routine_id)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn record_routine_run(
+        &self,
+        routine_id: &str,
+        last_run_at: DateTime<Utc>,
+        next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE routines
+            SET last_run_at = $2, next_run_at = $3, updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(routine_id)
+        .bind(last_run_at)
+        .bind(next_run_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn create_ticket(&self, ticket: &TicketRecord) -> Result<(), DbError> {
+        let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
+
+        sqlx::query(
+            r#"
+            INSERT INTO tickets (
+                id,
+                org_id,
+                project_id,
+                goal_id,
+                parent_ticket_id,
+                assigned_agent_id,
+                linear_issue_id,
+                title,
+                description,
+                kind,
+                stage,
+                blocker_reason,
+                blocker_owner,
+                blocker_next_action,
+                blocker_prior_stage,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+            "#,
+        )
+        .bind(ticket.id.as_str())
+        .bind(ticket.org_id.as_str())
+        .bind(ticket.project_id.as_str())
+        .bind(ticket.goal_id.as_str())
+        .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
+        .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
+        .bind(ticket.linear_issue_id.as_deref())
+        .bind(&ticket.title)
+        .bind(&ticket.description)
+        .bind(ticket_kind_to_str(ticket.workflow.kind()))
+        .bind(ticket.workflow.stage().as_str())
+        .bind(b_reason)
+        .bind(b_owner)
+        .bind(b_next)
+        .bind(b_prior)
+        .bind(ticket.created_at)
+        .bind(ticket.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(())
+    }
+
+    pub async fn get_ticket(&self, ticket_id: &TicketId) -> Result<Option<TicketRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE id = $1
+            "#,
+        )
+        .bind(ticket_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(map_ticket_row).transpose()
+    }
+
+    pub async fn list_tickets_for_goal(
+        &self,
+        goal_id: &GoalId,
+    ) -> Result<Vec<TicketRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE goal_id = $1
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(goal_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_ticket_row).collect()
+    }
+
+    pub async fn update_ticket_workflow(
+        &self,
+        ticket_id: &TicketId,
+        workflow: &TicketWorkflow,
+    ) -> Result<bool, DbError> {
+        let (b_reason, b_owner, b_next, b_prior) = split_blocker(workflow.blocker());
+        let res = sqlx::query(
+            r#"
+            UPDATE tickets
+            SET
+                kind = $2,
+                stage = $3,
+                blocker_reason = $4,
+                blocker_owner = $5,
+                blocker_next_action = $6,
+                blocker_prior_stage = $7,
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(ticket_id.as_str())
+        .bind(ticket_kind_to_str(workflow.kind()))
+        .bind(workflow.stage().as_str())
+        .bind(b_reason)
+        .bind(b_owner)
+        .bind(b_next)
+        .bind(b_prior)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn assign_ticket_agent(
+        &self,
+        ticket_id: &TicketId,
+        agent_id: Option<&AgentId>,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE tickets
+            SET assigned_agent_id = $2, updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(ticket_id.as_str())
+        .bind(agent_id.map(AgentId::as_str))
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Inserts a new [`ExecutionRecord`]. PostgreSQL partial unique indexes fail closed with
+    /// [`DbError::ActiveExecutionConflict`] if the agent, ticket, or shared host already holds
+    /// an active (`Running`, `Cancelling`, or `UnknownHold`) execution.
+    pub async fn insert_execution_run(&self, record: &ExecutionRecord) -> Result<(), DbError> {
+        let ancestors: Vec<String> = record
+            .ancestor_ticket_ids()
+            .iter()
+            .map(|id| id.as_str().to_string())
+            .collect();
+        let finished_at: Option<DateTime<Utc>> = record.outcome().is_terminal().then(Utc::now);
+
+        sqlx::query(
+            r#"
+            INSERT INTO execution_runs (
+                id,
+                org_id,
+                goal_id,
+                ticket_id,
+                ancestor_ticket_ids,
+                agent_id,
+                host_id,
+                outcome,
+                stop_requested,
+                hold_reason,
+                reconciliation_note,
+                finished_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            "#,
+        )
+        .bind(record.execution_id().as_str())
+        .bind(record.org_id().as_str())
+        .bind(record.goal_id().as_str())
+        .bind(record.ticket_id().as_str())
+        .bind(&ancestors)
+        .bind(record.agent_id().as_str())
+        .bind(record.host_id().map(HostId::as_str))
+        .bind(execution_outcome_to_str(record.outcome()))
+        .bind(record.stop_requested().map(stop_scope_to_str))
+        .bind(record.hold_reason())
+        .bind(record.reconciliation_note())
+        .bind(finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(())
+    }
+
+    /// Persists an updated [`ExecutionRecord`] transition (e.g. `Running -> Cancelling`,
+    /// `UnknownHold`, or confirmed terminal completion/reconciliation).
+    pub async fn update_execution_run(&self, record: &ExecutionRecord) -> Result<bool, DbError> {
+        let finished_at: Option<DateTime<Utc>> = record.outcome().is_terminal().then(Utc::now);
+        let res = sqlx::query(
+            r#"
+            UPDATE execution_runs
+            SET
+                outcome = $2,
+                stop_requested = $3,
+                hold_reason = $4,
+                reconciliation_note = $5,
+                finished_at = COALESCE(finished_at, $6),
+                updated_at = NOW()
+            WHERE id = $1
+            "#,
+        )
+        .bind(record.execution_id().as_str())
+        .bind(execution_outcome_to_str(record.outcome()))
+        .bind(record.stop_requested().map(stop_scope_to_str))
+        .bind(record.hold_reason())
+        .bind(record.reconciliation_note())
+        .bind(finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn get_execution_run(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<ExecutionRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
+            FROM execution_runs
+            WHERE id = $1
+            "#,
+        )
+        .bind(execution_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(map_execution_row).transpose()
+    }
+
+    pub async fn list_active_execution_runs(&self) -> Result<Vec<ExecutionRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
+            FROM execution_runs
+            WHERE outcome IN ('running', 'cancelling', 'unknown_hold')
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_execution_row).collect()
+    }
+
+    pub async fn list_execution_runs_for_ticket(
+        &self,
+        ticket_id: &TicketId,
+    ) -> Result<Vec<ExecutionRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
+            FROM execution_runs
+            WHERE ticket_id = $1
+            ORDER BY started_at ASC, id ASC
+            "#,
+        )
+        .bind(ticket_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_execution_row).collect()
+    }
+
+    pub async fn set_goal_stop(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+        control: &StopControl,
+    ) -> Result<(), DbError> {
+        if control.scope() != StopScope::Goal {
+            return Err(ExecutionError::InvalidStopScope {
+                expected: StopScope::Goal,
+                actual: control.scope(),
+            }
+            .into());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO stop_controls (org_id, scope, goal_id, reason)
+            VALUES ($1, 'goal', $2, $3)
+            ON CONFLICT (goal_id) WHERE scope = 'goal' DO UPDATE SET
+                reason = EXCLUDED.reason,
+                updated_at = NOW()
+            WHERE stop_controls.org_id = EXCLUDED.org_id
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(goal_id.as_str())
+        .bind(control.reason())
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)
+        .and_then(|res| {
+            if res.rows_affected() == 0 {
+                Err(DbError::Conflict(format!(
+                    "goal stop control `{goal_id}` org mismatch"
+                )))
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(())
+    }
+
+    pub async fn clear_goal_stop(&self, goal_id: &GoalId) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM stop_controls
+            WHERE scope = 'goal' AND goal_id = $1
+            "#,
+        )
+        .bind(goal_id.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn set_ticket_stop(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        control: &StopControl,
+    ) -> Result<(), DbError> {
+        if control.scope() != StopScope::Ticket {
+            return Err(ExecutionError::InvalidStopScope {
+                expected: StopScope::Ticket,
+                actual: control.scope(),
+            }
+            .into());
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO stop_controls (org_id, scope, ticket_id, reason)
+            VALUES ($1, 'ticket', $2, $3)
+            ON CONFLICT (ticket_id) WHERE scope = 'ticket' DO UPDATE SET
+                reason = EXCLUDED.reason,
+                updated_at = NOW()
+            WHERE stop_controls.org_id = EXCLUDED.org_id
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .bind(control.reason())
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)
+        .and_then(|res| {
+            if res.rows_affected() == 0 {
+                Err(DbError::Conflict(format!(
+                    "ticket stop control `{ticket_id}` org mismatch"
+                )))
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(())
+    }
+
+    pub async fn clear_ticket_stop(&self, ticket_id: &TicketId) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM stop_controls
+            WHERE scope = 'ticket' AND ticket_id = $1
+            "#,
+        )
+        .bind(ticket_id.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_stop_controls(&self) -> Result<PersistedStopControls, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT scope, goal_id, ticket_id, reason
+            FROM stop_controls
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        parse_stop_control_rows(&rows)
+    }
+
+    /// Rehydrates [`ExecutionLocks`] from a single `REPEATABLE READ READ ONLY` PostgreSQL
+    /// snapshot of goals, tickets, active (or all) execution runs, and durable stop controls.
+    pub async fn rehydrate_execution_locks(
+        &self,
+        include_terminal_history: bool,
+    ) -> Result<ExecutionLocks, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+
+        let goal_rows = sqlx::query("SELECT id, org_id FROM goals ORDER BY id ASC")
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut goal_orgs = Vec::with_capacity(goal_rows.len());
+        for row in goal_rows {
+            goal_orgs.push((
+                GoalId::new(row.try_get::<String, _>("id")?)?,
+                OrgId::new(row.try_get::<String, _>("org_id")?)?,
+            ));
+        }
+
+        let ticket_rows = sqlx::query(
+            r#"
+            SELECT id, org_id, goal_id, parent_ticket_id
+            FROM tickets
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut tickets = Vec::with_capacity(ticket_rows.len());
+        for row in ticket_rows {
+            tickets.push(PersistedTicketBinding {
+                ticket_id: TicketId::new(row.try_get::<String, _>("id")?)?,
+                org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+                goal_id: GoalId::new(row.try_get::<String, _>("goal_id")?)?,
+                parent_ticket_id: row
+                    .try_get::<Option<String>, _>("parent_ticket_id")?
+                    .map(TicketId::new)
+                    .transpose()?,
+            });
+        }
+
+        let exec_sql = if include_terminal_history {
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
+            FROM execution_runs
+            ORDER BY started_at ASC, id ASC
+            "#
+        } else {
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
+            FROM execution_runs
+            WHERE outcome IN ('running', 'cancelling', 'unknown_hold')
+            ORDER BY started_at ASC, id ASC
+            "#
+        };
+        let exec_rows = sqlx::query(exec_sql).fetch_all(&mut *tx).await?;
+        let mut executions = Vec::with_capacity(exec_rows.len());
+        for row in &exec_rows {
+            executions.push(map_execution_row(row)?);
+        }
+
+        let stop_rows = sqlx::query(
+            r#"
+            SELECT scope, goal_id, ticket_id, reason
+            FROM stop_controls
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let stop_controls = parse_stop_control_rows(&stop_rows)?;
+
+        tx.commit().await?;
+
+        Ok(ExecutionLocks::from_persisted(PersistedExecutionState {
+            goal_orgs,
+            tickets,
+            executions,
+            stopped_goals: stop_controls.goals,
+            stopped_tickets: stop_controls.tickets,
+        })?)
+    }
+}
+
+fn split_blocker(
+    blocker: Option<&BlockerState>,
+) -> (Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
+    match blocker {
+        Some(b) => (
+            Some(b.reason.as_str()),
+            Some(b.owner.as_str()),
+            Some(b.next_action.as_str()),
+            Some(b.prior_stage.as_str()),
+        ),
+        None => (None, None, None, None),
+    }
+}
+
+fn map_goal_row(row: &sqlx::postgres::PgRow) -> Result<GoalRecord, DbError> {
+    Ok(GoalRecord {
+        id: GoalId::new(row.try_get::<String, _>("id")?)?,
+        org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+        title: row.try_get("title")?,
+        description: row.try_get("description")?,
+        status: GoalStatus::parse(&row.try_get::<String, _>("status")?)?,
+        usage: GoalUsage {
+            active_secs: row.try_get("active_secs")?,
+            attempts: row.try_get("attempts")?,
+            review_rounds: row.try_get("review_rounds")?,
+        },
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_routine_row(row: &sqlx::postgres::PgRow) -> Result<RoutineRecord, DbError> {
+    Ok(RoutineRecord {
+        id: row.try_get("id")?,
+        org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+        goal_id: row
+            .try_get::<Option<String>, _>("goal_id")?
+            .map(GoalId::new)
+            .transpose()?,
+        assigned_agent_id: row
+            .try_get::<Option<String>, _>("assigned_agent_id")?
+            .map(AgentId::new)
+            .transpose()?,
+        name: row.try_get("name")?,
+        schedule_cron: row.try_get("schedule_cron")?,
+        prompt_template: row.try_get("prompt_template")?,
+        enabled: row.try_get("enabled")?,
+        last_run_at: row.try_get("last_run_at")?,
+        next_run_at: row.try_get("next_run_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord, DbError> {
+    let kind = ticket_kind_from_str(&row.try_get::<String, _>("kind")?)?;
+    let stage = ticket_stage_from_str(&row.try_get::<String, _>("stage")?)?;
+    let b_reason: Option<String> = row.try_get("blocker_reason")?;
+    let b_owner: Option<String> = row.try_get("blocker_owner")?;
+    let b_next: Option<String> = row.try_get("blocker_next_action")?;
+    let b_prior: Option<String> = row.try_get("blocker_prior_stage")?;
+
+    let blocker = match (b_reason, b_owner, b_next, b_prior) {
+        (Some(reason), Some(owner), Some(next_action), Some(prior_raw)) => Some(BlockerState {
+            reason,
+            owner,
+            next_action,
+            prior_stage: ticket_stage_from_str(&prior_raw)?,
+        }),
+        (None, None, None, None) => None,
+        _ => {
+            return Err(DbError::InvalidData(
+                "partially populated blocker columns on ticket row".to_string(),
+            ));
+        }
+    };
+
+    let workflow = TicketWorkflow::restore(stage, kind, blocker)?;
+
+    Ok(TicketRecord {
+        id: TicketId::new(row.try_get::<String, _>("id")?)?,
+        org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+        goal_id: GoalId::new(row.try_get::<String, _>("goal_id")?)?,
+        parent_ticket_id: row
+            .try_get::<Option<String>, _>("parent_ticket_id")?
+            .map(TicketId::new)
+            .transpose()?,
+        assigned_agent_id: row
+            .try_get::<Option<String>, _>("assigned_agent_id")?
+            .map(AgentId::new)
+            .transpose()?,
+        linear_issue_id: row.try_get("linear_issue_id")?,
+        title: row.try_get("title")?,
+        description: row.try_get("description")?,
+        workflow,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionRecord, DbError> {
+    let ancestor_raw: Vec<String> = row.try_get("ancestor_ticket_ids")?;
+    let mut ancestors = Vec::with_capacity(ancestor_raw.len());
+    for raw in ancestor_raw {
+        ancestors.push(TicketId::new(raw)?);
+    }
+
+    let outcome = execution_outcome_from_str(&row.try_get::<String, _>("outcome")?)?;
+    let stop_requested = row
+        .try_get::<Option<String>, _>("stop_requested")?
+        .map(|s| stop_scope_from_str(&s))
+        .transpose()?;
+
+    Ok(ExecutionRecord::from_persisted(
+        ExecutionId::new(row.try_get::<String, _>("id")?)?,
+        OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        GoalId::new(row.try_get::<String, _>("goal_id")?)?,
+        TicketId::new(row.try_get::<String, _>("ticket_id")?)?,
+        ancestors,
+        AgentId::new(row.try_get::<String, _>("agent_id")?)?,
+        row.try_get::<Option<String>, _>("host_id")?
+            .map(HostId::new)
+            .transpose()?,
+        outcome,
+        stop_requested,
+        row.try_get("hold_reason")?,
+        row.try_get("reconciliation_note")?,
+    )?)
+}
+
+fn parse_stop_control_rows(
+    rows: &[sqlx::postgres::PgRow],
+) -> Result<PersistedStopControls, DbError> {
+    let mut controls = PersistedStopControls::default();
+    for row in rows {
+        let scope = stop_scope_from_str(&row.try_get::<String, _>("scope")?)?;
+        let reason: String = row.try_get("reason")?;
+        let control = StopControl::new(scope, reason)?;
+        match scope {
+            StopScope::Goal => {
+                let goal_id = row
+                    .try_get::<Option<String>, _>("goal_id")?
+                    .ok_or_else(|| {
+                        DbError::InvalidData("goal stop control missing goal_id".to_string())
+                    })?;
+                controls.goals.push((GoalId::new(goal_id)?, control));
+            }
+            StopScope::Ticket => {
+                let ticket_id =
+                    row.try_get::<Option<String>, _>("ticket_id")?
+                        .ok_or_else(|| {
+                            DbError::InvalidData(
+                                "ticket stop control missing ticket_id".to_string(),
+                            )
+                        })?;
+                controls.tickets.push((TicketId::new(ticket_id)?, control));
+            }
+        }
+    }
+    Ok(controls)
+}
