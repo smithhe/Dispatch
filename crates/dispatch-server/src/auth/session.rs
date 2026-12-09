@@ -146,8 +146,8 @@ struct InMemorySessionIndex {
 
 /// Reference in-memory [`SessionStore`] for development and offline integration tests.
 ///
-/// Uses an `O(1)` SHA-256 digest index paired with constant-time digest verification and
-/// prunes expired and revoked entries on [`SessionStore::purge_expired`].
+/// Uses an `O(1)` SHA-256 digest index paired with constant-time digest verification, lazily
+/// prunes expired entries on insert, and retains unexpired revoked records until `expires_at`.
 #[derive(Default)]
 pub struct InMemorySessionStore {
     inner: RwLock<InMemorySessionIndex>,
@@ -179,6 +179,19 @@ impl fmt::Debug for InMemorySessionStore {
 impl SessionStore for InMemorySessionStore {
     async fn create(&self, session: OwnerSession) -> Result<(), AuthStoreError> {
         let mut guard = self.inner.write().await;
+        let now = session.created_at;
+        let mut expired_hashes = Vec::new();
+        guard.by_id.retain(|_, existing| {
+            let keep = existing.expires_at > now;
+            if !keep {
+                expired_hashes.push(*existing.token_hash());
+            }
+            keep
+        });
+        for hash in expired_hashes {
+            guard.by_hash.remove(&hash);
+        }
+
         if guard.by_id.contains_key(&session.session_id)
             || guard.by_hash.contains_key(session.token_hash())
         {
@@ -257,7 +270,7 @@ impl SessionStore for InMemorySessionStore {
         let before = guard.by_id.len();
         let mut expired_hashes = Vec::new();
         guard.by_id.retain(|_, session| {
-            let keep = session.is_active_at(now);
+            let keep = session.expires_at > now;
             if !keep {
                 expired_hashes.push(*session.token_hash());
             }

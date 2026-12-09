@@ -81,6 +81,18 @@ pub struct OidcConfig {
     pub allowed_subject: Option<String>,
 }
 
+impl OidcConfig {
+    /// Returns true only when OIDC is fully configured for fail-closed single-owner login
+    /// (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, and `OIDC_ALLOWED_SUBJECT` are all non-empty).
+    pub fn is_configured(&self) -> bool {
+        let non_empty =
+            |v: &Option<String>| v.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+        non_empty(&self.issuer_url)
+            && non_empty(&self.client_id)
+            && non_empty(&self.allowed_subject)
+    }
+}
+
 /// Top-level Dispatch server configuration loaded from environment variables.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {

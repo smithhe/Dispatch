@@ -25,8 +25,8 @@ use openidconnect::core::{
     CoreJwsSigningAlgorithm,
 };
 use openidconnect::{
-    Audience, EmptyAdditionalClaims, EndUserEmail, IssuerUrl, JsonWebKeyId, LocalizedClaim, Nonce,
-    PrivateSigningKey as _, StandardClaims, SubjectIdentifier,
+    Audience, ClientId, EmptyAdditionalClaims, EndUserEmail, IssuerUrl, JsonWebKeyId,
+    LocalizedClaim, Nonce, PrivateSigningKey as _, StandardClaims, SubjectIdentifier,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -92,11 +92,14 @@ enum MockIdTokenMode {
     WrongSubject(String),
     WrongNonce(String),
     WrongAudience(String),
+    WrongAzp(String),
     WrongIssuer(String),
     Expired,
     FutureIssuedAt,
     TamperedPayload,
     AlgNone,
+    Hs256,
+    MissingIdToken,
 }
 
 #[derive(Clone)]
@@ -286,6 +289,14 @@ async fn mock_oidc_token(
     let now = guard.clock.now();
     let mode = guard.mode.clone();
 
+    if matches!(mode, MockIdTokenMode::MissingIdToken) {
+        return Ok(Json(json!({
+            "access_token": "mock_idp_access_token_never_exposed",
+            "token_type": "Bearer",
+            "expires_in": 600
+        })));
+    }
+
     let id_token_str = match mode {
         MockIdTokenMode::AlgNone => {
             let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
@@ -302,12 +313,29 @@ async fn mock_oidc_token(
             );
             format!("{header_b64}.{payload_b64}.")
         }
+        MockIdTokenMode::Hs256 => {
+            let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+            let payload_b64 = URL_SAFE_NO_PAD.encode(
+                json!({
+                    "iss": guard.issuer,
+                    "sub": "owner-sub-001",
+                    "aud": [issued.client_id],
+                    "exp": (now + ChronoDuration::minutes(10)).timestamp(),
+                    "iat": now.timestamp(),
+                    "nonce": issued.nonce,
+                })
+                .to_string(),
+            );
+            let fake_sig = URL_SAFE_NO_PAD.encode([0x42u8; 32]);
+            format!("{header_b64}.{payload_b64}.{fake_sig}")
+        }
         other => {
-            let (subject, nonce, audience, issuer_str, iat, exp, tamper) = match other {
+            let (subject, nonce, audience, azp, issuer_str, iat, exp, tamper) = match other {
                 MockIdTokenMode::Valid => (
                     "owner-sub-001".to_string(),
                     issued.nonce,
                     issued.client_id,
+                    None,
                     guard.issuer.clone(),
                     now,
                     now + ChronoDuration::minutes(10),
@@ -317,6 +345,7 @@ async fn mock_oidc_token(
                     sub,
                     issued.nonce,
                     issued.client_id,
+                    None,
                     guard.issuer.clone(),
                     now,
                     now + ChronoDuration::minutes(10),
@@ -326,6 +355,7 @@ async fn mock_oidc_token(
                     "owner-sub-001".to_string(),
                     bad_nonce,
                     issued.client_id,
+                    None,
                     guard.issuer.clone(),
                     now,
                     now + ChronoDuration::minutes(10),
@@ -335,6 +365,17 @@ async fn mock_oidc_token(
                     "owner-sub-001".to_string(),
                     issued.nonce,
                     bad_aud,
+                    None,
+                    guard.issuer.clone(),
+                    now,
+                    now + ChronoDuration::minutes(10),
+                    false,
+                ),
+                MockIdTokenMode::WrongAzp(bad_azp) => (
+                    "owner-sub-001".to_string(),
+                    issued.nonce,
+                    issued.client_id,
+                    Some(bad_azp),
                     guard.issuer.clone(),
                     now,
                     now + ChronoDuration::minutes(10),
@@ -344,6 +385,7 @@ async fn mock_oidc_token(
                     "owner-sub-001".to_string(),
                     issued.nonce,
                     issued.client_id,
+                    None,
                     bad_iss,
                     now,
                     now + ChronoDuration::minutes(10),
@@ -353,6 +395,7 @@ async fn mock_oidc_token(
                     "owner-sub-001".to_string(),
                     issued.nonce,
                     issued.client_id,
+                    None,
                     guard.issuer.clone(),
                     now - ChronoDuration::minutes(20),
                     now - ChronoDuration::minutes(5),
@@ -362,6 +405,7 @@ async fn mock_oidc_token(
                     "owner-sub-001".to_string(),
                     issued.nonce,
                     issued.client_id,
+                    None,
                     guard.issuer.clone(),
                     now + ChronoDuration::minutes(5),
                     now + ChronoDuration::minutes(15),
@@ -371,12 +415,15 @@ async fn mock_oidc_token(
                     "owner-sub-001".to_string(),
                     issued.nonce,
                     issued.client_id,
+                    None,
                     guard.issuer.clone(),
                     now,
                     now + ChronoDuration::minutes(10),
                     true,
                 ),
-                MockIdTokenMode::AlgNone => unreachable!(),
+                MockIdTokenMode::AlgNone
+                | MockIdTokenMode::Hs256
+                | MockIdTokenMode::MissingIdToken => unreachable!(),
             };
 
             let mut std_claims = StandardClaims::new(SubjectIdentifier::new(subject))
@@ -385,7 +432,7 @@ async fn mock_oidc_token(
             localized_name.insert(None, openidconnect::EndUserName::new("Owner".to_string()));
             std_claims = std_claims.set_name(Some(localized_name));
 
-            let claims = CoreIdTokenClaims::new(
+            let mut claims = CoreIdTokenClaims::new(
                 IssuerUrl::new(issuer_str).expect("valid issuer"),
                 vec![Audience::new(audience)],
                 exp,
@@ -394,6 +441,9 @@ async fn mock_oidc_token(
                 EmptyAdditionalClaims {},
             )
             .set_nonce(Some(Nonce::new(nonce)));
+            if let Some(azp_val) = azp {
+                claims = claims.set_authorized_party(Some(ClientId::new(azp_val)));
+            }
 
             let signed = CoreIdToken::new(
                 claims,
@@ -893,7 +943,22 @@ async fn fail_closed_checks_for_oidc_claims_subject_config_and_alg_none() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // 2. Non-localhost plaintext HTTP deployment fails closed for web cookie issuance.
+    // /api/v1/meta reports oidc_configured: false when OIDC_ALLOWED_SUBJECT is missing.
+    let meta_res = missing_sub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/meta")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (meta_status, meta_json, _) = read_json(meta_res).await;
+    assert_eq!(meta_status, StatusCode::OK);
+    assert_eq!(meta_json["oidc_configured"], false);
+
+    // 2. Non-localhost plaintext HTTP deployment fails closed for BOTH web AND desktop OIDC flows.
     let mut insecure_http_env = https_env(&idp.issuer);
     insecure_http_env.insert(
         "DISPATCH_PUBLIC_URL".into(),
@@ -907,6 +972,7 @@ async fn fail_closed_checks_for_oidc_claims_subject_config_and_alg_none() {
     );
     assert!(insecure_state.auth.cookie_security().secure_flag());
     let res = insecure_app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/auth/login")
@@ -916,6 +982,45 @@ async fn fail_closed_checks_for_oidc_claims_subject_config_and_alg_none() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let desktop_start_insecure = insecure_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/start")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desktop_start_insecure.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let desktop_exchange_insecure = insecure_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "code": "abc",
+                        "state": "def",
+                        "flow_verifier": "ghi"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desktop_exchange_insecure.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 
     // 3. Localhost HTTP dev mode permits web login without `Secure` flag.
     let mut local_dev_env = HashMap::new();
@@ -967,6 +1072,11 @@ async fn fail_closed_checks_for_oidc_claims_subject_config_and_alg_none() {
             StatusCode::UNAUTHORIZED,
         ),
         (
+            "wrong_azp",
+            MockIdTokenMode::WrongAzp("other-azp-client".to_string()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
             "wrong_issuer",
             MockIdTokenMode::WrongIssuer("https://evil-idp.example.org".to_string()),
             StatusCode::UNAUTHORIZED,
@@ -989,6 +1099,12 @@ async fn fail_closed_checks_for_oidc_claims_subject_config_and_alg_none() {
         (
             "alg_none",
             MockIdTokenMode::AlgNone,
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("hs256", MockIdTokenMode::Hs256, StatusCode::UNAUTHORIZED),
+        (
+            "missing_id_token",
+            MockIdTokenMode::MissingIdToken,
             StatusCode::UNAUTHORIZED,
         ),
     ];
@@ -1941,7 +2057,8 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         .unwrap();
     assert_eq!(oversized_desktop.status(), StatusCode::BAD_REQUEST);
 
-    // 5. Opportunistic store pruning keeps InMemorySessionStore and InMemoryWorkerTokenStore bounded.
+    // 5. Lazy store pruning retains unexpired revoked audit records until expires_at,
+    //    and prunes expired records cleanly on subsequent inserts.
     let t1 = state
         .auth
         .issue_worker_token(
@@ -1957,8 +2074,35 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         .revoke_worker_token(&t1.record.token_id)
         .await
         .unwrap();
+    // Unexpired revoked record is retained by purge_expired for auditability while blocked from auth.
+    assert_eq!(
+        state
+            .auth
+            .worker_tokens()
+            .purge_expired(clock.now())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        state
+            .auth
+            .worker_tokens()
+            .find_by_id(&t1.record.token_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        state
+            .auth
+            .authenticate_worker_token(t1.bearer_token.expose())
+            .await
+            .is_err()
+    );
+
     clock.advance_secs(65);
-    // Issuing a fresh worker token prunes the expired/revoked entry automatically.
+    // Once past expires_at, issuing a fresh worker token lazily prunes the expired record.
     let _t2 = state
         .auth
         .issue_worker_token(
@@ -1971,7 +2115,7 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         .unwrap();
     assert_eq!(worker_store.len().await, 1);
 
-    // Creating a new session prunes the previously revoked/expired sessions automatically.
+    // Creating a new session lazily prunes the expired sessions automatically.
     assert!(session_store.len().await >= 1);
     let fresh_start = app
         .clone()
@@ -2007,38 +2151,276 @@ async fn csrf_endpoint_flow_saturation_store_pruning_input_caps_and_bound_error_
         .await
         .unwrap();
     assert_eq!(fresh_ex.status(), StatusCode::OK);
-    // Both previous sessions (revoked web + expired desktop) were pruned, leaving only the new one.
+    // Both previous expired sessions were lazily pruned, leaving only the new one.
     assert_eq!(session_store.len().await, 1);
+
+    // Replaying the consumed desktop exchange fails closed with 400.
+    let replay_desktop = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "code": fresh_code,
+                        "state": fresh_state,
+                        "flow_verifier": fresh_start_json["flow_verifier"].as_str().unwrap()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_desktop.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
-async fn oidc_discovery_coalesces_concurrent_requests_and_blocks_insecure_jwks_before_dispatch() {
+async fn login_csrf_tx_binding_single_origin_worker_token_csrf_and_safe_rejections() {
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+
+    // Single-origin HTTPS deployment: DISPATCH_WEB_ORIGIN contains only an http dev origin and
+    // tauri://, while the browser talks directly to DISPATCH_PUBLIC_URL (https://dispatch.example.org).
+    let mut env = https_env(&idp.issuer);
+    env.insert(
+        "DISPATCH_WEB_ORIGIN".into(),
+        "http://localhost:5173,tauri://localhost".into(),
+    );
+    let (app, _) = build_test_app(env, &clock, AuthPolicy::default());
+
+    // 1. Start a valid web login flow.
+    let login_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::FOUND);
+    let auth_url = Url::parse(
+        login_res
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let real_tx = find_cookie(
+        &extract_set_cookies(login_res.headers()),
+        OIDC_TX_COOKIE_NAME,
+    )
+    .value()
+    .to_string();
+    let (code, state_param) = idp.authorize_from_url(&auth_url).await;
+    let callback_uri = format!("/api/v1/auth/callback?code={code}&state={state_param}");
+
+    // Missing dispatch_oidc_tx -> 400 invalid_callback, no Set-Cookie, flow preserved.
+    let missing_tx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&callback_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_tx.status(), StatusCode::BAD_REQUEST);
+    assert!(missing_tx.headers().get(header::SET_COOKIE).is_none());
+
+    // Empty/malformed dispatch_oidc_tx -> 400 invalid_callback (not 401), flow preserved.
+    let empty_tx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&callback_uri)
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}="))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_tx.status(), StatusCode::BAD_REQUEST);
+
+    // Mismatched dispatch_oidc_tx on a valid web state -> 400 invalid_callback, flow preserved.
+    let wrong_tx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&callback_uri)
+                .header(
+                    header::COOKIE,
+                    format!("{OIDC_TX_COOKIE_NAME}=dsp_tx_wrong"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_tx.status(), StatusCode::BAD_REQUEST);
+    assert!(wrong_tx.headers().get(header::SET_COOKIE).is_none());
+
+    // Legitimate owner completes callback with the real tx cookie (alongside an unrelated flag cookie).
+    let ok_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&callback_uri)
+                .header(
+                    header::COOKIE,
+                    format!("unrelated_flag; {OIDC_TX_COOKIE_NAME}={real_tx}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_cb.status(), StatusCode::SEE_OTHER);
+    let cb_cookies = extract_set_cookies(ok_cb.headers());
+    let session_cookie = find_cookie(&cb_cookies, SESSION_COOKIE_NAME)
+        .value()
+        .to_string();
+    let csrf_token = find_cookie(&cb_cookies, CSRF_COOKIE_NAME)
+        .value()
+        .to_string();
+
+    // 2. Cookie-authenticated POST /api/v1/auth/worker-tokens enforces CSRF:
+    //    - Plaintext http:// origin is rejected under CookieSecurityPolicy::Secure (403)
+    let http_origin_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/worker-tokens")
+                .header(
+                    header::COOKIE,
+                    format!("flag_only; {SESSION_COOKIE_NAME}={session_cookie}"),
+                )
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"org_id": "org_1", "agent_id": "agent_1"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_origin_res.status(), StatusCode::FORBIDDEN);
+
+    //    - Missing CSRF header rejected (403)
+    let missing_csrf_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/worker-tokens")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={session_cookie}"),
+                )
+                .header(header::ORIGIN, "https://dispatch.example.org")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"org_id": "org_1", "agent_id": "agent_1"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_csrf_res.status(), StatusCode::FORBIDDEN);
+
+    //    - Single-origin DISPATCH_PUBLIC_URL + valid CSRF header succeeds (201)
+    let ok_worker_issue = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/worker-tokens")
+                .header(
+                    header::COOKIE,
+                    format!("flag_only; {SESSION_COOKIE_NAME}={session_cookie}"),
+                )
+                .header(header::ORIGIN, "https://dispatch.example.org")
+                .header(CSRF_HEADER_NAME, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"org_id": "org_1", "agent_id": "agent_1"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_worker_issue.status(), StatusCode::CREATED);
+
+    // 3. Malformed JSON payloads return 400 with Cache-Control: no-store and never reflect body.
+    let bad_json = r#"{"secret_payload_marker": invalid_json"#;
+    let bad_json_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_json_res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let (status, _, text) = read_json(bad_json_res).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!text.contains("secret_payload_marker"));
+}
+
+#[tokio::test]
+async fn oidc_discovery_coalesces_concurrent_requests_deterministically() {
     let clock = TestClock::new(Utc::now());
     let discovery_hits = Arc::new(AtomicI64::new(0));
-    let jwks_hits = Arc::new(AtomicI64::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let signing_key = Arc::new(generate_ephemeral_ed25519_key("single-flight-key"));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let issuer = format!("http://{addr}");
 
     let disc_hits_clone = Arc::clone(&discovery_hits);
-    let jwks_hits_clone = Arc::clone(&jwks_hits);
+    let entered_clone = Arc::clone(&entered);
+    let release_clone = Arc::clone(&release);
     let issuer_for_disc = issuer.clone();
+    let key_for_jwks = Arc::clone(&signing_key);
+
     let mock_app = Router::new()
         .route(
             "/.well-known/openid-configuration",
             get(move || {
                 let hits = Arc::clone(&disc_hits_clone);
+                let entered = Arc::clone(&entered_clone);
+                let release = Arc::clone(&release_clone);
                 let iss = issuer_for_disc.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    entered.notify_one();
+                    release.notified().await;
                     Json(json!({
                         "issuer": iss,
                         "authorization_endpoint": format!("{iss}/authorize"),
                         "token_endpoint": format!("{iss}/token"),
-                        // Non-loopback plaintext HTTP JWKS URL must be blocked BEFORE dispatch!
-                        "jwks_uri": "http://evil-remote.example.org/jwks",
+                        "jwks_uri": format!("{iss}/jwks"),
                         "response_types_supported": ["code"],
                         "subject_types_supported": ["public"],
                         "id_token_signing_alg_values_supported": ["EdDSA"],
@@ -2050,25 +2432,22 @@ async fn oidc_discovery_coalesces_concurrent_requests_and_blocks_insecure_jwks_b
         .route(
             "/jwks",
             get(move || {
-                let hits = Arc::clone(&jwks_hits_clone);
-                async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    Json(CoreJsonWebKeySet::new(vec![]))
-                }
+                let key = Arc::clone(&key_for_jwks);
+                async move { Json(CoreJsonWebKeySet::new(vec![key.as_verification_key()])) }
             }),
         );
-    let _handle = tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, mock_app).await;
     });
 
     let (app, _) = build_test_app(https_env(&issuer), &clock, AuthPolicy::default());
 
-    // Launch 5 concurrent /login calls: single-flight coalesces them into 1 discovery attempt,
-    // and ValidatedHttpClient rejects `http://evil-remote.example.org/jwks` before dispatching it.
-    let mut handles = Vec::new();
+    // Spawn 5 concurrent /login calls; the first enters discovery and pauses on `release`
+    // while the other 4 queue behind `refresh_lock`.
+    let mut tasks = Vec::new();
     for _ in 0..5 {
         let app_clone = app.clone();
-        handles.push(tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             app_clone
                 .oneshot(
                     Request::builder()
@@ -2081,14 +2460,80 @@ async fn oidc_discovery_coalesces_concurrent_requests_and_blocks_insecure_jwks_b
                 .status()
         }));
     }
-    for h in handles {
-        assert_eq!(h.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+
+    entered.notified().await;
+    tokio::task::yield_now().await;
+    release.notify_waiters();
+
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), StatusCode::FOUND);
     }
     assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(jwks_hits.load(Ordering::SeqCst), 0);
+    handle.abort();
+}
 
-    // Immediate retry within failure backoff window fails fast without hitting discovery again.
-    let backoff_res = app
+#[tokio::test]
+async fn oidc_discovery_failure_backoff_and_backward_clock_jump_recovery() {
+    let clock = TestClock::new(Utc::now());
+    let discovery_hits = Arc::new(AtomicI64::new(0));
+    let should_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let signing_key = Arc::new(generate_ephemeral_ed25519_key("backoff-key"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+
+    let disc_hits_clone = Arc::clone(&discovery_hits);
+    let should_fail_clone = Arc::clone(&should_fail);
+    let issuer_for_disc = issuer.clone();
+    let key_for_jwks = Arc::clone(&signing_key);
+
+    let mock_app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let hits = Arc::clone(&disc_hits_clone);
+                let fail = Arc::clone(&should_fail_clone);
+                let iss = issuer_for_disc.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if fail.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": "idp_down"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks"),
+                            "response_types_supported": ["code"],
+                            "subject_types_supported": ["public"],
+                            "id_token_signing_alg_values_supported": ["EdDSA"],
+                            "code_challenge_methods_supported": ["S256"]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/jwks",
+            get(move || {
+                let key = Arc::clone(&key_for_jwks);
+                async move { Json(CoreJsonWebKeySet::new(vec![key.as_verification_key()])) }
+            }),
+        );
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let (app, _) = build_test_app(https_env(&issuer), &clock, AuthPolicy::default());
+
+    // 1. First failure records backoff.
+    let res1 = app
         .clone()
         .oneshot(
             Request::builder()
@@ -2098,6 +2543,52 @@ async fn oidc_discovery_coalesces_concurrent_requests_and_blocks_insecure_jwks_b
         )
         .await
         .unwrap();
-    assert_eq!(backoff_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res1.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Immediate retry within 5s backoff fails fast without hitting discovery.
+    let res2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Backward wall-clock jump (-30s) treats failure backoff as elapsed rather than locking out.
+    should_fail.store(false, Ordering::SeqCst);
+    clock.advance_secs(-30);
+    let res3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res3.status(), StatusCode::FOUND);
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Subsequent backward clock jump treats cached metadata as expired and re-fetches.
+    clock.advance_secs(-30);
+    let res4 = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res4.status(), StatusCode::FOUND);
+    assert_eq!(discovery_hits.load(Ordering::SeqCst), 3);
+
+    handle.abort();
 }

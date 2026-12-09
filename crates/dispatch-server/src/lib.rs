@@ -155,7 +155,7 @@ async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
         version: env!("CARGO_PKG_VERSION"),
         stages: TicketStage::ALL.to_vec(),
         runtimes: RuntimeKind::ALL.to_vec(),
-        oidc_configured: cfg.oidc.issuer_url.is_some() && cfg.oidc.client_id.is_some(),
+        oidc_configured: cfg.oidc.is_configured(),
         object_store_backend: cfg.object_store.backend,
         log_retention_days: cfg.object_store.log_retention_days,
         execution_guardrails: cfg.execution_guardrails,
@@ -186,6 +186,7 @@ mod tests {
             "https://id.example.internal".into(),
         );
         env.insert("OIDC_CLIENT_ID".into(), "dispatch-web".into());
+        env.insert("OIDC_ALLOWED_SUBJECT".into(), "owner-sub-test".into());
 
         let config = ServerConfig::from_map(&env).expect("valid test config");
         build_router(AppState::new(config)).expect("valid router")

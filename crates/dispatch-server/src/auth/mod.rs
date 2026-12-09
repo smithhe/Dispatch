@@ -124,7 +124,7 @@ pub enum AuthError {
     ForbiddenSubject,
     #[error("OIDC authentication is not configured or missing OIDC_ALLOWED_SUBJECT")]
     AuthUnavailable,
-    #[error("insecure non-localhost HTTP deployment cannot issue web session cookies")]
+    #[error("insecure non-localhost HTTP deployment cannot perform OIDC auth flows")]
     InsecureDeployment,
     #[error("too many pending authentication flows")]
     TooManyRequests,
@@ -174,7 +174,7 @@ impl IntoResponse for AuthError {
             Self::InsecureDeployment => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "insecure_deployment",
-                "Web session cookies require HTTPS outside localhost development.",
+                "OIDC authentication requires HTTPS outside localhost development.",
                 false,
             ),
             Self::TooManyRequests => (
@@ -341,7 +341,7 @@ impl AuthService {
         &self.worker_tokens
     }
 
-    fn ensure_web_cookie_deployment_safe(&self) -> Result<(), AuthError> {
+    fn ensure_deployment_transport_safe(&self) -> Result<(), AuthError> {
         if matches!(
             self.cookie_security,
             CookieSecurityPolicy::InsecureNonLoopbackHttp
@@ -351,9 +351,47 @@ impl AuthService {
         Ok(())
     }
 
+    /// Returns the canonical origin allowlist accepted by cookie CSRF checks:
+    /// configured `DISPATCH_WEB_ORIGIN` entries plus the canonicalized `DISPATCH_PUBLIC_URL`
+    /// origin. Under [`CookieSecurityPolicy::Secure`], plaintext `http://` origins are excluded.
+    pub(crate) fn allowed_csrf_origins(&self) -> Vec<String> {
+        if matches!(
+            self.cookie_security,
+            CookieSecurityPolicy::InsecureNonLoopbackHttp
+        ) {
+            return Vec::new();
+        }
+        let require_https = matches!(self.cookie_security, CookieSecurityPolicy::Secure);
+        let mut origins = Vec::with_capacity(self.config.web_origins.len() + 1);
+        let mut push_if_allowed = |origin: String| {
+            if require_https && origin.starts_with("http://") {
+                return;
+            }
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        };
+
+        for configured in &self.config.web_origins {
+            if let Some(canonical) = canonicalize_strict_origin(configured) {
+                push_if_allowed(canonical);
+            }
+        }
+        if let Some(public_origin) = extract_origin(&self.config.public_url) {
+            push_if_allowed(public_origin);
+        }
+        origins
+    }
+
     /// Initiates a browser OIDC + PKCE (S256) flow targeting `OIDC_REDIRECT_URI`.
     pub async fn start_web_login(&self) -> Result<StartedWebLogin, AuthError> {
-        self.ensure_web_cookie_deployment_safe()?;
+        self.ensure_deployment_transport_safe()?;
+
+        let now = (self.clock)();
+        self.pending_flows
+            .ensure_capacity(true, now)
+            .await
+            .map_err(|_| AuthError::TooManyRequests)?;
 
         let started = self.oidc.start_flow(&self.config.oidc.redirect_uri).await?;
         let tx_cookie =
@@ -394,7 +432,7 @@ impl AuthService {
         state: &str,
         tx_cookie: &str,
     ) -> Result<IssuedWebSession, AuthError> {
-        self.ensure_web_cookie_deployment_safe()?;
+        self.ensure_deployment_transport_safe()?;
 
         let now = (self.clock)();
         let pending = self
@@ -418,6 +456,14 @@ impl AuthService {
 
     /// Initiates a native Tauri/Android system-browser PKCE flow targeting `OIDC_DESKTOP_REDIRECT_URI`.
     pub async fn start_desktop_login(&self) -> Result<StartedDesktopLogin, AuthError> {
+        self.ensure_deployment_transport_safe()?;
+
+        let now = (self.clock)();
+        self.pending_flows
+            .ensure_capacity(false, now)
+            .await
+            .map_err(|_| AuthError::TooManyRequests)?;
+
         let started = self
             .oidc
             .start_flow(&self.config.oidc.desktop_redirect_uri)
@@ -461,6 +507,8 @@ impl AuthService {
         state: &str,
         flow_verifier: &str,
     ) -> Result<IssuedNativeSession, AuthError> {
+        self.ensure_deployment_transport_safe()?;
+
         let now = (self.clock)();
         let pending = self
             .pending_flows
@@ -512,7 +560,6 @@ impl AuthService {
         identity: VerifiedIdentity,
     ) -> Result<IssuedWebSession, AuthError> {
         let now = (self.clock)();
-        let _ = self.sessions.purge_expired(now).await;
         let expires_at = now + ChronoDuration::seconds(self.policy.web_session_ttl_secs);
         let session_id = generate_public_id("sess_", 16).map_err(|_| AuthError::Internal)?;
         let session_token =
@@ -548,7 +595,6 @@ impl AuthService {
         identity: VerifiedIdentity,
     ) -> Result<IssuedNativeSession, AuthError> {
         let now = (self.clock)();
-        let _ = self.sessions.purge_expired(now).await;
         let expires_at = now + ChronoDuration::seconds(self.policy.native_session_ttl_secs);
         let session_id = generate_public_id("sess_", 16).map_err(|_| AuthError::Internal)?;
         let bearer_token = generate_secret_token(NATIVE_OWNER_TOKEN_PREFIX, 32)
@@ -666,7 +712,6 @@ impl AuthService {
         };
 
         let now = (self.clock)();
-        let _ = self.worker_tokens.purge_expired(now).await;
         let expires_at = now + ChronoDuration::seconds(ttl);
         let raw_id = generate_public_id("wtok_", 16).map_err(|_| AuthError::Internal)?;
         let token_id = CredentialId::new(raw_id).map_err(|_| AuthError::Internal)?;
@@ -730,7 +775,7 @@ impl AuthService {
     }
 
     pub(crate) fn post_login_redirect_url(&self) -> Result<String, AuthError> {
-        self.ensure_web_cookie_deployment_safe()?;
+        self.ensure_deployment_transport_safe()?;
 
         match self.cookie_security {
             CookieSecurityPolicy::Secure => {
@@ -743,7 +788,8 @@ impl AuthService {
                 {
                     return Ok(format!("{https_origin}/"));
                 }
-                if let Some(public_origin) = extract_origin_if_https(&self.config.public_url)
+                if let Some(public_origin) = extract_origin(&self.config.public_url)
+                    && public_origin.starts_with("https://")
                     && !is_tauri_origin(&public_origin)
                 {
                     return Ok(format!("{public_origin}/"));
@@ -770,7 +816,7 @@ impl AuthService {
     }
 
     pub(crate) fn build_oidc_tx_cookie(&self, value: &str) -> Result<String, AuthError> {
-        self.ensure_web_cookie_deployment_safe()?;
+        self.ensure_deployment_transport_safe()?;
         let mut builder = Cookie::build((OIDC_TX_COOKIE_NAME, value))
             .path("/api/v1/auth")
             .http_only(true)
@@ -795,7 +841,7 @@ impl AuthService {
     }
 
     pub(crate) fn build_session_cookie(&self, value: &str) -> Result<String, AuthError> {
-        self.ensure_web_cookie_deployment_safe()?;
+        self.ensure_deployment_transport_safe()?;
         let mut builder = Cookie::build((SESSION_COOKIE_NAME, value))
             .path("/")
             .http_only(true)
@@ -820,7 +866,7 @@ impl AuthService {
     }
 
     pub(crate) fn build_csrf_cookie(&self, value: &str) -> Result<String, AuthError> {
-        self.ensure_web_cookie_deployment_safe()?;
+        self.ensure_deployment_transport_safe()?;
         let mut builder = Cookie::build((CSRF_COOKIE_NAME, value))
             .path("/")
             .http_only(false)
@@ -862,15 +908,16 @@ fn is_tauri_origin(origin: &str) -> bool {
     )
 }
 
-fn extract_origin_if_https(raw_url: &str) -> Option<String> {
+fn extract_origin(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url).ok()?;
-    if parsed.scheme() != "https" {
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
         return None;
     }
     let host = parsed.host_str()?;
     let origin = match parsed.port() {
-        Some(port) => format!("https://{host}:{port}"),
-        None => format!("https://{host}"),
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
     };
     canonicalize_strict_origin(&origin)
 }
@@ -922,5 +969,26 @@ mod tests {
                 .expect("fallback redirect url"),
             "https://dispatch.example.org/"
         );
+    }
+
+    #[test]
+    fn allowed_csrf_origins_includes_public_url_and_excludes_plaintext_http_in_secure_mode() {
+        let mut config = ServerConfig::from_map(&HashMap::new()).expect("default config");
+        config.public_url = "https://dispatch.example.org".to_string();
+        config.oidc.redirect_uri = "https://dispatch.example.org/api/v1/auth/callback".to_string();
+        config.web_origins = vec![
+            "http://localhost:5173".to_string(),
+            "http://tauri.localhost".to_string(),
+            "tauri://localhost".to_string(),
+            "https://app.example.org".to_string(),
+        ];
+
+        let auth = AuthService::in_memory(Arc::new(config));
+        let allowed = auth.allowed_csrf_origins();
+        assert!(allowed.contains(&"https://dispatch.example.org".to_string()));
+        assert!(allowed.contains(&"https://app.example.org".to_string()));
+        assert!(allowed.contains(&"tauri://localhost".to_string()));
+        assert!(!allowed.contains(&"http://localhost:5173".to_string()));
+        assert!(!allowed.contains(&"http://tauri.localhost".to_string()));
     }
 }

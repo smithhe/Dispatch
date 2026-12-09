@@ -1,14 +1,15 @@
 //! Standard OIDC Discovery + PKCE (S256) + `state` + `nonce` + JWKS ID-token verification.
 //!
-//! Pure-Rust TLS (`reqwest` with `rustls-tls`) — zero native OpenSSL dependencies.
-//! Enforces:
-//! - Strict pre-dispatch transport validation on every outbound OIDC request (discovery,
-//!   JWKS fetch, and token exchange), permitting loopback `http://` endpoints ONLY when
-//!   `OIDC_ISSUER_URL` itself is loopback `http://`.
-//! - Single-flight coalescing and failure backoff on discovery/JWKS refreshes.
+//! Pure-Rust TLS (`reqwest` with `rustls-tls` + `rustls-tls-native-roots`) — zero native
+//! OpenSSL dependencies. Enforces:
+//! - Strict pre-dispatch transport validation and bounded response buffering (512 KiB max)
+//!   on every outbound OIDC request (discovery, JWKS fetch, and token exchange), permitting
+//!   loopback `http://` endpoints ONLY when `OIDC_ISSUER_URL` itself is loopback `http://`.
+//! - Single-flight coalescing, failure backoff, and backward wall-clock jump resilience on
+//!   discovery/JWKS refreshes.
 //! - Asymmetric JWKS signature verification only (no `alg=none`, no symmetric HMAC).
-//! - Full claims verification: `iss`, `aud`, `exp`, `iat`, `nonce`, and exact `sub` match against
-//!   `OIDC_ALLOWED_SUBJECT` (failing closed if `OIDC_ALLOWED_SUBJECT` is unset).
+//! - Full claims verification: `iss`, `aud`, `azp`, `exp`, `iat`, `nonce`, and exact `sub`
+//!   match against `OIDC_ALLOWED_SUBJECT` (failing closed if `OIDC_ALLOWED_SUBJECT` is unset).
 //! - Single-shot JWKS/metadata refresh on unknown signing key (`NoMatchingKey`) to support
 //!   live IdP key rotation without enabling refresh floods.
 
@@ -25,9 +26,9 @@ use openidconnect::core::{
     CoreAuthenticationFlow, CoreClient, CoreIdToken, CoreJwsSigningAlgorithm, CoreProviderMetadata,
 };
 use openidconnect::{
-    AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId, CsrfToken,
-    HttpClientError, HttpRequest, HttpResponse, IssuerUrl, Nonce, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, SignatureVerificationError, TokenResponse as _,
+    AsyncHttpClient, AuthorizationCode, ClaimsVerificationError, ClientId, CsrfToken, HttpRequest,
+    HttpResponse, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    SignatureVerificationError, TokenResponse as _,
 };
 use tokio::sync::{Mutex, RwLock};
 use url::{Host, Url};
@@ -39,6 +40,7 @@ use super::crypto::{
 };
 
 pub const MAX_PENDING_FLOWS: usize = 512;
+const MAX_OIDC_HTTP_RESPONSE_BYTES: usize = 512 * 1024; // 512 KiB hard cap
 const METADATA_CACHE_TTL_SECS: i64 = 900; // 15 minutes
 const METADATA_MIN_REFRESH_INTERVAL_SECS: i64 = 5;
 const METADATA_FAILURE_BACKOFF_SECS: i64 = 5;
@@ -60,7 +62,7 @@ const ALLOWED_ID_TOKEN_ALGS: [CoreJwsSigningAlgorithm; 9] = [
 ];
 
 /// Verified owner identity extracted from an ID token whose signature, claims,
-/// nonce, and `OIDC_ALLOWED_SUBJECT` check have all succeeded.
+/// nonce, `azp`, and `OIDC_ALLOWED_SUBJECT` check have all succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedIdentity {
     pub subject: String,
@@ -146,6 +148,25 @@ impl PendingFlowStore {
             max_flows_per_kind: max_flows_per_kind.max(1),
             flows: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Prunes expired flows and checks whether a slot is available for the requested flow kind
+    /// before triggering outbound OIDC discovery.
+    pub async fn ensure_capacity(
+        &self,
+        is_web: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), PendingFlowCapacityError> {
+        let mut guard = self.flows.lock().await;
+        guard.retain(|_, existing| existing.expires_at > now);
+        let active_for_kind = guard
+            .values()
+            .filter(|existing| matches!(existing.binding, PendingFlowBinding::Web { .. }) == is_web)
+            .count();
+        if active_for_kind >= self.max_flows_per_kind {
+            return Err(PendingFlowCapacityError);
+        }
+        Ok(())
     }
 
     pub async fn insert(
@@ -264,18 +285,24 @@ pub enum OidcFailure {
 enum ValidatedHttpError {
     #[error("outbound OIDC request violated transport security policy")]
     InsecureTransport,
-    #[error(transparent)]
-    Client(#[from] HttpClientError<reqwest::Error>),
+    #[error("outbound OIDC HTTP response exceeded maximum allowed size")]
+    ResponseTooLarge,
+    #[error("failed to build OIDC HTTP response")]
+    ResponseBuild,
+    #[error("outbound OIDC HTTP request failed")]
+    Reqwest(#[from] reqwest::Error),
 }
 
-/// Pre-dispatch URL transport validator wrapping `reqwest::Client` for `openidconnect`.
+/// Pre-dispatch URL transport validator and bounded-body HTTP adapter wrapping `reqwest::Client`
+/// for `openidconnect`.
 ///
 /// Ensures `CoreProviderMetadata::discover_async` (including its internal `jwks_uri` fetch)
 /// and token exchange cannot send plaintext HTTP requests unless `allow_loopback_http` is true
-/// and the target host is loopback.
+/// and the target host is loopback, and caps every response body at `max_response_bytes`.
 struct ValidatedHttpClient<'a> {
     inner: &'a reqwest::Client,
     allow_loopback_http: bool,
+    max_response_bytes: usize,
 }
 
 impl<'c> AsyncHttpClient<'c> for ValidatedHttpClient<'_> {
@@ -285,15 +312,41 @@ impl<'c> AsyncHttpClient<'c> for ValidatedHttpClient<'_> {
 
     fn call(&'c self, request: HttpRequest) -> Self::Future {
         let allow_loopback_http = self.allow_loopback_http;
+        let max_response_bytes = self.max_response_bytes;
         let inner = self.inner;
         Box::pin(async move {
             let parsed = Url::parse(&request.uri().to_string())
                 .map_err(|_| ValidatedHttpError::InsecureTransport)?;
             ensure_transport_allowed(&parsed, allow_loopback_http)
                 .map_err(|_| ValidatedHttpError::InsecureTransport)?;
-            AsyncHttpClient::call(inner, request)
-                .await
-                .map_err(ValidatedHttpError::Client)
+
+            let req: reqwest::Request = request.try_into()?;
+            let mut response = inner.execute(req).await?;
+
+            if let Some(content_length) = response.content_length()
+                && content_length > max_response_bytes as u64
+            {
+                return Err(ValidatedHttpError::ResponseTooLarge);
+            }
+
+            let mut builder = http::Response::builder()
+                .status(response.status())
+                .version(response.version());
+            for (name, value) in response.headers() {
+                builder = builder.header(name, value);
+            }
+
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if body.len().saturating_add(chunk.len()) > max_response_bytes {
+                    return Err(ValidatedHttpError::ResponseTooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+
+            builder
+                .body(body)
+                .map_err(|_| ValidatedHttpError::ResponseBuild)
         })
     }
 }
@@ -326,10 +379,7 @@ impl fmt::Debug for OidcAuthenticator {
         f.debug_struct("OidcAuthenticator")
             .field("issuer_url", &self.config.issuer_url)
             .field("client_id", &self.config.client_id)
-            .field(
-                "allowed_subject_configured",
-                &self.config.allowed_subject.is_some(),
-            )
+            .field("configured", &self.config.is_configured())
             .finish()
     }
 }
@@ -361,12 +411,25 @@ impl OidcAuthenticator {
         })
     }
 
-    /// Validates that OIDC is fully configured AND `OIDC_ALLOWED_SUBJECT` is set (fail closed).
+    /// Validates that [`OidcConfig::is_configured`] holds (`issuer_url`, `client_id`, and
+    /// `OIDC_ALLOWED_SUBJECT` are all non-empty), failing closed otherwise.
     fn require_enabled(&self) -> Result<(&str, &str, &str), OidcFailure> {
-        let Some(issuer) = self.config.issuer_url.as_deref() else {
+        let Some(issuer) = self
+            .config
+            .issuer_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Err(OidcFailure::NotConfigured);
         };
-        let Some(client_id) = self.config.client_id.as_deref() else {
+        let Some(client_id) = self
+            .config
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Err(OidcFailure::NotConfigured);
         };
         let Some(allowed_subject) = self
@@ -378,6 +441,7 @@ impl OidcAuthenticator {
         else {
             return Err(OidcFailure::MissingAllowedSubject);
         };
+        debug_assert!(self.config.is_configured());
         Ok((issuer, client_id, allowed_subject))
     }
 
@@ -389,6 +453,29 @@ impl OidcAuthenticator {
             "http" if is_loopback_url(&parsed) => Ok(true),
             _ => Err(OidcFailure::InvalidConfig("OIDC_ISSUER_URL")),
         }
+    }
+
+    fn is_cache_fresh(
+        cached: &CachedProviderMetadata,
+        now: DateTime<Utc>,
+        force_refresh: bool,
+        ttl: ChronoDuration,
+        min_refresh: ChronoDuration,
+    ) -> bool {
+        let age = now - cached.fetched_at;
+        // Treat backward wall-clock jumps as expired so discovery/JWKS refresh is never frozen.
+        age >= ChronoDuration::zero()
+            && ((!force_refresh && age < ttl) || (force_refresh && age < min_refresh))
+    }
+
+    fn is_failure_backoff_active(
+        last_failure: DateTime<Utc>,
+        now: DateTime<Utc>,
+        backoff: ChronoDuration,
+    ) -> bool {
+        let elapsed = now - last_failure;
+        // Treat backward wall-clock jumps as elapsed so discovery is never locked out.
+        elapsed >= ChronoDuration::zero() && elapsed < backoff
     }
 
     async fn get_provider_metadata(
@@ -405,14 +492,13 @@ impl OidcAuthenticator {
         {
             let now = (self.clock)();
             let guard = self.metadata_cache.read().await;
-            if let Some(cached) = guard.cached.as_ref() {
-                let age = now - cached.fetched_at;
-                if (!force_refresh && age < ttl) || (force_refresh && age < min_refresh) {
-                    return Ok(cached.metadata.clone());
-                }
+            if let Some(cached) = guard.cached.as_ref()
+                && Self::is_cache_fresh(cached, now, force_refresh, ttl, min_refresh)
+            {
+                return Ok(cached.metadata.clone());
             }
             if let Some(last_failure) = guard.last_failure_at
-                && (now - last_failure) < failure_backoff
+                && Self::is_failure_backoff_active(last_failure, now, failure_backoff)
             {
                 return Err(OidcFailure::DiscoveryFailed);
             }
@@ -423,14 +509,13 @@ impl OidcAuthenticator {
         let now = (self.clock)();
         {
             let guard = self.metadata_cache.read().await;
-            if let Some(cached) = guard.cached.as_ref() {
-                let age = now - cached.fetched_at;
-                if (!force_refresh && age < ttl) || (force_refresh && age < min_refresh) {
-                    return Ok(cached.metadata.clone());
-                }
+            if let Some(cached) = guard.cached.as_ref()
+                && Self::is_cache_fresh(cached, now, force_refresh, ttl, min_refresh)
+            {
+                return Ok(cached.metadata.clone());
             }
             if let Some(last_failure) = guard.last_failure_at
-                && (now - last_failure) < failure_backoff
+                && Self::is_failure_backoff_active(last_failure, now, failure_backoff)
             {
                 return Err(OidcFailure::DiscoveryFailed);
             }
@@ -441,6 +526,7 @@ impl OidcAuthenticator {
         let validated_http = ValidatedHttpClient {
             inner: &self.http_client,
             allow_loopback_http,
+            max_response_bytes: MAX_OIDC_HTTP_RESPONSE_BYTES,
         };
 
         let discovery_result =
@@ -517,7 +603,7 @@ impl OidcAuthenticator {
     }
 
     /// Exchanges an authorization `code` with its PKCE verifier and strictly verifies the
-    /// returned ID token's signature, `iss`, `aud`, `exp`, `iat`, `nonce`, and `sub`.
+    /// returned ID token's signature, `iss`, `aud`, `azp`, `exp`, `iat`, `nonce`, and `sub`.
     pub async fn exchange_code_and_verify(
         &self,
         code: String,
@@ -541,6 +627,7 @@ impl OidcAuthenticator {
         let validated_http = ValidatedHttpClient {
             inner: &self.http_client,
             allow_loopback_http,
+            max_response_bytes: MAX_OIDC_HTTP_RESPONSE_BYTES,
         };
 
         let token_response = client
@@ -558,7 +645,13 @@ impl OidcAuthenticator {
             .id_token()
             .ok_or(OidcFailure::MissingIdToken)?;
 
-        match self.verify_id_token(&client, id_token, &expected_nonce, allowed_subject) {
+        match self.verify_id_token(
+            &client,
+            id_token,
+            &expected_nonce,
+            client_id_raw,
+            allowed_subject,
+        ) {
             Ok(identity) => Ok(identity),
             Err(VerifyAttemptError::NoMatchingKey) => {
                 // Single-shot refresh in case the IdP rotated JWKS keys while cached.
@@ -573,6 +666,7 @@ impl OidcAuthenticator {
                     &refreshed_client,
                     id_token,
                     &expected_nonce,
+                    client_id_raw,
                     allowed_subject,
                 )
                 .map_err(VerifyAttemptError::into_failure)
@@ -593,6 +687,7 @@ impl OidcAuthenticator {
         >,
         id_token: &CoreIdToken,
         expected_nonce: &Nonce,
+        expected_client_id: &str,
         allowed_subject: &str,
     ) -> Result<VerifiedIdentity, VerifyAttemptError> {
         let clock_for_time = Arc::clone(&self.clock);
@@ -626,6 +721,15 @@ impl OidcAuthenticator {
                 )));
             }
         };
+
+        // OIDC Core 1.0 §3.1.3.7 step 5: when `azp` is present, verify it matches `client_id`.
+        if let Some(azp) = claims.authorized_party()
+            && !constant_time_eq_str(azp.as_str(), expected_client_id)
+        {
+            return Err(VerifyAttemptError::Failure(OidcFailure::InvalidIdToken(
+                "invalid_azp".to_string(),
+            )));
+        }
 
         if claims.issue_time() > claims.expiration() {
             return Err(VerifyAttemptError::Failure(OidcFailure::InvalidIdToken(
@@ -741,6 +845,12 @@ pub(crate) fn is_loopback_url(url: &Url) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
     use super::*;
 
     #[test]
@@ -758,5 +868,84 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn validated_http_client_blocks_loopback_http_before_dispatch_and_caps_response_size() {
+        let jwks_hits = Arc::new(AtomicUsize::new(0));
+        let jwks_hits_clone = Arc::clone(&jwks_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Router::new()
+            .route(
+                "/jwks",
+                get(move || {
+                    let hits = Arc::clone(&jwks_hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        r#"{"keys":[]}"#
+                    }
+                }),
+            )
+            .route("/oversized", get(|| async { "x".repeat(4096) }));
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. With allow_loopback_http = false (HTTPS issuer), a real reachable loopback
+        //    http://127.0.0.1:<port>/jwks endpoint is blocked BEFORE dispatch (0 hits).
+        let strict_http = ValidatedHttpClient {
+            inner: &client,
+            allow_loopback_http: false,
+            max_response_bytes: 1024,
+        };
+        let jwks_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!("http://{addr}/jwks"))
+            .body(Vec::new())
+            .unwrap();
+        let err = AsyncHttpClient::call(&strict_http, jwks_req)
+            .await
+            .expect_err("strict HTTPS client must block loopback HTTP before dispatch");
+        assert!(matches!(err, ValidatedHttpError::InsecureTransport));
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 0);
+
+        // 2. With allow_loopback_http = true, the same loopback endpoint succeeds within cap.
+        let loopback_http = ValidatedHttpClient {
+            inner: &client,
+            allow_loopback_http: true,
+            max_response_bytes: 1024,
+        };
+        let jwks_req_ok = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!("http://{addr}/jwks"))
+            .body(Vec::new())
+            .unwrap();
+        let resp = AsyncHttpClient::call(&loopback_http, jwks_req_ok)
+            .await
+            .expect("loopback HTTP allowed");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Responses exceeding max_response_bytes are rejected cleanly.
+        let huge_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!("http://{addr}/oversized"))
+            .body(Vec::new())
+            .unwrap();
+        let err = AsyncHttpClient::call(&loopback_http, huge_req)
+            .await
+            .expect_err("oversized body must be rejected");
+        assert!(matches!(err, ValidatedHttpError::ResponseTooLarge));
+
+        handle.abort();
     }
 }

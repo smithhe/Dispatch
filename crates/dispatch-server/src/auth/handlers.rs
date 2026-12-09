@@ -2,6 +2,7 @@
 //! owner identity/CSRF/logout, revocable worker token management, and worker principal verification.
 
 use axum::Json;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, LOCATION, PRAGMA, REFERRER_POLICY, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -148,11 +149,14 @@ pub async fn web_login(State(state): State<AppState>) -> Result<Response, AuthEr
 pub async fn web_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<OidcCallbackQuery>,
+    query: Result<Query<OidcCallbackQuery>, QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return AuthError::InvalidCallback.into_response();
+    };
     let raw_tx_cookie = match extract_unique_cookie(&headers, OIDC_TX_COOKIE_NAME) {
         Ok(cookie) => cookie,
-        Err(err) => return err.into_response(),
+        Err(_) => return AuthError::InvalidCallback.into_response(),
     };
 
     if query.error.is_some() {
@@ -279,8 +283,9 @@ pub async fn desktop_start(State(state): State<AppState>) -> Result<Response, Au
 /// one-time `flow_verifier` for a revocable owner bearer token.
 pub async fn desktop_exchange(
     State(state): State<AppState>,
-    Json(payload): Json<DesktopExchangeRequest>,
+    payload: Result<Json<DesktopExchangeRequest>, JsonRejection>,
 ) -> Result<Response, AuthError> {
+    let Json(payload) = payload.map_err(|_| AuthError::BadRequest)?;
     let code = payload.code.trim();
     let state_param = payload.state.trim();
     let flow_verifier = payload.flow_verifier.trim();
@@ -386,8 +391,9 @@ pub async fn auth_logout(
 pub async fn issue_worker_token(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
-    Json(payload): Json<IssueWorkerTokenRequest>,
+    payload: Result<Json<IssueWorkerTokenRequest>, JsonRejection>,
 ) -> Result<Response, AuthError> {
+    let Json(payload) = payload.map_err(|_| AuthError::BadRequest)?;
     let issued = state
         .auth
         .issue_worker_token(

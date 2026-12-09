@@ -77,11 +77,8 @@ impl FromRequestParts<AppState> for OwnerPrincipal {
             .await?;
 
         if !is_safe_http_method(&parts.method) {
-            enforce_cookie_csrf(
-                &parts.headers,
-                &state.config.web_origins,
-                session.csrf_token_hash(),
-            )?;
+            let allowed_origins = state.auth.allowed_csrf_origins();
+            enforce_cookie_csrf(&parts.headers, &allowed_origins, session.csrf_token_hash())?;
         }
 
         Ok(OwnerPrincipal {
@@ -185,8 +182,10 @@ pub(crate) fn extract_single_bearer_token(headers: &HeaderMap) -> Result<String,
     Ok(token.to_string())
 }
 
-/// Extracts a cookie value by `name` across all `Cookie` headers, rejecting conflicting
-/// duplicate cookies with the same name to prevent cookie-tossing ambiguity.
+/// Extracts a cookie value by `name` across all `Cookie` headers.
+///
+/// Unrelated malformed or valueless cookie segments (e.g., third-party flag cookies) are ignored,
+/// while any malformed, empty, or conflicting duplicate segment targeting `name` fails closed.
 pub(crate) fn extract_unique_cookie(
     headers: &HeaderMap,
     name: &str,
@@ -194,22 +193,71 @@ pub(crate) fn extract_unique_cookie(
     let mut found: Option<String> = None;
     for header_value in headers.get_all(header::COOKIE) {
         let raw = header_value.to_str().map_err(|_| AuthError::Unauthorized)?;
-        for parsed in Cookie::split_parse(raw) {
-            let cookie = parsed.map_err(|_| AuthError::Unauthorized)?;
-            if cookie.name() == name {
-                let value = cookie.value().trim();
-                if value.is_empty() {
+        for segment in raw.split(';') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((raw_name, _)) = trimmed.split_once('=') else {
+                if trimmed == name {
                     return Err(AuthError::Unauthorized);
                 }
-                if let Some(existing) = &found {
-                    if existing != value {
-                        return Err(AuthError::Unauthorized);
-                    }
-                } else {
-                    found = Some(value.to_string());
+                continue;
+            };
+            if raw_name.trim() != name {
+                continue;
+            }
+            let parsed = Cookie::parse(trimmed).map_err(|_| AuthError::Unauthorized)?;
+            let value = parsed.value().trim();
+            if value.is_empty() || value.bytes().any(|b| !b.is_ascii_graphic()) {
+                return Err(AuthError::Unauthorized);
+            }
+            if let Some(existing) = &found {
+                if existing != value {
+                    return Err(AuthError::Unauthorized);
                 }
+            } else {
+                found = Some(value.to_string());
             }
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn extract_unique_cookie_ignores_unrelated_malformed_segments_and_fails_closed_on_target() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("flag_cookie; ; bad=val=ue; dispatch_session=dsp_sess_abc123"),
+        );
+        assert_eq!(
+            extract_unique_cookie(&headers, "dispatch_session").unwrap(),
+            Some("dsp_sess_abc123".to_string())
+        );
+
+        let mut malformed_target = HeaderMap::new();
+        malformed_target.insert(header::COOKIE, HeaderValue::from_static("dispatch_session"));
+        assert!(extract_unique_cookie(&malformed_target, "dispatch_session").is_err());
+
+        let mut empty_target = HeaderMap::new();
+        empty_target.insert(
+            header::COOKIE,
+            HeaderValue::from_static("dispatch_session="),
+        );
+        assert!(extract_unique_cookie(&empty_target, "dispatch_session").is_err());
+
+        let mut conflicting = HeaderMap::new();
+        conflicting.insert(
+            header::COOKIE,
+            HeaderValue::from_static("dispatch_session=one; dispatch_session=two"),
+        );
+        assert!(extract_unique_cookie(&conflicting, "dispatch_session").is_err());
+    }
 }

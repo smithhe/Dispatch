@@ -131,8 +131,8 @@ struct InMemoryWorkerTokenIndex {
 
 /// Reference in-memory [`WorkerTokenStore`] for development and offline integration tests.
 ///
-/// Uses an `O(1)` SHA-256 digest index paired with constant-time digest verification and
-/// prunes expired and revoked entries on [`WorkerTokenStore::purge_expired`].
+/// Uses an `O(1)` SHA-256 digest index paired with constant-time digest verification, lazily
+/// prunes expired entries on insert, and retains unexpired revoked records until `expires_at`.
 #[derive(Default)]
 pub struct InMemoryWorkerTokenStore {
     inner: RwLock<InMemoryWorkerTokenIndex>,
@@ -164,6 +164,19 @@ impl fmt::Debug for InMemoryWorkerTokenStore {
 impl WorkerTokenStore for InMemoryWorkerTokenStore {
     async fn insert(&self, record: WorkerTokenRecord) -> Result<(), AuthStoreError> {
         let mut guard = self.inner.write().await;
+        let now = record.created_at;
+        let mut expired_hashes = Vec::new();
+        guard.by_id.retain(|_, existing| {
+            let keep = existing.expires_at > now;
+            if !keep {
+                expired_hashes.push(*existing.token_hash());
+            }
+            keep
+        });
+        for hash in expired_hashes {
+            guard.by_hash.remove(&hash);
+        }
+
         if guard.by_id.contains_key(&record.token_id)
             || guard.by_hash.contains_key(record.token_hash())
         {
@@ -264,7 +277,7 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
         let before = guard.by_id.len();
         let mut purged_hashes = Vec::new();
         guard.by_id.retain(|_, record| {
-            let keep = record.is_active_at(now);
+            let keep = record.expires_at > now;
             if !keep {
                 purged_hashes.push(*record.token_hash());
             }
