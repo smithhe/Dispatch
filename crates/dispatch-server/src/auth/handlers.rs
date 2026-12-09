@@ -109,6 +109,7 @@ pub struct IssueWorkerTokenRequest {
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
+    #[schema(minimum = 1)]
     pub ttl_secs: Option<i64>,
 }
 

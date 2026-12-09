@@ -63,7 +63,12 @@ macro_rules! define_id {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]
         #[serde(try_from = "String")]
-        #[schema(value_type = String, min_length = 1, max_length = 128)]
+        #[schema(
+            value_type = String,
+            min_length = 1,
+            max_length = 128,
+            pattern = "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$"
+        )]
         pub struct $name(String);
 
         impl $name {

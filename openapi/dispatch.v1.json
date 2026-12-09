@@ -5,12 +5,14 @@
         "description": "Strongly typed persistent agent identifier.",
         "maxLength": 128,
         "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
       },
       "CredentialId": {
         "description": "Opaque handle referencing a stored credential; never contains raw secret material.",
         "maxLength": 128,
         "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
       },
       "CsrfTokenResponse": {
@@ -224,6 +226,7 @@
           },
           "ttl_secs": {
             "format": "int64",
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -354,6 +357,7 @@
         "description": "Strongly typed organization identifier.",
         "maxLength": 128,
         "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
       },
       "OwnerMeResponse": {

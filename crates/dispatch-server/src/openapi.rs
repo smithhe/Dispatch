@@ -159,32 +159,95 @@ fn canonicalize_json(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::fmt;
 
+    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
     use serde_json::Value;
 
     use super::*;
+    use crate::REGISTERED_API_OPERATIONS;
 
-    fn assert_keys_sorted_recursively(value: &Value, pointer: &str) {
-        match value {
-            Value::Object(map) => {
-                let keys: Vec<&str> = map.keys().map(String::as_str).collect();
-                let mut sorted = keys.clone();
-                sorted.sort_unstable();
-                assert_eq!(
-                    keys, sorted,
-                    "JSON object keys at {pointer} must be canonically sorted"
-                );
-                for (key, child) in map {
-                    assert_keys_sorted_recursively(child, &format!("{pointer}/{key}"));
-                }
-            }
-            Value::Array(items) => {
-                for (idx, item) in items.iter().enumerate() {
-                    assert_keys_sorted_recursively(item, &format!("{pointer}[{idx}]"));
-                }
-            }
-            _ => {}
+    /// Deserializer visitor that verifies every JSON object in the raw serialized stream
+    /// emits keys in strictly ascending lexicographic order (independent of `serde_json`'s
+    /// `Map` backing implementation).
+    struct SortedKeysVerifier;
+
+    impl<'de> DeserializeSeed<'de> for SortedKeysVerifier {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
         }
+    }
+
+    impl<'de> Visitor<'de> for SortedKeysVerifier {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value with canonically sorted object keys")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _v: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq.next_element_seed(SortedKeysVerifier)?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut prev_key: Option<String> = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if let Some(prev) = &prev_key
+                    && key.as_str() <= prev.as_str()
+                {
+                    return Err(de::Error::custom(format!(
+                        "JSON object key `{key}` is out of canonical order after `{prev}`"
+                    )));
+                }
+                prev_key = Some(key);
+                map.next_value_seed(SortedKeysVerifier)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_raw_json_keys_sorted(raw_json: &str) -> Result<(), serde_json::Error> {
+        let mut deserializer = serde_json::Deserializer::from_str(raw_json);
+        SortedKeysVerifier.deserialize(&mut deserializer)?;
+        deserializer.end()
+    }
+
+    #[test]
+    fn raw_json_key_order_verifier_rejects_unsorted_objects() {
+        assert!(assert_raw_json_keys_sorted(r#"{"a":1,"b":{"c":2,"d":3}}"#).is_ok());
+        assert!(assert_raw_json_keys_sorted(r#"{"b":1,"a":2}"#).is_err());
+        assert!(assert_raw_json_keys_sorted(r#"{"a":{"z":1,"m":2}}"#).is_err());
     }
 
     #[test]
@@ -196,27 +259,21 @@ mod tests {
             first.ends_with('\n'),
             "OpenAPI JSON must end with a trailing newline"
         );
+        assert_raw_json_keys_sorted(&first)
+            .expect("raw rendered OpenAPI JSON must have canonically sorted keys");
 
         let doc: Value = serde_json::from_str(&first).expect("valid json");
-        assert_keys_sorted_recursively(&doc, "$");
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["info"]["title"], "Dispatch API");
 
         let paths = doc["paths"].as_object().expect("paths object");
-        let expected_operations: BTreeSet<(&str, &str)> = BTreeSet::from([
-            ("/healthz", "get"),
-            ("/api/v1/meta", "get"),
-            ("/api/v1/auth/login", "get"),
-            ("/api/v1/auth/callback", "get"),
-            ("/api/v1/auth/desktop/start", "post"),
-            ("/api/v1/auth/desktop/exchange", "post"),
-            ("/api/v1/auth/me", "get"),
-            ("/api/v1/auth/csrf", "get"),
-            ("/api/v1/auth/logout", "post"),
-            ("/api/v1/auth/worker-tokens", "post"),
-            ("/api/v1/auth/worker-tokens/{token_id}/revoke", "post"),
-            ("/api/v1/worker/me", "get"),
-        ]);
+        let expected_operations: BTreeSet<(&str, &str)> =
+            REGISTERED_API_OPERATIONS.iter().copied().collect();
+        assert_eq!(
+            expected_operations.len(),
+            REGISTERED_API_OPERATIONS.len(),
+            "REGISTERED_API_OPERATIONS must not contain duplicate (path, method) entries"
+        );
 
         let mut actual_operations = BTreeSet::new();
         for (path, item) in paths {

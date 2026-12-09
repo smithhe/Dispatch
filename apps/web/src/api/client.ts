@@ -60,6 +60,29 @@ function isErrorResponse(value: unknown): value is ErrorResponse {
   );
 }
 
+export const CREDENTIAL_ID_PATTERN = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+const MAX_CREDENTIAL_ID_LEN = 128;
+
+function assertValidCredentialId(tokenId: string): void {
+  if (
+    tokenId.length === 0 ||
+    tokenId.length > MAX_CREDENTIAL_ID_LEN ||
+    !CREDENTIAL_ID_PATTERN.test(tokenId)
+  ) {
+    throw new TypeError(
+      "tokenId must be a valid credential identifier (1..=128 ASCII alphanumeric, '.', '_', or '-' characters; no leading/trailing '.' or '..').",
+    );
+  }
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
+}
+
 function normalizeBaseUrl(baseUrl?: string): string {
   return (baseUrl ?? "").trim().replace(/\/+$/, "");
 }
@@ -150,15 +173,48 @@ export function createApiClient(
       signal: init.signal,
     });
 
-    const parsed: unknown = await response.json().catch(() => null);
     if (!response.ok) {
-      if (isErrorResponse(parsed)) {
-        throw new ApiError(response.status, parsed.error, parsed.message);
+      let parsedError: unknown = null;
+      try {
+        parsedError = await response.json();
+      } catch (err) {
+        if (isAbortError(err, init.signal)) {
+          throw err;
+        }
+      }
+      if (isErrorResponse(parsedError)) {
+        throw new ApiError(
+          response.status,
+          parsedError.error,
+          parsedError.message,
+        );
       }
       throw new ApiError(
         response.status,
         "http_error",
         `Request to ${path} failed with HTTP ${response.status}.`,
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await response.json();
+    } catch (err) {
+      if (isAbortError(err, init.signal)) {
+        throw err;
+      }
+      throw new ApiError(
+        response.status,
+        "invalid_json",
+        `Response from ${path} did not contain valid JSON.`,
+      );
+    }
+
+    if (parsed === null) {
+      throw new ApiError(
+        response.status,
+        "invalid_json",
+        `Response from ${path} returned an unexpected null JSON payload.`,
       );
     }
 
@@ -223,6 +279,7 @@ export function createApiClient(
       });
     },
     revokeWorkerToken(tokenId, opts) {
+      assertValidCredentialId(tokenId);
       return requestJson(
         `/api/v1/auth/worker-tokens/${encodeURIComponent(tokenId)}/revoke`,
         {
