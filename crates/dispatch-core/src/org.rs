@@ -271,21 +271,25 @@ impl TryFrom<RawAgent> for Agent {
     type Error = RosterError;
 
     fn try_from(raw: RawAgent) -> Result<Self, Self::Error> {
-        let mut agent = Self::new(
-            raw.id,
-            raw.org_id,
-            raw.team_id,
-            raw.name,
-            raw.role,
-            raw.runtime,
-        )?;
-        if raw.runtime.requires_host() && raw.host_id.is_none() {
-            return Err(RosterError::MissingRequiredHost {
-                agent_id: agent.id,
-                runtime: raw.runtime,
-            });
-        }
-        agent.host_id = raw.host_id;
+        let mut agent = match raw.host_id {
+            Some(host_id) => Self::new_with_host(
+                raw.id,
+                raw.org_id,
+                raw.team_id,
+                raw.name,
+                raw.role,
+                raw.runtime,
+                host_id,
+            )?,
+            None => Self::new(
+                raw.id,
+                raw.org_id,
+                raw.team_id,
+                raw.name,
+                raw.role,
+                raw.runtime,
+            )?,
+        };
         if let Some(manager) = raw.reports_to {
             if manager == agent.id {
                 return Err(RosterError::SelfReporting(agent.id));
@@ -300,6 +304,11 @@ impl TryFrom<RawAgent> for Agent {
 }
 
 impl Agent {
+    /// Constructs an agent for runtimes that do not require a shared-host binding.
+    ///
+    /// Returns [`RosterError::MissingRequiredHost`] if `runtime.requires_host()` is true
+    /// (use [`Self::new_with_host`] instead), guaranteeing every constructed `Agent` satisfies
+    /// serialization round-trip invariants.
     pub fn new(
         id: AgentId,
         org_id: OrgId,
@@ -307,6 +316,37 @@ impl Agent {
         name: impl Into<String>,
         role: impl Into<String>,
         runtime: RuntimeKind,
+    ) -> Result<Self, RosterError> {
+        if runtime.requires_host() {
+            return Err(RosterError::MissingRequiredHost {
+                agent_id: id,
+                runtime,
+            });
+        }
+        Self::build(id, org_id, team_id, name, role, runtime, None)
+    }
+
+    /// Constructs an agent explicitly bound to `host_id` (required for [`RuntimeKind::Hermes`]).
+    pub fn new_with_host(
+        id: AgentId,
+        org_id: OrgId,
+        team_id: TeamId,
+        name: impl Into<String>,
+        role: impl Into<String>,
+        runtime: RuntimeKind,
+        host_id: HostId,
+    ) -> Result<Self, RosterError> {
+        Self::build(id, org_id, team_id, name, role, runtime, Some(host_id))
+    }
+
+    fn build(
+        id: AgentId,
+        org_id: OrgId,
+        team_id: TeamId,
+        name: impl Into<String>,
+        role: impl Into<String>,
+        runtime: RuntimeKind,
+        host_id: Option<HostId>,
     ) -> Result<Self, RosterError> {
         let name = name.into();
         let role = role.into();
@@ -319,7 +359,7 @@ impl Agent {
             name,
             role,
             runtime,
-            host_id: None,
+            host_id,
             reports_to: None,
             credential_grants: BTreeSet::new(),
             execution_permissions: BTreeSet::new(),
@@ -822,16 +862,16 @@ mod tests {
         .with_credentials([lead_cred.clone()])
         .with_permissions([ActionType::DeployProduction, ActionType::ManageTickets]);
 
-        let worker = Agent::new(
+        let worker = Agent::new_with_host(
             worker_id.clone(),
             org_id,
             team_id,
             "Build Worker",
             "engineer",
             RuntimeKind::Hermes,
+            HostId::new("host_alpha").unwrap(),
         )
         .unwrap()
-        .with_host(HostId::new("host_alpha").unwrap())
         .with_manager(lead_id.clone())
         .unwrap()
         .with_credentials([worker_cred.clone()])
@@ -1041,7 +1081,7 @@ mod tests {
         let roundtripped: OrgRoster = serde_json::from_str(&serialized).expect("roundtrip roster");
         assert_eq!(roundtripped, roster);
 
-        // Hermes agents without a host_id are rejected on deserialization and registration.
+        // Hermes agents without a host_id are rejected at construction AND deserialization.
         let hostless_hermes = r#"{
             "id": "sub_no_host",
             "org_id": "org_1",
@@ -1052,18 +1092,15 @@ mod tests {
         }"#;
         assert!(serde_json::from_str::<Agent>(hostless_hermes).is_err());
 
-        let mut roster = roster;
-        let bad_hermes = Agent::new(
-            AgentId::new("hermes_no_host").unwrap(),
-            OrgId::new("org_1").unwrap(),
-            TeamId::new("team_1").unwrap(),
-            "Hermes No Host",
-            "engineer",
-            RuntimeKind::Hermes,
-        )
-        .unwrap();
         assert_eq!(
-            roster.register_agent(bad_hermes),
+            Agent::new(
+                AgentId::new("hermes_no_host").unwrap(),
+                OrgId::new("org_1").unwrap(),
+                TeamId::new("team_1").unwrap(),
+                "Hermes No Host",
+                "engineer",
+                RuntimeKind::Hermes,
+            ),
             Err(RosterError::MissingRequiredHost {
                 agent_id: AgentId::new("hermes_no_host").unwrap(),
                 runtime: RuntimeKind::Hermes,

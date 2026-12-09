@@ -40,8 +40,21 @@ pub enum ReviewGateError {
         author: String,
         verdict: ReviewVerdict,
     },
-    #[error("review gate head_generation is invalid or out of order")]
+    #[error("review gate head_generation is invalid or out of range")]
     InvalidHeadGeneration,
+    #[error("review gate head_generation overflowed i64::MAX")]
+    HeadGenerationOverflow,
+    #[error(
+        "review targets future head_generation {review_generation} (current head_generation is {current_generation})"
+    )]
+    FutureHeadGeneration {
+        review_generation: i64,
+        current_generation: i64,
+    },
+    #[error(
+        "review gate head_history must be non-empty, end with head_sha, match head_generation + 1, and contain no adjacent duplicates"
+    )]
+    InvalidHeadHistory,
     #[error("PR head SHA mismatch: expected {expected}, current head is {current}")]
     HeadShaMismatch {
         expected: GitCommitSha,
@@ -270,17 +283,17 @@ impl ReviewRecord {
 struct RawRecordedReview {
     review: ReviewRecord,
     head_generation: i64,
-    targeted_active_head: bool,
 }
 
-/// A [`ReviewRecord`] stamped with the [`ReviewGate`] `head_generation` and whether it targeted
-/// the active `head_sha` when recorded.
+/// A [`ReviewRecord`] bound to the submission-time `head_generation` of its [`ReviewGate`].
+///
+/// Active-head targeting is derived strictly from `gate.head_history()[recorded.head_generation()]
+/// == recorded.review().commit_sha()`, eliminating contradictory per-review active flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawRecordedReview")]
 pub struct RecordedReview {
     review: ReviewRecord,
     head_generation: i64,
-    targeted_active_head: bool,
 }
 
 impl TryFrom<RawRecordedReview> for RecordedReview {
@@ -293,7 +306,6 @@ impl TryFrom<RawRecordedReview> for RecordedReview {
         Ok(Self {
             review: raw.review,
             head_generation: raw.head_generation,
-            targeted_active_head: raw.targeted_active_head,
         })
     }
 }
@@ -305,10 +317,6 @@ impl RecordedReview {
 
     pub const fn head_generation(&self) -> i64 {
         self.head_generation
-    }
-
-    pub const fn targeted_active_head(&self) -> bool {
-        self.targeted_active_head
     }
 }
 
@@ -342,6 +350,7 @@ struct RawReviewGate {
     author: String,
     head_sha: GitCommitSha,
     head_generation: i64,
+    head_history: Vec<GitCommitSha>,
     policy: ReviewPolicy,
     #[serde(default)]
     reviews: Vec<RecordedReview>,
@@ -355,15 +364,21 @@ struct RawReviewGate {
 /// - The PR `author` cannot approve or request changes on their own PR; reviewer identities are
 ///   normalized case-insensitively with printable ASCII validation so casing or invisible
 ///   character variants cannot bypass self-review checks or inflate approval counts.
-/// - Every `advance_head` transition increments the monotonic `head_generation` (including reverts
-///   back to an earlier SHA). Active approvals require `commit_sha == self.head_sha`,
-///   `head_generation == self.head_generation`, and `targeted_active_head == true`.
+/// - Every `advance_head` transition increments the monotonic `head_generation` and appends the
+///   new head to `head_history` (including reverts back to an earlier SHA, with no adjacent equal
+///   SHAs). Active-head targeting for any review at generation `g` is derived strictly from
+///   `head_history[g] == review.commit_sha`.
+/// - Active approvals require `head_generation == self.head_generation` and
+///   `commit_sha == self.head_sha`.
 /// - `RequestChanges` is sticky across commits and generations: a reviewer's objections remain
 ///   blocking until that reviewer submits a single active-head `Approve` that clears *every*
 ///   recorded `RequestChanges` from that reviewer (`head_generation >= rc.head_generation` and
 ///   `submitted_seq > rc.submitted_seq`). Subsequent head advances demote that cleared approval
 ///   to `StaleApproval` rather than resurrecting cleared objections.
-/// - Missing or stale verdicts can never unlock merge.
+/// - Out-of-order ingestion pipelines bind each review to its authoritative submission-time
+///   generation via [`Self::record_review_at_generation`], preventing delayed pre-revert
+///   deliveries from unlocking post-revert heads and rejecting early future-generation deliveries
+///   until `advance_head` reaches that generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawReviewGate")]
 pub struct ReviewGate {
@@ -371,6 +386,7 @@ pub struct ReviewGate {
     author: String,
     head_sha: GitCommitSha,
     head_generation: i64,
+    head_history: Vec<GitCommitSha>,
     policy: ReviewPolicy,
     reviews: Vec<RecordedReview>,
 }
@@ -382,22 +398,25 @@ impl TryFrom<RawReviewGate> for ReviewGate {
         if raw.head_generation < 0 {
             return Err(ReviewGateError::InvalidHeadGeneration);
         }
+        let expected_gen = raw
+            .head_history
+            .len()
+            .checked_sub(1)
+            .and_then(|n| i64::try_from(n).ok());
+        if expected_gen != Some(raw.head_generation)
+            || raw.head_history.last() != Some(&raw.head_sha)
+            || raw.head_history.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(ReviewGateError::InvalidHeadHistory);
+        }
         let mut gate = Self::new(raw.pr, raw.author, raw.head_sha, raw.policy)?;
         gate.head_generation = raw.head_generation;
-        let mut prev_generation: i64 = 0;
+        gate.head_history = raw.head_history;
         for recorded in raw.reviews {
-            if recorded.head_generation < prev_generation
-                || recorded.head_generation > gate.head_generation
-            {
-                return Err(ReviewGateError::InvalidHeadGeneration);
-            }
-            if recorded.head_generation == gate.head_generation
-                && recorded.targeted_active_head != (recorded.review.commit_sha == gate.head_sha)
-            {
+            if recorded.head_generation < 0 || recorded.head_generation > gate.head_generation {
                 return Err(ReviewGateError::InvalidHeadGeneration);
             }
             gate.validate_review(&recorded.review)?;
-            prev_generation = recorded.head_generation;
             gate.reviews.push(recorded);
         }
         Ok(gate)
@@ -412,11 +431,13 @@ impl ReviewGate {
         policy: ReviewPolicy,
     ) -> Result<Self, ReviewGateError> {
         let author = normalize_identity("PR author", &author.into())?;
+        let head_history = vec![head_sha.clone()];
         Ok(Self {
             pr,
             author,
             head_sha,
             head_generation: 0,
+            head_history,
             policy,
             reviews: Vec::new(),
         })
@@ -438,6 +459,10 @@ impl ReviewGate {
         self.head_generation
     }
 
+    pub fn head_history(&self) -> &[GitCommitSha] {
+        &self.head_history
+    }
+
     pub const fn policy(&self) -> ReviewPolicy {
         self.policy
     }
@@ -446,16 +471,31 @@ impl ReviewGate {
         &self.reviews
     }
 
-    /// Updates the pull request's head commit SHA and increments `head_generation`, immediately
-    /// invalidating approvals from earlier generations (including reverts to an earlier SHA).
-    /// Returns `true` when the head SHA actually changed.
-    pub fn advance_head(&mut self, new_head_sha: GitCommitSha) -> bool {
+    /// Returns whether `recorded` targeted the active PR head SHA at its submission generation.
+    pub fn targeted_active_head(&self, recorded: &RecordedReview) -> bool {
+        usize::try_from(recorded.head_generation)
+            .ok()
+            .and_then(|idx| self.head_history.get(idx))
+            == Some(&recorded.review.commit_sha)
+    }
+
+    /// Updates the pull request's head commit SHA, increments `head_generation`, and appends the
+    /// new head to `head_history`, immediately invalidating approvals from earlier generations
+    /// (including reverts to an earlier SHA). Returns `Ok(true)` when the head SHA changed,
+    /// `Ok(false)` on a no-op repeat of `self.head_sha`, or `Err(HeadGenerationOverflow)` without
+    /// mutating state if `head_generation` would overflow `i64::MAX`.
+    pub fn advance_head(&mut self, new_head_sha: GitCommitSha) -> Result<bool, ReviewGateError> {
         if self.head_sha == new_head_sha {
-            return false;
+            return Ok(false);
         }
-        self.head_sha = new_head_sha;
-        self.head_generation = self.head_generation.saturating_add(1);
-        true
+        let next_generation = self
+            .head_generation
+            .checked_add(1)
+            .ok_or(ReviewGateError::HeadGenerationOverflow)?;
+        self.head_sha = new_head_sha.clone();
+        self.head_generation = next_generation;
+        self.head_history.push(new_head_sha);
+        Ok(true)
     }
 
     fn validate_review(&self, review: &ReviewRecord) -> Result<(), ReviewGateError> {
@@ -491,17 +531,43 @@ impl ReviewGate {
         Ok(())
     }
 
-    /// Appends a review verdict bound to `self.pr`, its exact commit SHA, and the current
-    /// `self.head_generation`.
-    pub fn record_review(&mut self, review: ReviewRecord) -> Result<(), ReviewGateError> {
+    /// Appends a review verdict bound to `self.pr`, its exact commit SHA, and its authoritative
+    /// submission-time `submitted_head_generation`.
+    ///
+    /// - Delayed reviews from an earlier generation (`0 <= submitted_head_generation < self.head_generation`)
+    ///   are recorded at their true submission generation so pre-revert approvals cannot unlock a
+    ///   later revert generation and delayed `RequestChanges` cannot resurrect already-cleared
+    ///   objections.
+    /// - Early reviews targeting a future generation (`submitted_head_generation > self.head_generation`)
+    ///   fail closed with [`ReviewGateError::FutureHeadGeneration`] without mutating the gate so
+    ///   callers can retry after applying `advance_head`.
+    pub fn record_review_at_generation(
+        &mut self,
+        review: ReviewRecord,
+        submitted_head_generation: i64,
+    ) -> Result<(), ReviewGateError> {
+        if submitted_head_generation < 0 {
+            return Err(ReviewGateError::InvalidHeadGeneration);
+        }
+        if submitted_head_generation > self.head_generation {
+            return Err(ReviewGateError::FutureHeadGeneration {
+                review_generation: submitted_head_generation,
+                current_generation: self.head_generation,
+            });
+        }
         self.validate_review(&review)?;
-        let targeted_active_head = review.commit_sha == self.head_sha;
         self.reviews.push(RecordedReview {
             review,
-            head_generation: self.head_generation,
-            targeted_active_head,
+            head_generation: submitted_head_generation,
         });
         Ok(())
+    }
+
+    /// Convenience wrapper for strictly in-order review ingestion at the current
+    /// `self.head_generation`. Out-of-order webhook pipelines should call
+    /// [`Self::record_review_at_generation`] with the authoritative submission-time generation.
+    pub fn record_review(&mut self, review: ReviewRecord) -> Result<(), ReviewGateError> {
+        self.record_review_at_generation(review, self.head_generation)
     }
 
     /// Returns unique reviewer identities whose standing verdict is `Approve` bound to
@@ -615,13 +681,17 @@ impl ReviewGate {
 
     fn is_active_head_approval(&self, recorded: &RecordedReview) -> bool {
         recorded.review.verdict == ReviewVerdict::Approve
-            && recorded.targeted_active_head
-            && recorded.review.commit_sha == self.head_sha
             && recorded.head_generation == self.head_generation
+            && recorded.review.commit_sha == self.head_sha
+            && self.targeted_active_head(recorded)
     }
 
-    fn approval_clears_request_changes(approve: &RecordedReview, rc: &RecordedReview) -> bool {
-        approve.targeted_active_head
+    fn approval_clears_request_changes(
+        &self,
+        approve: &RecordedReview,
+        rc: &RecordedReview,
+    ) -> bool {
+        self.targeted_active_head(approve)
             && approve.head_generation >= rc.head_generation
             && approve.review.submitted_seq > rc.review.submitted_seq
     }
@@ -653,7 +723,7 @@ impl ReviewGate {
                     self.is_active_head_approval(r)
                         && rcs
                             .iter()
-                            .all(|rc| Self::approval_clears_request_changes(r, rc))
+                            .all(|rc| self.approval_clears_request_changes(r, rc))
                 });
                 if has_clearing_head_approve {
                     standings.insert(reviewer, ReviewerStanding::ApprovedOnHead);
@@ -664,7 +734,7 @@ impl ReviewGate {
                             && !self.is_active_head_approval(r)
                             && rcs
                                 .iter()
-                                .all(|rc| Self::approval_clears_request_changes(r, rc))
+                                .all(|rc| self.approval_clears_request_changes(r, rc))
                     })
                     .max_by_key(|r| r.review.submitted_seq)
                     .copied()
@@ -751,7 +821,6 @@ mod tests {
             }
         );
 
-        // Comment alone never unlocks merge.
         gate.record_review(review(
             "rev_1",
             42,
@@ -763,7 +832,6 @@ mod tests {
         .unwrap();
         assert!(gate.can_merge(&sha1).is_err());
 
-        // Approval from a different PR sharing `sha1` is rejected.
         assert_eq!(
             gate.record_review(review(
                 "rev_wrong_pr",
@@ -780,7 +848,6 @@ mod tests {
             })
         );
 
-        // Author self-approval is rejected (case-insensitively).
         assert_eq!(
             gate.record_review(review(
                 "rev_self",
@@ -796,7 +863,6 @@ mod tests {
             })
         );
 
-        // Approval bound to `sha1` unlocks merge for `sha1`.
         gate.record_review(review(
             "rev_2",
             42,
@@ -808,8 +874,7 @@ mod tests {
         .unwrap();
         gate.can_merge(&sha1).expect("unlocked on sha1");
 
-        // Advancing PR head to `sha2` increments head_generation and invalidates `sha1` approval.
-        assert!(gate.advance_head(sha2.clone()));
+        assert!(gate.advance_head(sha2.clone()).unwrap());
         assert_eq!(gate.head_generation(), 1);
         assert_eq!(gate.stale_approvals().len(), 1);
         assert_eq!(
@@ -826,7 +891,6 @@ mod tests {
             }
         );
 
-        // Stale caller passing `sha1` hits explicit HeadShaMismatch.
         assert_eq!(
             gate.can_merge(&sha1),
             Err(ReviewGateError::HeadShaMismatch {
@@ -835,7 +899,6 @@ mod tests {
             })
         );
 
-        // Out-of-order approval arriving for old `sha1` cannot unlock `sha2`.
         gate.record_review(review(
             "rev_3",
             42,
@@ -847,7 +910,6 @@ mod tests {
         .unwrap();
         assert!(gate.can_merge(&sha2).is_err());
 
-        // Fresh approval on `sha2` unlocks merge for `sha2`.
         gate.record_review(review(
             "rev_4",
             42,
@@ -867,7 +929,6 @@ mod tests {
         let sha3 = sha('e');
         let mut gate = sample_gate(sha1.clone(), 1);
 
-        // Bob requests changes on sha1 (seq 10).
         gate.record_review(review(
             "r1",
             42,
@@ -878,7 +939,6 @@ mod tests {
         ))
         .unwrap();
 
-        // Late-arriving older approval from Bob on sha1 (seq 5) MUST NOT overwrite seq 10.
         gate.record_review(review(
             "r2",
             42,
@@ -890,8 +950,7 @@ mod tests {
         .unwrap();
         assert!(gate.can_merge(&sha1).is_err());
 
-        // Author pushes sha2 and Alice approves sha2 — Bob's RequestChanges still blocks merge.
-        gate.advance_head(sha2.clone());
+        gate.advance_head(sha2.clone()).unwrap();
         gate.record_review(review(
             "r3",
             42,
@@ -924,7 +983,6 @@ mod tests {
             }
         );
 
-        // Duplicate submitted_seq for the same reviewer is rejected.
         assert_eq!(
             gate.record_review(review(
                 "r_dup_seq",
@@ -940,7 +998,6 @@ mod tests {
             })
         );
 
-        // Bob approves active head `sha2` (seq 13) -> clears block and unlocks merge.
         gate.record_review(review(
             "r4",
             42,
@@ -959,9 +1016,7 @@ mod tests {
         );
         gate.can_merge(&sha2).expect("merge unlocked");
 
-        // Pushing `sha3` demotes Bob's cleared `sha2` approval to StaleApproval rather than
-        // resurrecting his cleared `sha1` RequestChanges.
-        gate.advance_head(sha3.clone());
+        gate.advance_head(sha3.clone()).unwrap();
         assert_eq!(gate.stale_approvals().len(), 2);
         gate.record_review(review(
             "r5",
@@ -1003,7 +1058,7 @@ mod tests {
         gate.can_merge(&sha1)
             .expect("same-head approval clears RequestChanges");
 
-        gate.advance_head(sha2.clone());
+        gate.advance_head(sha2.clone()).unwrap();
         assert_eq!(
             gate.evaluate(),
             ReviewGateDecision::Locked {
@@ -1053,10 +1108,9 @@ mod tests {
             1,
         ))
         .unwrap();
-        gate.advance_head(sha2.clone());
-        gate.advance_head(sha3.clone());
+        gate.advance_head(sha2.clone()).unwrap();
+        gate.advance_head(sha3.clone()).unwrap();
 
-        // Late stale Approve targeting intermediate sha2 while head is already sha3 MUST NOT clear.
         gate.record_review(review(
             "stale_app",
             42,
@@ -1092,7 +1146,6 @@ mod tests {
         let sha_b = sha('b');
         let mut gate = sample_gate(sha_a.clone(), 1);
 
-        // Approve(A) at gen 0 unlocks gen 0.
         gate.record_review(review(
             "app_gen0",
             42,
@@ -1104,9 +1157,8 @@ mod tests {
         .unwrap();
         gate.can_merge(&sha_a).expect("unlocked at gen 0");
 
-        // Advance A -> B (gen 1) -> A (gen 2): stale gen-0 approval MUST NOT re-unlock merge.
-        assert!(gate.advance_head(sha_b));
-        assert!(gate.advance_head(sha_a.clone()));
+        assert!(gate.advance_head(sha_b).unwrap());
+        assert!(gate.advance_head(sha_a.clone()).unwrap());
         assert_eq!(gate.head_generation(), 2);
         assert!(gate.active_approvers_for_head().is_empty());
         assert_eq!(gate.stale_approvals().len(), 1);
@@ -1131,10 +1183,9 @@ mod tests {
         let sha_b = sha('b');
         let mut gate = sample_gate(sha_a.clone(), 1);
 
-        gate.advance_head(sha_b.clone());
+        gate.advance_head(sha_b.clone()).unwrap();
         assert_eq!(gate.head_generation(), 1);
 
-        // Bob requests changes on B (gen 1).
         gate.record_review(review(
             "rc_b",
             42,
@@ -1145,8 +1196,7 @@ mod tests {
         ))
         .unwrap();
 
-        // Revert back to A (gen 2), then Bob submits a fresh Approve(A) at gen 2.
-        gate.advance_head(sha_a.clone());
+        gate.advance_head(sha_a.clone()).unwrap();
         assert_eq!(gate.head_generation(), 2);
         gate.record_review(review(
             "app_a_gen2",
@@ -1158,50 +1208,127 @@ mod tests {
         ))
         .unwrap();
 
-        // Fresh gen-2 approval clears gen-1 RequestChanges and unlocks merge cleanly.
         gate.can_merge(&sha_a)
             .expect("fresh post-revert approval clears RequestChanges without deadlock");
         assert_eq!(gate.active_approvers_for_head(), vec!["bob"]);
     }
 
     #[test]
-    fn late_approval_submitted_against_old_sha_does_not_unlock_after_revert() {
+    fn delayed_and_early_out_of_order_deliveries_respect_submission_generation() {
         let sha_a = sha('a');
         let sha_b = sha('b');
+
+        // 1. Delayed pre-revert Approve(A) submitted during gen 0 arriving AFTER A -> B -> A (gen 2)
+        //    is recorded at submission generation 0 and MUST NOT unlock gen 2.
         let mut gate = sample_gate(sha_a.clone(), 1);
+        gate.advance_head(sha_b.clone()).unwrap();
+        gate.advance_head(sha_a.clone()).unwrap();
+        assert_eq!(gate.head_generation(), 2);
+        gate.record_review_at_generation(
+            review(
+                "delayed_gen0",
+                42,
+                "alice",
+                sha_a.clone(),
+                ReviewVerdict::Approve,
+                1,
+            ),
+            0,
+        )
+        .unwrap();
+        assert!(gate.active_approvers_for_head().is_empty());
+        assert_eq!(gate.stale_approvals().len(), 1);
+        assert!(gate.can_merge(&sha_a).is_err());
 
-        gate.advance_head(sha_b);
-        assert_eq!(gate.head_generation(), 1);
+        // 2. Late Approve(A) submitted during gen 1 (head == B) does not unlock after revert to A.
+        let mut gate2 = sample_gate(sha_a.clone(), 1);
+        gate2.advance_head(sha_b.clone()).unwrap();
+        gate2
+            .record_review(review(
+                "late_app_a",
+                42,
+                "alice",
+                sha_a.clone(),
+                ReviewVerdict::Approve,
+                1,
+            ))
+            .unwrap();
+        assert!(!gate2.targeted_active_head(&gate2.reviews()[0]));
+        gate2.advance_head(sha_a.clone()).unwrap();
+        assert!(gate2.can_merge(&sha_a).is_err());
 
-        // Late Approve(A) submitted while head_sha == B (gen 1).
-        gate.record_review(review(
-            "late_app_a",
+        // 3. Early Approve(B) submitted for gen 1 arriving before advance_head(B) is rejected with
+        //    FutureHeadGeneration without poisoning the gate, then succeeds once advance_head runs.
+        let mut gate3 = sample_gate(sha_a.clone(), 1);
+        let early_app = review(
+            "early_b",
             42,
             "alice",
-            sha_a.clone(),
+            sha_b.clone(),
             ReviewVerdict::Approve,
             1,
-        ))
-        .unwrap();
-        assert!(!gate.reviews()[0].targeted_active_head());
-
-        // Reverting to A (gen 2) MUST NOT turn the gen-1 late approval into ApprovedOnHead.
-        gate.advance_head(sha_a.clone());
-        assert_eq!(gate.head_generation(), 2);
-        assert!(gate.active_approvers_for_head().is_empty());
-        assert_eq!(
-            gate.evaluate(),
-            ReviewGateDecision::Locked {
-                head_sha: sha_a,
-                reasons: vec![
-                    ReviewGateBlockReason::InsufficientApprovals {
-                        current: 0,
-                        required: 1,
-                    },
-                    ReviewGateBlockReason::StaleApprovalsOnly { stale_count: 1 },
-                ],
-            }
         );
+        assert_eq!(
+            gate3.record_review_at_generation(early_app.clone(), 1),
+            Err(ReviewGateError::FutureHeadGeneration {
+                review_generation: 1,
+                current_generation: 0,
+            })
+        );
+        assert!(gate3.reviews().is_empty());
+        gate3.advance_head(sha_b.clone()).unwrap();
+        gate3.record_review_at_generation(early_app, 1).unwrap();
+        gate3
+            .can_merge(&sha_b)
+            .expect("retried early approval unlocks gen 1");
+
+        // 4. Delayed RequestChanges(A, seq=1) submitted at gen 0 arriving during gen 1 after
+        //    Approve(A, seq=2) at gen 0 MUST NOT resurrect ChangesRequested, and round-trips cleanly.
+        let mut gate4 = sample_gate(sha_a.clone(), 1);
+        gate4
+            .record_review_at_generation(
+                review(
+                    "app_a_seq2",
+                    42,
+                    "bob",
+                    sha_a.clone(),
+                    ReviewVerdict::Approve,
+                    2,
+                ),
+                0,
+            )
+            .unwrap();
+        gate4.advance_head(sha_b.clone()).unwrap();
+        gate4
+            .record_review_at_generation(
+                review(
+                    "rc_a_seq1_delayed",
+                    42,
+                    "bob",
+                    sha_a,
+                    ReviewVerdict::RequestChanges,
+                    1,
+                ),
+                0,
+            )
+            .unwrap();
+        gate4
+            .record_review(review(
+                "alice_b",
+                42,
+                "alice",
+                sha_b.clone(),
+                ReviewVerdict::Approve,
+                1,
+            ))
+            .unwrap();
+        gate4
+            .can_merge(&sha_b)
+            .expect("delayed gen-0 RequestChanges stays cleared by newer gen-0 Approve");
+        let encoded = serde_json::to_string(&gate4).expect("serialize out-of-order gate");
+        let decoded: ReviewGate =
+            serde_json::from_str(&encoded).expect("roundtrip out-of-order gate");
+        assert_eq!(decoded, gate4);
     }
 
     #[test]
@@ -1210,8 +1337,6 @@ mod tests {
         let sha2 = sha('2');
         let mut gate = sample_gate(sha1.clone(), 1);
 
-        // Bob approves sha1 at gen 0 with high seq=3, then on gen 1 requests changes with seq=1
-        // and seq=2: gen-0 approval cannot clear gen-1 RequestChanges regardless of seq.
         gate.record_review(review(
             "app_gen0",
             42,
@@ -1221,7 +1346,7 @@ mod tests {
             3,
         ))
         .unwrap();
-        gate.advance_head(sha2.clone());
+        gate.advance_head(sha2.clone()).unwrap();
         gate.record_review(review(
             "rc_gen1_a",
             42,
@@ -1293,7 +1418,7 @@ mod tests {
             3,
         ))
         .unwrap();
-        gate.advance_head(sha2);
+        gate.advance_head(sha2).unwrap();
         assert!(gate.stale_approvals().is_empty());
     }
 
@@ -1334,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn deserialization_validates_generations_denies_unknown_fields_and_roundtrips() {
+    fn deserialization_validates_history_generations_denies_unknown_fields_and_roundtrips() {
         let bad_pr = r#"{"repository":"acme/dispatch","number":0}"#;
         assert!(serde_json::from_str::<PullRequestRef>(bad_pr).is_err());
 
@@ -1344,37 +1469,79 @@ mod tests {
         let sha1 = sha('f');
         let sha2 = sha('e');
 
-        // Missing `policy` field fails closed.
+        // Missing `policy` fails closed.
         let missing_policy = format!(
             r#"{{
                 "pr": {{"repository":"acme/dispatch","number":1}},
                 "author": "dev",
                 "head_sha": "{sha1}",
                 "head_generation": 0,
+                "head_history": ["{sha1}"],
                 "reviews": []
             }}"#
         );
         assert!(serde_json::from_str::<ReviewGate>(&missing_policy).is_err());
 
-        // Missing `head_generation` fails closed (no #[serde(default)] downgrade).
+        // Missing `head_generation` or missing `head_history` fails closed.
         let missing_gen = format!(
             r#"{{
                 "pr": {{"repository":"acme/dispatch","number":1}},
                 "author": "dev",
                 "head_sha": "{sha1}",
+                "head_history": ["{sha1}"],
                 "policy": {{"required_approvals":1,"block_on_request_changes":true}},
                 "reviews": []
             }}"#
         );
         assert!(serde_json::from_str::<ReviewGate>(&missing_gen).is_err());
 
-        // Unknown fields are rejected via #[serde(deny_unknown_fields)].
+        let missing_history = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":1}},
+                "author": "dev",
+                "head_sha": "{sha1}",
+                "head_generation": 0,
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": []
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&missing_history).is_err());
+
+        // Adjacent duplicate SHAs in `head_history` or mismatched `head_generation` are rejected.
+        let adj_dup_history = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":1}},
+                "author": "dev",
+                "head_sha": "{sha1}",
+                "head_generation": 1,
+                "head_history": ["{sha1}", "{sha1}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": []
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&adj_dup_history).is_err());
+
+        let mismatched_gen_history = format!(
+            r#"{{
+                "pr": {{"repository":"acme/dispatch","number":1}},
+                "author": "dev",
+                "head_sha": "{sha2}",
+                "head_generation": 2,
+                "head_history": ["{sha1}", "{sha2}"],
+                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
+                "reviews": []
+            }}"#
+        );
+        assert!(serde_json::from_str::<ReviewGate>(&mismatched_gen_history).is_err());
+
+        // Unknown fields on gate or review are rejected.
         let unknown_field = format!(
             r#"{{
                 "pr": {{"repository":"acme/dispatch","number":1}},
                 "author": "dev",
                 "head_sha": "{sha1}",
                 "head_generation": 0,
+                "head_history": ["{sha1}"],
                 "policy": {{"required_approvals":1,"block_on_request_changes":true}},
                 "reviews": [],
                 "extra": true
@@ -1389,36 +1556,17 @@ mod tests {
                 "author": "dev",
                 "head_sha": "{sha1}",
                 "head_generation": 0,
+                "head_history": ["{sha1}"],
                 "policy": {{"required_approvals":1,"block_on_request_changes":true}},
                 "reviews": [
                     {{
                         "review": {{"id":"r1","pr":{{"repository":"acme/dispatch","number":1}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}},
-                        "head_generation": 1,
-                        "targeted_active_head": true
+                        "head_generation": 1
                     }}
                 ]
             }}"#
         );
         assert!(serde_json::from_str::<ReviewGate>(&future_review_gen).is_err());
-
-        // Review at current gate generation with forged targeted_active_head is rejected.
-        let forged_target_flag = format!(
-            r#"{{
-                "pr": {{"repository":"acme/dispatch","number":1}},
-                "author": "dev",
-                "head_sha": "{sha2}",
-                "head_generation": 1,
-                "policy": {{"required_approvals":1,"block_on_request_changes":true}},
-                "reviews": [
-                    {{
-                        "review": {{"id":"r1","pr":{{"repository":"acme/dispatch","number":1}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}},
-                        "head_generation": 1,
-                        "targeted_active_head": true
-                    }}
-                ]
-            }}"#
-        );
-        assert!(serde_json::from_str::<ReviewGate>(&forged_target_flag).is_err());
 
         // Duplicate review ID is rejected.
         let dup_gate = format!(
@@ -1427,17 +1575,16 @@ mod tests {
                 "author": "dev",
                 "head_sha": "{sha1}",
                 "head_generation": 0,
+                "head_history": ["{sha1}"],
                 "policy": {{"required_approvals":1,"block_on_request_changes":true}},
                 "reviews": [
                     {{
                         "review": {{"id":"r1","pr":{{"repository":"acme/dispatch","number":1}},"reviewer":"alice","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":1}},
-                        "head_generation": 0,
-                        "targeted_active_head": true
+                        "head_generation": 0
                     }},
                     {{
                         "review": {{"id":"r1","pr":{{"repository":"acme/dispatch","number":1}},"reviewer":"bob","commit_sha":"{sha1}","verdict":"APPROVE","submitted_seq":2}},
-                        "head_generation": 0,
-                        "targeted_active_head": true
+                        "head_generation": 0
                     }}
                 ]
             }}"#

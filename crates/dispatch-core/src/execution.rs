@@ -1103,18 +1103,27 @@ mod tests {
                 ("agent_3", RuntimeKind::Codex, None),
                 ("agent_4", RuntimeKind::Codex, None),
             ] {
-                let mut agent = Agent::new(
-                    AgentId::new(id).unwrap(),
-                    org.clone(),
-                    team.clone(),
-                    id,
-                    "eng",
-                    runtime,
-                )
-                .unwrap();
-                if let Some(h) = host {
-                    agent = agent.with_host(h);
-                }
+                let agent = match host {
+                    Some(h) => Agent::new_with_host(
+                        AgentId::new(id).unwrap(),
+                        org.clone(),
+                        team.clone(),
+                        id,
+                        "eng",
+                        runtime,
+                        h,
+                    )
+                    .unwrap(),
+                    None => Agent::new(
+                        AgentId::new(id).unwrap(),
+                        org.clone(),
+                        team.clone(),
+                        id,
+                        "eng",
+                        runtime,
+                    )
+                    .unwrap(),
+                };
                 roster.register_agent(agent).unwrap();
             }
 
@@ -2076,26 +2085,17 @@ mod tests {
     }
 
     #[test]
-    fn hostless_hermes_agent_is_rejected_before_dispatch() {
-        let fx = TestFixture::new();
-        let g1 = fx.goal("goal_hermes_host");
-        let t1 = fx.subtask(&g1, "t_hermes_host");
-        let bad_hermes = Agent::new(
-            AgentId::new("hermes_unhosted").unwrap(),
-            OrgId::new("org_1").unwrap(),
-            TeamId::new("team_1").unwrap(),
-            "Unhosted Hermes",
-            "engineer",
-            RuntimeKind::Hermes,
-        )
-        .unwrap();
+    fn hostless_hermes_agent_cannot_be_constructed_or_bypass_shared_host_locks() {
         assert_eq!(
-            ExecutionRequest::for_subtask_and_agent(
-                ExecutionId::new("run_bad_hermes").unwrap(),
-                &t1,
-                &bad_hermes,
+            Agent::new(
+                AgentId::new("hermes_unhosted").unwrap(),
+                OrgId::new("org_1").unwrap(),
+                TeamId::new("team_1").unwrap(),
+                "Unhosted Hermes",
+                "engineer",
+                RuntimeKind::Hermes,
             ),
-            Err(ExecutionError::MissingRequiredHost {
+            Err(crate::org::RosterError::MissingRequiredHost {
                 agent_id: AgentId::new("hermes_unhosted").unwrap(),
                 runtime: RuntimeKind::Hermes,
             })
