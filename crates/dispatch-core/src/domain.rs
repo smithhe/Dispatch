@@ -93,6 +93,16 @@ impl ActionType {
     pub const fn is_mutating(self) -> bool {
         !matches!(self, Self::ReadRepo | Self::RunTests)
     }
+
+    /// Returns true when this action is high-impact (`MergePullRequest`, `DeployProduction`, or
+    /// `ModifyInfrastructure`) and therefore cannot be delegated purely via supervisory
+    /// [`ActionType::ManageTickets`] permission without the delegator also holding the action.
+    pub const fn is_privileged(self) -> bool {
+        matches!(
+            self,
+            Self::MergePullRequest | Self::DeployProduction | Self::ModifyInfrastructure
+        )
+    }
 }
 
 /// Confirmed terminal execution outcomes that safely release ownership locks.

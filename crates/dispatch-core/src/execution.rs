@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::{ExecutionOutcome, RuntimeKind, StopScope, TerminalOutcome};
-use crate::ids::{AgentId, ExecutionId, GoalId, HostId, TicketId};
+use crate::ids::{AgentId, ExecutionId, GoalId, HostId, OrgId, TicketId};
 use crate::org::{Agent, AgentStatus, OrgRoster};
 use crate::policy::SubtaskScope;
 
@@ -17,6 +17,15 @@ pub enum ExecutionError {
     ExecutionNotFound(ExecutionId),
     #[error("agent not found in roster: {0}")]
     AgentNotFound(AgentId),
+    #[error(
+        "cross-organization dispatch rejected: agent {agent_id} belongs to organization {agent_org_id}, subtask {ticket_id} belongs to organization {subtask_org_id}"
+    )]
+    CrossOrgDispatch {
+        agent_id: AgentId,
+        agent_org_id: OrgId,
+        ticket_id: TicketId,
+        subtask_org_id: OrgId,
+    },
     #[error("agent {agent_id} is not active (status: {status:?})")]
     AgentNotActive {
         agent_id: AgentId,
@@ -107,6 +116,7 @@ pub enum ExecutionError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecutionRequest {
     execution_id: ExecutionId,
+    org_id: OrgId,
     goal_id: GoalId,
     ticket_id: TicketId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -118,13 +128,21 @@ pub struct ExecutionRequest {
 
 impl ExecutionRequest {
     /// Builds an authoritative execution request from a validated [`SubtaskScope`] and roster
-    /// [`Agent`], deriving `goal_id`, `ticket_id`, `ancestor_ticket_ids`, `agent_id`, and `host_id`
-    /// directly from domain state.
+    /// [`Agent`], enforcing same-organization binding, active agent status, and mandatory host
+    /// binding while deriving all identifiers directly from domain state.
     pub fn for_subtask_and_agent(
         execution_id: ExecutionId,
         subtask: &SubtaskScope,
         agent: &Agent,
     ) -> Result<Self, ExecutionError> {
+        if subtask.org_id() != agent.org_id() {
+            return Err(ExecutionError::CrossOrgDispatch {
+                agent_id: agent.id().clone(),
+                agent_org_id: agent.org_id().clone(),
+                ticket_id: subtask.ticket_id().clone(),
+                subtask_org_id: subtask.org_id().clone(),
+            });
+        }
         if agent.status() != AgentStatus::Active {
             return Err(ExecutionError::AgentNotActive {
                 agent_id: agent.id().clone(),
@@ -139,6 +157,7 @@ impl ExecutionRequest {
         }
         Ok(Self {
             execution_id,
+            org_id: subtask.org_id().clone(),
             goal_id: subtask.goal_id().clone(),
             ticket_id: subtask.ticket_id().clone(),
             ancestor_ticket_ids: subtask.ancestor_ticket_ids().to_vec(),
@@ -149,6 +168,10 @@ impl ExecutionRequest {
 
     pub fn execution_id(&self) -> &ExecutionId {
         &self.execution_id
+    }
+
+    pub fn org_id(&self) -> &OrgId {
+        &self.org_id
     }
 
     pub fn goal_id(&self) -> &GoalId {
@@ -176,15 +199,52 @@ impl ExecutionRequest {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStopControl {
+    scope: StopScope,
+    reason: String,
+}
+
 /// Recorded stop control blocking future dispatches for a goal or ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawStopControl")]
 pub struct StopControl {
-    pub scope: StopScope,
-    pub reason: String,
+    scope: StopScope,
+    reason: String,
+}
+
+impl TryFrom<RawStopControl> for StopControl {
+    type Error = ExecutionError;
+
+    fn try_from(raw: RawStopControl) -> Result<Self, Self::Error> {
+        Self::new(raw.scope, raw.reason)
+    }
+}
+
+impl StopControl {
+    pub fn new(scope: StopScope, reason: impl Into<String>) -> Result<Self, ExecutionError> {
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(ExecutionError::EmptyReason {
+                field: "stop reason",
+            });
+        }
+        Ok(Self { scope, reason })
+    }
+
+    pub const fn scope(&self) -> StopScope {
+        self.scope
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// Summary of active executions affected by a `Stop Ticket` or `Stop Goal` operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StopReport {
     pub scope: StopScope,
     pub transitioned_to_cancelling: Vec<ExecutionId>,
@@ -399,15 +459,16 @@ impl ExecutionLocks {
         ticket_id: TicketId,
         ancestor_ticket_ids: Vec<TicketId>,
     ) -> Result<StopReport, ExecutionError> {
-        self.record_validated_hierarchy(&goal_id, &ticket_id, &ancestor_ticket_ids)
+        self.validate_hierarchy(&goal_id, &ticket_id, &ancestor_ticket_ids)?;
+        Ok(self.commit_validated_hierarchy(&goal_id, &ticket_id, &ancestor_ticket_ids))
     }
 
-    fn record_validated_hierarchy(
-        &mut self,
+    fn validate_hierarchy(
+        &self,
         goal_id: &GoalId,
         ticket_id: &TicketId,
         ancestor_ticket_ids: &[TicketId],
-    ) -> Result<StopReport, ExecutionError> {
+    ) -> Result<(), ExecutionError> {
         // Reject self-references and duplicate ancestors.
         let mut seen = BTreeSet::new();
         seen.insert(ticket_id);
@@ -460,7 +521,15 @@ impl ExecutionLocks {
                 actual_parent_id: None,
             });
         }
+        Ok(())
+    }
 
+    fn commit_validated_hierarchy(
+        &mut self,
+        goal_id: &GoalId,
+        ticket_id: &TicketId,
+        ancestor_ticket_ids: &[TicketId],
+    ) -> StopReport {
         // Commit validated goal bindings and parent edges, recording the child endpoints of
         // newly added parent edges so stop propagation targets only newly linked subtrees.
         for ticket in std::iter::once(ticket_id).chain(ancestor_ticket_ids.iter()) {
@@ -497,26 +566,26 @@ impl ExecutionLocks {
             }
         }
         if newly_stopped_roots.is_empty() {
-            Ok(StopReport {
+            StopReport {
                 scope: StopScope::Ticket,
                 transitioned_to_cancelling: Vec::new(),
                 already_cancelling: Vec::new(),
                 held_in_unknown: Vec::new(),
-            })
+            }
         } else {
-            Ok(self.propagate_ticket_stop_to_executions(newly_stopped_roots))
+            self.propagate_ticket_stop_to_executions(newly_stopped_roots)
         }
     }
 
-    /// Resolves the agent authoritatively from `roster` and derives `goal_id`, `ticket_id`,
-    /// `ancestor_ticket_ids`, `agent_id`, and `host_id` from `subtask` and `roster` before
-    /// acquiring agent, ticket, and shared-host ownership locks.
+    /// Resolves the agent authoritatively from `roster`, validates same-organization binding,
+    /// active status, mandatory host binding, hierarchy consistency, active stop controls, and
+    /// ownership lock availability before acquiring agent, ticket, and shared-host locks.
     ///
-    /// Note: validated hierarchy edges on `subtask` are persisted before stop/lock rejections, so
-    /// even a call rejected with `TicketStopped` may transition newly linked in-flight descendants
-    /// to `Cancelling`. Callers that dispatch remote cancel signals should either register
-    /// hierarchy upfront with [`Self::bind_ticket_hierarchy`] (which returns a [`StopReport`]) or
-    /// inspect [`Self::cancelling_executions`].
+    /// Side-effect-free on error: if this method returns `Err(...)`, no lock table,
+    /// `ticket_goals`, `ticket_parents`, or existing execution record is mutated. Callers that
+    /// want to persist a newly learned ticket hierarchy edge under an already-stopped ancestor
+    /// (and receive the resulting [`StopReport`] for remote cancellation) should call
+    /// [`Self::bind_ticket_hierarchy`] explicitly.
     pub fn acquire_slot_verified(
         &mut self,
         execution_id: ExecutionId,
@@ -539,9 +608,9 @@ impl ExecutionLocks {
             return Err(ExecutionError::DuplicateExecutionId(request.execution_id));
         }
 
-        // Validate and persist authoritative hierarchy edges (and propagate any active ancestor
-        // stops to newly linked in-flight descendants) before evaluating stop/lock rejections.
-        self.record_validated_hierarchy(
+        // Validate hierarchy, stop controls, and lock availability completely before mutating any
+        // state so rejected calls are strictly side-effect-free and never discard a StopReport.
+        self.validate_hierarchy(
             &request.goal_id,
             &request.ticket_id,
             &request.ancestor_ticket_ids,
@@ -577,6 +646,22 @@ impl ExecutionLocks {
                 host_id: host_id.clone(),
                 held_by: held_by.clone(),
             });
+        }
+
+        // All preconditions passed (including verifying neither the ticket nor any ancestor is
+        // stopped), so committing hierarchy edges cannot trigger stop propagation or cancel runs.
+        for ticket in std::iter::once(&request.ticket_id).chain(request.ancestor_ticket_ids.iter())
+        {
+            self.ticket_goals
+                .entry(ticket.clone())
+                .or_insert_with(|| request.goal_id.clone());
+        }
+        let mut child_cursor = &request.ticket_id;
+        for ancestor in &request.ancestor_ticket_ids {
+            self.ticket_parents
+                .entry(child_cursor.clone())
+                .or_insert_with(|| ancestor.clone());
+            child_cursor = ancestor;
         }
 
         let exec_id = request.execution_id.clone();
@@ -808,30 +893,36 @@ impl ExecutionLocks {
         descendant_ticket_ids: impl IntoIterator<Item = TicketId>,
         reason: impl Into<String>,
     ) -> Result<StopReport, ExecutionError> {
-        let reason = reason.into();
-        if reason.trim().is_empty() {
-            return Err(ExecutionError::EmptyReason {
-                field: "stop reason",
-            });
-        }
+        let control = StopControl::new(StopScope::Ticket, reason)?;
 
         let mut explicit_stops = BTreeSet::new();
         explicit_stops.insert(root_ticket_id);
         explicit_stops.extend(descendant_ticket_ids);
 
-        // Record only the explicitly requested stops in `stopped_tickets` so `resume_ticket()`
-        // symmetrically unblocks inherited descendants without leaving hidden stop entries behind.
+        // Record only the explicitly requested stops in `stopped_tickets` so `resume_ticket()` /
+        // `resume_ticket_tree()` symmetrically unblock inherited descendants without leaving hidden
+        // stop entries behind.
         for ticket_id in &explicit_stops {
-            self.stopped_tickets.insert(
-                ticket_id.clone(),
-                StopControl {
-                    scope: StopScope::Ticket,
-                    reason: reason.clone(),
-                },
-            );
+            self.stopped_tickets
+                .insert(ticket_id.clone(), control.clone());
         }
 
         Ok(self.propagate_ticket_stop_to_executions(explicit_stops))
+    }
+
+    fn collect_tracked_descendants(&self, mut roots: BTreeSet<TicketId>) -> BTreeSet<TicketId> {
+        loop {
+            let mut added = false;
+            for (child, parent) in &self.ticket_parents {
+                if roots.contains(parent) && roots.insert(child.clone()) {
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        roots
     }
 
     fn propagate_ticket_stop_to_executions(
@@ -840,18 +931,7 @@ impl ExecutionLocks {
     ) -> StopReport {
         // Compute the full transitive set of affected tickets (including tracked descendants)
         // to transition all active runs in the subtree to Cancelling.
-        let mut affected_tickets = stopped_roots;
-        loop {
-            let mut added = false;
-            for (child, parent) in &self.ticket_parents {
-                if affected_tickets.contains(parent) && affected_tickets.insert(child.clone()) {
-                    added = true;
-                }
-            }
-            if !added {
-                break;
-            }
-        }
+        let affected_tickets = self.collect_tracked_descendants(stopped_roots);
 
         let mut transitioned_to_cancelling = Vec::new();
         let mut already_cancelling = Vec::new();
@@ -906,20 +986,9 @@ impl ExecutionLocks {
         goal_id: GoalId,
         reason: impl Into<String>,
     ) -> Result<StopReport, ExecutionError> {
-        let reason = reason.into();
-        if reason.trim().is_empty() {
-            return Err(ExecutionError::EmptyReason {
-                field: "stop reason",
-            });
-        }
+        let control = StopControl::new(StopScope::Goal, reason)?;
 
-        self.stopped_goals.insert(
-            goal_id.clone(),
-            StopControl {
-                scope: StopScope::Goal,
-                reason,
-            },
-        );
+        self.stopped_goals.insert(goal_id.clone(), control);
 
         let mut transitioned_to_cancelling = Vec::new();
         let mut already_cancelling = Vec::new();
@@ -960,6 +1029,30 @@ impl ExecutionLocks {
     /// Clears a `Stop Ticket` block so future dispatches may proceed (never releases held locks).
     pub fn resume_ticket(&mut self, ticket_id: &TicketId) -> bool {
         self.stopped_tickets.remove(ticket_id).is_some()
+    }
+
+    /// Symmetrically clears `Stop Ticket` blocks for `root_ticket_id`, all supplied descendant
+    /// ticket IDs, and any tracked descendants in `ticket_parents` (never releases held locks).
+    ///
+    /// Returns the deterministically sorted list of ticket IDs whose explicit stop controls were
+    /// removed.
+    pub fn resume_ticket_tree(
+        &mut self,
+        root_ticket_id: &TicketId,
+        descendant_ticket_ids: impl IntoIterator<Item = TicketId>,
+    ) -> Vec<TicketId> {
+        let mut roots = BTreeSet::new();
+        roots.insert(root_ticket_id.clone());
+        roots.extend(descendant_ticket_ids);
+        let to_resume = self.collect_tracked_descendants(roots);
+
+        let mut resumed = Vec::new();
+        for ticket_id in to_resume {
+            if self.stopped_tickets.remove(&ticket_id).is_some() {
+                resumed.push(ticket_id);
+            }
+        }
+        resumed
     }
 
     /// Clears a `Stop Goal` block so future dispatches may proceed (never releases held locks).
@@ -1128,6 +1221,7 @@ mod tests {
             }
 
             let project = ProjectPolicy::new(
+                org,
                 ProjectId::new("proj_1").unwrap(),
                 PolicyScope::new(
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
@@ -1745,10 +1839,12 @@ mod tests {
             ))
         );
 
-        // Stop-then-learn order: even when `stop_ticket(t_gp_stl)` is active BEFORE `t_mid_stl ->
-        // t_gp_stl` is learned, a rejected fuller dispatch `[t_mid_stl, t_gp_stl]` commits the
-        // validated parent edge and immediately transitions running descendants under `t_mid_stl`
-        // to `Cancelling` so subsequent truncated dispatches cannot bypass the stop.
+        // Stop-then-learn order: when `stop_ticket(t_gp_stl)` is active BEFORE `t_mid_stl ->
+        // t_gp_stl` is learned, a rejected fuller dispatch `[t_mid_stl, t_gp_stl]` MUST remain
+        // strictly side-effect-free (never mutating `ticket_parents`, `ticket_goals`, or silently
+        // cancelling `run_stl_1` while discarding a `StopReport`). Explicitly calling
+        // `bind_ticket_hierarchy` commits the edge, transitions `run_stl_1` to `Cancelling`, and
+        // returns the `StopReport` directly.
         let t_mid_stl_trunc = fx.subtask(&g1, "t_mid_stl");
         let t_leaf_stl_1 = t_mid_stl_trunc
             .narrow_child(
@@ -1789,6 +1885,7 @@ mod tests {
                 fx.project.scope.clone(),
             )
             .unwrap();
+        let snapshot_before_rejected_stl = locks.clone();
         assert_eq!(
             locks.acquire_slot_verified(
                 ExecutionId::new("run_stl_2").unwrap(),
@@ -1800,8 +1897,27 @@ mod tests {
                 TicketId::new("t_gp_stl").unwrap()
             ))
         );
-        // `t_mid_stl -> t_gp_stl` was persisted and propagated the active stop to `run_stl_1`,
-        // which callers can enumerate via `cancelling_executions()`!
+        // Zero silent mutations on error: state is bit-for-bit identical and `run_stl_1` stays Running.
+        assert_eq!(locks, snapshot_before_rejected_stl);
+        assert_eq!(
+            locks.execution(&run_stl_1).unwrap().outcome,
+            ExecutionOutcome::Running
+        );
+        assert!(!locks.is_ticket_stopped(&TicketId::new("t_mid_stl").unwrap()));
+
+        // Explicit `bind_ticket_hierarchy` commits `t_mid_stl -> t_gp_stl` and returns the
+        // `StopReport` containing `run_stl_1` without losing remote cancel visibility.
+        let stl_report = locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                TicketId::new("t_mid_stl").unwrap(),
+                vec![TicketId::new("t_gp_stl").unwrap()],
+            )
+            .unwrap();
+        assert_eq!(
+            stl_report.transitioned_to_cancelling,
+            vec![run_stl_1.clone()]
+        );
         assert_eq!(
             locks.execution(&run_stl_1).unwrap().outcome,
             ExecutionOutcome::Cancelling
@@ -2100,5 +2216,384 @@ mod tests {
                 runtime: RuntimeKind::Hermes,
             })
         );
+    }
+
+    #[test]
+    fn acquire_slot_verified_is_side_effect_free_on_errors_and_blocks_cross_org_dispatch() {
+        let mut fx = TestFixture::new();
+        let org_2 = OrgId::new("org_2").unwrap();
+        let team_2 = TeamId::new("team_2").unwrap();
+        fx.roster
+            .register_organization(Organization::new(org_2.clone(), "Beta", "beta").unwrap())
+            .unwrap();
+        fx.roster
+            .register_team(Team::new(team_2.clone(), org_2.clone(), "Beta Team", "BETA").unwrap())
+            .unwrap();
+        let foreign_agent = AgentId::new("agent_org2").unwrap();
+        fx.roster
+            .register_agent(
+                Agent::new(
+                    foreign_agent.clone(),
+                    org_2.clone(),
+                    team_2,
+                    "Foreign Agent",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let g1 = fx.goal("goal_side_effect");
+        let parent = fx.subtask(&g1, "t_se_parent");
+        let child = parent
+            .narrow_child(
+                TicketId::new("t_se_child").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+
+        let mut locks = ExecutionLocks::new();
+        locks
+            .acquire_slot_verified(
+                ExecutionId::new("run_live").unwrap(),
+                &fx.subtask(&g1, "t_busy"),
+                &AgentId::new("hermes_a").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+
+        // 1. Cross-org dispatch is rejected without mutating ExecutionLocks.
+        let snap = locks.clone();
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_cross_org").unwrap(),
+                &child,
+                &foreign_agent,
+                &fx.roster,
+            ),
+            Err(ExecutionError::CrossOrgDispatch {
+                agent_id: foreign_agent,
+                agent_org_id: org_2,
+                ticket_id: TicketId::new("t_se_child").unwrap(),
+                subtask_org_id: OrgId::new("org_1").unwrap(),
+            })
+        );
+        assert_eq!(locks, snap);
+
+        // 2. Agent slot occupied leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_agent_busy").unwrap(),
+                &child,
+                &AgentId::new("hermes_a").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::AgentSlotOccupied {
+                agent_id: AgentId::new("hermes_a").unwrap(),
+                held_by: ExecutionId::new("run_live").unwrap(),
+            })
+        );
+        assert_eq!(locks, snap);
+
+        // 3. Shared host locked leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_host_busy").unwrap(),
+                &child,
+                &AgentId::new("hermes_b").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::SharedHostLocked {
+                host_id: HostId::new("host_shared").unwrap(),
+                held_by: ExecutionId::new("run_live").unwrap(),
+            })
+        );
+        assert_eq!(locks, snap);
+
+        // 4. Goal stopped leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
+        locks
+            .stop_goal(g1.goal_id().clone(), "halt goal for test")
+            .unwrap();
+        let snap_stopped = locks.clone();
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_goal_stopped").unwrap(),
+                &child,
+                &AgentId::new("codex_1").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::GoalStopped(g1.goal_id().clone()))
+        );
+        assert_eq!(locks, snap_stopped);
+        assert!(
+            !locks
+                .ticket_goals
+                .contains_key(&TicketId::new("t_se_child").unwrap())
+        );
+        assert!(
+            !locks
+                .ticket_parents
+                .contains_key(&TicketId::new("t_se_child").unwrap())
+        );
+    }
+
+    #[test]
+    fn stop_control_serde_validation_and_resume_ticket_tree_symmetry() {
+        // StopControl validates non-empty reasons and denies unknown fields.
+        let control = StopControl::new(StopScope::Ticket, "operator pause").unwrap();
+        assert_eq!(control.scope(), StopScope::Ticket);
+        assert_eq!(control.reason(), "operator pause");
+        let encoded = serde_json::to_string(&control).unwrap();
+        let decoded: StopControl = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, control);
+
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                StopControl::new(StopScope::Goal, blank),
+                Err(ExecutionError::EmptyReason {
+                    field: "stop reason",
+                })
+            );
+            let bad_json = format!(r#"{{"scope":"goal","reason":{:?}}}"#, blank);
+            assert!(serde_json::from_str::<StopControl>(&bad_json).is_err());
+        }
+        assert!(
+            serde_json::from_str::<StopControl>(
+                r#"{"scope":"ticket","reason":"halt","extra":true}"#
+            )
+            .is_err()
+        );
+
+        // `resume_ticket_tree` is symmetric with `stop_ticket_tree`, clears both explicitly
+        // supplied descendants and tracked descendants, preserves stopped ancestors/siblings,
+        // and never releases held locks.
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_tree");
+        let t_anc = fx.subtask(&g1, "t_anc");
+        let t_root = t_anc
+            .narrow_child(TicketId::new("t_root").unwrap(), fx.project.scope.clone())
+            .unwrap();
+        let t_tracked_child = t_root
+            .narrow_child(
+                TicketId::new("t_tracked_child").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let t_untracked_child = t_root
+            .narrow_child(
+                TicketId::new("t_untracked_child").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+        let t_sibling = t_anc
+            .narrow_child(
+                TicketId::new("t_sibling").unwrap(),
+                fx.project.scope.clone(),
+            )
+            .unwrap();
+
+        let mut locks = ExecutionLocks::new();
+        let run_child = ExecutionId::new("run_tracked_child").unwrap();
+        locks
+            .acquire_slot_verified(
+                run_child.clone(),
+                &t_tracked_child,
+                &AgentId::new("agent_1").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+
+        locks
+            .stop_ticket_tree(
+                TicketId::new("t_root").unwrap(),
+                [
+                    TicketId::new("t_tracked_child").unwrap(),
+                    TicketId::new("t_untracked_child").unwrap(),
+                ],
+                "halt subtree",
+            )
+            .unwrap();
+        locks
+            .stop_ticket(TicketId::new("t_sibling").unwrap(), "halt sibling")
+            .unwrap();
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_root").unwrap()));
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_tracked_child").unwrap()));
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_untracked_child").unwrap()));
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_sibling").unwrap()));
+        assert!(locks.is_ticket_locked(&TicketId::new("t_tracked_child").unwrap()));
+
+        // Resuming the tree clears root, tracked child, and explicitly passed untracked child,
+        // while leaving `t_sibling` stopped and `run_child`'s locks intact.
+        let resumed = locks.resume_ticket_tree(
+            &TicketId::new("t_root").unwrap(),
+            [TicketId::new("t_untracked_child").unwrap()],
+        );
+        assert_eq!(
+            resumed,
+            vec![
+                TicketId::new("t_root").unwrap(),
+                TicketId::new("t_tracked_child").unwrap(),
+                TicketId::new("t_untracked_child").unwrap(),
+            ]
+        );
+        assert!(!locks.is_ticket_stopped(&TicketId::new("t_root").unwrap()));
+        assert!(!locks.is_ticket_stopped(&TicketId::new("t_tracked_child").unwrap()));
+        assert!(!locks.is_ticket_stopped(&TicketId::new("t_untracked_child").unwrap()));
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_sibling").unwrap()));
+        assert!(locks.is_ticket_locked(&TicketId::new("t_tracked_child").unwrap()));
+
+        // Untracked child can now dispatch cleanly.
+        locks
+            .acquire_slot_verified(
+                ExecutionId::new("run_untracked_resumed").unwrap(),
+                &t_untracked_child,
+                &AgentId::new("agent_2").unwrap(),
+                &fx.roster,
+            )
+            .expect("resumed tree permits dispatch");
+        // Sibling remains stopped.
+        assert_eq!(
+            locks.acquire_slot_verified(
+                ExecutionId::new("run_sibling_blocked").unwrap(),
+                &t_sibling,
+                &AgentId::new("agent_3").unwrap(),
+                &fx.roster,
+            ),
+            Err(ExecutionError::TicketStopped(
+                TicketId::new("t_sibling").unwrap()
+            ))
+        );
+        let _ = run_child;
+    }
+
+    #[test]
+    fn keyed_exec_id_release_isolation_prevents_stale_eviction() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_iso");
+        let t1 = fx.subtask(&g1, "t_iso_1");
+        let mut locks = ExecutionLocks::new();
+
+        let run_stale = ExecutionId::new("run_stale").unwrap();
+        let run_live = ExecutionId::new("run_live").unwrap();
+        let hermes_a = AgentId::new("hermes_a").unwrap();
+        let hermes_b = AgentId::new("hermes_b").unwrap();
+        let host = HostId::new("host_shared").unwrap();
+
+        locks
+            .acquire_slot_verified(run_stale.clone(), &t1, &hermes_a, &fx.roster)
+            .unwrap();
+        locks
+            .finish(&run_stale, TerminalOutcome::Completed)
+            .unwrap();
+
+        locks
+            .acquire_slot_verified(run_live.clone(), &t1, &hermes_b, &fx.roster)
+            .unwrap();
+
+        // Duplicate finish or reconcile on `run_stale` is rejected and never evicts `run_live`.
+        assert_eq!(
+            locks.finish(&run_stale, TerminalOutcome::Cancelled),
+            Err(ExecutionError::InvalidTransition {
+                execution_id: run_stale.clone(),
+                from: ExecutionOutcome::Completed,
+                to: ExecutionOutcome::Cancelled,
+            })
+        );
+        assert_eq!(
+            locks.reconcile_hold(&run_stale, TerminalOutcome::Failed, "stale reconcile"),
+            Err(ExecutionError::NotInUnknownHold(
+                run_stale.clone(),
+                ExecutionOutcome::Completed,
+            ))
+        );
+
+        // Even direct internal `release_locks` with a mismatched `exec_id` cannot evict `run_live`.
+        locks.release_locks(&run_stale, &hermes_b, t1.ticket_id(), Some(&host));
+        assert_eq!(locks.active_execution_for_agent(&hermes_b), Some(&run_live));
+        assert_eq!(
+            locks.active_execution_for_ticket(t1.ticket_id()),
+            Some(&run_live)
+        );
+        assert_eq!(locks.active_execution_for_host(&host), Some(&run_live));
+    }
+
+    #[test]
+    fn stop_requested_is_monotonic_across_cancelling_unknown_hold_and_reconcile_failed() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_mono");
+        let t1 = fx.subtask(&g1, "t_mono");
+        let mut locks = ExecutionLocks::new();
+
+        let run_id = ExecutionId::new("run_mono").unwrap();
+        let hermes_a = AgentId::new("hermes_a").unwrap();
+        let host = HostId::new("host_shared").unwrap();
+
+        locks
+            .acquire_slot_verified(run_id.clone(), &t1, &hermes_a, &fx.roster)
+            .unwrap();
+        assert_eq!(locks.execution(&run_id).unwrap().stop_requested(), None);
+
+        // Running -> Cancelling records StopScope::Ticket.
+        assert_eq!(
+            locks.request_cancel(&run_id, StopScope::Ticket),
+            Ok(ExecutionOutcome::Cancelling)
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().stop_requested(),
+            Some(StopScope::Ticket)
+        );
+
+        // Cancelling -> TransportLost -> UnknownHold preserves StopScope::Ticket and all locks.
+        locks
+            .mark_unknown_hold(&run_id, "transport lost during cancel")
+            .unwrap();
+        assert_eq!(
+            locks.execution(&run_id).unwrap().outcome(),
+            ExecutionOutcome::UnknownHold
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().stop_requested(),
+            Some(StopScope::Ticket)
+        );
+        assert!(locks.is_agent_locked(&hermes_a));
+        assert!(locks.is_ticket_locked(t1.ticket_id()));
+        assert!(locks.is_host_locked(&host));
+        assert!(!locks.can_auto_replay(&run_id));
+
+        // Goal stop upgrades Ticket -> Goal while staying UnknownHold; Ticket never downgrades it.
+        assert_eq!(
+            locks.request_cancel(&run_id, StopScope::Goal),
+            Ok(ExecutionOutcome::UnknownHold)
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().stop_requested(),
+            Some(StopScope::Goal)
+        );
+        assert_eq!(
+            locks.request_cancel(&run_id, StopScope::Ticket),
+            Ok(ExecutionOutcome::UnknownHold)
+        );
+        assert_eq!(
+            locks.execution(&run_id).unwrap().stop_requested(),
+            Some(StopScope::Goal)
+        );
+
+        // ReconcileFailed transitions to Failed, preserves stop_requested, releases locks, and
+        // still forbids auto-replay.
+        locks
+            .reconcile_hold(
+                &run_id,
+                TerminalOutcome::Failed,
+                "confirmed remote process crashed during cancellation",
+            )
+            .unwrap();
+        let record = locks.execution(&run_id).unwrap();
+        assert_eq!(record.outcome(), ExecutionOutcome::Failed);
+        assert_eq!(record.stop_requested(), Some(StopScope::Goal));
+        assert!(!locks.can_auto_replay(&run_id));
+        assert!(!locks.is_agent_locked(&hermes_a));
+        assert!(!locks.is_ticket_locked(t1.ticket_id()));
+        assert!(!locks.is_host_locked(&host));
     }
 }

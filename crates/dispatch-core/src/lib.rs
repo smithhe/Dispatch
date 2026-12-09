@@ -34,8 +34,8 @@ pub use ids::{
 };
 pub use org::{Agent, AgentStatus, OrgRoster, Organization, RosterError, Team};
 pub use policy::{
-    GoalScope, PolicyError, PolicyScope, ProjectPolicy, RepoIdentifier, ScopeCheck, SubtaskScope,
-    TargetEnvironment,
+    EnvironmentTier, GoalScope, PolicyError, PolicyScope, ProjectPolicy, RepoIdentifier,
+    ScopeCheck, SubtaskScope, TargetEnvironment,
 };
 pub use review::{
     PullRequestRef, RecordedReview, ReviewGate, ReviewGateBlockReason, ReviewGateDecision,

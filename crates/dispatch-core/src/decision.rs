@@ -236,18 +236,13 @@ impl DecisionCardKind {
                         target: "target_environment",
                     });
                 }
-                if let Some(env) = target_environment {
-                    let compatible = match action {
-                        ActionType::DeployProduction => env.is_production_like(),
-                        ActionType::DeployStaging => !env.is_production_like(),
-                        _ => true,
-                    };
-                    if !compatible {
-                        return Err(DecisionError::ActionEnvironmentMismatch {
-                            action: *action,
-                            environment: env.clone(),
-                        });
-                    }
+                if let Some(env) = target_environment
+                    && !env.allows_action(*action)
+                {
+                    return Err(DecisionError::ActionEnvironmentMismatch {
+                        action: *action,
+                        environment: env.clone(),
+                    });
                 }
             }
             Self::InfraExactPlanApproval {
@@ -1044,7 +1039,7 @@ mod tests {
                 "kind": {{
                     "kind": "infra_exact_plan_approval",
                     "summary": "apply",
-                    "target_environment": "production",
+                    "target_environment": {{"name": "production", "tier": "production"}},
                     "plan_sha256": "{}"
                 }},
                 "resolution": {{
@@ -1068,7 +1063,7 @@ mod tests {
                 "kind": {{
                     "kind": "infra_exact_plan_approval",
                     "summary": "apply",
-                    "target_environment": "production",
+                    "target_environment": {{"name": "production", "tier": "production"}},
                     "plan_sha256": "{0}"
                 }},
                 "resolution": {{
@@ -1092,7 +1087,7 @@ mod tests {
                 "kind": {{
                     "kind": "infra_exact_plan_approval",
                     "summary": "apply",
-                    "target_environment": "staging",
+                    "target_environment": {{"name": "staging", "tier": "staging"}},
                     "plan_sha256": "{0}"
                 }},
                 "resolution": {{
@@ -1161,6 +1156,46 @@ mod tests {
                 environment: TargetEnvironment::staging(),
             })
         );
+
+        // Explicit EnvironmentTier governs non-standard names like `prd-us-east` or `live`.
+        let live_prod =
+            TargetEnvironment::new("live", crate::policy::EnvironmentTier::Production).unwrap();
+        assert_eq!(
+            DecisionCard::new(
+                id.clone(),
+                org.clone(),
+                proj.clone(),
+                "Staging deploy to live production tier",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "deploy".into(),
+                    action: ActionType::DeployStaging,
+                    target_environment: Some(live_prod.clone()),
+                    repository: None,
+                },
+            ),
+            Err(DecisionError::ActionEnvironmentMismatch {
+                action: ActionType::DeployStaging,
+                environment: live_prod,
+            })
+        );
+
+        // Legacy bare-string target_environment fails closed on deserialization.
+        let bare_env_json = format!(
+            r#"{{
+                "id": "card_bare_env",
+                "org_id": "org_1",
+                "project_id": "proj_1",
+                "title": "Apply infra",
+                "kind": {{
+                    "kind": "infra_exact_plan_approval",
+                    "summary": "apply",
+                    "target_environment": "production",
+                    "plan_sha256": "{}"
+                }}
+            }}"#,
+            "a".repeat(64)
+        );
+        assert!(serde_json::from_str::<DecisionCard>(&bare_env_json).is_err());
 
         // Valid infra card round-trips cleanly with flat resolution JSON.
         let (id, org, proj) = base_ids();
