@@ -25,14 +25,21 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 dispatch-core = { path = "crates/dispatch-core" }
 anyhow = "1"
+async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+cookie = "0.18"
 dotenvy = "0.15"
 futures-util = "0.3"
 http = "1"
+openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "rustls-tls"] }
+rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

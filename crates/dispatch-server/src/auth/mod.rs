@@ -1,0 +1,796 @@
+//! Owner OIDC + PKCE authentication and revocable worker bearer-token authentication.
+
+pub mod crypto;
+pub mod extractors;
+pub mod handlers;
+pub mod oidc;
+pub mod session;
+pub mod worker;
+
+use std::fmt;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::http::header::{CACHE_CONTROL, PRAGMA, WWW_AUTHENTICATE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use cookie::time::Duration as CookieDuration;
+use cookie::{Cookie, SameSite};
+use dispatch_core::config::canonicalize_strict_origin;
+use dispatch_core::{AgentId, CredentialId, OrgId, ServerConfig};
+use serde::Serialize;
+use thiserror::Error;
+use url::Url;
+
+pub use crypto::SecretToken;
+pub use extractors::{OwnerPrincipal, WorkerPrincipal};
+pub use oidc::{OidcAuthenticator, OidcFailure, VerifiedIdentity};
+pub use session::{AuthStoreError, InMemorySessionStore, OwnerSession, SessionKind, SessionStore};
+pub use worker::{
+    InMemoryWorkerTokenStore, IssuedWorkerToken, WorkerTokenRecord, WorkerTokenStore,
+};
+
+use crypto::{
+    CSRF_TOKEN_PREFIX, DESKTOP_FLOW_VERIFIER_PREFIX, NATIVE_OWNER_TOKEN_PREFIX,
+    OIDC_TX_COOKIE_PREFIX, WEB_SESSION_TOKEN_PREFIX, WORKER_TOKEN_PREFIX, constant_time_eq_digest,
+    generate_public_id, generate_secret_token, hash_csrf_token, hash_desktop_flow_verifier,
+    hash_native_owner_token, hash_oidc_tx_cookie, hash_web_session_token, hash_worker_token,
+};
+use oidc::{
+    PendingAuthFlow, PendingFlowBinding, PendingFlowStore, is_loopback_url,
+    verify_desktop_flow_binding, verify_web_tx_binding,
+};
+
+pub const SESSION_COOKIE_NAME: &str = "dispatch_session";
+pub const CSRF_COOKIE_NAME: &str = "dispatch_csrf";
+pub const OIDC_TX_COOKIE_NAME: &str = "dispatch_oidc_tx";
+pub const CSRF_HEADER_NAME: &str = "x-dispatch-csrf";
+
+/// Injectable UTC clock for deterministic expiration testing.
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(Utc::now)
+}
+
+/// Lifetime bounds for sessions, pending OIDC transactions, and worker tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthPolicy {
+    pub pending_flow_ttl_secs: i64,
+    pub web_session_ttl_secs: i64,
+    pub native_session_ttl_secs: i64,
+    pub default_worker_token_ttl_secs: i64,
+    pub max_worker_token_ttl_secs: i64,
+}
+
+impl Default for AuthPolicy {
+    fn default() -> Self {
+        Self {
+            pending_flow_ttl_secs: 600,                // 10 minutes
+            web_session_ttl_secs: 12 * 3600,           // 12 hours
+            native_session_ttl_secs: 24 * 3600,        // 24 hours
+            default_worker_token_ttl_secs: 24 * 3600,  // 24 hours
+            max_worker_token_ttl_secs: 30 * 24 * 3600, // 30 days
+        }
+    }
+}
+
+/// Derived cookie security posture based strictly on configured URLs (never spoofable headers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieSecurityPolicy {
+    /// HTTPS deployment — always sets the `Secure` attribute.
+    Secure,
+    /// Loopback HTTP local development (`localhost`, `127.0.0.1`, `::1`) — omits `Secure`.
+    LocalDevHttp,
+    /// Non-loopback plaintext HTTP — fails closed on web session cookie issuance.
+    InsecureNonLoopbackHttp,
+}
+
+impl CookieSecurityPolicy {
+    pub fn from_server_config(config: &ServerConfig) -> Self {
+        let Ok(public_url) = Url::parse(&config.public_url) else {
+            return Self::InsecureNonLoopbackHttp;
+        };
+        let Ok(redirect_url) = Url::parse(&config.oidc.redirect_uri) else {
+            return Self::InsecureNonLoopbackHttp;
+        };
+
+        if public_url.scheme() == "http" && !is_loopback_url(&public_url) {
+            return Self::InsecureNonLoopbackHttp;
+        }
+        if redirect_url.scheme() == "http" && !is_loopback_url(&redirect_url) {
+            return Self::InsecureNonLoopbackHttp;
+        }
+
+        if public_url.scheme() == "https" || redirect_url.scheme() == "https" {
+            Self::Secure
+        } else {
+            Self::LocalDevHttp
+        }
+    }
+
+    /// Fails closed to `true` unless the deployment is explicitly verified as loopback HTTP dev.
+    pub const fn secure_flag(self) -> bool {
+        !matches!(self, Self::LocalDevHttp)
+    }
+}
+
+/// Secret-free HTTP authentication and authorization errors.
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("authentication required")]
+    Unauthorized,
+    #[error("CSRF verification failed")]
+    CsrfRejected,
+    #[error("subject is not authorized for this Dispatch instance")]
+    ForbiddenSubject,
+    #[error("OIDC authentication is not configured or missing OIDC_ALLOWED_SUBJECT")]
+    AuthUnavailable,
+    #[error("insecure non-localhost HTTP deployment cannot issue web session cookies")]
+    InsecureDeployment,
+    #[error("invalid or expired OIDC callback parameters")]
+    InvalidCallback,
+    #[error("OIDC identity verification failed")]
+    OidcFailed,
+    #[error("invalid request parameters")]
+    BadRequest,
+    #[error("internal authentication error")]
+    Internal,
+}
+
+#[derive(Serialize)]
+struct AuthErrorBody {
+    error: &'static str,
+    message: &'static str,
+}
+
+impl IntoResponse for AuthError {
+    fn into_response(self) -> Response {
+        let (status, code, message, include_www_authenticate) = match self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Authentication is required.",
+                true,
+            ),
+            Self::CsrfRejected => (
+                StatusCode::FORBIDDEN,
+                "csrf_rejected",
+                "Cross-site request validation failed.",
+                false,
+            ),
+            Self::ForbiddenSubject => (
+                StatusCode::FORBIDDEN,
+                "forbidden_subject",
+                "Authenticated subject is not permitted for this Dispatch instance.",
+                false,
+            ),
+            Self::AuthUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                "OIDC owner authentication is not configured.",
+                false,
+            ),
+            Self::InsecureDeployment => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "insecure_deployment",
+                "Web session cookies require HTTPS outside localhost development.",
+                false,
+            ),
+            Self::InvalidCallback => (
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Invalid or expired authentication flow.",
+                false,
+            ),
+            Self::OidcFailed => (
+                StatusCode::UNAUTHORIZED,
+                "oidc_failed",
+                "OIDC authentication could not be verified.",
+                false,
+            ),
+            Self::BadRequest => (
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Invalid authentication request parameters.",
+                false,
+            ),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal authentication error.",
+                false,
+            ),
+        };
+
+        let mut response = (
+            status,
+            Json(AuthErrorBody {
+                error: code,
+                message,
+            }),
+        )
+            .into_response();
+        let headers = response.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+        if include_www_authenticate {
+            headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
+    }
+}
+
+impl From<OidcFailure> for AuthError {
+    fn from(value: OidcFailure) -> Self {
+        match value {
+            OidcFailure::NotConfigured | OidcFailure::MissingAllowedSubject => {
+                Self::AuthUnavailable
+            }
+            OidcFailure::ForbiddenSubject => Self::ForbiddenSubject,
+            OidcFailure::InvalidConfig(_)
+            | OidcFailure::DiscoveryFailed
+            | OidcFailure::InsecureDiscoveredEndpoint => Self::AuthUnavailable,
+            OidcFailure::TokenExchangeFailed
+            | OidcFailure::MissingIdToken
+            | OidcFailure::InvalidIdToken(_) => Self::OidcFailed,
+        }
+    }
+}
+
+/// Output of [`AuthService::start_web_login`].
+pub struct StartedWebLogin {
+    pub authorization_url: Url,
+    pub tx_cookie: SecretToken,
+}
+
+/// Output of [`AuthService::complete_web_callback`].
+pub struct IssuedWebSession {
+    pub session: OwnerSession,
+    pub session_token: SecretToken,
+    pub csrf_token: SecretToken,
+}
+
+/// Output of [`AuthService::start_desktop_login`].
+pub struct StartedDesktopLogin {
+    pub authorization_url: Url,
+    pub state: String,
+    pub flow_verifier: SecretToken,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Output of [`AuthService::complete_desktop_exchange`].
+pub struct IssuedNativeSession {
+    pub session: OwnerSession,
+    pub bearer_token: SecretToken,
+}
+
+/// Central authentication coordinator shared via [`crate::AppState`].
+#[derive(Clone)]
+pub struct AuthService {
+    config: Arc<ServerConfig>,
+    policy: AuthPolicy,
+    cookie_security: CookieSecurityPolicy,
+    oidc: OidcAuthenticator,
+    pending_flows: Arc<PendingFlowStore>,
+    sessions: Arc<dyn SessionStore>,
+    worker_tokens: Arc<dyn WorkerTokenStore>,
+    clock: Clock,
+}
+
+impl fmt::Debug for AuthService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthService")
+            .field("policy", &self.policy)
+            .field("cookie_security", &self.cookie_security)
+            .field("oidc", &self.oidc)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthService {
+    /// Creates an [`AuthService`] backed by in-memory stores and the system UTC clock.
+    pub fn in_memory(config: Arc<ServerConfig>) -> Self {
+        Self::new(
+            config,
+            Arc::new(InMemorySessionStore::new()),
+            Arc::new(InMemoryWorkerTokenStore::new()),
+            AuthPolicy::default(),
+            system_clock(),
+        )
+    }
+
+    /// Creates an [`AuthService`] with custom stores, lifetime policy, and clock (for SQLx or tests).
+    pub fn new(
+        config: Arc<ServerConfig>,
+        sessions: Arc<dyn SessionStore>,
+        worker_tokens: Arc<dyn WorkerTokenStore>,
+        policy: AuthPolicy,
+        clock: Clock,
+    ) -> Self {
+        let cookie_security = CookieSecurityPolicy::from_server_config(&config);
+        let oidc = OidcAuthenticator::new(Arc::new(config.oidc.clone()), Arc::clone(&clock))
+            .expect("rustls reqwest HTTP client must construct");
+        Self {
+            config,
+            policy,
+            cookie_security,
+            oidc,
+            pending_flows: Arc::new(PendingFlowStore::new()),
+            sessions,
+            worker_tokens,
+            clock,
+        }
+    }
+
+    pub fn cookie_security(&self) -> CookieSecurityPolicy {
+        self.cookie_security
+    }
+
+    pub fn sessions(&self) -> &Arc<dyn SessionStore> {
+        &self.sessions
+    }
+
+    pub fn worker_tokens(&self) -> &Arc<dyn WorkerTokenStore> {
+        &self.worker_tokens
+    }
+
+    fn ensure_web_cookie_deployment_safe(&self) -> Result<(), AuthError> {
+        if matches!(
+            self.cookie_security,
+            CookieSecurityPolicy::InsecureNonLoopbackHttp
+        ) {
+            return Err(AuthError::InsecureDeployment);
+        }
+        Ok(())
+    }
+
+    /// Initiates a browser OIDC + PKCE (S256) flow targeting `OIDC_REDIRECT_URI`.
+    pub async fn start_web_login(&self) -> Result<StartedWebLogin, AuthError> {
+        self.ensure_web_cookie_deployment_safe()?;
+
+        let started = self.oidc.start_flow(&self.config.oidc.redirect_uri).await?;
+        let tx_cookie =
+            generate_secret_token(OIDC_TX_COOKIE_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+        let tx_cookie_hash = hash_oidc_tx_cookie(tx_cookie.expose());
+
+        let now = (self.clock)();
+        let expires_at = now + ChronoDuration::seconds(self.policy.pending_flow_ttl_secs);
+
+        self.pending_flows
+            .insert(
+                started.state.secret(),
+                PendingAuthFlow {
+                    binding: PendingFlowBinding::Web { tx_cookie_hash },
+                    pkce_verifier: started.pkce_verifier,
+                    nonce: started.nonce,
+                    redirect_uri: self.config.oidc.redirect_uri.clone(),
+                    created_at: now,
+                    expires_at,
+                },
+                now,
+            )
+            .await;
+
+        Ok(StartedWebLogin {
+            authorization_url: started.authorization_url,
+            tx_cookie,
+        })
+    }
+
+    /// Completes a browser OIDC + PKCE callback, verifying `state`, login-binding cookie,
+    /// PKCE exchange, ID token signature/claims/`nonce`/`OIDC_ALLOWED_SUBJECT`, and issuing
+    /// a server-side session.
+    pub async fn complete_web_callback(
+        &self,
+        code: &str,
+        state: &str,
+        tx_cookie: &str,
+    ) -> Result<IssuedWebSession, AuthError> {
+        self.ensure_web_cookie_deployment_safe()?;
+
+        let now = (self.clock)();
+        let pending = self
+            .pending_flows
+            .take(state, now)
+            .await
+            .ok_or(AuthError::InvalidCallback)?;
+
+        if !verify_web_tx_binding(pending.binding, tx_cookie) {
+            return Err(AuthError::InvalidCallback);
+        }
+
+        let identity = self
+            .oidc
+            .exchange_code_and_verify(
+                code.to_string(),
+                pending.pkce_verifier,
+                pending.nonce,
+                &pending.redirect_uri,
+            )
+            .await?;
+
+        self.create_web_session(identity).await
+    }
+
+    /// Initiates a native Tauri/Android system-browser PKCE flow targeting `OIDC_DESKTOP_REDIRECT_URI`.
+    pub async fn start_desktop_login(&self) -> Result<StartedDesktopLogin, AuthError> {
+        let started = self
+            .oidc
+            .start_flow(&self.config.oidc.desktop_redirect_uri)
+            .await?;
+        let flow_verifier = generate_secret_token(DESKTOP_FLOW_VERIFIER_PREFIX, 32)
+            .map_err(|_| AuthError::Internal)?;
+        let flow_verifier_hash = hash_desktop_flow_verifier(flow_verifier.expose());
+
+        let now = (self.clock)();
+        let expires_at = now + ChronoDuration::seconds(self.policy.pending_flow_ttl_secs);
+        let state_str = started.state.secret().to_string();
+
+        self.pending_flows
+            .insert(
+                &state_str,
+                PendingAuthFlow {
+                    binding: PendingFlowBinding::Desktop { flow_verifier_hash },
+                    pkce_verifier: started.pkce_verifier,
+                    nonce: started.nonce,
+                    redirect_uri: self.config.oidc.desktop_redirect_uri.clone(),
+                    created_at: now,
+                    expires_at,
+                },
+                now,
+            )
+            .await;
+
+        Ok(StartedDesktopLogin {
+            authorization_url: started.authorization_url,
+            state: state_str,
+            flow_verifier,
+            expires_at,
+        })
+    }
+
+    /// Completes a native/desktop PKCE code exchange and issues a revocable owner bearer token.
+    pub async fn complete_desktop_exchange(
+        &self,
+        code: &str,
+        state: &str,
+        flow_verifier: &str,
+    ) -> Result<IssuedNativeSession, AuthError> {
+        let now = (self.clock)();
+        let pending = self
+            .pending_flows
+            .take(state, now)
+            .await
+            .ok_or(AuthError::InvalidCallback)?;
+
+        if !verify_desktop_flow_binding(pending.binding, flow_verifier) {
+            return Err(AuthError::InvalidCallback);
+        }
+
+        let identity = self
+            .oidc
+            .exchange_code_and_verify(
+                code.to_string(),
+                pending.pkce_verifier,
+                pending.nonce,
+                &pending.redirect_uri,
+            )
+            .await?;
+
+        self.create_native_session(identity).await
+    }
+
+    pub async fn discard_pending_state(&self, state: &str) {
+        self.pending_flows.discard(state).await;
+    }
+
+    async fn create_web_session(
+        &self,
+        identity: VerifiedIdentity,
+    ) -> Result<IssuedWebSession, AuthError> {
+        let now = (self.clock)();
+        let expires_at = now + ChronoDuration::seconds(self.policy.web_session_ttl_secs);
+        let session_id = generate_public_id("sess_", 16).map_err(|_| AuthError::Internal)?;
+        let session_token =
+            generate_secret_token(WEB_SESSION_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+        let csrf_token =
+            generate_secret_token(CSRF_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+
+        let session = OwnerSession::new(
+            session_id,
+            hash_web_session_token(session_token.expose()),
+            SessionKind::WebCookie,
+            identity.subject,
+            identity.email,
+            identity.name,
+            Some(hash_csrf_token(csrf_token.expose())),
+            now,
+            expires_at,
+        );
+
+        self.sessions
+            .create(session.clone())
+            .await
+            .map_err(|_| AuthError::Internal)?;
+
+        Ok(IssuedWebSession {
+            session,
+            session_token,
+            csrf_token,
+        })
+    }
+
+    async fn create_native_session(
+        &self,
+        identity: VerifiedIdentity,
+    ) -> Result<IssuedNativeSession, AuthError> {
+        let now = (self.clock)();
+        let expires_at = now + ChronoDuration::seconds(self.policy.native_session_ttl_secs);
+        let session_id = generate_public_id("sess_", 16).map_err(|_| AuthError::Internal)?;
+        let bearer_token = generate_secret_token(NATIVE_OWNER_TOKEN_PREFIX, 32)
+            .map_err(|_| AuthError::Internal)?;
+
+        let session = OwnerSession::new(
+            session_id,
+            hash_native_owner_token(bearer_token.expose()),
+            SessionKind::NativeBearer,
+            identity.subject,
+            identity.email,
+            identity.name,
+            None,
+            now,
+            expires_at,
+        );
+
+        self.sessions
+            .create(session.clone())
+            .await
+            .map_err(|_| AuthError::Internal)?;
+
+        Ok(IssuedNativeSession {
+            session,
+            bearer_token,
+        })
+    }
+
+    /// Validates a web session cookie against [`SessionStore`] in constant time.
+    pub async fn authenticate_web_session_cookie(
+        &self,
+        raw_cookie: &str,
+    ) -> Result<OwnerSession, AuthError> {
+        if !raw_cookie.starts_with(WEB_SESSION_TOKEN_PREFIX) {
+            return Err(AuthError::Unauthorized);
+        }
+        let candidate_hash = hash_web_session_token(raw_cookie);
+        let session = self
+            .sessions
+            .find_by_token_hash(SessionKind::WebCookie, &candidate_hash)
+            .await
+            .map_err(|_| AuthError::Internal)?
+            .ok_or(AuthError::Unauthorized)?;
+
+        if !constant_time_eq_digest(session.token_hash(), &candidate_hash) {
+            return Err(AuthError::Unauthorized);
+        }
+        let now = (self.clock)();
+        if !session.is_active_at(now) {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(session)
+    }
+
+    /// Validates a native desktop/mobile owner bearer token against [`SessionStore`] in constant time.
+    pub async fn authenticate_native_owner_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<OwnerSession, AuthError> {
+        if !raw_token.starts_with(NATIVE_OWNER_TOKEN_PREFIX) {
+            return Err(AuthError::Unauthorized);
+        }
+        let candidate_hash = hash_native_owner_token(raw_token);
+        let session = self
+            .sessions
+            .find_by_token_hash(SessionKind::NativeBearer, &candidate_hash)
+            .await
+            .map_err(|_| AuthError::Internal)?
+            .ok_or(AuthError::Unauthorized)?;
+
+        if !constant_time_eq_digest(session.token_hash(), &candidate_hash) {
+            return Err(AuthError::Unauthorized);
+        }
+        let now = (self.clock)();
+        if !session.is_active_at(now) {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(session)
+    }
+
+    /// Immediately revokes an owner session by `session_id`.
+    pub async fn revoke_owner_session(&self, session_id: &str) -> Result<bool, AuthError> {
+        let now = (self.clock)();
+        self.sessions
+            .revoke(session_id, now)
+            .await
+            .map_err(|_| AuthError::Internal)
+    }
+
+    /// Issues a revocable, high-entropy worker bearer token bound to `(org_id, agent_id)`,
+    /// storing only its SHA-256 digest.
+    pub async fn issue_worker_token(
+        &self,
+        org_id: OrgId,
+        agent_id: AgentId,
+        label: Option<String>,
+        ttl_secs: Option<i64>,
+    ) -> Result<IssuedWorkerToken, AuthError> {
+        let ttl = ttl_secs.unwrap_or(self.policy.default_worker_token_ttl_secs);
+        if ttl <= 0 || ttl > self.policy.max_worker_token_ttl_secs {
+            return Err(AuthError::BadRequest);
+        }
+        let normalized_label = match label {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 128 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(AuthError::BadRequest);
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let now = (self.clock)();
+        let expires_at = now + ChronoDuration::seconds(ttl);
+        let raw_id = generate_public_id("wtok_", 16).map_err(|_| AuthError::Internal)?;
+        let token_id = CredentialId::new(raw_id).map_err(|_| AuthError::Internal)?;
+        let bearer_token =
+            generate_secret_token(WORKER_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+
+        let record = WorkerTokenRecord::new(
+            token_id,
+            hash_worker_token(bearer_token.expose()),
+            org_id,
+            agent_id,
+            normalized_label,
+            now,
+            expires_at,
+        );
+
+        self.worker_tokens
+            .insert(record.clone())
+            .await
+            .map_err(|_| AuthError::Internal)?;
+
+        Ok(IssuedWorkerToken {
+            record,
+            bearer_token,
+        })
+    }
+
+    /// Validates a worker bearer token against [`WorkerTokenStore`] in constant time.
+    pub async fn authenticate_worker_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<WorkerTokenRecord, AuthError> {
+        if !raw_token.starts_with(WORKER_TOKEN_PREFIX) {
+            return Err(AuthError::Unauthorized);
+        }
+        let candidate_hash = hash_worker_token(raw_token);
+        let record = self
+            .worker_tokens
+            .find_by_token_hash(&candidate_hash)
+            .await
+            .map_err(|_| AuthError::Internal)?
+            .ok_or(AuthError::Unauthorized)?;
+
+        if !constant_time_eq_digest(record.token_hash(), &candidate_hash) {
+            return Err(AuthError::Unauthorized);
+        }
+        let now = (self.clock)();
+        if !record.is_active_at(now) {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(record)
+    }
+
+    /// Immediately revokes a worker bearer token by [`CredentialId`].
+    pub async fn revoke_worker_token(&self, token_id: &CredentialId) -> Result<bool, AuthError> {
+        let now = (self.clock)();
+        self.worker_tokens
+            .revoke(token_id, now)
+            .await
+            .map_err(|_| AuthError::Internal)
+    }
+
+    pub(crate) fn post_login_redirect_url(&self) -> Result<String, AuthError> {
+        if let Some(http_origin) = self
+            .config
+            .web_origins
+            .iter()
+            .filter_map(|origin| canonicalize_strict_origin(origin))
+            .find(|origin| origin.starts_with("https://") || origin.starts_with("http://"))
+        {
+            return Ok(format!("{http_origin}/"));
+        }
+        Ok("/".to_string())
+    }
+
+    pub(crate) fn build_oidc_tx_cookie(&self, value: &str) -> Result<String, AuthError> {
+        self.ensure_web_cookie_deployment_safe()?;
+        let mut builder = Cookie::build((OIDC_TX_COOKIE_NAME, value))
+            .path("/api/v1/auth")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .max_age(CookieDuration::seconds(self.policy.pending_flow_ttl_secs));
+        if self.cookie_security.secure_flag() {
+            builder = builder.secure(true);
+        }
+        Ok(builder.build().to_string())
+    }
+
+    pub(crate) fn build_clear_oidc_tx_cookie(&self) -> String {
+        let mut builder = Cookie::build((OIDC_TX_COOKIE_NAME, ""))
+            .path("/api/v1/auth")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .max_age(CookieDuration::ZERO);
+        if self.cookie_security.secure_flag() {
+            builder = builder.secure(true);
+        }
+        builder.build().to_string()
+    }
+
+    pub(crate) fn build_session_cookie(&self, value: &str) -> Result<String, AuthError> {
+        self.ensure_web_cookie_deployment_safe()?;
+        let mut builder = Cookie::build((SESSION_COOKIE_NAME, value))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .max_age(CookieDuration::seconds(self.policy.web_session_ttl_secs));
+        if self.cookie_security.secure_flag() {
+            builder = builder.secure(true);
+        }
+        Ok(builder.build().to_string())
+    }
+
+    pub(crate) fn build_clear_session_cookie(&self) -> String {
+        let mut builder = Cookie::build((SESSION_COOKIE_NAME, ""))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .max_age(CookieDuration::ZERO);
+        if self.cookie_security.secure_flag() {
+            builder = builder.secure(true);
+        }
+        builder.build().to_string()
+    }
+
+    pub(crate) fn build_csrf_cookie(&self, value: &str) -> Result<String, AuthError> {
+        self.ensure_web_cookie_deployment_safe()?;
+        let mut builder = Cookie::build((CSRF_COOKIE_NAME, value))
+            .path("/")
+            .http_only(false)
+            .same_site(SameSite::Strict)
+            .max_age(CookieDuration::seconds(self.policy.web_session_ttl_secs));
+        if self.cookie_security.secure_flag() {
+            builder = builder.secure(true);
+        }
+        Ok(builder.build().to_string())
+    }
+
+    pub(crate) fn build_clear_csrf_cookie(&self) -> String {
+        let mut builder = Cookie::build((CSRF_COOKIE_NAME, ""))
+            .path("/")
+            .http_only(false)
+            .same_site(SameSite::Strict)
+            .max_age(CookieDuration::ZERO);
+        if self.cookie_security.secure_flag() {
+            builder = builder.secure(true);
+        }
+        builder.build().to_string()
+    }
+}

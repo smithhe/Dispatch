@@ -1,16 +1,16 @@
 //! Dispatch Axum HTTP server scaffold.
 //!
-//! Subsequent phases layer PostgreSQL/SQLx persistence, OIDC + PKCE middleware,
-//! `object_store` artifact storage, OpenAPI (`utoipa`) generation, and Linear/GitHub
-//! sync adapters onto this router.
+//! Subsequent phases layer PostgreSQL/SQLx persistence, `object_store` artifact storage,
+//! OpenAPI (`utoipa`) generation, and Linear/GitHub sync adapters onto this router.
 
+pub mod auth;
 pub mod linear_subscriptions;
 
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, header};
-use axum::routing::get;
+use axum::http::{HeaderName, HeaderValue, Method, Request, header};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{
@@ -21,16 +21,23 @@ use serde::Serialize;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+use crate::auth::{AuthService, CSRF_HEADER_NAME};
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
+    pub auth: AuthService,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
-        Self {
-            config: Arc::new(config),
-        }
+        let config = Arc::new(config);
+        let auth = AuthService::in_memory(Arc::clone(&config));
+        Self { config, auth }
+    }
+
+    pub fn with_auth(config: Arc<ServerConfig>, auth: AuthService) -> Self {
+        Self { config, auth }
     }
 }
 
@@ -79,6 +86,7 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))
+        .allow_credentials(true)
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -86,12 +94,47 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT]);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static(CSRF_HEADER_NAME),
+        ]);
+
+    // Log only method and path (never query strings like OIDC `?code=&state=` or auth headers).
+    let trace_layer = TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
+        tracing::info_span!(
+            "http_request",
+            method = %request.method(),
+            path = %request.uri().path(),
+        )
+    });
 
     Ok(Router::new()
         .route("/healthz", get(healthz))
         .route("/api/v1/meta", get(meta))
-        .layer(TraceLayer::new_for_http())
+        .route("/api/v1/auth/login", get(auth::handlers::web_login))
+        .route("/api/v1/auth/callback", get(auth::handlers::web_callback))
+        .route(
+            "/api/v1/auth/desktop/start",
+            post(auth::handlers::desktop_start),
+        )
+        .route(
+            "/api/v1/auth/desktop/exchange",
+            post(auth::handlers::desktop_exchange),
+        )
+        .route("/api/v1/auth/me", get(auth::handlers::auth_me))
+        .route("/api/v1/auth/logout", post(auth::handlers::auth_logout))
+        .route(
+            "/api/v1/auth/worker-tokens",
+            post(auth::handlers::issue_worker_token),
+        )
+        .route(
+            "/api/v1/auth/worker-tokens/{token_id}/revoke",
+            post(auth::handlers::revoke_worker_token),
+        )
+        .route("/api/v1/worker/me", get(auth::handlers::worker_me))
+        .layer(trace_layer)
         .layer(cors)
         .with_state(state))
 }
@@ -248,6 +291,13 @@ mod tests {
             .expect("serve preflight request");
 
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
         let allowed_headers = response
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
@@ -258,6 +308,7 @@ mod tests {
         assert!(allowed_headers.contains("authorization"));
         assert!(allowed_headers.contains("content-type"));
         assert!(allowed_headers.contains("accept"));
+        assert!(allowed_headers.contains(CSRF_HEADER_NAME));
     }
 
     #[test]
