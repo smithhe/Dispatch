@@ -1036,23 +1036,41 @@ impl ExecutionLocks {
                     ticket_id: descendant.clone(),
                 });
             }
-            if let (Some(r_org), Some(d_org)) = (root_org, self.resolved_ticket_org(descendant))
-                && r_org != d_org
-            {
-                return Err(ExecutionError::TicketOrgMismatch {
-                    ticket_id: descendant.clone(),
-                    expected_org_id: d_org.clone(),
-                    actual_org_id: r_org.clone(),
-                });
+            if let Some(d_org) = self.resolved_ticket_org(descendant) {
+                match root_org {
+                    Some(r_org) if r_org != d_org => {
+                        return Err(ExecutionError::TicketOrgMismatch {
+                            ticket_id: descendant.clone(),
+                            expected_org_id: d_org.clone(),
+                            actual_org_id: r_org.clone(),
+                        });
+                    }
+                    None => {
+                        return Err(ExecutionError::InvalidTreeDescendant {
+                            root_ticket_id: root_ticket_id.clone(),
+                            ticket_id: descendant.clone(),
+                        });
+                    }
+                    Some(_) => {}
+                }
             }
-            if let (Some(r_goal), Some(d_goal)) = (root_goal, self.ticket_goals.get(descendant))
-                && r_goal != d_goal
-            {
-                return Err(ExecutionError::TicketGoalMismatch {
-                    ticket_id: descendant.clone(),
-                    expected_goal_id: d_goal.clone(),
-                    actual_goal_id: r_goal.clone(),
-                });
+            if let Some(d_goal) = self.ticket_goals.get(descendant) {
+                match root_goal {
+                    Some(r_goal) if r_goal != d_goal => {
+                        return Err(ExecutionError::TicketGoalMismatch {
+                            ticket_id: descendant.clone(),
+                            expected_goal_id: d_goal.clone(),
+                            actual_goal_id: r_goal.clone(),
+                        });
+                    }
+                    None => {
+                        return Err(ExecutionError::InvalidTreeDescendant {
+                            root_ticket_id: root_ticket_id.clone(),
+                            ticket_id: descendant.clone(),
+                        });
+                    }
+                    Some(_) => {}
+                }
             }
             if self.ticket_parents.contains_key(descendant)
                 && !self.has_recorded_ancestor(descendant, root_ticket_id)
@@ -1071,8 +1089,8 @@ impl ExecutionLocks {
     ///
     /// Fail-closed invariants:
     /// - Rejects blank stop reasons and invalid `descendant_ticket_ids` (recorded ancestors of
-    ///   `root_ticket_id`, cross-org/cross-goal tickets, or tracked tickets outside
-    ///   `root_ticket_id`'s subtree) before mutating any state.
+    ///   `root_ticket_id`, cross-org/cross-goal tickets, bound tickets under an unbound root, or
+    ///   tracked tickets outside `root_ticket_id`'s subtree) before mutating any state.
     /// - Records descendant stops under `root_ticket_id`'s tree-stop provenance so independent
     ///   direct stops placed via [`Self::stop_ticket`] are never overwritten.
     pub fn stop_ticket_tree(
@@ -1094,10 +1112,14 @@ impl ExecutionLocks {
             self.stopped_ticket_trees
                 .entry(root_ticket_id.clone())
                 .or_default()
-                .extend(supplied_descendants.iter().cloned());
+                .extend(supplied_descendants);
         }
 
-        let mut propagation_roots = supplied_descendants;
+        let mut propagation_roots = self
+            .stopped_ticket_trees
+            .get(&root_ticket_id)
+            .cloned()
+            .unwrap_or_default();
         propagation_roots.insert(root_ticket_id);
         Ok(self.propagate_ticket_stop_to_executions(propagation_roots))
     }
@@ -1218,9 +1240,13 @@ impl ExecutionLocks {
         })
     }
 
-    /// Clears a `Stop Ticket` block so future dispatches may proceed (never releases held locks).
+    /// Clears a `Stop Ticket` block (including any tree-stop descendant memberships owned by
+    /// `ticket_id`, while preserving independent direct stops on descendants and stops owned by
+    /// other roots) so future dispatches may proceed (never releases held locks).
     pub fn resume_ticket(&mut self, ticket_id: &TicketId) -> bool {
-        self.stopped_tickets.remove(ticket_id).is_some()
+        let removed_direct = self.stopped_tickets.remove(ticket_id).is_some();
+        let removed_tree = self.stopped_ticket_trees.remove(ticket_id).is_some();
+        removed_direct || removed_tree
     }
 
     /// Symmetrically clears the `Stop Ticket` block and descendant stop memberships created by
@@ -2962,19 +2988,53 @@ mod tests {
         );
         assert_eq!(locks, snap_before_bad_resume);
 
-        // An unbound root sharing the exact same stop reason cannot clear an unrelated top-level
-        // ticket in another org/goal by naming it in `descendant_ticket_ids`.
+        // An unbound root fails closed if given any already-bound ticket in either
+        // `stop_ticket_tree` or `resume_ticket_tree`, and cannot clear an unrelated unbound
+        // ticket's direct stop even with an identical reason string.
         let t_unbound_root = TicketId::new("t_unbound_root").unwrap();
+        let t_other_unbound = TicketId::new("t_other_unbound").unwrap();
+        let snap_unbound = locks.clone();
+        assert_eq!(
+            locks.stop_ticket_tree(
+                t_unbound_root.clone(),
+                [TicketId::new("t_other_org").unwrap()],
+                "halt subtree",
+            ),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: t_unbound_root.clone(),
+                ticket_id: TicketId::new("t_other_org").unwrap(),
+            })
+        );
+        assert_eq!(locks, snap_unbound);
         locks
             .stop_ticket(t_unbound_root.clone(), "halt subtree")
             .unwrap();
+        locks
+            .stop_ticket(t_other_unbound.clone(), "halt subtree")
+            .unwrap();
+        assert_eq!(
+            locks.resume_ticket_tree(&t_unbound_root, [TicketId::new("t_other_org").unwrap()]),
+            Err(ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: t_unbound_root.clone(),
+                ticket_id: TicketId::new("t_other_org").unwrap(),
+            })
+        );
         assert_eq!(
             locks
-                .resume_ticket_tree(&t_unbound_root, [TicketId::new("t_other_org").unwrap()])
+                .resume_ticket_tree(&t_unbound_root, [t_other_unbound.clone()])
                 .unwrap(),
             vec![t_unbound_root]
         );
+        assert!(locks.is_ticket_stopped(&t_other_unbound));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_other_org").unwrap()));
+
+        // Re-stopping `t_root` via `stop_ticket` still reports executions on previously recorded
+        // tree descendants in `already_cancelling`, and calling `resume_ticket(&t_root)` clears
+        // `t_root`'s tree-owned memberships without stranding descendants or clearing independent stops.
+        let retry_report = locks
+            .stop_ticket(TicketId::new("t_root").unwrap(), "retry halt")
+            .unwrap();
+        assert_eq!(retry_report.already_cancelling, vec![run_child.clone()]);
 
         // Clear the ancestor stop first so `t_root` and its descendants are governed by `t_root`.
         assert!(locks.resume_ticket(&TicketId::new("t_anc").unwrap()));
@@ -3004,6 +3064,49 @@ mod tests {
         assert!(locks.is_ticket_stopped(&TicketId::new("t_other_goal").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_other_org").unwrap()));
         assert!(locks.is_ticket_locked(&TicketId::new("t_tracked_child").unwrap()));
+
+        // Calling `resume_ticket(&t_root)` after `stop_ticket_tree` also clears tree-owned
+        // descendants without stranding `t_untracked_child` or clearing `t_independent_child`,
+        // and a follow-up `stop_ticket(t_root, ...)` still reports previously recorded untracked
+        // tree descendants in `already_cancelling`.
+        let t_untracked_running = fx.subtask(&g1, "t_untracked_running");
+        let run_untracked_running = ExecutionId::new("run_untracked_running").unwrap();
+        locks
+            .acquire_slot_verified(
+                run_untracked_running.clone(),
+                &t_untracked_running,
+                &AgentId::new("agent_4").unwrap(),
+                &fx.roster,
+            )
+            .unwrap();
+        let first_tree_report = locks
+            .stop_ticket_tree(
+                TicketId::new("t_root").unwrap(),
+                [
+                    TicketId::new("t_untracked_child").unwrap(),
+                    t_untracked_running.ticket_id().clone(),
+                ],
+                "second tree halt",
+            )
+            .unwrap();
+        assert_eq!(
+            first_tree_report.transitioned_to_cancelling,
+            vec![run_untracked_running.clone()]
+        );
+        let retry_untracked_report = locks
+            .stop_ticket(TicketId::new("t_root").unwrap(), "retry second tree halt")
+            .unwrap();
+        assert!(
+            retry_untracked_report
+                .already_cancelling
+                .contains(&run_untracked_running)
+        );
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_untracked_child").unwrap()));
+        assert!(locks.resume_ticket(&TicketId::new("t_root").unwrap()));
+        assert!(!locks.is_ticket_stopped(&TicketId::new("t_root").unwrap()));
+        assert!(!locks.is_ticket_stopped(&TicketId::new("t_untracked_child").unwrap()));
+        assert!(!locks.is_ticket_stopped(t_untracked_running.ticket_id()));
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_independent_child").unwrap()));
 
         // Untracked child can now dispatch cleanly.
         locks
