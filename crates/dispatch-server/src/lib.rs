@@ -1,9 +1,10 @@
-//! Dispatch Axum HTTP server scaffold.
+//! Dispatch Axum HTTP server, PostgreSQL/SQLx persistence layer, and integration endpoints.
 //!
-//! Subsequent phases layer PostgreSQL/SQLx persistence, `object_store` artifact storage,
-//! OpenAPI (`utoipa`) generation, and Linear/GitHub sync adapters onto this router.
+//! Subsequent phases layer `object_store` artifact storage, OpenAPI (`utoipa`) generation,
+//! and Linear/GitHub sync adapters onto this router.
 
 pub mod auth;
+pub mod db;
 pub mod linear_subscriptions;
 
 use std::sync::Arc;
@@ -21,23 +22,51 @@ use serde::Serialize;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
-use crate::auth::{AuthService, CSRF_HEADER_NAME};
+use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
+use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub auth: AuthService,
+    pub db: Option<Repositories>,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         let config = Arc::new(config);
         let auth = AuthService::in_memory(Arc::clone(&config));
-        Self { config, auth }
+        Self {
+            config,
+            auth,
+            db: None,
+        }
     }
 
     pub fn with_auth(config: Arc<ServerConfig>, auth: AuthService) -> Self {
-        Self { config, auth }
+        Self {
+            config,
+            auth,
+            db: None,
+        }
+    }
+
+    /// Constructs [`AppState`] backed by a PostgreSQL [`sqlx::PgPool`], wiring
+    /// [`PostgresSessionStore`] and [`PostgresWorkerTokenStore`] into [`AuthService`].
+    pub fn with_postgres(config: Arc<ServerConfig>, pool: sqlx::PgPool) -> Self {
+        let repos = Repositories::new(pool.clone());
+        let auth = AuthService::new(
+            Arc::clone(&config),
+            Arc::new(PostgresSessionStore::new(pool.clone())),
+            Arc::new(PostgresWorkerTokenStore::new(pool)),
+            AuthPolicy::default(),
+            system_clock(),
+        );
+        Self {
+            config,
+            auth,
+            db: Some(repos),
+        }
     }
 }
 

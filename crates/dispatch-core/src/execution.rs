@@ -129,6 +129,11 @@ pub enum ExecutionError {
     InconsistentHoldReconciliation,
     #[error("execution record for {0} has self-referencing or duplicate ancestor ticket IDs")]
     InvalidAncestorChain(TicketId),
+    #[error("stop control has scope {actual:?}, expected {expected:?}")]
+    InvalidStopScope {
+        expected: StopScope,
+        actual: StopScope,
+    },
 }
 
 /// Authoritative request to acquire execution ownership for a ticket run.
@@ -380,6 +385,36 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
 }
 
 impl ExecutionRecord {
+    /// Constructs and validates an [`ExecutionRecord`] from persisted storage fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_persisted(
+        execution_id: ExecutionId,
+        org_id: OrgId,
+        goal_id: GoalId,
+        ticket_id: TicketId,
+        ancestor_ticket_ids: Vec<TicketId>,
+        agent_id: AgentId,
+        host_id: Option<HostId>,
+        outcome: ExecutionOutcome,
+        stop_requested: Option<StopScope>,
+        hold_reason: Option<String>,
+        reconciliation_note: Option<String>,
+    ) -> Result<Self, ExecutionError> {
+        Self::try_from(RawExecutionRecord {
+            execution_id,
+            org_id,
+            goal_id,
+            ticket_id,
+            ancestor_ticket_ids,
+            agent_id,
+            host_id,
+            outcome,
+            stop_requested,
+            hold_reason,
+            reconciliation_note,
+        })
+    }
+
     pub fn execution_id(&self) -> &ExecutionId {
         &self.execution_id
     }
@@ -425,6 +460,29 @@ impl ExecutionRecord {
     }
 }
 
+/// Persisted durable ticket-to-goal/org/parent binding used to rehydrate [`ExecutionLocks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedTicketBinding {
+    pub ticket_id: TicketId,
+    pub org_id: OrgId,
+    pub goal_id: GoalId,
+    pub parent_ticket_id: Option<TicketId>,
+}
+
+/// Snapshot of durable execution, ticket-hierarchy, and stop-control rows loaded from storage
+/// to rehydrate [`ExecutionLocks`] on coordinator startup.
+///
+/// Ephemeral `stopped_ticket_trees` co-ownership sets are intentionally omitted because durable
+/// `parent_ticket_id` rows already encode the authoritative hierarchy in storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersistedExecutionState {
+    pub goal_orgs: Vec<(GoalId, OrgId)>,
+    pub tickets: Vec<PersistedTicketBinding>,
+    pub executions: Vec<ExecutionRecord>,
+    pub stopped_goals: Vec<(GoalId, StopControl)>,
+    pub stopped_tickets: Vec<(TicketId, StopControl)>,
+}
+
 /// Pure domain state machine enforcing execution ownership locks, shared-host serialization,
 /// `Stop Ticket` / `Stop Goal` controls, and honest outcome transitions.
 ///
@@ -459,6 +517,287 @@ pub struct ExecutionLocks {
 impl ExecutionLocks {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Rehydrates [`ExecutionLocks`] from durable storage rows while validating all ownership,
+    /// hierarchy, acyclicity, and stop-control invariants.
+    ///
+    /// - Reconstructs `goal_orgs`, `ticket_orgs`, `ticket_goals`, `ticket_parents`,
+    ///   `stopped_goals`, and `stopped_tickets` (leaving ephemeral `stopped_ticket_trees` empty).
+    /// - Indexes `agent_locks`, `ticket_locks`, and `host_locks` strictly for non-terminal
+    ///   (`Running`, `Cancelling`, `UnknownHold`) executions while retaining any archived
+    ///   terminal execution records in `executions` without blocking active slots.
+    /// - Fails closed on duplicate execution IDs, duplicate active agent/ticket/host locks,
+    ///   cross-org or cross-goal conflicts, parent mismatches, parent cycles, or mismatched
+    ///   stop-control scopes.
+    pub fn from_persisted(state: PersistedExecutionState) -> Result<Self, ExecutionError> {
+        let mut locks = Self::new();
+
+        for (goal_id, org_id) in state.goal_orgs {
+            if let Some(existing) = locks.goal_orgs.get(&goal_id) {
+                if existing != &org_id {
+                    return Err(ExecutionError::GoalOrgMismatch {
+                        goal_id,
+                        expected_org_id: existing.clone(),
+                        actual_org_id: org_id,
+                    });
+                }
+            } else {
+                locks.goal_orgs.insert(goal_id, org_id);
+            }
+        }
+
+        for binding in state.tickets {
+            if let Some(ref parent) = binding.parent_ticket_id
+                && parent == &binding.ticket_id
+            {
+                return Err(ExecutionError::TicketParentCycle {
+                    ticket_id: binding.ticket_id,
+                    ancestor_ticket_id: parent.clone(),
+                });
+            }
+            if let Some(existing_goal_org) = locks.goal_orgs.get(&binding.goal_id) {
+                if existing_goal_org != &binding.org_id {
+                    return Err(ExecutionError::GoalOrgMismatch {
+                        goal_id: binding.goal_id,
+                        expected_org_id: existing_goal_org.clone(),
+                        actual_org_id: binding.org_id,
+                    });
+                }
+            } else {
+                locks
+                    .goal_orgs
+                    .insert(binding.goal_id.clone(), binding.org_id.clone());
+            }
+            if let Some(existing_org) = locks.ticket_orgs.get(&binding.ticket_id)
+                && existing_org != &binding.org_id
+            {
+                return Err(ExecutionError::TicketOrgMismatch {
+                    ticket_id: binding.ticket_id,
+                    expected_org_id: existing_org.clone(),
+                    actual_org_id: binding.org_id,
+                });
+            }
+            if let Some(existing_goal) = locks.ticket_goals.get(&binding.ticket_id)
+                && existing_goal != &binding.goal_id
+            {
+                return Err(ExecutionError::TicketGoalMismatch {
+                    ticket_id: binding.ticket_id,
+                    expected_goal_id: existing_goal.clone(),
+                    actual_goal_id: binding.goal_id,
+                });
+            }
+            if let Some(existing_parent) = locks.ticket_parents.get(&binding.ticket_id)
+                && binding.parent_ticket_id.as_ref() != Some(existing_parent)
+            {
+                return Err(ExecutionError::TicketParentMismatch {
+                    ticket_id: binding.ticket_id,
+                    expected_parent_id: existing_parent.clone(),
+                    actual_parent_id: binding.parent_ticket_id,
+                });
+            }
+
+            locks
+                .ticket_orgs
+                .insert(binding.ticket_id.clone(), binding.org_id);
+            locks
+                .ticket_goals
+                .insert(binding.ticket_id.clone(), binding.goal_id);
+            if let Some(parent_id) = binding.parent_ticket_id {
+                locks.ticket_parents.insert(binding.ticket_id, parent_id);
+            }
+        }
+
+        // Validate parent-child org/goal consistency and reject any cycles across persisted edges.
+        let parent_edges: Vec<(TicketId, TicketId)> = locks
+            .ticket_parents
+            .iter()
+            .map(|(child, parent)| (child.clone(), parent.clone()))
+            .collect();
+        for (child, parent) in parent_edges {
+            if let Some(child_org) = locks.ticket_orgs.get(&child).cloned() {
+                if let Some(parent_org) = locks.ticket_orgs.get(&parent) {
+                    if parent_org != &child_org {
+                        return Err(ExecutionError::TicketOrgMismatch {
+                            ticket_id: child,
+                            expected_org_id: parent_org.clone(),
+                            actual_org_id: child_org,
+                        });
+                    }
+                } else {
+                    locks.ticket_orgs.insert(parent.clone(), child_org);
+                }
+            }
+            if let Some(child_goal) = locks.ticket_goals.get(&child).cloned() {
+                if let Some(parent_goal) = locks.ticket_goals.get(&parent) {
+                    if parent_goal != &child_goal {
+                        return Err(ExecutionError::TicketGoalMismatch {
+                            ticket_id: child,
+                            expected_goal_id: parent_goal.clone(),
+                            actual_goal_id: child_goal,
+                        });
+                    }
+                } else {
+                    locks.ticket_goals.insert(parent.clone(), child_goal);
+                }
+            }
+
+            let mut visited = BTreeSet::new();
+            visited.insert(&child);
+            let mut cursor = Some(&parent);
+            while let Some(current) = cursor {
+                if !visited.insert(current) {
+                    return Err(ExecutionError::TicketParentCycle {
+                        ticket_id: child,
+                        ancestor_ticket_id: parent,
+                    });
+                }
+                cursor = locks.ticket_parents.get(current);
+            }
+        }
+
+        for (goal_id, control) in state.stopped_goals {
+            if control.scope() != StopScope::Goal {
+                return Err(ExecutionError::InvalidStopScope {
+                    expected: StopScope::Goal,
+                    actual: control.scope(),
+                });
+            }
+            locks.stopped_goals.insert(goal_id, control);
+        }
+
+        for (ticket_id, control) in state.stopped_tickets {
+            if control.scope() != StopScope::Ticket {
+                return Err(ExecutionError::InvalidStopScope {
+                    expected: StopScope::Ticket,
+                    actual: control.scope(),
+                });
+            }
+            locks.stopped_tickets.insert(ticket_id, control);
+        }
+
+        for record in state.executions {
+            if locks.executions.contains_key(&record.execution_id) {
+                return Err(ExecutionError::DuplicateExecutionId(record.execution_id));
+            }
+            if let Some(existing_goal_org) = locks.goal_orgs.get(&record.goal_id)
+                && existing_goal_org != &record.org_id
+            {
+                return Err(ExecutionError::GoalOrgMismatch {
+                    goal_id: record.goal_id,
+                    expected_org_id: existing_goal_org.clone(),
+                    actual_org_id: record.org_id,
+                });
+            }
+            for ticket in
+                std::iter::once(&record.ticket_id).chain(record.ancestor_ticket_ids.iter())
+            {
+                if let Some(existing_org) = locks.resolved_ticket_org(ticket)
+                    && existing_org != &record.org_id
+                {
+                    return Err(ExecutionError::TicketOrgMismatch {
+                        ticket_id: ticket.clone(),
+                        expected_org_id: existing_org.clone(),
+                        actual_org_id: record.org_id,
+                    });
+                }
+                if let Some(existing_goal) = locks.ticket_goals.get(ticket)
+                    && existing_goal != &record.goal_id
+                {
+                    return Err(ExecutionError::TicketGoalMismatch {
+                        ticket_id: ticket.clone(),
+                        expected_goal_id: existing_goal.clone(),
+                        actual_goal_id: record.goal_id,
+                    });
+                }
+            }
+
+            let mut child_cursor = &record.ticket_id;
+            for ancestor in &record.ancestor_ticket_ids {
+                if let Some(existing_parent) = locks.ticket_parents.get(child_cursor)
+                    && existing_parent != ancestor
+                {
+                    return Err(ExecutionError::TicketParentMismatch {
+                        ticket_id: child_cursor.clone(),
+                        expected_parent_id: existing_parent.clone(),
+                        actual_parent_id: Some(ancestor.clone()),
+                    });
+                }
+                if locks.has_recorded_ancestor(ancestor, child_cursor) {
+                    return Err(ExecutionError::TicketParentCycle {
+                        ticket_id: child_cursor.clone(),
+                        ancestor_ticket_id: ancestor.clone(),
+                    });
+                }
+                child_cursor = ancestor;
+            }
+
+            if record.outcome.holds_ownership_lock() {
+                if let Some(held_by) = locks.ticket_locks.get(&record.ticket_id) {
+                    return Err(ExecutionError::TicketSlotOccupied {
+                        ticket_id: record.ticket_id,
+                        held_by: held_by.clone(),
+                    });
+                }
+                if let Some(held_by) = locks.agent_locks.get(&record.agent_id) {
+                    return Err(ExecutionError::AgentSlotOccupied {
+                        agent_id: record.agent_id,
+                        held_by: held_by.clone(),
+                    });
+                }
+                if let Some(ref host_id) = record.host_id
+                    && let Some(held_by) = locks.host_locks.get(host_id)
+                {
+                    return Err(ExecutionError::SharedHostLocked {
+                        host_id: host_id.clone(),
+                        held_by: held_by.clone(),
+                    });
+                }
+            }
+
+            locks
+                .goal_orgs
+                .entry(record.goal_id.clone())
+                .or_insert_with(|| record.org_id.clone());
+            for ticket in
+                std::iter::once(&record.ticket_id).chain(record.ancestor_ticket_ids.iter())
+            {
+                locks
+                    .ticket_orgs
+                    .entry(ticket.clone())
+                    .or_insert_with(|| record.org_id.clone());
+                locks
+                    .ticket_goals
+                    .entry(ticket.clone())
+                    .or_insert_with(|| record.goal_id.clone());
+            }
+            let mut child_cursor = &record.ticket_id;
+            for ancestor in &record.ancestor_ticket_ids {
+                locks
+                    .ticket_parents
+                    .entry(child_cursor.clone())
+                    .or_insert_with(|| ancestor.clone());
+                child_cursor = ancestor;
+            }
+
+            if record.outcome.holds_ownership_lock() {
+                locks
+                    .ticket_locks
+                    .insert(record.ticket_id.clone(), record.execution_id.clone());
+                locks
+                    .agent_locks
+                    .insert(record.agent_id.clone(), record.execution_id.clone());
+                if let Some(ref host_id) = record.host_id {
+                    locks
+                        .host_locks
+                        .insert(host_id.clone(), record.execution_id.clone());
+                }
+            }
+
+            locks.executions.insert(record.execution_id.clone(), record);
+        }
+
+        Ok(locks)
     }
 
     fn resolved_ticket_org(&self, ticket_id: &TicketId) -> Option<&OrgId> {
@@ -533,51 +872,37 @@ impl ExecutionLocks {
         Ok(self.commit_validated_hierarchy(&goal_id, &ticket_id, &ancestor_ticket_ids))
     }
 
-    /// Returns true if `target` is reachable from `start` in one or more upward steps across the
+    /// Computes all tickets reachable from `start` in one or more upward steps across the
     /// combined ancestor graph (`ticket_parents`, active `stopped_ticket_trees` memberships
-    /// `descendant -> root`, and proposed `chain` edges `chain[i] -> chain[i + 1]`).
-    fn has_combined_ancestor(
-        &self,
-        start: &TicketId,
-        target: &TicketId,
-        proposed_chain: &[&TicketId],
-    ) -> bool {
+    /// `descendant -> root`, and proposed `proposed_chain` edges `chain[i] -> chain[i + 1]`).
+    fn combined_ancestors<'a>(
+        &'a self,
+        start: &'a TicketId,
+        proposed_chain: &[&'a TicketId],
+    ) -> BTreeSet<&'a TicketId> {
         let mut queue = VecDeque::new();
-        let mut visited = BTreeSet::new();
+        let mut reachable = BTreeSet::new();
         queue.push_back(start);
-        visited.insert(start);
 
         while let Some(current) = queue.pop_front() {
-            if let Some(parent) = self.ticket_parents.get(current) {
-                if parent == target {
-                    return true;
-                }
-                if visited.insert(parent) {
-                    queue.push_back(parent);
-                }
+            if let Some(parent) = self.ticket_parents.get(current)
+                && reachable.insert(parent)
+            {
+                queue.push_back(parent);
             }
             for (tree_root, descendants) in &self.stopped_ticket_trees {
-                if descendants.contains(current) {
-                    if tree_root == target {
-                        return true;
-                    }
-                    if visited.insert(tree_root) {
-                        queue.push_back(tree_root);
-                    }
+                if descendants.contains(current) && reachable.insert(tree_root) {
+                    queue.push_back(tree_root);
                 }
             }
             if let Some(pos) = proposed_chain.iter().position(|&t| t == current)
                 && let Some(&next) = proposed_chain.get(pos + 1)
+                && reachable.insert(next)
             {
-                if next == target {
-                    return true;
-                }
-                if visited.insert(next) {
-                    queue.push_back(next);
-                }
+                queue.push_back(next);
             }
         }
-        false
+        reachable
     }
 
     fn validate_binding_against_stopped_trees(
@@ -588,52 +913,65 @@ impl ExecutionLocks {
     ) -> Result<(), ExecutionError> {
         let effective_org = binding_org.or_else(|| self.goal_orgs.get(goal_id));
 
-        for (root, descendants) in &self.stopped_ticket_trees {
-            let root_org = self.resolved_ticket_org(root);
-            let root_goal = self.ticket_goals.get(root);
+        for (idx, &ticket) in chain.iter().enumerate() {
+            for (root, descendants) in &self.stopped_ticket_trees {
+                if !descendants.contains(ticket) {
+                    continue;
+                }
+                if let (Some(r_org), Some(b_org)) = (self.resolved_ticket_org(root), effective_org)
+                    && r_org != b_org
+                {
+                    return Err(ExecutionError::TicketOrgMismatch {
+                        ticket_id: ticket.clone(),
+                        expected_org_id: r_org.clone(),
+                        actual_org_id: b_org.clone(),
+                    });
+                }
+                if let Some(r_goal) = self.ticket_goals.get(root)
+                    && r_goal != goal_id
+                {
+                    return Err(ExecutionError::TicketGoalMismatch {
+                        ticket_id: ticket.clone(),
+                        expected_goal_id: r_goal.clone(),
+                        actual_goal_id: goal_id.clone(),
+                    });
+                }
+                // If `chain` assigns an explicit parent to `ticket`, that parent chain must
+                // pass through `root` so durable `ticket_parents` writes always preserve
+                // `has_recorded_ancestor(ticket, root)` without relying on ephemeral
+                // `stopped_ticket_trees` memberships.
+                if idx + 1 < chain.len() && !chain[idx + 1..].contains(&root) {
+                    return Err(ExecutionError::InvalidTreeDescendant {
+                        root_ticket_id: root.clone(),
+                        ticket_id: ticket.clone(),
+                    });
+                }
+            }
+        }
 
-            for (idx, &ticket) in chain.iter().enumerate() {
-                if descendants.contains(ticket) {
-                    if let (Some(r_org), Some(b_org)) = (root_org, effective_org)
-                        && r_org != b_org
-                    {
-                        return Err(ExecutionError::TicketOrgMismatch {
-                            ticket_id: ticket.clone(),
-                            expected_org_id: r_org.clone(),
-                            actual_org_id: b_org.clone(),
-                        });
-                    }
-                    if let Some(r_goal) = root_goal
-                        && r_goal != goal_id
-                    {
-                        return Err(ExecutionError::TicketGoalMismatch {
-                            ticket_id: ticket.clone(),
-                            expected_goal_id: r_goal.clone(),
-                            actual_goal_id: goal_id.clone(),
-                        });
-                    }
-                    // If `chain` assigns an explicit parent to `ticket`, that parent chain must
-                    // pass through `root` so durable `ticket_parents` writes always preserve
-                    // `has_recorded_ancestor(ticket, root)` without relying on ephemeral
-                    // `stopped_ticket_trees` memberships.
-                    if idx + 1 < chain.len() && !chain[idx + 1..].contains(&root) {
+        // Only multi-element chains introduce new edges that could invert a stored descendant
+        // of `root` into an ancestor of `root` or assert a stopped descendant as a terminal root.
+        if chain.len() > 1 {
+            for (root, descendants) in &self.stopped_ticket_trees {
+                let reachable = self.combined_ancestors(root, chain);
+                for desc in descendants {
+                    if reachable.contains(desc) {
                         return Err(ExecutionError::InvalidTreeDescendant {
                             root_ticket_id: root.clone(),
-                            ticket_id: ticket.clone(),
+                            ticket_id: desc.clone(),
                         });
                     }
                 }
             }
 
-            // Reject any binding edge that would invert a stored descendant of `root` into an
-            // ancestor of `root` across the combined `ticket_parents` + `stopped_ticket_trees` +
-            // `chain` ancestor graph (including nested/chained tree stops).
-            for desc in descendants {
-                if self.has_combined_ancestor(root, desc, chain) {
-                    return Err(ExecutionError::InvalidTreeDescendant {
-                        root_ticket_id: root.clone(),
-                        ticket_id: desc.clone(),
-                    });
+            if let Some(&terminal) = chain.last() {
+                for (root, descendants) in &self.stopped_ticket_trees {
+                    if descendants.contains(terminal) {
+                        return Err(ExecutionError::InvalidTreeDescendant {
+                            root_ticket_id: root.clone(),
+                            ticket_id: terminal.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -1136,9 +1474,11 @@ impl ExecutionLocks {
         &self,
         root_ticket_id: &TicketId,
         descendants: &BTreeSet<TicketId>,
+        is_resume: bool,
     ) -> Result<(), ExecutionError> {
         let root_org = self.resolved_ticket_org(root_ticket_id);
         let root_goal = self.ticket_goals.get(root_ticket_id);
+        let root_ancestors = self.combined_ancestors(root_ticket_id, &[]);
 
         for descendant in descendants {
             if descendant == root_ticket_id {
@@ -1154,7 +1494,7 @@ impl ExecutionLocks {
                 });
             };
             // Reject cycles across the combined `ticket_parents` + `stopped_ticket_trees` graph.
-            if self.has_combined_ancestor(root_ticket_id, descendant, &[]) {
+            if root_ancestors.contains(descendant) {
                 return Err(ExecutionError::InvalidTreeDescendant {
                     root_ticket_id: root_ticket_id.clone(),
                     ticket_id: descendant.clone(),
@@ -1240,11 +1580,13 @@ impl ExecutionLocks {
                 // Co-ownership of `descendant` across two active tree stops requires a durable
                 // `ticket_parents` nesting relationship and directionality: an outer root may
                 // co-own an inner root's descendant, and an inner root may co-own an outer root's
-                // descendant only if `descendant` is already anchored inside its durable subtree.
+                // descendant only if `descendant` is already anchored inside its durable subtree
+                // (or during idempotent `resume_ticket_tree` retries where no new ownership is
+                // claimed and `other_root` is a durable ancestor of `root_ticket_id`).
                 let root_is_outer = self.has_recorded_ancestor(other_root, root_ticket_id);
                 let root_is_inner_with_descendant = self
                     .has_recorded_ancestor(root_ticket_id, other_root)
-                    && descendant_in_root_subtree;
+                    && (descendant_in_root_subtree || is_resume);
                 if !(root_is_outer || root_is_inner_with_descendant) {
                     return Err(ExecutionError::InvalidTreeDescendant {
                         root_ticket_id: root_ticket_id.clone(),
@@ -1277,7 +1619,7 @@ impl ExecutionLocks {
             .into_iter()
             .filter(|ticket_id| ticket_id != &root_ticket_id)
             .collect();
-        self.validate_tree_descendants(&root_ticket_id, &supplied_descendants)?;
+        self.validate_tree_descendants(&root_ticket_id, &supplied_descendants, false)?;
 
         self.stopped_tickets.insert(root_ticket_id.clone(), control);
         if !supplied_descendants.is_empty() {
@@ -1302,6 +1644,15 @@ impl ExecutionLocks {
             for (child, parent) in &self.ticket_parents {
                 if roots.contains(parent) && roots.insert(child.clone()) {
                     added = true;
+                }
+            }
+            for (tree_root, descendants) in &self.stopped_ticket_trees {
+                if roots.contains(tree_root) {
+                    for desc in descendants {
+                        if roots.insert(desc.clone()) {
+                            added = true;
+                        }
+                    }
                 }
             }
             if !added {
@@ -1439,7 +1790,7 @@ impl ExecutionLocks {
         descendant_ticket_ids: impl IntoIterator<Item = TicketId>,
     ) -> Result<Vec<TicketId>, ExecutionError> {
         let supplied: BTreeSet<TicketId> = descendant_ticket_ids.into_iter().collect();
-        self.validate_tree_descendants(root_ticket_id, &supplied)?;
+        self.validate_tree_descendants(root_ticket_id, &supplied, true)?;
 
         let mut cleared_candidates = BTreeSet::new();
         if self.stopped_tickets.remove(root_ticket_id).is_some() {
@@ -1463,6 +1814,56 @@ impl ExecutionLocks {
 
     pub fn execution(&self, execution_id: &ExecutionId) -> Option<&ExecutionRecord> {
         self.executions.get(execution_id)
+    }
+
+    /// Iterates over all tracked execution records ordered deterministically by [`ExecutionId`].
+    pub fn executions(&self) -> impl Iterator<Item = &ExecutionRecord> {
+        self.executions.values()
+    }
+
+    /// Returns all executions currently holding ownership locks (`Running`, `Cancelling`, or
+    /// `UnknownHold`), ordered deterministically by [`ExecutionId`].
+    pub fn active_executions(&self) -> Vec<&ExecutionRecord> {
+        self.executions
+            .values()
+            .filter(|record| record.outcome.holds_ownership_lock())
+            .collect()
+    }
+
+    pub fn agent_locks(&self) -> &BTreeMap<AgentId, ExecutionId> {
+        &self.agent_locks
+    }
+
+    pub fn ticket_locks(&self) -> &BTreeMap<TicketId, ExecutionId> {
+        &self.ticket_locks
+    }
+
+    pub fn host_locks(&self) -> &BTreeMap<HostId, ExecutionId> {
+        &self.host_locks
+    }
+
+    pub fn goal_orgs(&self) -> &BTreeMap<GoalId, OrgId> {
+        &self.goal_orgs
+    }
+
+    pub fn ticket_orgs(&self) -> &BTreeMap<TicketId, OrgId> {
+        &self.ticket_orgs
+    }
+
+    pub fn ticket_goals(&self) -> &BTreeMap<TicketId, GoalId> {
+        &self.ticket_goals
+    }
+
+    pub fn ticket_parents(&self) -> &BTreeMap<TicketId, TicketId> {
+        &self.ticket_parents
+    }
+
+    pub fn stopped_goals(&self) -> &BTreeMap<GoalId, StopControl> {
+        &self.stopped_goals
+    }
+
+    pub fn stopped_tickets(&self) -> &BTreeMap<TicketId, StopControl> {
+        &self.stopped_tickets
     }
 
     pub fn active_execution_for_agent(&self, agent_id: &AgentId) -> Option<&ExecutionId> {
@@ -3693,7 +4094,9 @@ mod tests {
             )
             .unwrap();
 
-        // Outer stops untracked descendant -> inner cannot claim or resume it.
+        // Outer stops untracked descendant -> inner cannot claim it via stop_ticket_tree,
+        // and calling resume_ticket_tree on inner is an idempotent no-op that leaves outer's
+        // stop on untracked intact.
         locks
             .stop_ticket_tree(outer.clone(), [untracked.clone()], "outer halt")
             .unwrap();
@@ -3706,11 +4109,9 @@ mod tests {
         );
         assert_eq!(
             locks.resume_ticket_tree(&inner, [untracked.clone()]),
-            Err(ExecutionError::InvalidTreeDescendant {
-                root_ticket_id: inner.clone(),
-                ticket_id: untracked.clone(),
-            })
+            Ok(vec![])
         );
+        assert!(locks.is_ticket_stopped(&untracked));
         locks.resume_ticket(&outer);
 
         // Durable tracked descendant (`tracked_leaf -> inner -> outer`) allows both outer and
@@ -3929,5 +4330,333 @@ mod tests {
         assert!(!locks.is_agent_locked(&hermes_a));
         assert!(!locks.is_ticket_locked(t1.ticket_id()));
         assert!(!locks.is_host_locked(&host));
+    }
+
+    #[test]
+    fn from_persisted_rehydrates_active_locks_separately_from_terminal_history() {
+        let org = OrgId::new("org_1").unwrap();
+        let goal = GoalId::new("goal_rehydrate").unwrap();
+        let root_ticket = TicketId::new("t_root").unwrap();
+        let child_ticket = TicketId::new("t_child").unwrap();
+        let stopped_ticket = TicketId::new("t_stopped").unwrap();
+        let hermes_a = AgentId::new("hermes_a").unwrap();
+        let codex_1 = AgentId::new("codex_1").unwrap();
+        let host = HostId::new("host_shared").unwrap();
+
+        let completed_run = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_archived").unwrap(),
+            org.clone(),
+            goal.clone(),
+            root_ticket.clone(),
+            vec![],
+            hermes_a.clone(),
+            Some(host.clone()),
+            ExecutionOutcome::Completed,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let active_run = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_active").unwrap(),
+            org.clone(),
+            goal.clone(),
+            child_ticket.clone(),
+            vec![root_ticket.clone()],
+            hermes_a.clone(),
+            Some(host.clone()),
+            ExecutionOutcome::UnknownHold,
+            Some(StopScope::Ticket),
+            Some("network timeout during worker poll".into()),
+            None,
+        )
+        .unwrap();
+
+        let locks = ExecutionLocks::from_persisted(PersistedExecutionState {
+            goal_orgs: vec![(goal.clone(), org.clone())],
+            tickets: vec![
+                PersistedTicketBinding {
+                    ticket_id: root_ticket.clone(),
+                    org_id: org.clone(),
+                    goal_id: goal.clone(),
+                    parent_ticket_id: None,
+                },
+                PersistedTicketBinding {
+                    ticket_id: child_ticket.clone(),
+                    org_id: org.clone(),
+                    goal_id: goal.clone(),
+                    parent_ticket_id: Some(root_ticket.clone()),
+                },
+                PersistedTicketBinding {
+                    ticket_id: stopped_ticket.clone(),
+                    org_id: org.clone(),
+                    goal_id: goal.clone(),
+                    parent_ticket_id: None,
+                },
+            ],
+            executions: vec![completed_run.clone(), active_run.clone()],
+            stopped_goals: vec![],
+            stopped_tickets: vec![(
+                stopped_ticket.clone(),
+                StopControl::new(StopScope::Ticket, "operator pause").unwrap(),
+            )],
+        })
+        .expect("rehydration should succeed");
+
+        assert_eq!(locks.executions().count(), 2);
+        assert_eq!(locks.active_executions(), vec![&active_run]);
+        assert_eq!(
+            locks.execution(completed_run.execution_id()),
+            Some(&completed_run)
+        );
+        // Active run occupies agent, child ticket, and shared host; archived completed run does NOT lock root_ticket.
+        assert_eq!(
+            locks.active_execution_for_agent(&hermes_a),
+            Some(active_run.execution_id())
+        );
+        assert_eq!(
+            locks.active_execution_for_ticket(&child_ticket),
+            Some(active_run.execution_id())
+        );
+        assert_eq!(
+            locks.active_execution_for_host(&host),
+            Some(active_run.execution_id())
+        );
+        assert!(!locks.is_ticket_locked(&root_ticket));
+        assert!(!locks.is_agent_locked(&codex_1));
+        assert!(locks.is_ticket_stopped(&stopped_ticket));
+        assert_eq!(
+            locks.ticket_parents().get(&child_ticket),
+            Some(&root_ticket)
+        );
+        assert_eq!(locks.goal_orgs().get(&goal), Some(&org));
+        assert_eq!(locks.ticket_orgs().get(&child_ticket), Some(&org));
+        assert_eq!(locks.ticket_goals().get(&child_ticket), Some(&goal));
+        assert_eq!(locks.stopped_tickets().len(), 1);
+    }
+
+    #[test]
+    fn from_persisted_rejects_duplicate_active_locks_cycles_and_bad_scopes() {
+        let org = OrgId::new("org_1").unwrap();
+        let goal = GoalId::new("goal_bad").unwrap();
+        let t1 = TicketId::new("t1").unwrap();
+        let t2 = TicketId::new("t2").unwrap();
+        let agent_a = AgentId::new("agent_a").unwrap();
+        let agent_b = AgentId::new("agent_b").unwrap();
+        let host = HostId::new("host_shared").unwrap();
+
+        // Cycle in persisted ticket_parents
+        let cycle_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            goal_orgs: vec![(goal.clone(), org.clone())],
+            tickets: vec![
+                PersistedTicketBinding {
+                    ticket_id: t1.clone(),
+                    org_id: org.clone(),
+                    goal_id: goal.clone(),
+                    parent_ticket_id: Some(t2.clone()),
+                },
+                PersistedTicketBinding {
+                    ticket_id: t2.clone(),
+                    org_id: org.clone(),
+                    goal_id: goal.clone(),
+                    parent_ticket_id: Some(t1.clone()),
+                },
+            ],
+            ..Default::default()
+        })
+        .expect_err("persisted parent cycle must fail closed");
+        assert!(matches!(
+            cycle_err,
+            ExecutionError::TicketParentCycle { .. }
+        ));
+
+        // Duplicate active host lock across two agents
+        let run1 = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_1").unwrap(),
+            org.clone(),
+            goal.clone(),
+            t1.clone(),
+            vec![],
+            agent_a.clone(),
+            Some(host.clone()),
+            ExecutionOutcome::Running,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let run2 = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_2").unwrap(),
+            org.clone(),
+            goal.clone(),
+            t2.clone(),
+            vec![],
+            agent_b.clone(),
+            Some(host.clone()),
+            ExecutionOutcome::Cancelling,
+            Some(StopScope::Ticket),
+            None,
+            None,
+        )
+        .unwrap();
+        let host_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            executions: vec![run1, run2],
+            ..Default::default()
+        })
+        .expect_err("duplicate active shared-host lock must fail closed");
+        assert!(matches!(host_err, ExecutionError::SharedHostLocked { .. }));
+
+        // Mismatched stop scope
+        let scope_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            stopped_goals: vec![(
+                goal,
+                StopControl::new(StopScope::Ticket, "wrong scope").unwrap(),
+            )],
+            ..Default::default()
+        })
+        .expect_err("mismatched stop scope must fail closed");
+        assert_eq!(
+            scope_err,
+            ExecutionError::InvalidStopScope {
+                expected: StopScope::Goal,
+                actual: StopScope::Ticket,
+            }
+        );
+    }
+
+    #[test]
+    fn resume_ticket_tree_retry_is_idempotent_while_outer_root_still_coowns_untracked() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_retry");
+        let outer = fx.subtask(&g1, "t_outer");
+        let inner = outer
+            .narrow_child(TicketId::new("t_inner").unwrap(), outer.scope().clone())
+            .unwrap();
+        let sibling = fx.subtask(&g1, "t_sibling");
+        let untracked = TicketId::new("t_untracked_leaf").unwrap();
+        let mut locks = ExecutionLocks::new();
+
+        locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                inner.ticket_id().clone(),
+                vec![outer.ticket_id().clone()],
+            )
+            .unwrap();
+        locks
+            .bind_ticket_to_goal(sibling.ticket_id().clone(), g1.goal_id().clone())
+            .unwrap();
+
+        locks
+            .stop_ticket_tree(inner.ticket_id().clone(), [untracked.clone()], "inner stop")
+            .unwrap();
+        locks
+            .stop_ticket_tree(outer.ticket_id().clone(), [untracked.clone()], "outer stop")
+            .unwrap();
+
+        // First resume of inner clears inner's own stop while outer still holds untracked.
+        let first = locks
+            .resume_ticket_tree(inner.ticket_id(), [untracked.clone()])
+            .expect("first resume succeeds");
+        assert_eq!(first, vec![inner.ticket_id().clone()]);
+        assert!(locks.is_ticket_stopped(&untracked));
+
+        // Retrying resume_ticket_tree(&inner, [untracked]) while outer still co-owns untracked
+        // must be idempotent and return Ok(vec![]).
+        let second = locks
+            .resume_ticket_tree(inner.ticket_id(), [untracked.clone()])
+            .expect("retry resume must be idempotent");
+        assert!(second.is_empty());
+        assert!(locks.is_ticket_stopped(&untracked));
+
+        // Unrelated sibling root must still be rejected fail-closed.
+        let sibling_err = locks
+            .resume_ticket_tree(sibling.ticket_id(), [untracked])
+            .expect_err("sibling cannot reference outer-owned untracked descendant");
+        assert!(matches!(
+            sibling_err,
+            ExecutionError::InvalidTreeDescendant { .. }
+        ));
+    }
+
+    #[test]
+    fn validate_binding_against_stopped_trees_rejects_terminal_element_omitting_root() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_term");
+        let root = fx.subtask(&g1, "t_root");
+        let untracked_desc = TicketId::new("t_untracked_desc").unwrap();
+        let child = TicketId::new("t_child_of_desc").unwrap();
+        let mut locks = ExecutionLocks::new();
+
+        locks
+            .bind_ticket_to_goal(root.ticket_id().clone(), g1.goal_id().clone())
+            .unwrap();
+        locks
+            .stop_ticket_tree(
+                root.ticket_id().clone(),
+                [untracked_desc.clone()],
+                "stop root tree",
+            )
+            .unwrap();
+
+        // Single-element bind_ticket_to_goal still succeeds for the same goal.
+        locks
+            .bind_ticket_to_goal(untracked_desc.clone(), g1.goal_id().clone())
+            .expect("bind_ticket_to_goal on stopped descendant should succeed");
+
+        // Multi-element hierarchy asserting untracked_desc as terminal root (omitting `root`) must fail.
+        let err = locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                child.clone(),
+                vec![untracked_desc.clone()],
+            )
+            .expect_err("terminal element in stopped_ticket_trees must include root in chain");
+        assert_eq!(
+            err,
+            ExecutionError::InvalidTreeDescendant {
+                root_ticket_id: root.ticket_id().clone(),
+                ticket_id: untracked_desc.clone(),
+            }
+        );
+
+        // Including `root` at the top of the chain succeeds.
+        locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                child,
+                vec![untracked_desc, root.ticket_id().clone()],
+            )
+            .expect("complete chain including root should succeed");
+    }
+
+    #[test]
+    fn collect_tracked_descendants_traverses_stopped_ticket_trees_edges() {
+        let fx = TestFixture::new();
+        let g1 = fx.goal("goal_collect");
+        let outer = fx.subtask(&g1, "t_outer");
+        let inner = outer
+            .narrow_child(TicketId::new("t_inner").unwrap(), outer.scope().clone())
+            .unwrap();
+        let untracked = TicketId::new("t_untracked").unwrap();
+        let mut locks = ExecutionLocks::new();
+
+        locks
+            .bind_ticket_hierarchy(
+                g1.goal_id().clone(),
+                inner.ticket_id().clone(),
+                vec![outer.ticket_id().clone()],
+            )
+            .unwrap();
+        locks
+            .stop_ticket_tree(inner.ticket_id().clone(), [untracked.clone()], "inner stop")
+            .unwrap();
+
+        let collected =
+            locks.collect_tracked_descendants(BTreeSet::from([outer.ticket_id().clone()]));
+        assert!(collected.contains(outer.ticket_id()));
+        assert!(collected.contains(inner.ticket_id()));
+        assert!(collected.contains(&untracked));
     }
 }

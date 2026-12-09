@@ -1,8 +1,16 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use anyhow::Context;
+use chrono::Utc;
 use dispatch_core::ServerConfig;
+use dispatch_server::auth::{SessionStore, WorkerTokenStore};
+use dispatch_server::db;
 use dispatch_server::linear_subscriptions::build_safe_env_filter;
 use dispatch_server::{AppState, build_router};
 use tokio::net::TcpListener;
+
+const AUTH_PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -17,8 +25,43 @@ async fn main() -> anyhow::Result<()> {
 
     let config = ServerConfig::from_env().context("failed to load Dispatch server config")?;
     let bind_addr = config.bind_addr;
-    let router =
-        build_router(AppState::new(config)).context("failed to initialize Dispatch HTTP router")?;
+
+    let mut purge_handle = None;
+    let state = if let Some(database_url) = config.database_url.as_deref() {
+        let pool = db::connect_pool(database_url)
+            .await
+            .context("failed to connect to PostgreSQL")?;
+        db::run_migrations(&pool)
+            .await
+            .context("failed to run PostgreSQL migrations")?;
+        tracing::info!("PostgreSQL connected and migrations applied");
+
+        let sessions = db::PostgresSessionStore::new(pool.clone());
+        let worker_tokens = db::PostgresWorkerTokenStore::new(pool.clone());
+        purge_handle = Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(AUTH_PURGE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let now = Utc::now();
+                if let Err(err) = sessions.purge_expired(now).await {
+                    tracing::warn!(error = %err, "failed to purge expired owner sessions");
+                }
+                if let Err(err) = worker_tokens.purge_expired(now).await {
+                    tracing::warn!(error = %err, "failed to purge expired worker tokens");
+                }
+            }
+        }));
+
+        AppState::with_postgres(Arc::new(config), pool)
+    } else {
+        tracing::warn!(
+            "DATABASE_URL is not configured; using in-memory session and worker token stores"
+        );
+        AppState::new(config)
+    };
+
+    let router = build_router(state).context("failed to initialize Dispatch HTTP router")?;
 
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -26,12 +69,16 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(%bind_addr, "dispatch-server listening");
 
-    axum::serve(listener, router)
+    let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .context("dispatch-server terminated with error")?;
+        .context("dispatch-server terminated with error");
 
-    Ok(())
+    if let Some(handle) = purge_handle {
+        handle.abort();
+    }
+
+    serve_result
 }
 
 async fn shutdown_signal() {

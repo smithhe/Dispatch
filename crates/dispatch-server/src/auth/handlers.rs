@@ -2,7 +2,7 @@
 //! owner identity/CSRF/logout, revocable worker token management, and worker principal verification.
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, LOCATION, PRAGMA, REFERRER_POLICY, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -421,8 +421,9 @@ pub async fn issue_worker_token(
 pub async fn revoke_worker_token(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
-    Path(raw_token_id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, AuthError> {
+    let Path(raw_token_id) = path.map_err(|_| AuthError::BadRequest)?;
     let token_id = CredentialId::new(raw_token_id).map_err(|_| AuthError::BadRequest)?;
     let revoked = state.auth.revoke_worker_token(&token_id).await?;
     Ok(no_store_json(

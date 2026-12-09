@@ -115,11 +115,12 @@ pub(crate) fn is_safe_http_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// Validates both `Origin` against configured `DISPATCH_WEB_ORIGIN` and the session-bound
-/// `X-Dispatch-Csrf` header in constant time.
+/// Validates both `Origin` against `allowed_csrf_origins` (configured `DISPATCH_WEB_ORIGIN`
+/// entries plus `DISPATCH_PUBLIC_URL`) and the session-bound `X-Dispatch-Csrf` header in
+/// constant time.
 fn enforce_cookie_csrf(
     headers: &HeaderMap,
-    allowed_web_origins: &[String],
+    allowed_csrf_origins: &[String],
     expected_csrf_hash: Option<&[u8; 32]>,
 ) -> Result<(), AuthError> {
     let origin_values: Vec<_> = headers.get_all(header::ORIGIN).iter().collect();
@@ -130,7 +131,7 @@ fn enforce_cookie_csrf(
         .to_str()
         .map_err(|_| AuthError::CsrfRejected)?;
     let canonical_origin = canonicalize_strict_origin(raw_origin).ok_or(AuthError::CsrfRejected)?;
-    if !allowed_web_origins
+    if !allowed_csrf_origins
         .iter()
         .filter_map(|configured| canonicalize_strict_origin(configured))
         .any(|configured| configured == canonical_origin)

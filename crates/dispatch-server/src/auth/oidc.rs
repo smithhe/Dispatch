@@ -948,4 +948,55 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn validated_http_client_enforces_streaming_chunk_cap_without_content_length() {
+        use axum::body::Body;
+        use axum::response::Response;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Router::new().route(
+            "/chunked-oversized",
+            get(|| async {
+                let chunks = vec![
+                    Ok::<_, std::io::Error>(vec![b'a'; 512]),
+                    Ok(vec![b'b'; 512]),
+                    Ok(vec![b'c'; 512]),
+                ];
+                let stream = futures_util::stream::iter(chunks);
+                Response::builder()
+                    .status(http::StatusCode::OK)
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }),
+        );
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let loopback_http = ValidatedHttpClient {
+            inner: &client,
+            allow_loopback_http: true,
+            max_response_bytes: 1024,
+        };
+
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(format!("http://{addr}/chunked-oversized"))
+            .body(Vec::new())
+            .unwrap();
+        let err = AsyncHttpClient::call(&loopback_http, req)
+            .await
+            .expect_err("chunked response exceeding streaming cap must fail closed");
+        assert!(matches!(err, ValidatedHttpError::ResponseTooLarge));
+
+        handle.abort();
+    }
 }
