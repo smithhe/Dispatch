@@ -5,6 +5,7 @@ pub mod auth;
 pub mod db;
 pub mod linear_subscriptions;
 pub mod openapi;
+pub mod storage;
 
 use std::sync::Arc;
 
@@ -249,6 +250,13 @@ mod tests {
     fn test_router() -> Router {
         let mut env = HashMap::new();
         env.insert("OBJECT_STORE_BACKEND".into(), "s3".into());
+        env.insert(
+            "OBJECT_STORE_ENDPOINT".into(),
+            "https://s3.us-west-004.backblazeb2.com".into(),
+        );
+        env.insert("OBJECT_STORE_REGION".into(), "us-west-004".into());
+        env.insert("OBJECT_STORE_BUCKET".into(), "dispatch-test-bucket".into());
+        env.insert("OBJECT_STORE_ACCESS_KEY_ID".into(), "test-key-id".into());
         env.insert(
             "OBJECT_STORE_SECRET_ACCESS_KEY".into(),
             "super-secret-key".into(),
