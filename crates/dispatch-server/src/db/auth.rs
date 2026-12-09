@@ -16,7 +16,7 @@ use crate::auth::{
     AuthStoreError, OwnerSession, SessionKind, SessionStore, WorkerTokenRecord, WorkerTokenStore,
 };
 
-use super::is_unique_violation;
+use super::{is_foreign_key_violation, is_unique_violation};
 
 /// PostgreSQL-backed [`SessionStore`] for browser cookie and native bearer owner sessions.
 #[derive(Debug, Clone)]
@@ -115,6 +115,11 @@ impl SessionStore for PostgresSessionStore {
         Ok(())
     }
 
+    /// Looks up a non-revoked session by `(kind, token_hash)`.
+    ///
+    /// Note: expiry (`expires_at <= now`) is intentionally NOT filtered in SQL so callers such as
+    /// [`crate::auth::AuthService`] evaluate [`OwnerSession::is_active_at`] deterministically
+    /// against their own clock.
     async fn find_by_token_hash(
         &self,
         kind: SessionKind,
@@ -310,6 +315,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         .map_err(|err| {
             if is_unique_violation(&err) {
                 AuthStoreError::DuplicateId
+            } else if is_foreign_key_violation(&err) {
+                AuthStoreError::InvalidReference("agent")
             } else {
                 storage_err(err)
             }
@@ -318,6 +325,11 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         Ok(())
     }
 
+    /// Looks up a non-revoked worker token by `token_hash`.
+    ///
+    /// Note: expiry (`expires_at <= now`) is intentionally NOT filtered in SQL so callers such as
+    /// [`crate::auth::AuthService`] evaluate [`WorkerTokenRecord::is_active_at`] deterministically
+    /// against their own clock.
     async fn find_by_token_hash(
         &self,
         token_hash: &[u8; 32],

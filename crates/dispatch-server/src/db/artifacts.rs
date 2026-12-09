@@ -79,7 +79,11 @@ impl ArtifactRepository {
         Ok(())
     }
 
-    pub async fn get_by_id(&self, id: &str) -> Result<Option<ArtifactReference>, DbError> {
+    pub async fn get_by_id(
+        &self,
+        org_id: &OrgId,
+        id: &str,
+    ) -> Result<Option<ArtifactReference>, DbError> {
         let row = sqlx::query(
             r#"
             SELECT
@@ -87,9 +91,10 @@ impl ArtifactRepository {
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -99,6 +104,7 @@ impl ArtifactRepository {
 
     pub async fn get_by_object_key(
         &self,
+        org_id: &OrgId,
         object_key: &str,
     ) -> Result<Option<ArtifactReference>, DbError> {
         let row = sqlx::query(
@@ -108,9 +114,10 @@ impl ArtifactRepository {
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
-            WHERE object_key = $1
+            WHERE org_id = $1 AND object_key = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(object_key)
         .fetch_optional(&self.pool)
         .await?;
@@ -120,6 +127,7 @@ impl ArtifactRepository {
 
     pub async fn list_for_execution(
         &self,
+        org_id: &OrgId,
         execution_id: &ExecutionId,
     ) -> Result<Vec<ArtifactReference>, DbError> {
         let rows = sqlx::query(
@@ -129,10 +137,11 @@ impl ArtifactRepository {
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
-            WHERE execution_id = $1
+            WHERE org_id = $1 AND execution_id = $2
             ORDER BY created_at ASC, id ASC
             "#,
         )
+        .bind(org_id.as_str())
         .bind(execution_id.as_str())
         .fetch_all(&self.pool)
         .await?;
@@ -142,6 +151,7 @@ impl ArtifactRepository {
 
     pub async fn list_for_ticket(
         &self,
+        org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<Vec<ArtifactReference>, DbError> {
         let rows = sqlx::query(
@@ -151,10 +161,11 @@ impl ArtifactRepository {
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
-            WHERE ticket_id = $1
+            WHERE org_id = $1 AND ticket_id = $2
             ORDER BY created_at ASC, id ASC
             "#,
         )
+        .bind(org_id.as_str())
         .bind(ticket_id.as_str())
         .fetch_all(&self.pool)
         .await?;

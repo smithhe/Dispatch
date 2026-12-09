@@ -141,6 +141,29 @@ pub enum ExecutionError {
         ticket_id: TicketId,
         actual_parent_id: TicketId,
     },
+    #[error(
+        "agent {agent_id} is already bound to organization {expected_org_id}, not {actual_org_id}"
+    )]
+    AgentOrgMismatch {
+        agent_id: AgentId,
+        expected_org_id: OrgId,
+        actual_org_id: OrgId,
+    },
+    #[error("agent {agent_id} is bound to host {expected_host_id:?}, not {actual_host_id:?}")]
+    AgentHostMismatch {
+        agent_id: AgentId,
+        expected_host_id: Option<HostId>,
+        actual_host_id: Option<HostId>,
+    },
+    #[error("conflicting duplicate {scope:?} stop control for `{target_id}`")]
+    ConflictingStopControl { scope: StopScope, target_id: String },
+    #[error(
+        "persisted execution {execution_id} cannot remain Running under an active {scope:?} stop control"
+    )]
+    RunningExecutionUnderStop {
+        execution_id: ExecutionId,
+        scope: StopScope,
+    },
 }
 
 /// Authoritative request to acquire execution ownership for a ticket run.
@@ -467,6 +490,16 @@ impl ExecutionRecord {
     }
 }
 
+/// Persisted durable agent identity, runtime, and shared-host binding used to validate
+/// [`ExecutionLocks::from_persisted`] against Hermes mandatory-host and org-isolation rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedAgentBinding {
+    pub agent_id: AgentId,
+    pub org_id: OrgId,
+    pub runtime: RuntimeKind,
+    pub host_id: Option<HostId>,
+}
+
 /// Persisted durable ticket-to-goal/org/parent binding used to rehydrate [`ExecutionLocks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedTicketBinding {
@@ -476,13 +509,14 @@ pub struct PersistedTicketBinding {
     pub parent_ticket_id: Option<TicketId>,
 }
 
-/// Snapshot of durable execution, ticket-hierarchy, and stop-control rows loaded from storage
-/// to rehydrate [`ExecutionLocks`] on coordinator startup.
+/// Snapshot of durable execution, agent, ticket-hierarchy, and stop-control rows loaded from
+/// storage to rehydrate [`ExecutionLocks`] on coordinator startup.
 ///
 /// Ephemeral `stopped_ticket_trees` co-ownership sets are intentionally omitted because durable
 /// `parent_ticket_id` rows already encode the authoritative hierarchy in storage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersistedExecutionState {
+    pub agents: Vec<PersistedAgentBinding>,
     pub goal_orgs: Vec<(GoalId, OrgId)>,
     pub tickets: Vec<PersistedTicketBinding>,
     pub executions: Vec<ExecutionRecord>,
@@ -539,6 +573,42 @@ impl ExecutionLocks {
     ///   stop-control scopes.
     pub fn from_persisted(state: PersistedExecutionState) -> Result<Self, ExecutionError> {
         let mut locks = Self::new();
+        let mut agent_bindings: BTreeMap<AgentId, PersistedAgentBinding> = BTreeMap::new();
+        let mut agent_orgs: BTreeMap<AgentId, OrgId> = BTreeMap::new();
+
+        for binding in state.agents {
+            if binding.runtime.requires_host() && binding.host_id.is_none() {
+                return Err(ExecutionError::MissingRequiredHost {
+                    agent_id: binding.agent_id,
+                    runtime: binding.runtime,
+                });
+            }
+            if let Some(existing) = agent_bindings.get(&binding.agent_id) {
+                if existing.org_id != binding.org_id {
+                    return Err(ExecutionError::AgentOrgMismatch {
+                        agent_id: binding.agent_id,
+                        expected_org_id: existing.org_id.clone(),
+                        actual_org_id: binding.org_id,
+                    });
+                }
+                if existing.host_id != binding.host_id {
+                    return Err(ExecutionError::AgentHostMismatch {
+                        agent_id: binding.agent_id,
+                        expected_host_id: existing.host_id.clone(),
+                        actual_host_id: binding.host_id,
+                    });
+                }
+                if existing.runtime != binding.runtime {
+                    return Err(ExecutionError::MissingRequiredHost {
+                        agent_id: binding.agent_id,
+                        runtime: binding.runtime,
+                    });
+                }
+            } else {
+                agent_orgs.insert(binding.agent_id.clone(), binding.org_id.clone());
+                agent_bindings.insert(binding.agent_id.clone(), binding);
+            }
+        }
 
         for (goal_id, org_id) in state.goal_orgs {
             if let Some(existing) = locks.goal_orgs.get(&goal_id) {
@@ -682,6 +752,14 @@ impl ExecutionLocks {
                     actual: control.scope(),
                 });
             }
+            if let Some(existing) = locks.stopped_goals.get(&goal_id)
+                && existing != &control
+            {
+                return Err(ExecutionError::ConflictingStopControl {
+                    scope: StopScope::Goal,
+                    target_id: goal_id.to_string(),
+                });
+            }
             locks.stopped_goals.insert(goal_id, control);
         }
 
@@ -692,12 +770,44 @@ impl ExecutionLocks {
                     actual: control.scope(),
                 });
             }
+            if let Some(existing) = locks.stopped_tickets.get(&ticket_id)
+                && existing != &control
+            {
+                return Err(ExecutionError::ConflictingStopControl {
+                    scope: StopScope::Ticket,
+                    target_id: ticket_id.to_string(),
+                });
+            }
             locks.stopped_tickets.insert(ticket_id, control);
         }
 
         for record in state.executions {
             if locks.executions.contains_key(&record.execution_id) {
                 return Err(ExecutionError::DuplicateExecutionId(record.execution_id));
+            }
+            if let Some(expected_agent_org) = agent_orgs.get(&record.agent_id)
+                && expected_agent_org != &record.org_id
+            {
+                return Err(ExecutionError::AgentOrgMismatch {
+                    agent_id: record.agent_id,
+                    expected_org_id: expected_agent_org.clone(),
+                    actual_org_id: record.org_id,
+                });
+            }
+            if let Some(agent) = agent_bindings.get(&record.agent_id) {
+                if agent.runtime.requires_host() && record.host_id.is_none() {
+                    return Err(ExecutionError::MissingRequiredHost {
+                        agent_id: record.agent_id,
+                        runtime: agent.runtime,
+                    });
+                }
+                if record.outcome.holds_ownership_lock() && record.host_id != agent.host_id {
+                    return Err(ExecutionError::AgentHostMismatch {
+                        agent_id: record.agent_id,
+                        expected_host_id: agent.host_id.clone(),
+                        actual_host_id: record.host_id,
+                    });
+                }
             }
             if let Some(existing_goal_org) = locks.goal_orgs.get(&record.goal_id)
                 && existing_goal_org != &record.org_id
@@ -836,7 +946,30 @@ impl ExecutionLocks {
                 }
             }
 
+            agent_orgs
+                .entry(record.agent_id.clone())
+                .or_insert_with(|| record.org_id.clone());
             locks.executions.insert(record.execution_id.clone(), record);
+        }
+
+        // Fail closed if any persisted execution remains `Running` beneath an active goal stop
+        // or ticket stop (including ancestors via durable `ticket_parents`), preventing silent
+        // stop bypasses after crash/restart.
+        for record in locks.executions.values() {
+            if record.outcome == ExecutionOutcome::Running {
+                if locks.is_goal_stopped(&record.goal_id) {
+                    return Err(ExecutionError::RunningExecutionUnderStop {
+                        execution_id: record.execution_id.clone(),
+                        scope: StopScope::Goal,
+                    });
+                }
+                if locks.is_ticket_stopped(&record.ticket_id) {
+                    return Err(ExecutionError::RunningExecutionUnderStop {
+                        execution_id: record.execution_id.clone(),
+                        scope: StopScope::Ticket,
+                    });
+                }
+            }
         }
 
         Ok(locks)
@@ -4416,6 +4549,7 @@ mod tests {
         .unwrap();
 
         let locks = ExecutionLocks::from_persisted(PersistedExecutionState {
+            agents: vec![],
             goal_orgs: vec![(goal.clone(), org.clone())],
             tickets: vec![
                 PersistedTicketBinding {
@@ -4854,5 +4988,426 @@ mod tests {
         assert!(collected.contains(outer.ticket_id()));
         assert!(collected.contains(inner.ticket_id()));
         assert!(collected.contains(&untracked));
+    }
+
+    #[test]
+    fn from_persisted_rejects_duplicate_ids_slot_conflicts_org_host_and_running_under_stop() {
+        let org_a = OrgId::new("org_fp_a").unwrap();
+        let org_b = OrgId::new("org_fp_b").unwrap();
+        let goal_a = GoalId::new("goal_fp_a").unwrap();
+        let goal_b = GoalId::new("goal_fp_b").unwrap();
+        let t1 = TicketId::new("t_fp_1").unwrap();
+        let t2 = TicketId::new("t_fp_2").unwrap();
+        let t_parent = TicketId::new("t_fp_parent").unwrap();
+        let t_child = TicketId::new("t_fp_child").unwrap();
+        let agent_a = AgentId::new("agent_fp_a").unwrap();
+        let agent_b = AgentId::new("agent_fp_b").unwrap();
+        let hermes_a = AgentId::new("hermes_fp_a").unwrap();
+        let host_1 = HostId::new("host_fp_1").unwrap();
+        let host_2 = HostId::new("host_fp_2").unwrap();
+
+        let mk_exec = |id: &str,
+                       org: &OrgId,
+                       goal: &GoalId,
+                       ticket: &TicketId,
+                       ancestors: Vec<TicketId>,
+                       agent: &AgentId,
+                       host: Option<HostId>,
+                       outcome: ExecutionOutcome| {
+            let stop_requested =
+                matches!(outcome, ExecutionOutcome::Cancelling).then_some(StopScope::Ticket);
+            ExecutionRecord::from_persisted(
+                ExecutionId::new(id).unwrap(),
+                org.clone(),
+                goal.clone(),
+                ticket.clone(),
+                ancestors,
+                agent.clone(),
+                host,
+                outcome,
+                stop_requested,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        // 1. DuplicateExecutionId
+        let dup_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            executions: vec![
+                mk_exec(
+                    "run_dup",
+                    &org_a,
+                    &goal_a,
+                    &t1,
+                    vec![],
+                    &agent_a,
+                    None,
+                    ExecutionOutcome::Completed,
+                ),
+                mk_exec(
+                    "run_dup",
+                    &org_a,
+                    &goal_a,
+                    &t2,
+                    vec![],
+                    &agent_b,
+                    None,
+                    ExecutionOutcome::Completed,
+                ),
+            ],
+            ..Default::default()
+        })
+        .expect_err("duplicate execution id must fail");
+        assert_eq!(
+            dup_err,
+            ExecutionError::DuplicateExecutionId(ExecutionId::new("run_dup").unwrap())
+        );
+
+        // 2. AgentSlotOccupied
+        let agent_slot_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            executions: vec![
+                mk_exec(
+                    "run_as_1",
+                    &org_a,
+                    &goal_a,
+                    &t1,
+                    vec![],
+                    &agent_a,
+                    None,
+                    ExecutionOutcome::Running,
+                ),
+                mk_exec(
+                    "run_as_2",
+                    &org_a,
+                    &goal_a,
+                    &t2,
+                    vec![],
+                    &agent_a,
+                    None,
+                    ExecutionOutcome::Running,
+                ),
+            ],
+            ..Default::default()
+        })
+        .expect_err("duplicate active agent slot must fail");
+        assert_eq!(
+            agent_slot_err,
+            ExecutionError::AgentSlotOccupied {
+                agent_id: agent_a.clone(),
+                held_by: ExecutionId::new("run_as_1").unwrap(),
+            }
+        );
+
+        // 3. TicketSlotOccupied
+        let ticket_slot_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            executions: vec![
+                mk_exec(
+                    "run_ts_1",
+                    &org_a,
+                    &goal_a,
+                    &t1,
+                    vec![],
+                    &agent_a,
+                    None,
+                    ExecutionOutcome::Running,
+                ),
+                mk_exec(
+                    "run_ts_2",
+                    &org_a,
+                    &goal_a,
+                    &t1,
+                    vec![],
+                    &agent_b,
+                    None,
+                    ExecutionOutcome::Running,
+                ),
+            ],
+            ..Default::default()
+        })
+        .expect_err("duplicate active ticket slot must fail");
+        assert_eq!(
+            ticket_slot_err,
+            ExecutionError::TicketSlotOccupied {
+                ticket_id: t1.clone(),
+                held_by: ExecutionId::new("run_ts_1").unwrap(),
+            }
+        );
+
+        // 4. Cross-org agent mismatch (via persisted agent binding & across records)
+        let agent_org_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            agents: vec![PersistedAgentBinding {
+                agent_id: agent_a.clone(),
+                org_id: org_b.clone(),
+                runtime: RuntimeKind::Codex,
+                host_id: None,
+            }],
+            executions: vec![mk_exec(
+                "run_aorg",
+                &org_a,
+                &goal_a,
+                &t1,
+                vec![],
+                &agent_a,
+                None,
+                ExecutionOutcome::Running,
+            )],
+            ..Default::default()
+        })
+        .expect_err("cross-org agent binding must fail");
+        assert_eq!(
+            agent_org_err,
+            ExecutionError::AgentOrgMismatch {
+                agent_id: agent_a.clone(),
+                expected_org_id: org_b.clone(),
+                actual_org_id: org_a.clone(),
+            }
+        );
+
+        // 5. Cross-org goal mismatch
+        let goal_org_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            tickets: vec![PersistedTicketBinding {
+                ticket_id: t1.clone(),
+                org_id: org_a.clone(),
+                goal_id: goal_a.clone(),
+                parent_ticket_id: None,
+            }],
+            executions: vec![mk_exec(
+                "run_gorg",
+                &org_b,
+                &goal_a,
+                &t2,
+                vec![],
+                &agent_b,
+                None,
+                ExecutionOutcome::Completed,
+            )],
+            ..Default::default()
+        })
+        .expect_err("cross-org goal binding must fail");
+        assert_eq!(
+            goal_org_err,
+            ExecutionError::GoalOrgMismatch {
+                goal_id: goal_a.clone(),
+                expected_org_id: org_a.clone(),
+                actual_org_id: org_b.clone(),
+            }
+        );
+
+        // 6. Cross-org ticket mismatch
+        let ticket_org_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            tickets: vec![PersistedTicketBinding {
+                ticket_id: t1.clone(),
+                org_id: org_a.clone(),
+                goal_id: goal_a.clone(),
+                parent_ticket_id: None,
+            }],
+            executions: vec![mk_exec(
+                "run_torg",
+                &org_b,
+                &goal_b,
+                &t1,
+                vec![],
+                &agent_b,
+                None,
+                ExecutionOutcome::Completed,
+            )],
+            ..Default::default()
+        })
+        .expect_err("cross-org ticket binding must fail");
+        assert_eq!(
+            ticket_org_err,
+            ExecutionError::TicketOrgMismatch {
+                ticket_id: t1.clone(),
+                expected_org_id: org_a.clone(),
+                actual_org_id: org_b.clone(),
+            }
+        );
+
+        // 7. Hermes missing required host_id
+        let hermes_missing_host_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            agents: vec![PersistedAgentBinding {
+                agent_id: hermes_a.clone(),
+                org_id: org_a.clone(),
+                runtime: RuntimeKind::Hermes,
+                host_id: Some(host_1.clone()),
+            }],
+            executions: vec![mk_exec(
+                "run_hermes_no_host",
+                &org_a,
+                &goal_a,
+                &t1,
+                vec![],
+                &hermes_a,
+                None,
+                ExecutionOutcome::Running,
+            )],
+            ..Default::default()
+        })
+        .expect_err("Hermes run without host_id must fail");
+        assert_eq!(
+            hermes_missing_host_err,
+            ExecutionError::MissingRequiredHost {
+                agent_id: hermes_a.clone(),
+                runtime: RuntimeKind::Hermes,
+            }
+        );
+
+        // 8. Active execution host_id mismatch against persisted agent host_id
+        let host_mismatch_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            agents: vec![PersistedAgentBinding {
+                agent_id: hermes_a.clone(),
+                org_id: org_a.clone(),
+                runtime: RuntimeKind::Hermes,
+                host_id: Some(host_1.clone()),
+            }],
+            executions: vec![mk_exec(
+                "run_hermes_wrong_host",
+                &org_a,
+                &goal_a,
+                &t1,
+                vec![],
+                &hermes_a,
+                Some(host_2.clone()),
+                ExecutionOutcome::Running,
+            )],
+            ..Default::default()
+        })
+        .expect_err("active execution with mismatched host_id must fail");
+        assert_eq!(
+            host_mismatch_err,
+            ExecutionError::AgentHostMismatch {
+                agent_id: hermes_a,
+                expected_host_id: Some(host_1),
+                actual_host_id: Some(host_2),
+            }
+        );
+
+        // 9. Conflicting duplicate stop controls
+        let dup_stop_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            stopped_goals: vec![
+                (
+                    goal_a.clone(),
+                    StopControl::new(StopScope::Goal, "stop 1").unwrap(),
+                ),
+                (
+                    goal_a.clone(),
+                    StopControl::new(StopScope::Goal, "stop 2").unwrap(),
+                ),
+            ],
+            ..Default::default()
+        })
+        .expect_err("conflicting duplicate goal stop controls must fail");
+        assert_eq!(
+            dup_stop_err,
+            ExecutionError::ConflictingStopControl {
+                scope: StopScope::Goal,
+                target_id: goal_a.to_string(),
+            }
+        );
+
+        // 10. Running execution under stopped goal
+        let running_under_goal_stop = ExecutionLocks::from_persisted(PersistedExecutionState {
+            executions: vec![mk_exec(
+                "run_under_gstop",
+                &org_a,
+                &goal_a,
+                &t1,
+                vec![],
+                &agent_a,
+                None,
+                ExecutionOutcome::Running,
+            )],
+            stopped_goals: vec![(
+                goal_a.clone(),
+                StopControl::new(StopScope::Goal, "halt goal").unwrap(),
+            )],
+            ..Default::default()
+        })
+        .expect_err("running execution under stopped goal must fail");
+        assert_eq!(
+            running_under_goal_stop,
+            ExecutionError::RunningExecutionUnderStop {
+                execution_id: ExecutionId::new("run_under_gstop").unwrap(),
+                scope: StopScope::Goal,
+            }
+        );
+
+        // 11. Running execution under stopped parent ticket (while Cancelling is permitted)
+        let running_under_parent_stop = ExecutionLocks::from_persisted(PersistedExecutionState {
+            tickets: vec![
+                PersistedTicketBinding {
+                    ticket_id: t_parent.clone(),
+                    org_id: org_a.clone(),
+                    goal_id: goal_a.clone(),
+                    parent_ticket_id: None,
+                },
+                PersistedTicketBinding {
+                    ticket_id: t_child.clone(),
+                    org_id: org_a.clone(),
+                    goal_id: goal_a.clone(),
+                    parent_ticket_id: Some(t_parent.clone()),
+                },
+            ],
+            executions: vec![mk_exec(
+                "run_under_tstop",
+                &org_a,
+                &goal_a,
+                &t_child,
+                vec![t_parent.clone()],
+                &agent_a,
+                None,
+                ExecutionOutcome::Running,
+            )],
+            stopped_tickets: vec![(
+                t_parent.clone(),
+                StopControl::new(StopScope::Ticket, "halt parent").unwrap(),
+            )],
+            ..Default::default()
+        })
+        .expect_err("running execution under stopped parent ticket must fail");
+        assert_eq!(
+            running_under_parent_stop,
+            ExecutionError::RunningExecutionUnderStop {
+                execution_id: ExecutionId::new("run_under_tstop").unwrap(),
+                scope: StopScope::Ticket,
+            }
+        );
+
+        // Cancelling execution under stopped parent ticket restores cleanly.
+        let restored_cancelling = ExecutionLocks::from_persisted(PersistedExecutionState {
+            tickets: vec![
+                PersistedTicketBinding {
+                    ticket_id: t_parent.clone(),
+                    org_id: org_a.clone(),
+                    goal_id: goal_a.clone(),
+                    parent_ticket_id: None,
+                },
+                PersistedTicketBinding {
+                    ticket_id: t_child.clone(),
+                    org_id: org_a.clone(),
+                    goal_id: goal_a.clone(),
+                    parent_ticket_id: Some(t_parent.clone()),
+                },
+            ],
+            executions: vec![mk_exec(
+                "run_cancelling_ok",
+                &org_a,
+                &goal_a,
+                &t_child,
+                vec![t_parent.clone()],
+                &agent_a,
+                None,
+                ExecutionOutcome::Cancelling,
+            )],
+            stopped_tickets: vec![(
+                t_parent,
+                StopControl::new(StopScope::Ticket, "halt parent").unwrap(),
+            )],
+            ..Default::default()
+        })
+        .expect("cancelling execution under stopped parent must restore cleanly");
+        assert!(restored_cancelling.is_ticket_stopped(&t_child));
+        assert!(restored_cancelling.is_agent_locked(&agent_a));
     }
 }

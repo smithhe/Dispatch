@@ -3,18 +3,21 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use dispatch_core::execution::{PersistedExecutionState, PersistedTicketBinding};
+use dispatch_core::execution::{
+    PersistedAgentBinding, PersistedExecutionState, PersistedTicketBinding,
+};
 use dispatch_core::{
-    AgentId, BlockerState, ExecutionError, ExecutionId, ExecutionLocks, ExecutionRecord, GoalId,
-    GoalUsage, HostId, OrgId, ProjectId, StopControl, StopScope, TicketId, TicketWorkflow,
+    AgentId, AgentStatus, BlockerState, ExecutionError, ExecutionId, ExecutionLocks,
+    ExecutionOutcome, ExecutionRecord, GoalId, GoalUsage, GuardrailError, HostId, OrgId, ProjectId,
+    StopControl, StopScope, TicketId, TicketKind, TicketStage, TicketWorkflow, WorkflowError,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
 use super::{
-    DbError, execution_outcome_from_str, execution_outcome_to_str, map_write_error,
-    stop_scope_from_str, stop_scope_to_str, ticket_kind_from_str, ticket_kind_to_str,
-    ticket_stage_from_str,
+    DbError, agent_status_from_str, execution_outcome_from_str, execution_outcome_to_str,
+    map_write_error, runtime_kind_from_str, stop_scope_from_str, stop_scope_to_str,
+    ticket_kind_from_str, ticket_kind_to_str, ticket_stage_from_str,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,16 +151,21 @@ impl WorkRepository {
         Ok(())
     }
 
-    pub async fn get_goal(&self, goal_id: &GoalId) -> Result<Option<GoalRecord>, DbError> {
+    pub async fn get_goal(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<Option<GoalRecord>, DbError> {
         let row = sqlx::query(
             r#"
             SELECT
                 id, org_id, project_id, title, description, status,
                 active_secs, attempts, review_rounds, created_at, updated_at
             FROM goals
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(goal_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
@@ -185,16 +193,18 @@ impl WorkRepository {
 
     pub async fn update_goal_status(
         &self,
+        org_id: &OrgId,
         goal_id: &GoalId,
         status: GoalStatus,
     ) -> Result<bool, DbError> {
         let res = sqlx::query(
             r#"
             UPDATE goals
-            SET status = $2, updated_at = NOW()
-            WHERE id = $1
+            SET status = $3, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(goal_id.as_str())
         .bind(status.as_str())
         .execute(&self.pool)
@@ -203,26 +213,46 @@ impl WorkRepository {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn record_goal_usage(
+    /// Atomically adds non-negative cumulative usage deltas to a goal so concurrent completions
+    /// cannot overwrite or regress guardrail usage counters.
+    pub async fn record_goal_usage_delta(
         &self,
+        org_id: &OrgId,
         goal_id: &GoalId,
-        usage: GoalUsage,
-    ) -> Result<bool, DbError> {
-        let res = sqlx::query(
+        delta: GoalUsage,
+    ) -> Result<Option<GoalUsage>, DbError> {
+        if delta.active_secs < 0 || delta.attempts < 0 || delta.review_rounds < 0 {
+            return Err(GuardrailError::NegativeMeasurement.into());
+        }
+        let row = sqlx::query(
             r#"
             UPDATE goals
-            SET active_secs = $2, attempts = $3, review_rounds = $4, updated_at = NOW()
-            WHERE id = $1
+            SET
+                active_secs = active_secs + $3,
+                attempts = attempts + $4,
+                review_rounds = review_rounds + $5,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            RETURNING active_secs, attempts, review_rounds
             "#,
         )
+        .bind(org_id.as_str())
         .bind(goal_id.as_str())
-        .bind(usage.active_secs)
-        .bind(usage.attempts)
-        .bind(usage.review_rounds)
-        .execute(&self.pool)
+        .bind(delta.active_secs)
+        .bind(delta.attempts)
+        .bind(delta.review_rounds)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_write_error)?;
-        Ok(res.rows_affected() > 0)
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(GoalUsage {
+            active_secs: row.try_get("active_secs")?,
+            attempts: row.try_get("attempts")?,
+            review_rounds: row.try_get("review_rounds")?,
+        }))
     }
 
     pub async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), DbError> {
@@ -265,7 +295,11 @@ impl WorkRepository {
         Ok(())
     }
 
-    pub async fn get_routine(&self, routine_id: &str) -> Result<Option<RoutineRecord>, DbError> {
+    pub async fn get_routine(
+        &self,
+        org_id: &OrgId,
+        routine_id: &str,
+    ) -> Result<Option<RoutineRecord>, DbError> {
         let row = sqlx::query(
             r#"
             SELECT
@@ -273,9 +307,10 @@ impl WorkRepository {
                 schedule_cron, prompt_template, enabled, last_run_at, next_run_at,
                 created_at, updated_at
             FROM routines
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(routine_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -307,16 +342,18 @@ impl WorkRepository {
 
     pub async fn set_routine_enabled(
         &self,
+        org_id: &OrgId,
         routine_id: &str,
         enabled: bool,
     ) -> Result<bool, DbError> {
         let res = sqlx::query(
             r#"
             UPDATE routines
-            SET enabled = $2, updated_at = NOW()
-            WHERE id = $1
+            SET enabled = $3, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(routine_id)
         .bind(enabled)
         .execute(&self.pool)
@@ -327,6 +364,7 @@ impl WorkRepository {
 
     pub async fn record_routine_run(
         &self,
+        org_id: &OrgId,
         routine_id: &str,
         last_run_at: DateTime<Utc>,
         next_run_at: Option<DateTime<Utc>>,
@@ -334,10 +372,11 @@ impl WorkRepository {
         let res = sqlx::query(
             r#"
             UPDATE routines
-            SET last_run_at = $2, next_run_at = $3, updated_at = NOW()
-            WHERE id = $1
+            SET last_run_at = $3, next_run_at = $4, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(routine_id)
         .bind(last_run_at)
         .bind(next_run_at)
@@ -397,7 +436,11 @@ impl WorkRepository {
         Ok(())
     }
 
-    pub async fn get_ticket(&self, ticket_id: &TicketId) -> Result<Option<TicketRecord>, DbError> {
+    pub async fn get_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Option<TicketRecord>, DbError> {
         let row = sqlx::query(
             r#"
             SELECT
@@ -406,9 +449,10 @@ impl WorkRepository {
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
             FROM tickets
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(ticket_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
@@ -418,6 +462,7 @@ impl WorkRepository {
 
     pub async fn list_tickets_for_goal(
         &self,
+        org_id: &OrgId,
         goal_id: &GoalId,
     ) -> Result<Vec<TicketRecord>, DbError> {
         let rows = sqlx::query(
@@ -428,10 +473,11 @@ impl WorkRepository {
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
             FROM tickets
-            WHERE goal_id = $1
+            WHERE org_id = $1 AND goal_id = $2
             ORDER BY created_at ASC, id ASC
             "#,
         )
+        .bind(org_id.as_str())
         .bind(goal_id.as_str())
         .fetch_all(&self.pool)
         .await?;
@@ -439,51 +485,83 @@ impl WorkRepository {
         rows.iter().map(map_ticket_row).collect()
     }
 
+    /// Transitions a ticket's workflow stage inside a `FOR UPDATE` transaction, keeping `kind`
+    /// immutable and rejecting exits from `Done`, unblocking to a mismatched stage, or illegal
+    /// stage jumps (such as `Backlog -> Done`).
     pub async fn update_ticket_workflow(
         &self,
+        org_id: &OrgId,
         ticket_id: &TicketId,
         workflow: &TicketWorkflow,
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        let existing_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(existing_row) = existing_row else {
+            return Ok(false);
+        };
+        let existing = map_ticket_row(&existing_row)?.workflow;
+        validate_ticket_workflow_transition(ticket_id, &existing, workflow)?;
+
         let (b_reason, b_owner, b_next, b_prior) = split_blocker(workflow.blocker());
-        let res = sqlx::query(
+        sqlx::query(
             r#"
             UPDATE tickets
             SET
-                kind = $2,
                 stage = $3,
                 blocker_reason = $4,
                 blocker_owner = $5,
                 blocker_next_action = $6,
                 blocker_prior_stage = $7,
                 updated_at = NOW()
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(ticket_id.as_str())
-        .bind(ticket_kind_to_str(workflow.kind()))
         .bind(workflow.stage().as_str())
         .bind(b_reason)
         .bind(b_owner)
         .bind(b_next)
         .bind(b_prior)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
-        Ok(res.rows_affected() > 0)
+
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn assign_ticket_agent(
         &self,
+        org_id: &OrgId,
         ticket_id: &TicketId,
         agent_id: Option<&AgentId>,
     ) -> Result<bool, DbError> {
         let res = sqlx::query(
             r#"
             UPDATE tickets
-            SET assigned_agent_id = $2, updated_at = NOW()
-            WHERE id = $1
+            SET assigned_agent_id = $3, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(ticket_id.as_str())
         .bind(agent_id.map(AgentId::as_str))
         .execute(&self.pool)
@@ -492,17 +570,43 @@ impl WorkRepository {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Inserts a new [`ExecutionRecord`] inside a transaction, verifying `ancestor_ticket_ids`
-    /// against the authoritative persisted `tickets.parent_ticket_id` chain (`FOR SHARE`).
-    /// PostgreSQL partial unique indexes fail closed with [`DbError::ActiveExecutionConflict`] if
-    /// the agent, ticket, or shared host already holds an active (`Running`, `Cancelling`, or
-    /// `UnknownHold`) execution.
+    /// Inserts a new [`ExecutionRecord`] inside a transaction under deterministic top-down locks
+    /// (`goals` -> `tickets` -> `agents`), verifying:
+    /// - `ancestor_ticket_ids` exactly matches the authoritative `tickets.parent_ticket_id` chain.
+    /// - `agents.runtime_kind` mandatory `HostId` rules (`RuntimeKind::Hermes` requires `host_id`),
+    ///   exact `host_id == agents.host_id` on active inserts, and `agents.status == 'active'` for
+    ///   `Running` inserts.
+    /// - No active goal or ticket/ancestor `stop_controls` block a `Running` insert.
+    /// - PostgreSQL partial unique indexes fail closed with [`DbError::ActiveExecutionConflict`] if
+    ///   the agent, ticket, or shared host already holds an active execution.
     pub async fn insert_execution_run(&self, record: &ExecutionRecord) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
+        // Lock goal first (`FOR SHARE`) so concurrent `set_goal_stop` (`FOR NO KEY UPDATE`)
+        // strictly serializes with active run inserts.
+        let goal_exists = sqlx::query(
+            r#"
+            SELECT id
+            FROM goals
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(record.org_id().as_str())
+        .bind(record.goal_id().as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if goal_exists.is_none() {
+            return Err(DbError::Conflict(format!(
+                "goal `{}` does not exist under org `{}`",
+                record.goal_id(),
+                record.org_id()
+            )));
+        }
+
         // Walk and lock (`FOR SHARE`) the authoritative ticket ancestry chain in `tickets` so
-        // persisted `ancestor_ticket_ids` always matches the durable hierarchy (preventing
-        // startup `rehydrate_execution_locks` failures from truncated or stale chains).
+        // persisted `ancestor_ticket_ids` matches durable hierarchy and serializes against
+        // `set_ticket_stop` (`FOR NO KEY UPDATE`).
         let mut authoritative_ancestors: Vec<TicketId> = Vec::new();
         let mut visited: BTreeSet<TicketId> = BTreeSet::new();
         let mut cursor = Some(record.ticket_id().clone());
@@ -554,6 +658,104 @@ impl WorkRepository {
             )));
         }
 
+        // Lock agent (`FOR SHARE`) to validate runtime mandatory host, exact host binding on
+        // active runs, and active status on `Running` inserts.
+        let agent_row = sqlx::query(
+            r#"
+            SELECT runtime_kind, host_id, status
+            FROM agents
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(record.org_id().as_str())
+        .bind(record.agent_id().as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(agent_row) = agent_row else {
+            return Err(DbError::Conflict(format!(
+                "agent `{}` does not exist under org `{}`",
+                record.agent_id(),
+                record.org_id()
+            )));
+        };
+
+        let runtime = runtime_kind_from_str(&agent_row.try_get::<String, _>("runtime_kind")?)?;
+        let agent_host = agent_row
+            .try_get::<Option<String>, _>("host_id")?
+            .map(HostId::new)
+            .transpose()?;
+        let agent_status = agent_status_from_str(&agent_row.try_get::<String, _>("status")?)?;
+
+        if runtime.requires_host() && record.host_id().is_none() {
+            return Err(ExecutionError::MissingRequiredHost {
+                agent_id: record.agent_id().clone(),
+                runtime,
+            }
+            .into());
+        }
+        if record.outcome().holds_ownership_lock() && record.host_id() != agent_host.as_ref() {
+            return Err(ExecutionError::AgentHostMismatch {
+                agent_id: record.agent_id().clone(),
+                expected_host_id: agent_host,
+                actual_host_id: record.host_id().cloned(),
+            }
+            .into());
+        }
+        if record.outcome() == ExecutionOutcome::Running {
+            if agent_status != AgentStatus::Active {
+                return Err(ExecutionError::AgentNotActive {
+                    agent_id: record.agent_id().clone(),
+                    status: agent_status,
+                }
+                .into());
+            }
+
+            let mut chain_ids: Vec<String> = Vec::with_capacity(authoritative_ancestors.len() + 1);
+            chain_ids.push(record.ticket_id().as_str().to_string());
+            chain_ids.extend(
+                authoritative_ancestors
+                    .iter()
+                    .map(|id| id.as_str().to_string()),
+            );
+
+            let stop_row = sqlx::query(
+                r#"
+                SELECT scope, ticket_id
+                FROM stop_controls
+                WHERE org_id = $1
+                  AND (
+                      (scope = 'goal' AND goal_id = $2)
+                      OR (scope = 'ticket' AND ticket_id = ANY($3))
+                  )
+                ORDER BY CASE WHEN scope = 'goal' THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
+                "#,
+            )
+            .bind(record.org_id().as_str())
+            .bind(record.goal_id().as_str())
+            .bind(&chain_ids)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some(stop_row) = stop_row {
+                let scope = stop_scope_from_str(&stop_row.try_get::<String, _>("scope")?)?;
+                return match scope {
+                    StopScope::Goal => {
+                        Err(ExecutionError::GoalStopped(record.goal_id().clone()).into())
+                    }
+                    StopScope::Ticket => {
+                        let stopped_ticket = stop_row
+                            .try_get::<Option<String>, _>("ticket_id")?
+                            .map(TicketId::new)
+                            .transpose()?
+                            .unwrap_or_else(|| record.ticket_id().clone());
+                        Err(ExecutionError::TicketStopped(stopped_ticket).into())
+                    }
+                };
+            }
+        }
+
         let ancestors: Vec<String> = record
             .ancestor_ticket_ids()
             .iter()
@@ -603,8 +805,8 @@ impl WorkRepository {
     /// Persists an updated [`ExecutionRecord`] transition (e.g. `Running -> Cancelling`,
     /// `UnknownHold`, or confirmed terminal completion/reconciliation).
     ///
-    /// Locks the existing row `FOR UPDATE` inside a transaction and validates immutable identity
-    /// binding and legal [`dispatch_core::ExecutionOutcome`] state transitions:
+    /// Locks the existing row `FOR UPDATE` inside a transaction (scoped by `org_id`) and validates
+    /// immutable identity binding and legal [`dispatch_core::ExecutionOutcome`] state transitions:
     /// - Rejects transitions out of terminal outcomes (`Completed`, `Failed`, `Cancelled`).
     /// - Rejects regression from `Cancelling` or `UnknownHold` back to earlier states.
     /// - Requires explicit reconciliation (`reconciliation_note` + preserved `hold_reason`) when
@@ -619,10 +821,11 @@ impl WorkRepository {
                 id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             FOR UPDATE
             "#,
         )
+        .bind(record.org_id().as_str())
         .bind(record.execution_id().as_str())
         .fetch_optional(&mut *tx)
         .await?;
@@ -632,8 +835,7 @@ impl WorkRepository {
         };
         let existing = map_execution_row(&existing_row)?;
 
-        if existing.org_id() != record.org_id()
-            || existing.goal_id() != record.goal_id()
+        if existing.goal_id() != record.goal_id()
             || existing.ticket_id() != record.ticket_id()
             || existing.agent_id() != record.agent_id()
             || existing.host_id() != record.host_id()
@@ -652,15 +854,16 @@ impl WorkRepository {
             r#"
             UPDATE execution_runs
             SET
-                outcome = $2,
-                stop_requested = $3,
-                hold_reason = $4,
-                reconciliation_note = $5,
-                finished_at = $6,
+                outcome = $3,
+                stop_requested = $4,
+                hold_reason = $5,
+                reconciliation_note = $6,
+                finished_at = $7,
                 updated_at = NOW()
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(record.org_id().as_str())
         .bind(record.execution_id().as_str())
         .bind(execution_outcome_to_str(record.outcome()))
         .bind(record.stop_requested().map(stop_scope_to_str))
@@ -677,6 +880,7 @@ impl WorkRepository {
 
     pub async fn get_execution_run(
         &self,
+        org_id: &OrgId,
         execution_id: &ExecutionId,
     ) -> Result<Option<ExecutionRecord>, DbError> {
         let row = sqlx::query(
@@ -685,9 +889,10 @@ impl WorkRepository {
                 id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(execution_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
@@ -714,6 +919,7 @@ impl WorkRepository {
 
     pub async fn list_execution_runs_for_ticket(
         &self,
+        org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<Vec<ExecutionRecord>, DbError> {
         let rows = sqlx::query(
@@ -722,10 +928,11 @@ impl WorkRepository {
                 id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
-            WHERE ticket_id = $1
+            WHERE org_id = $1 AND ticket_id = $2
             ORDER BY started_at ASC, id ASC
             "#,
         )
+        .bind(org_id.as_str())
         .bind(ticket_id.as_str())
         .fetch_all(&self.pool)
         .await?;
@@ -733,12 +940,17 @@ impl WorkRepository {
         rows.iter().map(map_execution_row).collect()
     }
 
+    /// Atomically persists a `Stop Goal` control and propagates it to all active executions under
+    /// `(org_id, goal_id)` (`Running -> Cancelling` with `stop_requested = 'goal'`, and upgrading
+    /// `Cancelling`/`UnknownHold` `stop_requested` monotonically to `'goal'`).
+    ///
+    /// Returns the number of active execution rows affected.
     pub async fn set_goal_stop(
         &self,
         org_id: &OrgId,
         goal_id: &GoalId,
         control: &StopControl,
-    ) -> Result<(), DbError> {
+    ) -> Result<u64, DbError> {
         if control.scope() != StopScope::Goal {
             return Err(ExecutionError::InvalidStopScope {
                 expected: StopScope::Goal,
@@ -746,7 +958,29 @@ impl WorkRepository {
             }
             .into());
         }
-        sqlx::query(
+
+        let mut tx = self.pool.begin().await?;
+
+        let goal_row = sqlx::query(
+            r#"
+            SELECT id
+            FROM goals
+            WHERE org_id = $1 AND id = $2
+            FOR NO KEY UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(goal_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if goal_row.is_none() {
+            return Err(DbError::NotFound {
+                entity: "goal",
+                id: goal_id.to_string(),
+            });
+        }
+
+        let res = sqlx::query(
             r#"
             INSERT INTO stop_controls (org_id, scope, goal_id, reason)
             VALUES ($1, 'goal', $2, $3)
@@ -759,40 +993,64 @@ impl WorkRepository {
         .bind(org_id.as_str())
         .bind(goal_id.as_str())
         .bind(control.reason())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(map_write_error)
-        .and_then(|res| {
-            if res.rows_affected() == 0 {
-                Err(DbError::Conflict(format!(
-                    "goal stop control `{goal_id}` org mismatch"
-                )))
-            } else {
-                Ok(())
-            }
-        })?;
-        Ok(())
+        .map_err(map_write_error)?;
+
+        if res.rows_affected() == 0 {
+            return Err(DbError::Conflict(format!(
+                "goal stop control `{goal_id}` org mismatch"
+            )));
+        }
+
+        let propagated = sqlx::query(
+            r#"
+            UPDATE execution_runs
+            SET
+                outcome = CASE WHEN outcome = 'running' THEN 'cancelling' ELSE outcome END,
+                stop_requested = 'goal',
+                updated_at = NOW()
+            WHERE org_id = $1
+              AND goal_id = $2
+              AND outcome IN ('running', 'cancelling', 'unknown_hold')
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(goal_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+
+        tx.commit().await?;
+        Ok(propagated.rows_affected())
     }
 
-    pub async fn clear_goal_stop(&self, goal_id: &GoalId) -> Result<bool, DbError> {
+    pub async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, DbError> {
         let res = sqlx::query(
             r#"
             DELETE FROM stop_controls
-            WHERE scope = 'goal' AND goal_id = $1
+            WHERE org_id = $1 AND scope = 'goal' AND goal_id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(goal_id.as_str())
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() > 0)
     }
 
+    /// Atomically persists a `Stop Ticket` control and propagates it to all active executions on
+    /// `ticket_id` and its durable descendant subtree (`tickets.parent_ticket_id`), transitioning
+    /// `Running -> Cancelling` with `stop_requested = 'ticket'` while never downgrading an
+    /// existing `'goal'` stop scope.
+    ///
+    /// Returns the number of active execution rows affected.
     pub async fn set_ticket_stop(
         &self,
         org_id: &OrgId,
         ticket_id: &TicketId,
         control: &StopControl,
-    ) -> Result<(), DbError> {
+    ) -> Result<u64, DbError> {
         if control.scope() != StopScope::Ticket {
             return Err(ExecutionError::InvalidStopScope {
                 expected: StopScope::Ticket,
@@ -800,7 +1058,76 @@ impl WorkRepository {
             }
             .into());
         }
+
+        let mut tx = self.pool.begin().await?;
+
+        // Lock parent goal `FOR SHARE` first to match `insert_execution_run` / `set_goal_stop`
+        // top-down lock order (`goals` -> `tickets`).
+        let goal_row = sqlx::query(
+            r#"
+            SELECT goal_id
+            FROM tickets
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(goal_row) = goal_row else {
+            return Err(DbError::NotFound {
+                entity: "ticket",
+                id: ticket_id.to_string(),
+            });
+        };
+        let goal_id: String = goal_row.try_get("goal_id")?;
+
         sqlx::query(
+            r#"
+            SELECT id
+            FROM goals
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(&goal_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        // Lock the target ticket and all durable descendants in deterministic ID order so no
+        // concurrent `insert_execution_run` can slip in underneath the stop.
+        let subtree_rows = sqlx::query(
+            r#"
+            WITH RECURSIVE subtree(id) AS (
+                SELECT id
+                FROM tickets
+                WHERE org_id = $1 AND id = $2
+                UNION
+                SELECT t.id
+                FROM tickets t
+                INNER JOIN subtree s ON t.parent_ticket_id = s.id
+                WHERE t.org_id = $1
+            )
+            SELECT t.id
+            FROM tickets t
+            INNER JOIN subtree s ON t.id = s.id
+            WHERE t.org_id = $1
+            ORDER BY t.id ASC
+            FOR NO KEY UPDATE OF t
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut subtree_ids = Vec::with_capacity(subtree_rows.len());
+        for row in subtree_rows {
+            subtree_ids.push(row.try_get::<String, _>("id")?);
+        }
+
+        let res = sqlx::query(
             r#"
             INSERT INTO stop_controls (org_id, scope, ticket_id, reason)
             VALUES ($1, 'ticket', $2, $3)
@@ -813,42 +1140,69 @@ impl WorkRepository {
         .bind(org_id.as_str())
         .bind(ticket_id.as_str())
         .bind(control.reason())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(map_write_error)
-        .and_then(|res| {
-            if res.rows_affected() == 0 {
-                Err(DbError::Conflict(format!(
-                    "ticket stop control `{ticket_id}` org mismatch"
-                )))
-            } else {
-                Ok(())
-            }
-        })?;
-        Ok(())
+        .map_err(map_write_error)?;
+
+        if res.rows_affected() == 0 {
+            return Err(DbError::Conflict(format!(
+                "ticket stop control `{ticket_id}` org mismatch"
+            )));
+        }
+
+        let propagated = sqlx::query(
+            r#"
+            UPDATE execution_runs
+            SET
+                outcome = CASE WHEN outcome = 'running' THEN 'cancelling' ELSE outcome END,
+                stop_requested = COALESCE(stop_requested, 'ticket'),
+                updated_at = NOW()
+            WHERE org_id = $1
+              AND ticket_id = ANY($2)
+              AND outcome IN ('running', 'cancelling', 'unknown_hold')
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(&subtree_ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+
+        tx.commit().await?;
+        Ok(propagated.rows_affected())
     }
 
-    pub async fn clear_ticket_stop(&self, ticket_id: &TicketId) -> Result<bool, DbError> {
+    pub async fn clear_ticket_stop(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<bool, DbError> {
         let res = sqlx::query(
             r#"
             DELETE FROM stop_controls
-            WHERE scope = 'ticket' AND ticket_id = $1
+            WHERE org_id = $1 AND scope = 'ticket' AND ticket_id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(ticket_id.as_str())
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn list_stop_controls(&self) -> Result<PersistedStopControls, DbError> {
+    pub async fn list_stop_controls(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<PersistedStopControls, DbError> {
         let rows = sqlx::query(
             r#"
             SELECT scope, goal_id, ticket_id, reason
             FROM stop_controls
+            WHERE org_id = $1
             ORDER BY id ASC
             "#,
         )
+        .bind(org_id.as_str())
         .fetch_all(&self.pool)
         .await?;
 
@@ -856,7 +1210,8 @@ impl WorkRepository {
     }
 
     /// Rehydrates [`ExecutionLocks`] from a single `REPEATABLE READ READ ONLY` PostgreSQL
-    /// snapshot of goals, tickets, active (or all) execution runs, and durable stop controls.
+    /// snapshot of agents, goals, tickets, active (or all) execution runs, and durable stop
+    /// controls.
     pub async fn rehydrate_execution_locks(
         &self,
         include_terminal_history: bool,
@@ -865,6 +1220,28 @@ impl WorkRepository {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
+
+        let agent_rows = sqlx::query(
+            r#"
+            SELECT id, org_id, runtime_kind, host_id
+            FROM agents
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut agents = Vec::with_capacity(agent_rows.len());
+        for row in agent_rows {
+            agents.push(PersistedAgentBinding {
+                agent_id: AgentId::new(row.try_get::<String, _>("id")?)?,
+                org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+                runtime: runtime_kind_from_str(&row.try_get::<String, _>("runtime_kind")?)?,
+                host_id: row
+                    .try_get::<Option<String>, _>("host_id")?
+                    .map(HostId::new)
+                    .transpose()?,
+            });
+        }
 
         let goal_rows = sqlx::query("SELECT id, org_id FROM goals ORDER BY id ASC")
             .fetch_all(&mut *tx)
@@ -937,6 +1314,7 @@ impl WorkRepository {
         tx.commit().await?;
 
         Ok(ExecutionLocks::from_persisted(PersistedExecutionState {
+            agents,
             goal_orgs,
             tickets,
             executions,
@@ -944,6 +1322,73 @@ impl WorkRepository {
             stopped_tickets: stop_controls.tickets,
         })?)
     }
+}
+
+fn validate_ticket_workflow_transition(
+    ticket_id: &TicketId,
+    existing: &TicketWorkflow,
+    next: &TicketWorkflow,
+) -> Result<(), DbError> {
+    if existing.kind() != next.kind() {
+        return Err(DbError::Conflict(format!(
+            "ticket `{ticket_id}` kind is immutable"
+        )));
+    }
+    if existing == next {
+        return Ok(());
+    }
+    if existing.stage() == TicketStage::Done {
+        return Err(WorkflowError::InvalidTransition {
+            from: TicketStage::Done,
+            to: next.stage(),
+        }
+        .into());
+    }
+    if existing.stage() == TicketStage::Blocked {
+        let prior = existing
+            .blocker()
+            .map(|b| b.prior_stage)
+            .ok_or(WorkflowError::NotBlocked)?;
+        if next.stage() == TicketStage::Blocked {
+            return Err(WorkflowError::AlreadyBlocked.into());
+        }
+        if next.stage() != prior {
+            return Err(WorkflowError::MustUnblockFirst.into());
+        }
+        return Ok(());
+    }
+    if next.stage() == TicketStage::Blocked {
+        let blocker = next
+            .blocker()
+            .ok_or(WorkflowError::BlockedRequiresMetadata)?;
+        if blocker.prior_stage != existing.stage() {
+            return Err(WorkflowError::InvalidPriorStage.into());
+        }
+        return Ok(());
+    }
+    if next.stage() == TicketStage::Done {
+        let valid_stage = match existing.kind() {
+            TicketKind::Code => existing.stage() == TicketStage::InReview,
+            TicketKind::NonCode => {
+                matches!(
+                    existing.stage(),
+                    TicketStage::InProgress | TicketStage::InReview
+                )
+            }
+        };
+        if !valid_stage {
+            return Err(WorkflowError::InvalidCompletionStage {
+                stage: existing.stage(),
+                kind: existing.kind(),
+            }
+            .into());
+        }
+        return Ok(());
+    }
+
+    let mut candidate = existing.clone();
+    candidate.transition_to(next.stage())?;
+    Ok(())
 }
 
 fn stop_scope_monotonic(existing: Option<StopScope>, next: Option<StopScope>) -> bool {

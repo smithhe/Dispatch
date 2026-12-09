@@ -41,6 +41,7 @@ CREATE TABLE agents (
     FOREIGN KEY (org_id, team_id) REFERENCES teams (org_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, reports_to) REFERENCES agents (org_id, id) ON DELETE RESTRICT,
     CHECK (reports_to IS NULL OR reports_to <> id),
+    CHECK (host_id IS NULL OR btrim(host_id) <> ''),
     CHECK (runtime_kind <> 'hermes' OR (host_id IS NOT NULL AND btrim(host_id) <> ''))
 );
 
@@ -131,7 +132,7 @@ CREATE TABLE goal_scope_environments (
 );
 
 CREATE TABLE routines (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY CHECK (btrim(id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
     project_id TEXT NOT NULL,
     goal_id TEXT,
@@ -222,7 +223,15 @@ CREATE TABLE subtask_scopes (
         REFERENCES goal_scopes (org_id, project_id, goal_id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, goal_id, parent_ticket_id)
         REFERENCES subtask_scopes (org_id, project_id, goal_id, ticket_id) ON DELETE RESTRICT,
-    CHECK (parent_ticket_id IS NULL OR parent_ticket_id <> ticket_id)
+    CHECK (parent_ticket_id IS NULL OR parent_ticket_id <> ticket_id),
+    CHECK (
+        (parent_ticket_id IS NULL AND cardinality(ancestor_ticket_ids) = 0)
+        OR (
+            parent_ticket_id IS NOT NULL
+            AND cardinality(ancestor_ticket_ids) >= 1
+            AND ancestor_ticket_ids[1] = parent_ticket_id
+        )
+    )
 );
 
 CREATE TABLE subtask_scope_environments (
@@ -267,7 +276,8 @@ CREATE TABLE execution_runs (
     ),
     CHECK ((outcome IN ('completed', 'failed', 'cancelled')) = (finished_at IS NOT NULL)),
     CHECK (hold_reason IS NULL OR btrim(hold_reason) <> ''),
-    CHECK (reconciliation_note IS NULL OR btrim(reconciliation_note) <> '')
+    CHECK (reconciliation_note IS NULL OR btrim(reconciliation_note) <> ''),
+    CHECK (host_id IS NULL OR btrim(host_id) <> '')
 );
 
 -- Single active/held execution per agent, per ticket, and per shared host.
@@ -333,6 +343,7 @@ CREATE TABLE decision_cards (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (org_id, id),
+    UNIQUE (org_id, project_id, id),
     FOREIGN KEY (org_id, project_id) REFERENCES project_policies (org_id, project_id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, goal_id) REFERENCES goals (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, ticket_id) REFERENCES tickets (org_id, project_id, id) ON DELETE RESTRICT,
@@ -351,7 +362,7 @@ CREATE INDEX idx_decision_cards_org_pending
     WHERE resolution IS NULL;
 
 CREATE TABLE pending_questions (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY CHECK (btrim(id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
     project_id TEXT NOT NULL,
     goal_id TEXT,
@@ -374,7 +385,7 @@ CREATE TABLE pending_questions (
     FOREIGN KEY (org_id, project_id, ticket_id) REFERENCES tickets (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, goal_id, ticket_id) REFERENCES tickets (org_id, project_id, goal_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, goal_id, ticket_id, execution_id) REFERENCES execution_runs (org_id, goal_id, ticket_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY (org_id, decision_card_id) REFERENCES decision_cards (org_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, project_id, decision_card_id) REFERENCES decision_cards (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, asked_by) REFERENCES agents (org_id, id) ON DELETE RESTRICT,
     CHECK (execution_id IS NULL OR (goal_id IS NOT NULL AND ticket_id IS NOT NULL)),
     CHECK (
@@ -402,7 +413,10 @@ CREATE TABLE review_gates (
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
     ticket_id TEXT,
     author TEXT NOT NULL CHECK (btrim(author) <> ''),
-    head_sha TEXT NOT NULL CHECK (char_length(head_sha) IN (40, 64)),
+    head_sha TEXT NOT NULL CHECK (
+        head_sha ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'
+        AND head_sha !~ '^0+$'
+    ),
     head_generation BIGINT NOT NULL DEFAULT 0 CHECK (head_generation >= 0),
     head_history TEXT[] NOT NULL,
     required_approvals INTEGER NOT NULL DEFAULT 1 CHECK (required_approvals >= 1),
@@ -426,7 +440,10 @@ CREATE TABLE review_records (
     repository TEXT NOT NULL,
     pr_number BIGINT NOT NULL,
     reviewer TEXT NOT NULL CHECK (btrim(reviewer) <> ''),
-    commit_sha TEXT NOT NULL CHECK (char_length(commit_sha) IN (40, 64)),
+    commit_sha TEXT NOT NULL CHECK (
+        commit_sha ~ '^([0-9a-f]{40}|[0-9a-f]{64})$'
+        AND commit_sha !~ '^0+$'
+    ),
     verdict TEXT NOT NULL CHECK (verdict IN ('APPROVE', 'COMMENT', 'REQUEST_CHANGES')),
     submitted_seq BIGINT NOT NULL CHECK (submitted_seq > 0),
     head_generation BIGINT NOT NULL CHECK (head_generation >= 0),
@@ -440,7 +457,7 @@ CREATE INDEX idx_review_records_pr_generation
     ON review_records (repository, pr_number, head_generation, submitted_seq);
 
 CREATE TABLE artifact_references (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY CHECK (btrim(id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
     project_id TEXT,
     goal_id TEXT,
@@ -478,7 +495,11 @@ CREATE TABLE owner_sessions (
     created_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     revoked_at TIMESTAMPTZ,
-    CHECK (expires_at > created_at)
+    CHECK (expires_at > created_at),
+    CHECK (
+        (kind = 'web_cookie' AND csrf_token_hash IS NOT NULL)
+        OR (kind = 'native_bearer' AND csrf_token_hash IS NULL)
+    )
 );
 
 CREATE INDEX idx_owner_sessions_subject_active

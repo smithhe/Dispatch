@@ -22,8 +22,10 @@ use dispatch_core::{
     TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
     TicketWorkflow,
 };
+use dispatch_server::auth::crypto::{NATIVE_OWNER_TOKEN_PREFIX, hash_native_owner_token};
 use dispatch_server::auth::{
-    AuthStoreError, OwnerSession, SessionKind, SessionStore, WorkerTokenRecord, WorkerTokenStore,
+    AuthError, AuthPolicy, AuthService, AuthStoreError, OwnerSession, SessionKind, SessionStore,
+    WorkerTokenRecord, WorkerTokenStore,
 };
 use dispatch_server::db::{
     ArtifactReference, DbError, GoalRecord, GoalStatus, LinearTeamStatusMapping,
@@ -38,7 +40,7 @@ use tower::ServiceExt;
 
 fn test_database_url() -> Option<String> {
     match std::env::var("TEST_DATABASE_URL") {
-        Ok(url) if !url.trim().is_empty() => Some(url),
+        Ok(url) if !url.trim().is_empty() => Some(url.trim().to_string()),
         _ => {
             if std::env::var("REQUIRE_POSTGRES_TESTS").as_deref() == Ok("1") {
                 panic!(
@@ -261,13 +263,44 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
 
     // Clearing host_id on a Hermes agent violates DB CHECK constraint.
     assert!(matches!(
-        roster_repo.update_agent_host(&hermes_id, None).await,
+        roster_repo
+            .update_agent_host(&org_a, &hermes_id, None)
+            .await,
         Err(DbError::Conflict(_))
+    ));
+
+    // Cross-org reads and mutations must be isolated.
+    assert!(
+        roster_repo
+            .get_team(&org_b, &team_a)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        roster_repo
+            .get_agent(&org_b, &hermes_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !roster_repo
+            .update_agent_status(&org_b, &hermes_id, AgentStatus::Disabled)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        roster_repo.set_agent_manager(&org_b, &mgr_id, None).await,
+        Err(DbError::NotFound {
+            entity: "agent",
+            ..
+        })
     ));
 
     // Setting manager to create a reporting cycle fails closed transactionally.
     let cycle_err = roster_repo
-        .set_agent_manager(&mgr_id, Some(&hermes_id))
+        .set_agent_manager(&org_a, &mgr_id, Some(&hermes_id))
         .await
         .expect_err("reporting cycle must be rejected");
     assert!(matches!(cycle_err, DbError::Roster(_)));
@@ -275,7 +308,7 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
     // Updating status and hydrating the full OrgRoster succeeds.
     assert!(
         roster_repo
-            .update_agent_status(&hermes_id, AgentStatus::Paused)
+            .update_agent_status(&org_a, &hermes_id, AgentStatus::Paused)
             .await
             .unwrap()
     );
@@ -330,11 +363,19 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
 
     let loaded_policy = repos
         .policy()
-        .get_project_policy(&project_a)
+        .get_project_policy(&org_a, &project_a)
         .await
         .unwrap()
         .expect("project policy exists");
     assert_eq!(loaded_policy, project_policy);
+    assert!(
+        repos
+            .policy()
+            .get_project_policy(&org_b, &project_a)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Cross-org overwrite of existing project policy must fail closed.
     let cross_org_policy = sample_project_policy(&org_b, &project_a);
@@ -385,8 +426,20 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
     .unwrap();
     repos.policy().upsert_goal_scope(&goal_scope).await.unwrap();
     assert_eq!(
-        repos.policy().get_goal_scope(&goal_id).await.unwrap(),
+        repos
+            .policy()
+            .get_goal_scope(&org_a, &goal_id)
+            .await
+            .unwrap(),
         Some(goal_scope.clone())
+    );
+    assert!(
+        repos
+            .policy()
+            .get_goal_scope(&org_b, &goal_id)
+            .await
+            .unwrap()
+            .is_none()
     );
 
     repos
@@ -466,12 +519,20 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
 
     let loaded_child = repos
         .policy()
-        .get_subtask_scope(&child_ticket)
+        .get_subtask_scope(&org_a, &child_ticket)
         .await
         .unwrap()
         .expect("child subtask scope exists");
     assert_eq!(loaded_child, child_scope);
     assert_eq!(loaded_child.parent_ticket_id(), Some(&parent_ticket));
+    assert!(
+        repos
+            .policy()
+            .get_subtask_scope(&org_b, &child_ticket)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Direct SQL check confirming explicit environment_tier values were stored.
     let tiers: Vec<String> = sqlx::query_scalar(
@@ -504,11 +565,28 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
     assert_eq!(
         repos
             .policy()
-            .get_subtask_scope(&child_ticket)
+            .get_subtask_scope(&org_a, &child_ticket)
             .await
             .unwrap(),
         Some(child_scope)
     );
+
+    // If tickets.parent_ticket_id drifts out of sync with subtask_scopes.parent_ticket_id,
+    // get_subtask_scope fails closed with PolicyError::ParentSubtaskMismatch.
+    sqlx::query("UPDATE tickets SET parent_ticket_id = NULL WHERE id = $1")
+        .bind(child_ticket.as_str())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repos
+            .policy()
+            .get_subtask_scope(&org_a, &child_ticket)
+            .await,
+        Err(DbError::Policy(
+            dispatch_core::PolicyError::ParentSubtaskMismatch { .. }
+        ))
+    ));
 
     db.cleanup().await;
 }
@@ -522,6 +600,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let now = Utc::now();
 
     let org_id = OrgId::new("org_ops").unwrap();
+    let other_org = OrgId::new("org_ops_other").unwrap();
     let team_id = TeamId::new("team_ops").unwrap();
     let project_id = ProjectId::new("proj_ops").unwrap();
     let agent_id = AgentId::new("agent_ops").unwrap();
@@ -531,6 +610,13 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     repos
         .roster()
         .create_organization(&Organization::new(org_id.clone(), "Ops", "ops").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(other_org.clone(), "Other Ops", "other-ops").unwrap(),
+        )
         .await
         .unwrap();
     repos
@@ -603,18 +689,96 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     assert_eq!(
         repos
             .linear_status_mappings()
-            .find_by_stage(&team_id, TicketStage::Ready)
+            .find_by_stage(&org_id, &team_id, TicketStage::Ready)
             .await
             .unwrap(),
         Some(mapping_ready.clone())
     );
+    assert!(
+        repos
+            .linear_status_mappings()
+            .find_by_stage(&other_org, &team_id, TicketStage::Ready)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         repos
             .linear_status_mappings()
-            .find_by_linear_state(&team_id, "lin_state_backlog")
+            .find_by_linear_state(&org_id, &team_id, "lin_state_backlog")
             .await
             .unwrap(),
         Some(mapping_backlog)
+    );
+
+    // Goal atomic additive usage deltas and negative-delta rejection
+    let u1 = repos
+        .work()
+        .record_goal_usage_delta(
+            &org_id,
+            &goal_id,
+            GoalUsage {
+                active_secs: 120,
+                attempts: 1,
+                review_rounds: 0,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("goal usage updated");
+    assert_eq!(u1.active_secs, 120);
+    let u2 = repos
+        .work()
+        .record_goal_usage_delta(
+            &org_id,
+            &goal_id,
+            GoalUsage {
+                active_secs: 30,
+                attempts: 2,
+                review_rounds: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("second delta accumulated");
+    assert_eq!(
+        u2,
+        GoalUsage {
+            active_secs: 150,
+            attempts: 3,
+            review_rounds: 1,
+        }
+    );
+    assert!(matches!(
+        repos
+            .work()
+            .record_goal_usage_delta(
+                &org_id,
+                &goal_id,
+                GoalUsage {
+                    active_secs: -1,
+                    attempts: 0,
+                    review_rounds: 0,
+                },
+            )
+            .await,
+        Err(DbError::Guardrail(_))
+    ));
+    assert!(
+        repos
+            .work()
+            .record_goal_usage_delta(
+                &other_org,
+                &goal_id,
+                GoalUsage {
+                    active_secs: 10,
+                    attempts: 0,
+                    review_rounds: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
     );
 
     // Routines
@@ -635,19 +799,34 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     };
     repos.work().create_routine(&routine).await.unwrap();
     assert!(
+        !repos
+            .work()
+            .set_routine_enabled(&other_org, "routine_nightly", false)
+            .await
+            .unwrap()
+    );
+    assert!(
         repos
             .work()
-            .set_routine_enabled("routine_nightly", false)
+            .set_routine_enabled(&org_id, "routine_nightly", false)
             .await
             .unwrap()
     );
     let loaded_routine = repos
         .work()
-        .get_routine("routine_nightly")
+        .get_routine(&org_id, "routine_nightly")
         .await
         .unwrap()
         .unwrap();
     assert!(!loaded_routine.enabled);
+    assert!(
+        repos
+            .work()
+            .get_routine(&other_org, "routine_nightly")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Blocked ticket workflow roundtrip
     let mut workflow =
@@ -677,8 +856,73 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         })
         .await
         .unwrap();
-    let loaded_ticket = repos.work().get_ticket(&ticket_id).await.unwrap().unwrap();
+    let loaded_ticket = repos
+        .work()
+        .get_ticket(&org_id, &ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded_ticket.workflow, workflow);
+    assert!(
+        repos
+            .work()
+            .get_ticket(&other_org, &ticket_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Ticket workflow guards: reject kind mutation, illegal jumps, and exits from Done.
+    let mut wrong_kind_wf =
+        TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code).unwrap();
+    wrong_kind_wf
+        .block(
+            "Awaiting operator confirmation",
+            "operator",
+            "Answer question",
+        )
+        .unwrap();
+    assert!(matches!(
+        repos
+            .work()
+            .update_ticket_workflow(&org_id, &ticket_id, &wrong_kind_wf)
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+    // Unblock -> InProgress -> Done succeeds for NonCode, then exiting Done is rejected.
+    let mut unblocked_wf = workflow.clone();
+    unblocked_wf.unblock().unwrap();
+    assert!(
+        repos
+            .work()
+            .update_ticket_workflow(&org_id, &ticket_id, &unblocked_wf)
+            .await
+            .unwrap()
+    );
+    let illegal_jump =
+        TicketWorkflow::new_with_kind(TicketStage::Backlog, TicketKind::NonCode).unwrap();
+    assert!(matches!(
+        repos
+            .work()
+            .update_ticket_workflow(&org_id, &ticket_id, &illegal_jump)
+            .await,
+        Err(DbError::Workflow(_))
+    ));
+    let done_wf = TicketWorkflow::new_with_kind(TicketStage::Done, TicketKind::NonCode).unwrap();
+    assert!(
+        repos
+            .work()
+            .update_ticket_workflow(&org_id, &ticket_id, &done_wf)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        repos
+            .work()
+            .update_ticket_workflow(&org_id, &ticket_id, &unblocked_wf)
+            .await,
+        Err(DbError::Workflow(_))
+    ));
 
     // Decision card + exact-plan SHA approval roundtrip + atomic resolution
     let plan_sha = sha256_fill('a');
@@ -765,11 +1009,19 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     );
     let loaded_card = repos
         .decisions()
-        .get_decision_card(&card_id)
+        .get_decision_card(&org_id, &card_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(loaded_card, card);
+    assert!(
+        repos
+            .decisions()
+            .get_decision_card(&other_org, &card_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     loaded_card
         .verify_infra_plan_approval(
             &org_id,
@@ -803,28 +1055,72 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         .create_pending_question(&question)
         .await
         .unwrap();
+    // Invalid operator ID, blank answer, self-answering, and cross-org answering are rejected.
+    assert!(matches!(
+        repos
+            .decisions()
+            .answer_pending_question(&org_id, "pq_1", "   ", "owner_1", now)
+            .await,
+        Err(DbError::Decision(_))
+    ));
+    assert!(matches!(
+        repos
+            .decisions()
+            .answer_pending_question(&org_id, "pq_1", "yes", "bad operator\nid", now)
+            .await,
+        Err(DbError::Decision(_))
+    ));
+    assert!(matches!(
+        repos
+            .decisions()
+            .answer_pending_question(&org_id, "pq_1", "yes", "AGENT_OPS", now)
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        repos
+            .decisions()
+            .update_pending_question_status(&org_id, "pq_1", PendingQuestionStatus::Pending)
+            .await,
+        Err(DbError::InvalidData(_))
+    ));
+    assert!(
+        !repos
+            .decisions()
+            .answer_pending_question(&other_org, "pq_1", "yes", "owner_1", now)
+            .await
+            .unwrap()
+    );
     assert!(
         repos
             .decisions()
-            .answer_pending_question("pq_1", "yes", "owner_1", now)
+            .answer_pending_question(&org_id, "pq_1", "yes", "owner_1", now)
             .await
             .unwrap()
     );
     assert!(
         !repos
             .decisions()
-            .answer_pending_question("pq_1", "defer", "owner_1", now)
+            .answer_pending_question(&org_id, "pq_1", "defer", "owner_1", now)
             .await
             .unwrap()
     );
     let loaded_q = repos
         .decisions()
-        .get_pending_question("pq_1")
+        .get_pending_question(&org_id, "pq_1")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(loaded_q.status, PendingQuestionStatus::Answered);
     assert_eq!(loaded_q.answer.as_deref(), Some("yes"));
+    assert!(
+        repos
+            .decisions()
+            .get_pending_question(&other_org, "pq_1")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Artifact with goal_id set but project_id NULL must fail CHECK (prevents MATCH SIMPLE FK bypass).
     let invalid_artifact = ArtifactReference {
@@ -867,7 +1163,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     };
     let live_artifact = ArtifactReference {
         id: "art_live".into(),
-        org_id,
+        org_id: org_id.clone(),
         project_id: Some(project_id),
         goal_id: Some(goal_id),
         ticket_id: Some(ticket_id.clone()),
@@ -886,17 +1182,33 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     assert_eq!(
         repos
             .artifacts()
-            .list_for_ticket(&ticket_id)
+            .list_for_ticket(&org_id, &ticket_id)
             .await
             .unwrap()
             .len(),
         2
     );
+    assert!(
+        repos
+            .artifacts()
+            .list_for_ticket(&other_org, &ticket_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(repos.artifacts().purge_expired(now).await.unwrap(), 1);
     assert!(
         repos
             .artifacts()
-            .get_by_id("art_expired")
+            .get_by_id(&org_id, "art_expired")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repos
+            .artifacts()
+            .get_by_id(&other_org, "art_live")
             .await
             .unwrap()
             .is_none()
@@ -904,12 +1216,20 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     assert_eq!(
         repos
             .artifacts()
-            .get_by_object_key("org_ops/plans/plan-1.tfplan")
+            .get_by_object_key(&org_id, "org_ops/plans/plan-1.tfplan")
             .await
             .unwrap()
             .unwrap()
             .id,
         "art_live"
+    );
+    assert!(
+        repos
+            .artifacts()
+            .get_by_object_key(&other_org, "org_ops/plans/plan-1.tfplan")
+            .await
+            .unwrap()
+            .is_none()
     );
 
     db.cleanup().await;
@@ -1109,6 +1429,146 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             if constraint == "idx_execution_runs_active_ticket"
     ));
 
+    // 4a. Partial unique index rejects a second active run on the SAME agent (codex_1 on t_root and t_child).
+    let codex_run_root = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_codex_root").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_root.clone(),
+        vec![],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    repos
+        .work()
+        .insert_execution_run(&codex_run_root)
+        .await
+        .unwrap();
+    let conflict_agent = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_conflict_agent").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&conflict_agent).await,
+        Err(DbError::ActiveExecutionConflict { constraint })
+            if constraint == "idx_execution_runs_active_agent"
+    ));
+
+    // 4a2. insert_execution_run enforces Hermes mandatory host_id, exact agent host match, and active agent status.
+    let hermes_no_host = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_hermes_no_host").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        hermes_b.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&hermes_no_host).await,
+        Err(DbError::Execution(
+            dispatch_core::ExecutionError::MissingRequiredHost { .. }
+        ))
+    ));
+    let hermes_wrong_host = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_hermes_wrong_host").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        hermes_b.clone(),
+        Some(HostId::new("host_other").unwrap()),
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&hermes_wrong_host).await,
+        Err(DbError::Execution(
+            dispatch_core::ExecutionError::AgentHostMismatch { .. }
+        ))
+    ));
+    // Pause hermes_b -> Running insert must be rejected with AgentNotActive, then re-activate.
+    assert!(
+        repos
+            .roster()
+            .update_agent_status(&org_id, &hermes_b, AgentStatus::Paused)
+            .await
+            .unwrap()
+    );
+    let paused_agent_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_paused_agent").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        hermes_b.clone(),
+        Some(host_shared.clone()),
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&paused_agent_run).await,
+        Err(DbError::Execution(
+            dispatch_core::ExecutionError::AgentNotActive { .. }
+        ))
+    ));
+    assert!(
+        repos
+            .roster()
+            .update_agent_status(&org_id, &hermes_b, AgentStatus::Active)
+            .await
+            .unwrap()
+    );
+
+    // Finish codex_run_root before remaining checks so codex_1 is free.
+    let codex_root_completed = ExecutionRecord::from_persisted(
+        codex_run_root.execution_id().clone(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_root.clone(),
+        vec![],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        repos
+            .work()
+            .update_execution_run(&codex_root_completed)
+            .await
+            .unwrap()
+    );
+
     // 4b. Composite FK rejects an execution binding a ticket to a mismatched goal in the same org.
     let wrong_goal_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_wrong_goal").unwrap(),
@@ -1215,8 +1675,29 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         Err(DbError::Execution(_))
     ));
 
-    // 5. Persist goal stop and root ticket stop controls.
+    // 5. Start a live Running execution on t_child, then persist stop controls and verify
+    //    transactional propagation (Running -> Cancelling) and fail-closed insert blocking.
+    let running_child = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_child_live").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     repos
+        .work()
+        .insert_execution_run(&running_child)
+        .await
+        .unwrap();
+
+    let affected_goal_stop = repos
         .work()
         .set_goal_stop(
             &org_id,
@@ -1225,7 +1706,11 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         )
         .await
         .unwrap();
-    repos
+    assert_eq!(affected_goal_stop, 0);
+
+    // Stopping parent ticket `t_root` transactionally transitions descendant `run_child_live`
+    // from `Running` to `Cancelling` with `stop_requested = Ticket`.
+    let affected_ticket_stop = repos
         .work()
         .set_ticket_stop(
             &org_id,
@@ -1234,10 +1719,71 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         )
         .await
         .unwrap();
+    assert_eq!(affected_ticket_stop, 1);
+    let stopped_child = repos
+        .work()
+        .get_execution_run(&org_id, running_child.execution_id())
+        .await
+        .unwrap()
+        .expect("child execution exists");
+    assert_eq!(stopped_child.outcome(), ExecutionOutcome::Cancelling);
+    assert_eq!(stopped_child.stop_requested(), Some(StopScope::Ticket));
 
-    // 6. Simulate server restart by rehydrating `ExecutionLocks` directly from PostgreSQL.
+    // Confirm cancellation of `run_child_live` to release codex_1, then verify that new
+    // `Running` inserts under stopped `t_root` (even via child `t_child`) fail closed.
+    let cancelled_child = ExecutionRecord::from_persisted(
+        running_child.execution_id().clone(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Cancelled,
+        Some(StopScope::Ticket),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        repos
+            .work()
+            .update_execution_run(&cancelled_child)
+            .await
+            .unwrap()
+    );
+    let blocked_child_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_blocked_by_parent_stop").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&blocked_child_run).await,
+        Err(DbError::Execution(
+            dispatch_core::ExecutionError::TicketStopped(tid)
+        )) if tid == t_root
+    ));
+
+    // 6. Simulate server restart by rehydrating `ExecutionLocks` directly from PostgreSQL
+    //    (both full history and active-only mode).
+    let active_only_locks = repos.work().rehydrate_execution_locks(false).await.unwrap();
+    assert_eq!(active_only_locks.executions().count(), 1);
+    assert_eq!(active_only_locks.active_executions().len(), 1);
+    assert!(active_only_locks.is_goal_stopped(&goal_stopped));
+    assert!(active_only_locks.is_ticket_stopped(&t_root));
+    assert!(active_only_locks.is_ticket_stopped(&t_child));
+
     let mut locks: ExecutionLocks = repos.work().rehydrate_execution_locks(true).await.unwrap();
-    assert_eq!(locks.executions().count(), 3);
+    assert_eq!(locks.executions().count(), 5);
     assert_eq!(locks.active_executions().len(), 1);
     assert_eq!(
         locks.execution(valid_child_run.execution_id()),
@@ -1261,6 +1807,48 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     assert!(locks.is_goal_stopped(&goal_stopped));
     assert!(locks.is_ticket_stopped(&t_root));
     assert!(locks.is_ticket_stopped(&t_child));
+
+    // Clearing goal & ticket stops is org-scoped and removes active stop controls.
+    let other_org = OrgId::new("org_exec_other").unwrap();
+    assert!(
+        !repos
+            .work()
+            .clear_goal_stop(&other_org, &goal_stopped)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repos
+            .work()
+            .clear_ticket_stop(&other_org, &t_root)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repos
+            .work()
+            .clear_goal_stop(&org_id, &goal_stopped)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repos
+            .work()
+            .clear_ticket_stop(&org_id, &t_root)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repos
+            .work()
+            .clear_ticket_stop(&org_id, &t_root)
+            .await
+            .unwrap()
+    );
+    let after_clear = repos.work().rehydrate_execution_locks(false).await.unwrap();
+    assert!(!after_clear.is_goal_stopped(&goal_stopped));
+    assert!(!after_clear.is_ticket_stopped(&t_root));
+    assert!(!after_clear.is_ticket_stopped(&t_child));
 
     // Reconcile hold in domain state machine, persist update, and verify host/ticket/agent unlock.
     locks
@@ -1327,10 +1915,18 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
     let repos = db.repos();
 
     let org_id = OrgId::new("org_rev").unwrap();
+    let other_org = OrgId::new("org_rev_other").unwrap();
     repos
         .roster()
         .create_organization(
             &Organization::new(org_id.clone(), "Review Org", "review-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(other_org.clone(), "Other Review Org", "other-review-org").unwrap(),
         )
         .await
         .unwrap();
@@ -1353,6 +1949,26 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
         .await
         .unwrap();
 
+    // Cross-org reads and mutations on ReviewGateRepository fail closed.
+    assert!(
+        repos
+            .review_gates()
+            .get_gate(&other_org, &pr)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        repos
+            .review_gates()
+            .advance_head(&other_org, &pr, sha2.clone())
+            .await,
+        Err(DbError::NotFound {
+            entity: "review_gate",
+            ..
+        })
+    ));
+
     // Approve on generation 0 (sha1) -> unlocks merge on sha1.
     let review_1 = ReviewRecord::new(
         ReviewId::new("rev_1").unwrap(),
@@ -1366,7 +1982,7 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
     .unwrap();
     let after_approve = repos
         .review_gates()
-        .record_review(&pr, review_1, None)
+        .record_review(&org_id, &pr, review_1, None)
         .await
         .unwrap();
     assert!(matches!(
@@ -1380,7 +1996,7 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
     // Advance head to sha2 (generation 1), then revert back to sha1 (generation 2).
     let (gen1, changed1) = repos
         .review_gates()
-        .advance_head(&pr, sha2.clone())
+        .advance_head(&org_id, &pr, sha2.clone())
         .await
         .unwrap();
     assert!(changed1);
@@ -1388,14 +2004,19 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
 
     let (gen2, changed2) = repos
         .review_gates()
-        .advance_head(&pr, sha1.clone())
+        .advance_head(&org_id, &pr, sha1.clone())
         .await
         .unwrap();
     assert!(changed2);
     assert_eq!(gen2.head_generation(), 2);
 
     // Reload from Postgres: prior generation-0 approval on sha1 MUST remain stale after revert!
-    let reloaded = repos.review_gates().get_gate(&pr).await.unwrap().unwrap();
+    let reloaded = repos
+        .review_gates()
+        .get_gate(&org_id, &pr)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reloaded.head_generation(), 2);
     assert_eq!(reloaded.head_history(), &[sha1.clone(), sha2, sha1.clone()]);
     assert!(matches!(
@@ -1417,7 +2038,7 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
     assert!(matches!(
         repos
             .review_gates()
-            .record_review(&pr, self_review, None)
+            .record_review(&org_id, &pr, self_review, None)
             .await,
         Err(DbError::ReviewGate(_))
     ));
@@ -1434,7 +2055,7 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
     .unwrap();
     let unlocked = repos
         .review_gates()
-        .record_review(&pr, review_2, Some(2))
+        .record_review(&org_id, &pr, review_2, Some(2))
         .await
         .unwrap();
     assert!(matches!(
@@ -1603,36 +2224,39 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
         1
     );
 
-    // 2. Worker tokens: cross-org rejection, lookup, revoke, out-of-band purge.
+    // 2. Worker tokens: cross-org FK rejection maps to InvalidReference, duplicate insert maps to
+    //    DuplicateId, lookup, revoke, revoke_for_agent, and out-of-band purge.
     let cross_org_token = WorkerTokenRecord::new(
         CredentialId::new("wtok_cross").unwrap(),
         [0x55u8; 32],
-        org_b,
+        org_b.clone(),
         agent_a.clone(),
         Some("invalid cross org".into()),
         now,
         now + ChronoDuration::hours(1),
     );
-    assert!(matches!(
+    assert_eq!(
         worker_tokens.insert(cross_org_token).await,
-        Err(AuthStoreError::Storage(_))
-    ));
+        Err(AuthStoreError::InvalidReference("agent"))
+    );
 
     let tok_live_id = CredentialId::new("wtok_live").unwrap();
     let tok_live_hash = [0x66u8; 32];
+    let tok_live_record = WorkerTokenRecord::new(
+        tok_live_id.clone(),
+        tok_live_hash,
+        org_a.clone(),
+        agent_a.clone(),
+        Some("bridge".into()),
+        now,
+        now + ChronoDuration::hours(4),
+    );
     let tok_expired_id = CredentialId::new("wtok_expired").unwrap();
-    worker_tokens
-        .insert(WorkerTokenRecord::new(
-            tok_live_id.clone(),
-            tok_live_hash,
-            org_a.clone(),
-            agent_a.clone(),
-            Some("bridge".into()),
-            now,
-            now + ChronoDuration::hours(4),
-        ))
-        .await
-        .unwrap();
+    worker_tokens.insert(tok_live_record.clone()).await.unwrap();
+    assert_eq!(
+        worker_tokens.insert(tok_live_record).await,
+        Err(AuthStoreError::DuplicateId)
+    );
     worker_tokens
         .insert(WorkerTokenRecord::new(
             tok_expired_id.clone(),
@@ -1642,6 +2266,30 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
             None,
             now - ChronoDuration::hours(2),
             now - ChronoDuration::seconds(5),
+        ))
+        .await
+        .unwrap();
+    worker_tokens
+        .insert(WorkerTokenRecord::new(
+            CredentialId::new("wtok_bulk_1").unwrap(),
+            [0x88u8; 32],
+            org_a.clone(),
+            agent_a.clone(),
+            Some("bulk-1".into()),
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+    worker_tokens
+        .insert(WorkerTokenRecord::new(
+            CredentialId::new("wtok_bulk_2").unwrap(),
+            [0x99u8; 32],
+            org_a.clone(),
+            agent_a.clone(),
+            Some("bulk-2".into()),
+            now,
+            now + ChronoDuration::hours(4),
         ))
         .await
         .unwrap();
@@ -1662,6 +2310,21 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
             .is_none()
     );
     assert_eq!(worker_tokens.purge_expired(now).await.unwrap(), 1);
+    // Revoke remaining active tokens for agent_a via revoke_for_agent.
+    assert_eq!(
+        worker_tokens
+            .revoke_for_agent(&org_a, &agent_a, now)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        worker_tokens
+            .revoke_for_agent(&org_a, &agent_a, now)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(
         worker_tokens
             .find_by_id(&tok_expired_id)
@@ -1679,14 +2342,62 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
             .is_some()
     );
 
-    // 3. End-to-end Axum router smoke test wired with AppState::with_postgres.
+    // 3. AuthService backed by Postgres stores rejects invalid-agent issuance with BadRequest
+    //    and rejects expired owner sessions and expired worker tokens even before out-of-band purge.
     let config = Arc::new(ServerConfig::from_map(&Default::default()).unwrap());
-    let state = AppState::with_postgres(config, db.pool.clone());
+    let state = AppState::with_postgres(config.clone(), db.pool.clone());
+    assert!(matches!(
+        state
+            .auth
+            .issue_worker_token(org_b, agent_a.clone(), Some("bad-org".into()), Some(3600))
+            .await,
+        Err(AuthError::BadRequest)
+    ));
+
+    let raw_expired_owner = format!("{NATIVE_OWNER_TOKEN_PREFIX}expired_owner_token_value");
+    sessions
+        .create(OwnerSession::new(
+            "sess_expired_auth_service".into(),
+            hash_native_owner_token(&raw_expired_owner),
+            SessionKind::NativeBearer,
+            "owner-sub".into(),
+            None,
+            None,
+            None,
+            now - ChronoDuration::hours(2),
+            now - ChronoDuration::seconds(10),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        state
+            .auth
+            .authenticate_native_owner_token(&raw_expired_owner)
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
     let issued = state
         .auth
         .issue_worker_token(org_a, agent_a.clone(), Some("e2e".into()), Some(3600))
         .await
         .unwrap();
+    // Advance clock past issued worker token expiry on a second AuthService sharing the same Postgres stores.
+    let expired_clock = Arc::new(move || now + ChronoDuration::hours(2));
+    let expired_auth_service = AuthService::new(
+        config,
+        Arc::new(sessions),
+        Arc::new(worker_tokens),
+        AuthPolicy::default(),
+        expired_clock,
+    );
+    assert!(matches!(
+        expired_auth_service
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
     let app = build_router(state).unwrap();
 
     let resp = app

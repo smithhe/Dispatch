@@ -85,6 +85,28 @@ impl LinearStatusMappingRepository {
         }
 
         let mut tx = self.pool.begin().await?;
+
+        // Lock parent team row `FOR UPDATE` so concurrent replacements serialize cleanly instead
+        // of interleaving DELETE + INSERT under `READ COMMITTED`.
+        let team_exists = sqlx::query(
+            r#"
+            SELECT id
+            FROM teams
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(team_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if team_exists.is_none() {
+            return Err(DbError::NotFound {
+                entity: "team",
+                id: team_id.to_string(),
+            });
+        }
+
         sqlx::query(
             r#"
             DELETE FROM linear_team_status_mappings
@@ -127,16 +149,18 @@ impl LinearStatusMappingRepository {
 
     pub async fn list_for_team(
         &self,
+        org_id: &OrgId,
         team_id: &TeamId,
     ) -> Result<Vec<LinearTeamStatusMapping>, DbError> {
         let rows = sqlx::query(
             r#"
             SELECT org_id, team_id, stage, linear_state_id, linear_state_name, linear_state_type
             FROM linear_team_status_mappings
-            WHERE team_id = $1
+            WHERE org_id = $1 AND team_id = $2
             ORDER BY stage ASC
             "#,
         )
+        .bind(org_id.as_str())
         .bind(team_id.as_str())
         .fetch_all(&self.pool)
         .await?;
@@ -146,6 +170,7 @@ impl LinearStatusMappingRepository {
 
     pub async fn find_by_stage(
         &self,
+        org_id: &OrgId,
         team_id: &TeamId,
         stage: TicketStage,
     ) -> Result<Option<LinearTeamStatusMapping>, DbError> {
@@ -153,9 +178,10 @@ impl LinearStatusMappingRepository {
             r#"
             SELECT org_id, team_id, stage, linear_state_id, linear_state_name, linear_state_type
             FROM linear_team_status_mappings
-            WHERE team_id = $1 AND stage = $2
+            WHERE org_id = $1 AND team_id = $2 AND stage = $3
             "#,
         )
+        .bind(org_id.as_str())
         .bind(team_id.as_str())
         .bind(stage.as_str())
         .fetch_optional(&self.pool)
@@ -166,6 +192,7 @@ impl LinearStatusMappingRepository {
 
     pub async fn find_by_linear_state(
         &self,
+        org_id: &OrgId,
         team_id: &TeamId,
         linear_state_id: &str,
     ) -> Result<Option<LinearTeamStatusMapping>, DbError> {
@@ -173,9 +200,10 @@ impl LinearStatusMappingRepository {
             r#"
             SELECT org_id, team_id, stage, linear_state_id, linear_state_name, linear_state_type
             FROM linear_team_status_mappings
-            WHERE team_id = $1 AND linear_state_id = $2
+            WHERE org_id = $1 AND team_id = $2 AND linear_state_id = $3
             "#,
         )
+        .bind(org_id.as_str())
         .bind(team_id.as_str())
         .bind(linear_state_id)
         .fetch_optional(&self.pool)

@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    AgentId, DecisionCard, DecisionCardId, DecisionCardKind, ExecutionId, GoalId, OrgId, ProjectId,
-    TicketId,
+    AgentId, DecisionCard, DecisionCardId, DecisionCardKind, DecisionError, ExecutionId, GoalId,
+    OperatorId, OrgId, ProjectId, TicketId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,6 +116,7 @@ impl DecisionRepository {
 
     pub async fn get_decision_card(
         &self,
+        org_id: &OrgId,
         id: &DecisionCardId,
     ) -> Result<Option<DecisionCard>, DbError> {
         let row = sqlx::query(
@@ -124,9 +125,10 @@ impl DecisionRepository {
                 id, org_id, project_id, goal_id, ticket_id, requested_by,
                 title, payload, resolution
             FROM decision_cards
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(id.as_str())
         .fetch_optional(&self.pool)
         .await?;
@@ -228,11 +230,13 @@ impl DecisionRepository {
         let res = sqlx::query(
             r#"
             UPDATE decision_cards
-            SET resolution = $2, resolved_at = $3, updated_at = NOW()
-            WHERE id = $1
+            SET resolution = $3, resolved_at = $4, updated_at = NOW()
+            WHERE org_id = $1
+              AND id = $2
               AND resolution IS NULL
             "#,
         )
+        .bind(card.org_id().as_str())
         .bind(card.id().as_str())
         .bind(sqlx::types::Json(resolution_json))
         .bind(resolved_at)
@@ -300,6 +304,7 @@ impl DecisionRepository {
 
     pub async fn get_pending_question(
         &self,
+        org_id: &OrgId,
         id: &str,
     ) -> Result<Option<PendingQuestionRecord>, DbError> {
         let row = sqlx::query(
@@ -309,9 +314,10 @@ impl DecisionRepository {
                 decision_card_id, asked_by, question, options, status,
                 answer, answered_by, answered_at, created_at, updated_at
             FROM pending_questions
-            WHERE id = $1
+            WHERE org_id = $1 AND id = $2
             "#,
         )
+        .bind(org_id.as_str())
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -343,58 +349,106 @@ impl DecisionRepository {
 
     pub async fn answer_pending_question(
         &self,
+        org_id: &OrgId,
         id: &str,
         answer: &str,
         answered_by: &str,
         answered_at: DateTime<Utc>,
     ) -> Result<bool, DbError> {
+        let answer_trimmed = answer.trim();
+        if answer_trimmed.is_empty() {
+            return Err(DecisionError::EmptyField { field: "answer" }.into());
+        }
+        let operator = OperatorId::new(answered_by)?;
+
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            r#"
+            SELECT status, asked_by
+            FROM pending_questions
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        let status = PendingQuestionStatus::parse(&existing.try_get::<String, _>("status")?)?;
+        if status != PendingQuestionStatus::Pending {
+            return Ok(false);
+        }
+        let asked_by: Option<String> = existing.try_get("asked_by")?;
+        if let Some(ref asker) = asked_by
+            && asker.eq_ignore_ascii_case(operator.as_str())
+        {
+            return Err(DbError::Conflict(format!(
+                "pending question `{id}` cannot be self-answered by requester `{}`",
+                operator.as_str()
+            )));
+        }
+
         let res = sqlx::query(
             r#"
             UPDATE pending_questions
             SET
                 status = 'answered',
-                answer = $2,
-                answered_by = $3,
-                answered_at = $4,
+                answer = $3,
+                answered_by = $4,
+                answered_at = $5,
                 updated_at = NOW()
-            WHERE id = $1
+            WHERE org_id = $1
+              AND id = $2
               AND status = 'pending'
+              AND (asked_by IS NULL OR lower(asked_by) <> lower($4))
             "#,
         )
+        .bind(org_id.as_str())
         .bind(id)
-        .bind(answer)
-        .bind(answered_by)
+        .bind(answer_trimmed)
+        .bind(operator.as_str())
         .bind(answered_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
 
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
     pub async fn update_pending_question_status(
         &self,
+        org_id: &OrgId,
         id: &str,
         status: PendingQuestionStatus,
     ) -> Result<bool, DbError> {
-        if status == PendingQuestionStatus::Answered {
+        if matches!(
+            status,
+            PendingQuestionStatus::Answered | PendingQuestionStatus::Pending
+        ) {
             return Err(DbError::InvalidData(
-                "use answer_pending_question() to transition a question to answered".to_string(),
+                "pending question status transition must target dismissed or expired (use answer_pending_question() for answered)".to_string(),
             ));
         }
         let res = sqlx::query(
             r#"
             UPDATE pending_questions
             SET
-                status = $2,
+                status = $3,
                 answer = NULL,
                 answered_by = NULL,
                 answered_at = NULL,
                 updated_at = NOW()
-            WHERE id = $1
+            WHERE org_id = $1
+              AND id = $2
               AND status = 'pending'
             "#,
         )
+        .bind(org_id.as_str())
         .bind(id)
         .bind(status.as_str())
         .execute(&self.pool)
@@ -442,6 +496,35 @@ fn map_decision_card_row(row: &sqlx::postgres::PgRow) -> Result<DecisionCard, Db
 }
 
 fn map_pending_question_row(row: &sqlx::postgres::PgRow) -> Result<PendingQuestionRecord, DbError> {
+    let status = PendingQuestionStatus::parse(&row.try_get::<String, _>("status")?)?;
+    let answer: Option<String> = row.try_get("answer")?;
+    let answered_by: Option<String> = row.try_get("answered_by")?;
+    let answered_at: Option<DateTime<Utc>> = row.try_get("answered_at")?;
+
+    match status {
+        PendingQuestionStatus::Answered => {
+            let valid_answer = answer.as_deref().is_some_and(|a| !a.trim().is_empty());
+            let valid_operator = answered_by
+                .as_deref()
+                .is_some_and(|by| OperatorId::new(by).is_ok());
+            if !valid_answer || !valid_operator || answered_at.is_none() {
+                return Err(DbError::InvalidData(
+                    "answered pending_question row missing valid answer, operator answered_by, or answered_at".to_string(),
+                ));
+            }
+        }
+        PendingQuestionStatus::Pending
+        | PendingQuestionStatus::Dismissed
+        | PendingQuestionStatus::Expired => {
+            if answer.is_some() || answered_by.is_some() || answered_at.is_some() {
+                return Err(DbError::InvalidData(
+                    "non-answered pending_question row unexpectedly contains answer metadata"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
     Ok(PendingQuestionRecord {
         id: row.try_get("id")?,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
@@ -468,10 +551,10 @@ fn map_pending_question_row(row: &sqlx::postgres::PgRow) -> Result<PendingQuesti
             .transpose()?,
         question: row.try_get("question")?,
         options: row.try_get("options")?,
-        status: PendingQuestionStatus::parse(&row.try_get::<String, _>("status")?)?,
-        answer: row.try_get("answer")?,
-        answered_by: row.try_get("answered_by")?,
-        answered_at: row.try_get("answered_at")?,
+        status,
+        answer,
+        answered_by,
+        answered_at,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

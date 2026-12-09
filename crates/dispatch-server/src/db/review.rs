@@ -76,12 +76,16 @@ impl ReviewGateRepository {
         Ok(())
     }
 
-    pub async fn get_gate(&self, pr: &PullRequestRef) -> Result<Option<ReviewGate>, DbError> {
+    pub async fn get_gate(
+        &self,
+        org_id: &OrgId,
+        pr: &PullRequestRef,
+    ) -> Result<Option<ReviewGate>, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let gate = load_gate_in_tx(&mut tx, pr, false).await?;
+        let gate = load_gate_in_tx(&mut tx, org_id, pr, false).await?;
         tx.commit().await?;
         Ok(gate)
     }
@@ -93,18 +97,18 @@ impl ReviewGateRepository {
     /// (`false` on a no-op repeat of the current head SHA).
     pub async fn advance_head(
         &self,
+        org_id: &OrgId,
         pr: &PullRequestRef,
         new_head_sha: GitCommitSha,
     ) -> Result<(ReviewGate, bool), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        let mut gate =
-            load_gate_in_tx(&mut tx, pr, true)
-                .await?
-                .ok_or_else(|| DbError::NotFound {
-                    entity: "review_gate",
-                    id: format!("{}#{}", pr.repository(), pr.number()),
-                })?;
+        let mut gate = load_gate_in_tx(&mut tx, org_id, pr, true)
+            .await?
+            .ok_or_else(|| DbError::NotFound {
+                entity: "review_gate",
+                id: format!("{}#{}", pr.repository(), pr.number()),
+            })?;
 
         let changed = gate.advance_head(new_head_sha)?;
         if changed {
@@ -118,13 +122,14 @@ impl ReviewGateRepository {
                 r#"
                 UPDATE review_gates
                 SET
-                    head_sha = $3,
-                    head_generation = $4,
-                    head_history = $5,
+                    head_sha = $4,
+                    head_generation = $5,
+                    head_history = $6,
                     updated_at = NOW()
-                WHERE repository = $1 AND pr_number = $2
+                WHERE org_id = $1 AND repository = $2 AND pr_number = $3
                 "#,
             )
+            .bind(org_id.as_str())
             .bind(pr.repository().as_str())
             .bind(pr.number())
             .bind(gate.head_sha().as_str())
@@ -147,19 +152,19 @@ impl ReviewGateRepository {
     /// `head_generation`.
     pub async fn record_review(
         &self,
+        org_id: &OrgId,
         pr: &PullRequestRef,
         review: ReviewRecord,
         submitted_head_generation: Option<i64>,
     ) -> Result<ReviewGate, DbError> {
         let mut tx = self.pool.begin().await?;
 
-        let mut gate =
-            load_gate_in_tx(&mut tx, pr, true)
-                .await?
-                .ok_or_else(|| DbError::NotFound {
-                    entity: "review_gate",
-                    id: format!("{}#{}", pr.repository(), pr.number()),
-                })?;
+        let mut gate = load_gate_in_tx(&mut tx, org_id, pr, true)
+            .await?
+            .ok_or_else(|| DbError::NotFound {
+                entity: "review_gate",
+                id: format!("{}#{}", pr.repository(), pr.number()),
+            })?;
 
         let target_generation = submitted_head_generation.unwrap_or_else(|| gate.head_generation());
         gate.record_review_at_generation(review.clone(), target_generation)?;
@@ -208,6 +213,7 @@ async fn insert_review_record_in_tx(
 
 async fn load_gate_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
     pr: &PullRequestRef,
     for_update: bool,
 ) -> Result<Option<ReviewGate>, DbError> {
@@ -223,7 +229,7 @@ async fn load_gate_in_tx(
             required_approvals,
             block_on_request_changes
         FROM review_gates
-        WHERE repository = $1 AND pr_number = $2
+        WHERE org_id = $1 AND repository = $2 AND pr_number = $3
         FOR UPDATE
         "#
     } else {
@@ -238,11 +244,12 @@ async fn load_gate_in_tx(
             required_approvals,
             block_on_request_changes
         FROM review_gates
-        WHERE repository = $1 AND pr_number = $2
+        WHERE org_id = $1 AND repository = $2 AND pr_number = $3
         "#
     };
 
     let row = sqlx::query(gate_sql)
+        .bind(org_id.as_str())
         .bind(pr.repository().as_str())
         .bind(pr.number())
         .fetch_optional(&mut **tx)
