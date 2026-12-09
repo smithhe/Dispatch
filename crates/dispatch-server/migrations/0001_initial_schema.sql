@@ -237,6 +237,10 @@ CREATE TABLE subtask_scopes (
     )
 );
 
+CREATE INDEX idx_subtask_scopes_parent
+    ON subtask_scopes (parent_ticket_id, ticket_id)
+    WHERE parent_ticket_id IS NOT NULL;
+
 CREATE TABLE subtask_scope_environments (
     ticket_id TEXT NOT NULL REFERENCES subtask_scopes (ticket_id) ON DELETE CASCADE,
     environment_name TEXT NOT NULL CHECK (btrim(environment_name) <> ''),

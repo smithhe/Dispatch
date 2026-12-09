@@ -114,11 +114,12 @@ impl PolicyRepository {
             r#"
             SELECT goal_id, allowed_repositories, allowed_actions
             FROM goal_scopes
-            WHERE project_id = $1
+            WHERE org_id = $1 AND project_id = $2
             ORDER BY goal_id ASC
             FOR SHARE
             "#,
         )
+        .bind(policy.org_id.as_str())
         .bind(policy.project_id.as_str())
         .fetch_all(&mut *tx)
         .await?;
@@ -242,11 +243,16 @@ impl PolicyRepository {
             r#"
             SELECT ticket_id, allowed_repositories, allowed_actions
             FROM subtask_scopes
-            WHERE goal_id = $1 AND parent_ticket_id IS NULL
+            WHERE org_id = $1
+              AND project_id = $2
+              AND goal_id = $3
+              AND parent_ticket_id IS NULL
             ORDER BY ticket_id ASC
             FOR SHARE
             "#,
         )
+        .bind(goal_scope.org_id().as_str())
+        .bind(goal_scope.project_id().as_str())
         .bind(goal_scope.goal_id().as_str())
         .fetch_all(&mut *tx)
         .await?;
