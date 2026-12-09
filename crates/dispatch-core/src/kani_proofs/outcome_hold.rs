@@ -208,12 +208,16 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
     // (`None <= Ticket <= Goal`) hold at every step.
     let mut step = 0;
     while step < 4 {
+        let prev = rec;
         let prev_rank = stop_rank(rec.stop_requested);
         let ev = any_event();
         rec = rec.step(ev);
 
         assert!(rec.is_safe());
         assert!(stop_rank(rec.stop_requested) >= prev_rank);
+        if prev.outcome.is_terminal() {
+            assert!(rec == prev);
+        }
         if matches!(
             rec.outcome,
             ExecutionOutcome::Cancelling | ExecutionOutcome::UnknownHold

@@ -331,6 +331,9 @@ fn verify_keyed_release_isolation() {
     let before_s2_host = table.count_host_slots(2);
 
     let released = table.release_keyed(rel_agent, rel_exec);
+    let expected_released =
+        (rel_agent == 1 && rel_exec == 100) || (rel_agent == 2 && rel_exec == 200);
+    assert!(released == expected_released);
 
     // If release did not target (agent 2, exec 200), slot 2 MUST remain completely intact.
     if !(rel_agent == 2 && rel_exec == 200) {
@@ -345,9 +348,15 @@ fn verify_keyed_release_isolation() {
         assert!(table.count_ticket_slots(10) == 1);
         assert!(table.count_host_slots(1) == 1);
     }
-    // Duplicate release after a successful release is always a no-op, and reusing a released
-    // `exec_id` remains permanently rejected (matching `ExecutionLocks::executions`).
+    // On a matching release: all freed agent/ticket/host locks drop to 0, duplicate release is a
+    // no-op, reusing the released `exec_id` remains permanently rejected (matching
+    // `ExecutionLocks::executions`), and re-acquiring the freed slot with a fresh `exec_id` succeeds.
     if released {
+        let (freed_ticket, freed_host) = if rel_agent == 1 { (10, 1) } else { (20, 2) };
+        assert!(table.count_agent_slots(rel_agent) == 0);
+        assert!(table.count_ticket_slots(freed_ticket) == 0);
+        assert!(table.count_host_slots(freed_host) == 0);
+        assert!(!table.has_exec_id(rel_exec));
         assert!(!table.release_keyed(rel_agent, rel_exec));
         let reuse = table.try_acquire(ActiveSlot {
             agent_id: rel_agent,
@@ -356,5 +365,12 @@ fn verify_keyed_release_isolation() {
             exec_id: rel_exec,
         });
         assert!(reuse == Err(AcquireError::DuplicateExecId));
+        let reacquire = table.try_acquire(ActiveSlot {
+            agent_id: rel_agent,
+            ticket_id: freed_ticket,
+            host_id: Some(freed_host),
+            exec_id: 250,
+        });
+        assert!(reacquire.is_ok());
     }
 }

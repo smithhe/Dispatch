@@ -4,14 +4,20 @@ use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, CredentialId, EnvironmentTier, ExecutionError,
     ExecutionId, ExecutionLocks, ExecutionOutcome, GitCommitSha, GoalId, GoalScope, HostId, OrgId,
     OrgRoster, Organization, PolicyError, PolicyScope, ProjectId, ProjectPolicy, PullRequestRef,
-    RepoIdentifier, ReviewGate, ReviewGateDecision, ReviewGateError, ReviewId, ReviewPolicy,
-    ReviewRecord, ReviewVerdict, RosterError, RuntimeKind, ScopeCheck, StopScope, SubtaskScope,
-    TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId,
+    RepoIdentifier, ReviewGate, ReviewGateBlockReason, ReviewGateDecision, ReviewGateError,
+    ReviewId, ReviewPolicy, ReviewRecord, ReviewVerdict, RosterError, RuntimeKind, ScopeCheck,
+    StopScope, SubtaskScope, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId,
 };
 use proptest::prelude::*;
+use proptest::sample::Index as SampleIndex;
 use proptest::test_runner::Config as ProptestConfig;
 
-fn fast_config(cases: u32) -> ProptestConfig {
+fn fast_config(default_cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cases);
     ProptestConfig {
         cases,
         failure_persistence: None,
@@ -71,7 +77,7 @@ fn arb_policy_scope() -> impl Strategy<Value = PolicyScope> {
     (
         0u8..16u8,
         prop::array::uniform4(0u8..4u8),
-        0u16..(1u16 << 11),
+        0u16..(1u16 << ActionType::ALL.len()),
     )
         .prop_map(|(repo_mask, env_slots, action_mask)| {
             PolicyScope::new(
@@ -104,18 +110,18 @@ enum ExecOp {
         reuse_exec_id: bool,
     },
     RequestCancel {
-        exec_idx: usize,
+        exec_idx: SampleIndex,
         scope: StopScope,
     },
     MarkUnknownHold {
-        exec_idx: usize,
+        exec_idx: SampleIndex,
     },
     Finish {
-        exec_idx: usize,
+        exec_idx: SampleIndex,
         terminal: TerminalOutcome,
     },
     ReconcileHold {
-        exec_idx: usize,
+        exec_idx: SampleIndex,
         terminal: TerminalOutcome,
     },
     StopGoal {
@@ -142,16 +148,16 @@ fn arb_exec_op() -> impl Strategy<Value = ExecOp> {
                 reuse_exec_id,
             }
         ),
-        2 => (0usize..8, arb_stop_scope()).prop_map(|(exec_idx, scope)| ExecOp::RequestCancel {
+        2 => (any::<SampleIndex>(), arb_stop_scope()).prop_map(|(exec_idx, scope)| ExecOp::RequestCancel {
             exec_idx,
             scope,
         }),
-        2 => (0usize..8).prop_map(|exec_idx| ExecOp::MarkUnknownHold { exec_idx }),
-        2 => (0usize..8, arb_terminal()).prop_map(|(exec_idx, terminal)| ExecOp::Finish {
+        2 => any::<SampleIndex>().prop_map(|exec_idx| ExecOp::MarkUnknownHold { exec_idx }),
+        2 => (any::<SampleIndex>(), arb_terminal()).prop_map(|(exec_idx, terminal)| ExecOp::Finish {
             exec_idx,
             terminal,
         }),
-        2 => (0usize..8, arb_terminal()).prop_map(|(exec_idx, terminal)| ExecOp::ReconcileHold {
+        2 => (any::<SampleIndex>(), arb_terminal()).prop_map(|(exec_idx, terminal)| ExecOp::ReconcileHold {
             exec_idx,
             terminal,
         }),
@@ -300,50 +306,124 @@ fn build_execution_fixture() -> ExecutionFixture {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ModelExec {
+    goal_id: GoalId,
+    ticket_id: TicketId,
+    ancestor_ticket_ids: Vec<TicketId>,
+    agent_id: AgentId,
+    host_id: Option<HostId>,
+    outcome: ExecutionOutcome,
+}
+
+#[derive(Debug, Default)]
+struct ExecutionModel {
+    execs: BTreeMap<ExecutionId, ModelExec>,
+    stopped_goals: BTreeSet<GoalId>,
+    stopped_tickets: BTreeSet<TicketId>,
+    max_stop_rank: BTreeMap<ExecutionId, u8>,
+}
+
+impl ExecutionModel {
+    fn is_agent_locked(&self, agent_id: &AgentId) -> bool {
+        self.execs
+            .values()
+            .any(|e| e.outcome.holds_ownership_lock() && &e.agent_id == agent_id)
+    }
+
+    fn is_ticket_locked(&self, ticket_id: &TicketId) -> bool {
+        self.execs
+            .values()
+            .any(|e| e.outcome.holds_ownership_lock() && &e.ticket_id == ticket_id)
+    }
+
+    fn is_host_locked(&self, host_id: &HostId) -> bool {
+        self.execs
+            .values()
+            .any(|e| e.outcome.holds_ownership_lock() && e.host_id.as_ref() == Some(host_id))
+    }
+
+    fn should_acquire_succeed(
+        &self,
+        exec_id: &ExecutionId,
+        subtask: &SubtaskScope,
+        agent: &Agent,
+        cross_org: bool,
+    ) -> bool {
+        if cross_org || self.execs.contains_key(exec_id) {
+            return false;
+        }
+        if self.stopped_goals.contains(subtask.goal_id())
+            || self.stopped_tickets.contains(subtask.ticket_id())
+            || subtask
+                .ancestor_ticket_ids()
+                .iter()
+                .any(|anc| self.stopped_tickets.contains(anc))
+        {
+            return false;
+        }
+        if self.is_ticket_locked(subtask.ticket_id()) || self.is_agent_locked(agent.id()) {
+            return false;
+        }
+        if let Some(host_id) = agent.host_id()
+            && self.is_host_locked(host_id)
+        {
+            return false;
+        }
+        true
+    }
+}
+
 fn assert_execution_lock_invariants(
     locks: &ExecutionLocks,
     known_execs: &[ExecutionId],
     agents: &[AgentId],
     tickets: &[TicketId],
     shared_host: &HostId,
-    max_stop_rank: &BTreeMap<ExecutionId, u8>,
+    model: &ExecutionModel,
 ) {
     let mut active_by_agent: BTreeMap<AgentId, ExecutionId> = BTreeMap::new();
     let mut active_by_ticket: BTreeMap<TicketId, ExecutionId> = BTreeMap::new();
     let mut active_by_host: BTreeMap<HostId, ExecutionId> = BTreeMap::new();
 
     for exec_id in known_execs {
-        if let Some(rec) = locks.execution(exec_id) {
-            assert!(!locks.can_auto_replay(exec_id));
-            if let Some(&prev_rank) = max_stop_rank.get(exec_id) {
+        let rec = locks
+            .execution(exec_id)
+            .expect("every known exec_id exists in ExecutionLocks");
+        let model_rec = model
+            .execs
+            .get(exec_id)
+            .expect("every known exec_id exists in ExecutionModel");
+        assert_eq!(rec.outcome(), model_rec.outcome);
+        assert!(!locks.can_auto_replay(exec_id));
+        if let Some(&prev_rank) = model.max_stop_rank.get(exec_id) {
+            assert!(
+                stop_rank(rec.stop_requested()) >= prev_rank,
+                "stop_requested regressed for {exec_id}"
+            );
+        }
+        if rec.outcome().holds_ownership_lock() {
+            assert!(
+                active_by_agent
+                    .insert(rec.agent_id().clone(), exec_id.clone())
+                    .is_none(),
+                "duplicate active execution for agent {}",
+                rec.agent_id()
+            );
+            assert!(
+                active_by_ticket
+                    .insert(rec.ticket_id().clone(), exec_id.clone())
+                    .is_none(),
+                "duplicate active execution for ticket {}",
+                rec.ticket_id()
+            );
+            if let Some(host_id) = rec.host_id() {
                 assert!(
-                    stop_rank(rec.stop_requested()) >= prev_rank,
-                    "stop_requested regressed for {exec_id}"
-                );
-            }
-            if rec.outcome().holds_ownership_lock() {
-                assert!(
-                    active_by_agent
-                        .insert(rec.agent_id().clone(), exec_id.clone())
+                    active_by_host
+                        .insert(host_id.clone(), exec_id.clone())
                         .is_none(),
-                    "duplicate active execution for agent {}",
-                    rec.agent_id()
+                    "duplicate active execution on shared host {host_id}"
                 );
-                assert!(
-                    active_by_ticket
-                        .insert(rec.ticket_id().clone(), exec_id.clone())
-                        .is_none(),
-                    "duplicate active execution for ticket {}",
-                    rec.ticket_id()
-                );
-                if let Some(host_id) = rec.host_id() {
-                    assert!(
-                        active_by_host
-                            .insert(host_id.clone(), exec_id.clone())
-                            .is_none(),
-                        "duplicate active execution on shared host {host_id}"
-                    );
-                }
             }
         }
     }
@@ -366,6 +446,45 @@ fn assert_execution_lock_invariants(
     );
 }
 
+fn oracle_is_manager_of(parent: &[Option<usize>; 6], mgr: usize, sub: usize) -> bool {
+    let mut cursor = parent[sub];
+    for _ in 0..parent.len() {
+        match cursor {
+            Some(p) if p == mgr => return true,
+            Some(p) => cursor = parent[p],
+            None => return false,
+        }
+    }
+    false
+}
+
+fn arb_agent_status() -> impl Strategy<Value = AgentStatus> {
+    // Weight Active ~80% so valid delegation paths execute frequently while still exercising
+    // Paused and Disabled rejections.
+    prop_oneof![
+        8 => Just(AgentStatus::Active),
+        1 => Just(AgentStatus::Paused),
+        1 => Just(AgentStatus::Disabled),
+    ]
+}
+
+fn arb_small_action_mask() -> impl Strategy<Value = u16> {
+    let n = ActionType::ALL.len();
+    prop_oneof![
+        1 => Just(0u16), // explicit EmptyDelegationActions coverage
+        5 => (0usize..n).prop_map(|i| 1u16 << i),
+        4 => (0usize..n, 0usize..n).prop_map(|(a, b)| (1u16 << a) | (1u16 << b)),
+    ]
+}
+
+fn arb_small_cred_mask() -> impl Strategy<Value = u8> {
+    prop_oneof![
+        3 => Just(0u8),
+        4 => (0u8..3).prop_map(|c| 1u8 << c),
+        1 => 0u8..8,
+    ]
+}
+
 proptest! {
     #![proptest_config(fast_config(96))]
 
@@ -381,8 +500,8 @@ proptest! {
             shared_host,
         } = build_execution_fixture();
         let mut locks = ExecutionLocks::new();
+        let mut model = ExecutionModel::default();
         let mut known_execs: Vec<ExecutionId> = Vec::new();
-        let mut max_stop_rank: BTreeMap<ExecutionId, u8> = BTreeMap::new();
         let mut next_exec_num: u64 = 1;
 
         for op in ops {
@@ -402,30 +521,38 @@ proptest! {
                         id
                     };
                     let agent_id = &agents[agent_idx];
+                    let agent = roster.agent(agent_id).unwrap();
                     let subtask = if cross_org {
                         &foreign_subtask
                     } else {
                         &subtasks[ticket_idx]
                     };
+                    let expect_ok = model.should_acquire_succeed(&exec_id, subtask, agent, cross_org);
 
                     let res = locks.acquire_slot_verified(exec_id.clone(), subtask, agent_id, &roster);
                     match res {
                         Ok(rec) => {
+                            prop_assert!(expect_ok, "unexpected Ok acquire for {exec_id}");
                             prop_assert!(!cross_org);
                             prop_assert_eq!(rec.outcome(), ExecutionOutcome::Running);
                             prop_assert_eq!(rec.stop_requested(), None);
-                            prop_assert!(!before.is_goal_stopped(subtask.goal_id()));
-                            prop_assert!(!before.is_ticket_stopped(subtask.ticket_id()));
-                            prop_assert!(!before.is_agent_locked(agent_id));
-                            prop_assert!(!before.is_ticket_locked(subtask.ticket_id()));
-                            if let Some(host_id) = roster.agent(agent_id).unwrap().host_id() {
-                                prop_assert!(!before.is_host_locked(host_id));
-                            }
                             let id = rec.execution_id().clone();
                             known_execs.push(id.clone());
-                            max_stop_rank.insert(id, 0);
+                            model.execs.insert(
+                                id.clone(),
+                                ModelExec {
+                                    goal_id: subtask.goal_id().clone(),
+                                    ticket_id: subtask.ticket_id().clone(),
+                                    ancestor_ticket_ids: subtask.ancestor_ticket_ids().to_vec(),
+                                    agent_id: agent_id.clone(),
+                                    host_id: agent.host_id().cloned(),
+                                    outcome: ExecutionOutcome::Running,
+                                },
+                            );
+                            model.max_stop_rank.insert(id, 0);
                         }
                         Err(err) => {
+                            prop_assert!(!expect_ok, "expected Ok acquire for {exec_id}, got {err:?}");
                             // Every rejected acquire must be strictly side-effect-free.
                             prop_assert_eq!(&locks, &before);
                             if cross_org {
@@ -441,29 +568,38 @@ proptest! {
                     let exec_id = if known_execs.is_empty() {
                         ExecutionId::new("exec_missing").unwrap()
                     } else {
-                        known_execs[exec_idx % known_execs.len()].clone()
+                        known_execs[exec_idx.index(known_execs.len())].clone()
                     };
-                    let prev_outcome = before.execution(&exec_id).map(|r| r.outcome());
-                    let prev_stop = before.execution(&exec_id).and_then(|r| r.stop_requested());
+                    let expected_prev = model.execs.get(&exec_id).map(|e| e.outcome);
+                    let expect_ok = matches!(
+                        expected_prev,
+                        Some(
+                            ExecutionOutcome::Running
+                                | ExecutionOutcome::Cancelling
+                                | ExecutionOutcome::UnknownHold
+                        )
+                    );
 
                     match locks.request_cancel(&exec_id, scope) {
                         Ok(new_outcome) => {
+                            prop_assert!(expect_ok);
                             let rec = locks.execution(&exec_id).unwrap();
                             prop_assert_eq!(rec.outcome(), new_outcome);
                             prop_assert!(rec.outcome().holds_ownership_lock());
-                            prop_assert!(stop_rank(rec.stop_requested()) >= stop_rank(prev_stop));
                             prop_assert!(rec.stop_requested().is_some());
-                            if prev_outcome == Some(ExecutionOutcome::UnknownHold) {
+                            if expected_prev == Some(ExecutionOutcome::UnknownHold) {
                                 prop_assert_eq!(new_outcome, ExecutionOutcome::UnknownHold);
                             } else {
                                 prop_assert_eq!(new_outcome, ExecutionOutcome::Cancelling);
                             }
+                            model.execs.get_mut(&exec_id).unwrap().outcome = new_outcome;
                             let rank = stop_rank(rec.stop_requested());
-                            let entry = max_stop_rank.entry(exec_id).or_insert(0);
+                            let entry = model.max_stop_rank.entry(exec_id).or_insert(0);
                             prop_assert!(rank >= *entry);
                             *entry = (*entry).max(rank);
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            prop_assert!(!expect_ok, "expected Ok request_cancel, got {err:?}");
                             prop_assert_eq!(&locks, &before);
                         }
                     }
@@ -472,11 +608,17 @@ proptest! {
                     let exec_id = if known_execs.is_empty() {
                         ExecutionId::new("exec_missing").unwrap()
                     } else {
-                        known_execs[exec_idx % known_execs.len()].clone()
+                        known_execs[exec_idx.index(known_execs.len())].clone()
                     };
+                    let expected_prev = model.execs.get(&exec_id).map(|e| e.outcome);
+                    let expect_ok = matches!(
+                        expected_prev,
+                        Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling)
+                    );
                     let prev_stop = before.execution(&exec_id).and_then(|r| r.stop_requested());
                     match locks.mark_unknown_hold(&exec_id, "transport lost") {
                         Ok(()) => {
+                            prop_assert!(expect_ok);
                             let rec = locks.execution(&exec_id).unwrap();
                             prop_assert_eq!(rec.outcome(), ExecutionOutcome::UnknownHold);
                             prop_assert_eq!(rec.stop_requested(), prev_stop);
@@ -485,8 +627,11 @@ proptest! {
                             if let Some(host_id) = rec.host_id() {
                                 prop_assert!(locks.is_host_locked(host_id));
                             }
+                            model.execs.get_mut(&exec_id).unwrap().outcome =
+                                ExecutionOutcome::UnknownHold;
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            prop_assert!(!expect_ok, "expected Ok mark_unknown_hold, got {err:?}");
                             prop_assert_eq!(&locks, &before);
                         }
                     }
@@ -495,26 +640,30 @@ proptest! {
                     let exec_id = if known_execs.is_empty() {
                         ExecutionId::new("exec_missing").unwrap()
                     } else {
-                        known_execs[exec_idx % known_execs.len()].clone()
+                        known_execs[exec_idx.index(known_execs.len())].clone()
                     };
-                    let prev_outcome = before.execution(&exec_id).map(|r| r.outcome());
+                    let expected_prev = model.execs.get(&exec_id).map(|e| e.outcome);
+                    let expect_ok = matches!(
+                        expected_prev,
+                        Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling)
+                    );
                     match locks.finish(&exec_id, terminal) {
                         Ok(()) => {
-                            prop_assert!(matches!(
-                                prev_outcome,
-                                Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling)
-                            ));
+                            prop_assert!(expect_ok);
                             let rec = locks.execution(&exec_id).unwrap();
-                            prop_assert_eq!(rec.outcome(), ExecutionOutcome::from(terminal));
+                            let term_outcome = ExecutionOutcome::from(terminal);
+                            prop_assert_eq!(rec.outcome(), term_outcome);
                             prop_assert_ne!(locks.active_execution_for_agent(rec.agent_id()), Some(&exec_id));
                             prop_assert_ne!(locks.active_execution_for_ticket(rec.ticket_id()), Some(&exec_id));
                             if let Some(host_id) = rec.host_id() {
                                 prop_assert_ne!(locks.active_execution_for_host(host_id), Some(&exec_id));
                             }
+                            model.execs.get_mut(&exec_id).unwrap().outcome = term_outcome;
                         }
                         Err(err) => {
+                            prop_assert!(!expect_ok, "expected Ok finish, got {err:?}");
                             prop_assert_eq!(&locks, &before);
-                            if prev_outcome == Some(ExecutionOutcome::UnknownHold) {
+                            if expected_prev == Some(ExecutionOutcome::UnknownHold) {
                                 prop_assert_eq!(err, ExecutionError::RequiresExplicitReconciliation(exec_id));
                             }
                         }
@@ -524,34 +673,74 @@ proptest! {
                     let exec_id = if known_execs.is_empty() {
                         ExecutionId::new("exec_missing").unwrap()
                     } else {
-                        known_execs[exec_idx % known_execs.len()].clone()
+                        known_execs[exec_idx.index(known_execs.len())].clone()
                     };
-                    let prev_outcome = before.execution(&exec_id).map(|r| r.outcome());
+                    let expected_prev = model.execs.get(&exec_id).map(|e| e.outcome);
+                    let expect_ok = expected_prev == Some(ExecutionOutcome::UnknownHold);
                     match locks.reconcile_hold(&exec_id, terminal, "operator verified remote state") {
                         Ok(()) => {
-                            prop_assert_eq!(prev_outcome, Some(ExecutionOutcome::UnknownHold));
+                            prop_assert!(expect_ok);
                             let rec = locks.execution(&exec_id).unwrap();
-                            prop_assert_eq!(rec.outcome(), ExecutionOutcome::from(terminal));
+                            let term_outcome = ExecutionOutcome::from(terminal);
+                            prop_assert_eq!(rec.outcome(), term_outcome);
                             prop_assert_ne!(locks.active_execution_for_agent(rec.agent_id()), Some(&exec_id));
                             prop_assert_ne!(locks.active_execution_for_ticket(rec.ticket_id()), Some(&exec_id));
                             if let Some(host_id) = rec.host_id() {
                                 prop_assert_ne!(locks.active_execution_for_host(host_id), Some(&exec_id));
                             }
+                            model.execs.get_mut(&exec_id).unwrap().outcome = term_outcome;
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            prop_assert!(!expect_ok, "expected Ok reconcile_hold, got {err:?}");
                             prop_assert_eq!(&locks, &before);
                         }
                     }
                 }
                 ExecOp::StopGoal { goal_idx } => {
                     let goal_id = goals[goal_idx].clone();
+                    let expected_running: BTreeSet<ExecutionId> = model
+                        .execs
+                        .iter()
+                        .filter(|(_, e)| e.goal_id == goal_id && e.outcome == ExecutionOutcome::Running)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let expected_cancelling: BTreeSet<ExecutionId> = model
+                        .execs
+                        .iter()
+                        .filter(|(_, e)| e.goal_id == goal_id && e.outcome == ExecutionOutcome::Cancelling)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let expected_held: BTreeSet<ExecutionId> = model
+                        .execs
+                        .iter()
+                        .filter(|(_, e)| e.goal_id == goal_id && e.outcome == ExecutionOutcome::UnknownHold)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+
                     let report = locks.stop_goal(goal_id.clone(), "operator stop").unwrap();
+                    model.stopped_goals.insert(goal_id.clone());
                     prop_assert!(locks.is_goal_stopped(&goal_id));
+                    prop_assert_eq!(
+                        report.transitioned_to_cancelling.iter().cloned().collect::<BTreeSet<_>>(),
+                        expected_running
+                    );
+                    prop_assert_eq!(
+                        report.already_cancelling.iter().cloned().collect::<BTreeSet<_>>(),
+                        expected_cancelling
+                    );
+                    prop_assert_eq!(
+                        report.held_in_unknown.iter().cloned().collect::<BTreeSet<_>>(),
+                        expected_held
+                    );
+
+                    for id in &report.transitioned_to_cancelling {
+                        model.execs.get_mut(id).unwrap().outcome = ExecutionOutcome::Cancelling;
+                    }
                     for id in report.transitioned_to_cancelling.iter().chain(&report.already_cancelling).chain(&report.held_in_unknown) {
                         let rec = locks.execution(id).unwrap();
                         prop_assert_eq!(rec.stop_requested(), Some(StopScope::Goal));
                         let rank = stop_rank(rec.stop_requested());
-                        let entry = max_stop_rank.entry(id.clone()).or_insert(0);
+                        let entry = model.max_stop_rank.entry(id.clone()).or_insert(0);
                         prop_assert!(rank >= *entry);
                         *entry = (*entry).max(rank);
                     }
@@ -559,6 +748,7 @@ proptest! {
                 ExecOp::ResumeGoal { goal_idx } => {
                     let goal_id = &goals[goal_idx];
                     locks.resume_goal(goal_id);
+                    model.stopped_goals.remove(goal_id);
                     prop_assert!(!locks.is_goal_stopped(goal_id));
                     // Resuming never releases held locks.
                     for agent_id in &agents {
@@ -570,13 +760,52 @@ proptest! {
                 }
                 ExecOp::StopTicket { ticket_idx } => {
                     let ticket_id = tickets[ticket_idx].clone();
+                    let matches_ticket = |e: &ModelExec| {
+                        e.ticket_id == ticket_id || e.ancestor_ticket_ids.contains(&ticket_id)
+                    };
+                    let expected_running: BTreeSet<ExecutionId> = model
+                        .execs
+                        .iter()
+                        .filter(|(_, e)| matches_ticket(e) && e.outcome == ExecutionOutcome::Running)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let expected_cancelling: BTreeSet<ExecutionId> = model
+                        .execs
+                        .iter()
+                        .filter(|(_, e)| matches_ticket(e) && e.outcome == ExecutionOutcome::Cancelling)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let expected_held: BTreeSet<ExecutionId> = model
+                        .execs
+                        .iter()
+                        .filter(|(_, e)| matches_ticket(e) && e.outcome == ExecutionOutcome::UnknownHold)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+
                     let report = locks.stop_ticket(ticket_id.clone(), "ticket stop").unwrap();
+                    model.stopped_tickets.insert(ticket_id.clone());
                     prop_assert!(locks.is_ticket_stopped(&ticket_id));
+                    prop_assert_eq!(
+                        report.transitioned_to_cancelling.iter().cloned().collect::<BTreeSet<_>>(),
+                        expected_running
+                    );
+                    prop_assert_eq!(
+                        report.already_cancelling.iter().cloned().collect::<BTreeSet<_>>(),
+                        expected_cancelling
+                    );
+                    prop_assert_eq!(
+                        report.held_in_unknown.iter().cloned().collect::<BTreeSet<_>>(),
+                        expected_held
+                    );
+
+                    for id in &report.transitioned_to_cancelling {
+                        model.execs.get_mut(id).unwrap().outcome = ExecutionOutcome::Cancelling;
+                    }
                     for id in report.transitioned_to_cancelling.iter().chain(&report.already_cancelling).chain(&report.held_in_unknown) {
                         let rec = locks.execution(id).unwrap();
                         prop_assert!(rec.stop_requested().is_some());
                         let rank = stop_rank(rec.stop_requested());
-                        let entry = max_stop_rank.entry(id.clone()).or_insert(0);
+                        let entry = model.max_stop_rank.entry(id.clone()).or_insert(0);
                         prop_assert!(rank >= *entry);
                         *entry = (*entry).max(rank);
                     }
@@ -584,6 +813,7 @@ proptest! {
                 ExecOp::ResumeTicket { ticket_idx } => {
                     let ticket_id = &tickets[ticket_idx];
                     locks.resume_ticket(ticket_id);
+                    model.stopped_tickets.remove(ticket_id);
                     for agent_id in &agents {
                         prop_assert_eq!(
                             locks.active_execution_for_agent(agent_id),
@@ -599,7 +829,7 @@ proptest! {
                 &agents,
                 &tickets,
                 &shared_host,
-                &max_stop_rank,
+                &model,
             );
         }
     }
@@ -610,7 +840,7 @@ proptest! {
         goal_req in arb_policy_scope(),
         sub_req in arb_policy_scope(),
         child_req in arb_policy_scope(),
-        probe_action_idx in 0usize..11,
+        probe_action_idx in 0usize..ActionType::ALL.len(),
         probe_tier_a in 0u8..3,
         probe_tier_b in 0u8..3,
     ) {
@@ -700,8 +930,16 @@ proptest! {
             prop_assert!(res.is_ok());
         }
 
-        // Action/Environment tier compatibility in PolicyScope::authorizes.
+        // Action/Environment tier compatibility checked against an independent tier-rule oracle.
         let action = ActionType::ALL[probe_action_idx];
+        let expected_tier_allows = match action {
+            ActionType::DeployProduction => matches!(tier_a, EnvironmentTier::Production),
+            ActionType::DeployStaging => {
+                matches!(tier_a, EnvironmentTier::Development | EnvironmentTier::Staging)
+            }
+            _ => true,
+        };
+        prop_assert_eq!(env_a.allows_action(action), expected_tier_allows);
         let single_scope = PolicyScope::new(
             [RepoIdentifier::parse("acme/core").unwrap()],
             [env_a.clone()],
@@ -714,7 +952,7 @@ proptest! {
             environment: action.requires_environment().then_some(env_a.clone()),
         };
         let auth = single_scope.authorizes(&check);
-        if action.requires_environment() && !env_a.allows_action(action) {
+        if action.requires_environment() && !expected_tier_allows {
             prop_assert_eq!(
                 auth,
                 Err(PolicyError::ActionEnvironmentMismatch {
@@ -729,13 +967,16 @@ proptest! {
 
     #[test]
     fn proptest_org_roster_delegation_invariants(
-        org_bits in prop::array::uniform6(0u8..2),
-        team_bits in prop::array::uniform6(0u8..2),
+        org_bits in prop::array::uniform6(prop_oneof![5 => Just(0u8), 1 => Just(1u8)]),
+        team_bits in prop::array::uniform6(prop_oneof![3 => Just(0u8), 1 => Just(1u8)]),
         mgr_choices in prop::array::uniform6(0u8..8),
-        status_codes in prop::array::uniform6(0u8..3),
+        statuses in prop::array::uniform6(arb_agent_status()),
         cred_masks in prop::array::uniform6(0u8..8),
-        perm_masks in prop::array::uniform6(0u16..(1u16 << 11)),
-        queries in prop::collection::vec((0usize..6, 0usize..6, 0u8..8, 0u16..(1u16 << 11)), 1..20),
+        perm_masks in prop::array::uniform6(0u16..(1u16 << ActionType::ALL.len())),
+        queries in prop::collection::vec(
+            (0usize..6, 0usize..6, arb_small_cred_mask(), arb_small_action_mask()),
+            1..24,
+        ),
     ) {
         let mut roster = OrgRoster::new();
         let orgs = [OrgId::new("org_0").unwrap(), OrgId::new("org_1").unwrap()];
@@ -767,15 +1008,11 @@ proptest! {
         let agent_ids: Vec<AgentId> = (0..6)
             .map(|i| AgentId::new(format!("agent_{i}")).unwrap())
             .collect();
+        let mut parent: [Option<usize>; 6] = [None; 6];
 
         for i in 0..6 {
             let o = org_bits[i] as usize;
             let t = team_bits[i] as usize;
-            let status = match status_codes[i] {
-                0 => AgentStatus::Active,
-                1 => AgentStatus::Paused,
-                _ => AgentStatus::Disabled,
-            };
             let agent_creds: BTreeSet<CredentialId> = (0..3)
                 .filter(|&c| (cred_masks[i] & (1u8 << c)) != 0)
                 .map(|c| creds[c].clone())
@@ -804,7 +1041,7 @@ proptest! {
                 )
                 .unwrap()
             }
-            .with_status(status)
+            .with_status(statuses[i])
             .with_credentials(agent_creds)
             .with_permissions(agent_perms);
 
@@ -812,6 +1049,7 @@ proptest! {
             if i > 0 {
                 let candidate = (mgr_choices[i] as usize) % (i + 1);
                 if candidate < i && org_bits[candidate] == org_bits[i] {
+                    parent[i] = Some(candidate);
                     agent = agent.with_manager(agent_ids[candidate].clone()).unwrap();
                 }
             }
@@ -832,17 +1070,46 @@ proptest! {
                 .collect();
             let req_actions = action_set_from_mask(req_action_mask);
 
+            // Independent ancestry oracle computed directly from `parent` array.
+            let is_mgr = oracle_is_manager_of(&parent, req_idx, asg_idx);
+            let is_upward = oracle_is_manager_of(&parent, asg_idx, req_idx);
+            prop_assert_eq!(roster.is_manager_of(req_id, asg_id).unwrap(), is_mgr);
+            prop_assert_eq!(roster.is_manager_of(asg_id, req_id).unwrap(), is_upward);
+
             let res = roster.authorize_delegated_dispatch(req_id, asg_id, &req_creds, &req_actions);
             let req_agent = roster.agent(req_id).unwrap();
             let asg_agent = roster.agent(asg_id).unwrap();
-            let is_mgr = roster.is_manager_of(req_id, asg_id).unwrap();
-            let is_upward = roster.is_manager_of(asg_id, req_id).unwrap();
-            let is_same_team_peer = req_agent.team_id() == asg_agent.team_id()
-                && req_agent.reports_to().is_some()
-                && req_agent.reports_to() == asg_agent.reports_to();
+            let is_same_team_peer = org_bits[req_idx] == org_bits[asg_idx]
+                && team_bits[req_idx] == team_bits[asg_idx]
+                && parent[req_idx].is_some()
+                && parent[req_idx] == parent[asg_idx];
+
+            // Compute expected Ok vs Err independently from the generated fixture.
+            let can_supervise = is_mgr
+                && req_agent
+                    .execution_permissions()
+                    .contains(&ActionType::ManageTickets);
+            let expected_ok = req_idx != asg_idx
+                && org_bits[req_idx] == org_bits[asg_idx]
+                && statuses[req_idx] == AgentStatus::Active
+                && statuses[asg_idx] == AgentStatus::Active
+                && !req_actions.is_empty()
+                && !is_upward
+                && (is_mgr || is_same_team_peer)
+                && req_actions.iter().all(|&a| {
+                    req_agent.execution_permissions().contains(&a)
+                        || (can_supervise && !a.is_privileged())
+                })
+                && req_creds
+                    .iter()
+                    .all(|c| asg_agent.credential_grants().contains(c))
+                && req_actions
+                    .iter()
+                    .all(|a| asg_agent.execution_permissions().contains(a));
 
             match res {
                 Ok(()) => {
+                    prop_assert!(expected_ok, "unexpected Ok delegation from {req_id} to {asg_id}");
                     prop_assert_ne!(req_id, asg_id);
                     prop_assert_eq!(req_agent.org_id(), asg_agent.org_id());
                     prop_assert_eq!(req_agent.status(), AgentStatus::Active);
@@ -850,33 +1117,21 @@ proptest! {
                     prop_assert!(!req_actions.is_empty());
                     prop_assert!(!is_upward);
                     prop_assert!(is_mgr || is_same_team_peer);
-
-                    let can_supervise = is_mgr
-                        && req_agent
-                            .execution_permissions()
-                            .contains(&ActionType::ManageTickets);
-                    for &action in &req_actions {
-                        let req_holds = req_agent.execution_permissions().contains(&action);
-                        if action.is_privileged() || !can_supervise {
-                            prop_assert!(req_holds);
-                        }
-                        prop_assert!(asg_agent.execution_permissions().contains(&action));
-                    }
-                    for cred in &req_creds {
-                        prop_assert!(asg_agent.credential_grants().contains(cred));
-                    }
                 }
                 Err(err) => {
-                    // Verify the exact error matches a violated precondition (no false rejections).
+                    prop_assert!(
+                        !expected_ok,
+                        "expected Ok delegation from {req_id} to {asg_id}, got {err:?}"
+                    );
                     match err {
                         RosterError::SelfDelegation(_) => prop_assert_eq!(req_id, asg_id),
                         RosterError::CrossOrgDelegation { .. } => {
-                            prop_assert_ne!(req_agent.org_id(), asg_agent.org_id());
+                            prop_assert_ne!(org_bits[req_idx], org_bits[asg_idx]);
                         }
                         RosterError::AgentNotActive { .. } => {
                             prop_assert!(
-                                req_agent.status() != AgentStatus::Active
-                                    || asg_agent.status() != AgentStatus::Active
+                                statuses[req_idx] != AgentStatus::Active
+                                    || statuses[asg_idx] != AgentStatus::Active
                             );
                         }
                         RosterError::EmptyDelegationActions => prop_assert!(req_actions.is_empty()),
@@ -885,10 +1140,6 @@ proptest! {
                             prop_assert!(!is_mgr && !is_same_team_peer);
                         }
                         RosterError::DelegationPrivilegeEscalation { action, .. } => {
-                            let can_supervise = is_mgr
-                                && req_agent
-                                    .execution_permissions()
-                                    .contains(&ActionType::ManageTickets);
                             prop_assert!(!req_agent.execution_permissions().contains(&action));
                             prop_assert!(!can_supervise || action.is_privileged());
                         }
@@ -913,30 +1164,128 @@ enum ReviewOp {
     },
     SubmitReview {
         reviewer_idx: usize,
+        case_variant: usize,
+        use_current_head: bool,
         sha_idx: usize,
         gen_delta: i8, // -2..=1 relative to current head_generation
+        out_of_order_seq: bool,
         verdict: ReviewVerdict,
     },
+}
+
+#[derive(Debug, Clone)]
+struct OracleReview {
+    reviewer_norm: String,
+    commit_sha: GitCommitSha,
+    head_generation: i64,
+    submitted_seq: i64,
+    verdict: ReviewVerdict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OracleStanding {
+    ApprovedOnHead,
+    StaleApproval,
+    ChangesRequested,
+}
+
+fn oracle_review_standings(
+    author_norm: &str,
+    head_sha: &GitCommitSha,
+    head_generation: i64,
+    head_history: &[GitCommitSha],
+    reviews: &[OracleReview],
+) -> BTreeMap<String, OracleStanding> {
+    let mut by_reviewer: BTreeMap<&str, Vec<&OracleReview>> = BTreeMap::new();
+    for r in reviews {
+        if r.reviewer_norm == author_norm || r.verdict == ReviewVerdict::Comment {
+            continue;
+        }
+        by_reviewer
+            .entry(r.reviewer_norm.as_str())
+            .or_default()
+            .push(r);
+    }
+
+    let targeted = |r: &OracleReview| -> bool {
+        usize::try_from(r.head_generation)
+            .ok()
+            .and_then(|idx| head_history.get(idx))
+            == Some(&r.commit_sha)
+    };
+    let is_active_approve = |r: &OracleReview| -> bool {
+        r.verdict == ReviewVerdict::Approve
+            && r.head_generation == head_generation
+            && &r.commit_sha == head_sha
+            && targeted(r)
+    };
+    let clears_rc = |approve: &OracleReview, rc: &OracleReview| -> bool {
+        targeted(approve)
+            && approve.head_generation >= rc.head_generation
+            && approve.submitted_seq > rc.submitted_seq
+    };
+
+    let mut out = BTreeMap::new();
+    for (reviewer, recs) in by_reviewer {
+        let rcs: Vec<&OracleReview> = recs
+            .iter()
+            .copied()
+            .filter(|r| r.verdict == ReviewVerdict::RequestChanges)
+            .collect();
+        if !rcs.is_empty() {
+            let has_clearing_active = recs
+                .iter()
+                .any(|r| is_active_approve(r) && rcs.iter().all(|rc| clears_rc(r, rc)));
+            let has_clearing_stale = recs.iter().any(|r| {
+                r.verdict == ReviewVerdict::Approve
+                    && !is_active_approve(r)
+                    && rcs.iter().all(|rc| clears_rc(r, rc))
+            });
+            if has_clearing_active {
+                out.insert(reviewer.to_string(), OracleStanding::ApprovedOnHead);
+            } else if has_clearing_stale {
+                out.insert(reviewer.to_string(), OracleStanding::StaleApproval);
+            } else {
+                out.insert(reviewer.to_string(), OracleStanding::ChangesRequested);
+            }
+        } else if recs.iter().any(|r| is_active_approve(r)) {
+            out.insert(reviewer.to_string(), OracleStanding::ApprovedOnHead);
+        } else if recs.iter().any(|r| r.verdict == ReviewVerdict::Approve) {
+            out.insert(reviewer.to_string(), OracleStanding::StaleApproval);
+        }
+    }
+    out
 }
 
 fn arb_review_op() -> impl Strategy<Value = ReviewOp> {
     prop_oneof![
         2 => (0usize..3).prop_map(|sha_idx| ReviewOp::AdvanceHead { sha_idx }),
-        5 => (
-            0usize..4, // 0 = author, 1..4 = reviewers
+        6 => (
+            // Bias slightly toward non-author reviewers (1..4) while keeping author (0) active.
+            prop_oneof![1 => Just(0usize), 3 => 1usize..4],
             0usize..3,
-            -2i8..=1i8,
+            prop::bool::weighted(0.65),
+            0usize..3,
+            prop_oneof![5 => Just(0i8), 2 => Just(-1i8), 1 => Just(-2i8), 1 => Just(1i8)],
+            prop::bool::weighted(0.35),
             prop_oneof![
-                Just(ReviewVerdict::Approve),
-                Just(ReviewVerdict::RequestChanges),
-                Just(ReviewVerdict::Comment),
+                4 => Just(ReviewVerdict::Approve),
+                2 => Just(ReviewVerdict::RequestChanges),
+                1 => Just(ReviewVerdict::Comment),
             ],
-        ).prop_map(|(reviewer_idx, sha_idx, gen_delta, verdict)| ReviewOp::SubmitReview {
-            reviewer_idx,
-            sha_idx,
-            gen_delta,
-            verdict,
-        }),
+        ).prop_map(
+            |(reviewer_idx, case_variant, use_current_head, sha_idx, gen_delta, out_of_order_seq, verdict)| {
+                ReviewOp::SubmitReview {
+                    reviewer_idx,
+                    case_variant,
+                    use_current_head,
+                    sha_idx,
+                    gen_delta,
+                    out_of_order_seq,
+                    verdict,
+                }
+            }
+        ),
     ]
 }
 
@@ -954,13 +1303,23 @@ proptest! {
             GitCommitSha::parse("b".repeat(40)).unwrap(),
             GitCommitSha::parse("c".repeat(40)).unwrap(),
         ];
-        let reviewers = ["author", "Alice", "bob", "CAROL"];
+        let reviewer_variants: [[&str; 3]; 4] = [
+            ["author", "AUTHOR", "Author"],
+            ["alice", "Alice", "ALICE"],
+            ["bob", "Bob", "BOB"],
+            ["carol", "Carol", "CAROL"],
+        ];
         let pr = PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").unwrap(), 42).unwrap();
         let policy = ReviewPolicy::new(required_approvals, block_on_rc).unwrap();
         let mut gate = ReviewGate::new(pr.clone(), "author", shas[0].clone(), policy).unwrap();
 
+        let mut oracle_history: Vec<GitCommitSha> = vec![shas[0].clone()];
+        let mut oracle_reviews: Vec<OracleReview> = Vec::new();
         let mut next_review_id: u64 = 1;
-        let mut seq_by_reviewer: [i64; 4] = [0; 4];
+        // Normal submissions allocate even sequences (2, 4, 6, ...), leaving odd sequences
+        // (1, 3, 5, ...) available for genuinely out-of-order delayed deliveries (`gen_delta < 0`).
+        let mut next_even_seq: [i64; 4] = [2; 4];
+        let mut used_seqs: [BTreeSet<i64>; 4] = std::array::from_fn(|_| BTreeSet::new());
 
         for op in ops {
             let before = gate.clone();
@@ -974,6 +1333,7 @@ proptest! {
                         prop_assert_eq!(gate.head_history(), before.head_history());
                     } else {
                         prop_assert!(changed);
+                        oracle_history.push(target_sha.clone());
                         prop_assert_eq!(gate.head_generation(), before.head_generation() + 1);
                         prop_assert_eq!(gate.head_sha(), &target_sha);
                         // Advancing to ANY different SHA (including reverting A -> B -> A) MUST
@@ -987,24 +1347,55 @@ proptest! {
                 }
                 ReviewOp::SubmitReview {
                     reviewer_idx,
+                    case_variant,
+                    use_current_head,
                     sha_idx,
                     gen_delta,
+                    out_of_order_seq,
                     verdict,
                 } => {
-                    seq_by_reviewer[reviewer_idx] += 1;
+                    let target_gen = gate.head_generation() + i64::from(gen_delta);
+                    let commit_sha = if use_current_head {
+                        if target_gen >= 0 && (target_gen as usize) < oracle_history.len() {
+                            oracle_history[target_gen as usize].clone()
+                        } else {
+                            gate.head_sha().clone()
+                        }
+                    } else {
+                        shas[sha_idx].clone()
+                    };
+
+                    // Pick an out-of-order lower unused odd sequence when `gen_delta < 0` and
+                    // `out_of_order_seq` is set; otherwise use the next monotonic even sequence.
+                    let seq = if gen_delta < 0 && out_of_order_seq {
+                        (1..next_even_seq[reviewer_idx])
+                            .step_by(2)
+                            .find(|candidate| !used_seqs[reviewer_idx].contains(candidate))
+                            .unwrap_or_else(|| {
+                                let s = next_even_seq[reviewer_idx];
+                                next_even_seq[reviewer_idx] += 2;
+                                s
+                            })
+                    } else {
+                        let s = next_even_seq[reviewer_idx];
+                        next_even_seq[reviewer_idx] += 2;
+                        s
+                    };
+
                     let review_id = ReviewId::new(format!("rev_{next_review_id}")).unwrap();
                     next_review_id += 1;
+                    let reviewer_raw = reviewer_variants[reviewer_idx][case_variant];
+                    let reviewer_norm = reviewer_variants[reviewer_idx][0].to_string();
                     let record = ReviewRecord::new(
                         review_id,
                         pr.clone(),
-                        reviewers[reviewer_idx],
-                        shas[sha_idx].clone(),
+                        reviewer_raw,
+                        commit_sha.clone(),
                         verdict,
-                        seq_by_reviewer[reviewer_idx],
+                        seq,
                         "proptest review",
                     )
                     .unwrap();
-                    let target_gen = gate.head_generation() + i64::from(gen_delta);
 
                     match gate.record_review_at_generation(record, target_gen) {
                         Ok(()) => {
@@ -1012,6 +1403,14 @@ proptest! {
                             prop_assert!(
                                 !(reviewer_idx == 0 && verdict != ReviewVerdict::Comment)
                             );
+                            used_seqs[reviewer_idx].insert(seq);
+                            oracle_reviews.push(OracleReview {
+                                reviewer_norm,
+                                commit_sha,
+                                head_generation: target_gen,
+                                submitted_seq: seq,
+                                verdict,
+                            });
                         }
                         Err(err) => {
                             // Rejected review submissions are strictly side-effect-free.
@@ -1028,6 +1427,8 @@ proptest! {
                                     matches!(err, ReviewGateError::AuthorCannotReviewOwnPr { .. }),
                                     "expected AuthorCannotReviewOwnPr, got {err:?}"
                                 );
+                            } else {
+                                prop_assert!(false, "unexpected SubmitReview error: {err:?}");
                             }
                         }
                     }
@@ -1035,39 +1436,72 @@ proptest! {
             }
 
             // Structural invariants hold at every step.
+            prop_assert_eq!(gate.head_history(), oracle_history.as_slice());
             prop_assert_eq!(gate.head_history().len(), (gate.head_generation() + 1) as usize);
             prop_assert_eq!(gate.head_history().last(), Some(gate.head_sha()));
             prop_assert!(!gate.head_history().windows(2).any(|w| w[0] == w[1]));
 
-            // Active approvers are deduplicated and never include the PR author.
-            let active = gate.active_approvers_for_head();
-            let active_set: BTreeSet<&str> = active.iter().copied().collect();
-            prop_assert_eq!(active.len(), active_set.len());
-            prop_assert!(!active_set.contains(gate.author()));
-
-            // Evaluate and can_merge agree strictly, and mismatched SHA always fails closed.
-            let other_sha = shas
+            // Independent reviewer-standing oracle check.
+            let oracle_standings = oracle_review_standings(
+                gate.author(),
+                gate.head_sha(),
+                gate.head_generation(),
+                &oracle_history,
+                &oracle_reviews,
+            );
+            let expected_active: Vec<&str> = oracle_standings
                 .iter()
-                .find(|s| *s != gate.head_sha())
-                .unwrap();
+                .filter_map(|(rev, &st)| (st == OracleStanding::ApprovedOnHead).then_some(rev.as_str()))
+                .collect();
+            let expected_stale: BTreeSet<&str> = oracle_standings
+                .iter()
+                .filter_map(|(rev, &st)| (st == OracleStanding::StaleApproval).then_some(rev.as_str()))
+                .collect();
+            let expected_rc: Vec<String> = oracle_standings
+                .iter()
+                .filter(|&(_, &st)| st == OracleStanding::ChangesRequested)
+                .map(|(rev, _)| rev.clone())
+                .collect();
+
+            let active = gate.active_approvers_for_head();
+            prop_assert_eq!(&active, &expected_active);
+            let actual_stale: BTreeSet<&str> =
+                gate.stale_approvals().into_iter().map(ReviewRecord::reviewer).collect();
+            prop_assert_eq!(actual_stale, expected_stale);
+
+            // Evaluate and can_merge agree strictly with oracle, and mismatched SHA always fails closed.
+            let other_sha = shas.iter().find(|s| *s != gate.head_sha()).unwrap();
             let other_merge = gate.can_merge(other_sha);
             prop_assert!(
                 matches!(other_merge, Err(ReviewGateError::HeadShaMismatch { .. })),
                 "expected HeadShaMismatch, got {other_merge:?}"
             );
+
+            let expect_unlocked = (expected_active.len() as i32) >= required_approvals
+                && (!block_on_rc || expected_rc.is_empty());
             match gate.evaluate() {
                 ReviewGateDecision::Unlocked {
                     head_sha,
                     valid_approvals,
                 } => {
+                    prop_assert!(expect_unlocked);
                     prop_assert_eq!(&head_sha, gate.head_sha());
-                    prop_assert!(valid_approvals >= required_approvals);
-                    prop_assert_eq!(valid_approvals as usize, active.len());
+                    prop_assert_eq!(valid_approvals, expected_active.len() as i32);
                     prop_assert!(gate.can_merge(gate.head_sha()).is_ok());
                 }
                 ReviewGateDecision::Locked { head_sha, reasons } => {
+                    prop_assert!(!expect_unlocked);
                     prop_assert_eq!(&head_sha, gate.head_sha());
                     prop_assert!(!reasons.is_empty());
+                    if block_on_rc && !expected_rc.is_empty() {
+                        let expected_reason = ReviewGateBlockReason::ChangesRequested {
+                            reviewers: expected_rc.clone(),
+                        };
+                        prop_assert!(
+                            reasons.contains(&expected_reason),
+                            "missing ChangesRequested reason {expected_reason:?} in {reasons:?}"
+                        );
+                    }
                     let merge_res = gate.can_merge(gate.head_sha());
                     prop_assert!(
                         matches!(merge_res, Err(ReviewGateError::MergeBlocked { .. })),
@@ -1118,7 +1552,7 @@ proptest! {
             ReviewRecord::new(
                 ReviewId::new("rev_rc").unwrap(),
                 pr.clone(),
-                "bob",
+                "Bob",
                 shas[1].clone(),
                 ReviewVerdict::RequestChanges,
                 1,
@@ -1141,6 +1575,31 @@ proptest! {
         prop_assert!(
             matches!(gate.evaluate(), ReviewGateDecision::Locked { .. }),
             "expected Locked after reverting back to A"
+        );
+
+        // Even after Alice submits a fresh approval on reverted A, Bob's sticky RequestChanges
+        // MUST keep the gate locked with `ChangesRequested { reviewers: ["bob"] }`.
+        gate.record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_alice_fresh").unwrap(),
+                pr.clone(),
+                "ALICE",
+                shas[0].clone(),
+                ReviewVerdict::Approve,
+                2,
+                "re-approved after revert",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        prop_assert_eq!(
+            gate.evaluate(),
+            ReviewGateDecision::Locked {
+                head_sha: shas[0].clone(),
+                reasons: vec![ReviewGateBlockReason::ChangesRequested {
+                    reviewers: vec!["bob".to_string()],
+                }],
+            }
         );
 
         // Bob approves A at the current generation with submitted_seq > 1 -> recovers without deadlock!

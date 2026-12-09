@@ -485,3 +485,149 @@ fn verify_rc_on_b_revert_to_a_recovers_without_deadlock() {
     assert!(approvals == 0);
     assert!(!gate.is_unlocked());
 }
+
+fn any_verdict() -> ReviewVerdict {
+    match kani::any::<u8>() % 3 {
+        0 => ReviewVerdict::Approve,
+        1 => ReviewVerdict::RequestChanges,
+        _ => ReviewVerdict::Comment,
+    }
+}
+
+/// Independent direct-quantifier specification of per-reviewer standing, used as a
+/// non-vacuous oracle against `GenReviewGate::standing_for` and `is_unlocked`.
+fn spec_standing_for(gate: &GenReviewGate, reviewer_id: u8) -> ReviewerStanding {
+    if reviewer_id == gate.author_id {
+        return ReviewerStanding::None;
+    }
+    let mut has_rc = false;
+    let mut i = 0;
+    while i < gate.len {
+        if let Some(r) = gate.reviews[i] {
+            if r.reviewer_id == reviewer_id && r.verdict == ReviewVerdict::RequestChanges {
+                has_rc = true;
+            }
+        }
+        i += 1;
+    }
+
+    let mut has_any_approve = false;
+    let mut has_active_approve = false;
+    let mut has_clearing_active = false;
+    let mut has_clearing_stale = false;
+
+    let mut i = 0;
+    while i < gate.len {
+        if let Some(r) = gate.reviews[i] {
+            if r.reviewer_id == reviewer_id && r.verdict == ReviewVerdict::Approve {
+                has_any_approve = true;
+                let idx = r.head_generation as usize;
+                let targeted = idx < gate.history_len && gate.head_history[idx] == r.commit_sha;
+                let active = targeted
+                    && r.head_generation == gate.head_generation
+                    && r.commit_sha == gate.head_sha;
+                if active {
+                    has_active_approve = true;
+                }
+                if has_rc && targeted {
+                    let mut clears_all_rcs = true;
+                    let mut j = 0;
+                    while j < gate.len {
+                        if let Some(rc) = gate.reviews[j] {
+                            if rc.reviewer_id == reviewer_id
+                                && rc.verdict == ReviewVerdict::RequestChanges
+                                && !(r.head_generation >= rc.head_generation
+                                    && r.submitted_seq > rc.submitted_seq)
+                            {
+                                clears_all_rcs = false;
+                            }
+                        }
+                        j += 1;
+                    }
+                    if clears_all_rcs {
+                        if active {
+                            has_clearing_active = true;
+                        } else {
+                            has_clearing_stale = true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if has_rc {
+        if has_clearing_active {
+            ReviewerStanding::ApprovedOnHead
+        } else if has_clearing_stale {
+            ReviewerStanding::StaleApproval
+        } else {
+            ReviewerStanding::ChangesRequested
+        }
+    } else if has_active_approve {
+        ReviewerStanding::ApprovedOnHead
+    } else if has_any_approve {
+        ReviewerStanding::StaleApproval
+    } else {
+        ReviewerStanding::None
+    }
+}
+
+/// Symbolic 3-step `GenReviewGate` trace over arbitrary `ReviewPolicy` (`req in 1..=3`,
+/// `block_on_request_changes: bool`), arbitrary `advance_head` / `record_review` sequences,
+/// verifying exact sticky-`RequestChanges` clearing rules (`targeted_active_head`,
+/// `head_generation >= rc.head_generation`, `submitted_seq > rc.submitted_seq`) and exact
+/// `is_unlocked()` equivalence.
+#[kani::proof]
+#[kani::unwind(5)]
+fn verify_symbolic_sticky_rc_clearing_and_policy_equivalence() {
+    let req: i32 = kani::any();
+    kani::assume(req >= 1 && req <= 3);
+    let block_on_rc: bool = kani::any();
+    let init_sha: u8 = kani::any::<u8>() & 0b1;
+
+    let mut gate = GenReviewGate::new(0, init_sha, ok_policy(req, block_on_rc));
+
+    let mut step = 0usize;
+    while step < 3 {
+        if kani::any::<bool>() {
+            let next_sha = kani::any::<u8>() & 0b1;
+            gate.advance_head(next_sha);
+        } else {
+            let rev = GenReview {
+                reviewer_id: kani::any::<u8>() & 0b11,
+                commit_sha: kani::any::<u8>() & 0b1,
+                head_generation: kani::any::<u8>() & 0b11,
+                submitted_seq: kani::any::<u8>() & 0b11,
+                verdict: any_verdict(),
+            };
+            gate.record_review(rev);
+        }
+        step += 1;
+    }
+
+    let mut expected_approvals: i32 = 0;
+    let mut expected_has_rc = false;
+    let mut reviewer_id: u8 = 0;
+    while reviewer_id < 4 {
+        let actual = gate.standing_for(reviewer_id);
+        let expected = spec_standing_for(&gate, reviewer_id);
+        assert!(actual == expected);
+        if reviewer_id == 0 {
+            assert!(actual == ReviewerStanding::None);
+        }
+        match expected {
+            ReviewerStanding::ApprovedOnHead => expected_approvals += 1,
+            ReviewerStanding::ChangesRequested => expected_has_rc = true,
+            ReviewerStanding::StaleApproval | ReviewerStanding::None => {}
+        }
+        reviewer_id += 1;
+    }
+
+    let expected_blocking_rc = block_on_rc && expected_has_rc;
+    let (actual_blocking_rc, actual_approvals) = gate.evaluate_counts();
+    assert!(actual_blocking_rc == expected_blocking_rc);
+    assert!(actual_approvals == expected_approvals);
+    assert!(gate.is_unlocked() == (expected_approvals >= req && !expected_blocking_rc));
+}

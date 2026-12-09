@@ -276,7 +276,8 @@ fn verify_delegation_confused_deputy_and_privileged_guard() {
                 reports_to: Some(0),
                 status: AgentStatus::Active,
                 creds_mask: 0b0001,
-                perms_mask: action_bit(ActionType::PushCode)
+                perms_mask: action_bit(ActionType::ReadRepo)
+                    | action_bit(ActionType::PushCode)
                     | action_bit(ActionType::ModifyInfrastructure),
             },
             BoundedAgent {
@@ -285,7 +286,8 @@ fn verify_delegation_confused_deputy_and_privileged_guard() {
                 reports_to: Some(0),
                 status: AgentStatus::Active,
                 creds_mask: 0,
-                perms_mask: action_bit(ActionType::ManageTickets),
+                perms_mask: action_bit(ActionType::ReadRepo)
+                    | action_bit(ActionType::ManageTickets),
             },
             BoundedAgent {
                 org_id: 1,
@@ -312,7 +314,13 @@ fn verify_delegation_confused_deputy_and_privileged_guard() {
             ActionType::ModifyInfrastructure
         ))
     );
-    // Peer with ManageTickets (agent 2) cannot supervise PushCode either.
+    // Eligible same-team peer sharing manager 0 (agent 2 -> agent 1) CAN delegate a directly held
+    // action (`ReadRepo`), even though holding `ManageTickets` does NOT let it supervise `PushCode`.
+    assert!(
+        witness
+            .authorize_delegated_dispatch(2, 1, 0b0001, action_bit(ActionType::ReadRepo))
+            .is_ok()
+    );
     assert!(
         witness.authorize_delegated_dispatch(2, 1, 0b0001, action_bit(ActionType::PushCode))
             == Err(DelegationError::DelegationPrivilegeEscalation(

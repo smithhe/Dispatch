@@ -1,6 +1,7 @@
 name: Kani Verification
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -46,10 +47,24 @@ jobs:
           # Keep in sync with rust-toolchain.toml
           toolchain: 1.100.1
 
+      - name: Cache Kani verifier and bundled toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+
       - name: Install Kani verifier
         run: |
-          cargo install --locked --version "${KANI_VERSION}" kani-verifier
-          cargo kani setup
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked --version "${KANI_VERSION}" kani-verifier
+          fi
+          if [[ ! -d "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin" ]]; then
+            cargo kani setup
+          fi
 
       - name: Run Kani proof harnesses
         run: ./verification/kani/check.sh

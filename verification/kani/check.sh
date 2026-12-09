@@ -10,20 +10,51 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+KANI_VERSION="${KANI_VERSION:-0.68.0}"
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
   echo "error: cargo-kani is not installed in PATH." >&2
   echo "Install in user space with:" >&2
-  echo "  cargo install --locked kani-verifier && cargo kani setup" >&2
+  echo "  cargo install --locked --version ${KANI_VERSION} kani-verifier && cargo kani setup" >&2
   exit 1
 fi
 
 SEQUENTIAL=0
+JOBS="${KANI_JOBS:-2}"
+OUTPUT_FORMAT=""
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --sequential)
       SEQUENTIAL=1
+      shift
+      ;;
+    -j|--jobs)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires a value" >&2
+        exit 2
+      fi
+      JOBS="$2"
+      shift 2
+      ;;
+    --jobs=*)
+      JOBS="${1#--jobs=}"
+      shift
+      ;;
+    -j*)
+      JOBS="${1#-j}"
+      shift
+      ;;
+    --output-format)
+      if [[ $# -lt 2 ]]; then
+        echo "error: $1 requires a value" >&2
+        exit 2
+      fi
+      OUTPUT_FORMAT="$2"
+      shift 2
+      ;;
+    --output-format=*)
+      OUTPUT_FORMAT="${1#--output-format=}"
       shift
       ;;
     *)
@@ -40,11 +71,13 @@ cargo kani --version
 
 if [[ "${SEQUENTIAL}" -eq 1 ]]; then
   echo "==> Running Kani proof harnesses sequentially (crates/dispatch-core)..."
-  cargo kani -p dispatch-core ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  if [[ -n "${OUTPUT_FORMAT}" ]]; then
+    cargo kani -p dispatch-core --output-format "${OUTPUT_FORMAT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  else
+    cargo kani -p dispatch-core ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  fi
 else
-  # Default to 2 parallel jobs to bound peak CBMC solver memory on constrained hosts/runners;
-  # callers may override via `KANI_JOBS=<n>`.
-  JOBS="${KANI_JOBS:-2}"
+  FORMAT="${OUTPUT_FORMAT:-terse}"
   echo "==> Running Kani proof harnesses with -j ${JOBS} (crates/dispatch-core)..."
-  cargo kani -p dispatch-core -j "${JOBS}" --output-format terse ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  cargo kani -p dispatch-core -j "${JOBS}" --output-format "${FORMAT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi
