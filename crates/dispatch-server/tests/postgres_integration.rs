@@ -483,6 +483,33 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
     .unwrap();
     assert_eq!(tiers, vec!["development", "production", "staging"]);
 
+    // Narrowing parent ProjectPolicy in a way that invalidates existing GoalScope fails closed.
+    let narrowed_project = ProjectPolicy {
+        scope: PolicyScope::new(
+            [RepoIdentifier::parse("example-org/dispatch").unwrap()],
+            [TargetEnvironment::new("dev-sandbox", EnvironmentTier::Development).unwrap()],
+            [ActionType::ReadRepo],
+        )
+        .unwrap(),
+        ..project_policy.clone()
+    };
+    assert!(matches!(
+        repos
+            .policy()
+            .upsert_project_policy(&narrowed_project)
+            .await,
+        Err(DbError::Policy(_))
+    ));
+    // Existing GoalScope and SubtaskScope remain readable after the rejected parent narrowing.
+    assert_eq!(
+        repos
+            .policy()
+            .get_subtask_scope(&child_ticket)
+            .await
+            .unwrap(),
+        Some(child_scope)
+    );
+
     db.cleanup().await;
 }
 
@@ -687,6 +714,38 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         1
     );
 
+    // Mismatched immutable fields (tampered plan_sha256) cannot resolve a persisted card.
+    let mut tampered_card = DecisionCard::new(
+        card_id.clone(),
+        org_id.clone(),
+        project_id.clone(),
+        "Approve Terraform plan",
+        DecisionCardKind::InfraExactPlanApproval {
+            summary: "Add read replica".into(),
+            target_environment: TargetEnvironment::new("prod-primary", EnvironmentTier::Production)
+                .unwrap(),
+            plan_sha256: sha256_fill('f'),
+            artifact_ref: Some("artifacts/plans/plan-1.tfplan".into()),
+        },
+    )
+    .unwrap()
+    .with_context(
+        Some(goal_id.clone()),
+        Some(ticket_id.clone()),
+        Some(agent_id.clone()),
+    )
+    .unwrap();
+    tampered_card
+        .approve_infra_exact_plan(sha256_fill('f'), None, "owner_1")
+        .unwrap();
+    assert!(matches!(
+        repos
+            .decisions()
+            .resolve_decision_card(&tampered_card, now)
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+
     card.approve_infra_exact_plan(plan_sha.clone(), Some("verified diff".into()), "owner_1")
         .unwrap();
     assert!(
@@ -766,6 +825,28 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         .unwrap();
     assert_eq!(loaded_q.status, PendingQuestionStatus::Answered);
     assert_eq!(loaded_q.answer.as_deref(), Some("yes"));
+
+    // Artifact with goal_id set but project_id NULL must fail CHECK (prevents MATCH SIMPLE FK bypass).
+    let invalid_artifact = ArtifactReference {
+        id: "art_no_project".into(),
+        org_id: org_id.clone(),
+        project_id: None,
+        goal_id: Some(goal_id.clone()),
+        ticket_id: None,
+        execution_id: None,
+        kind: "execution_log".into(),
+        object_key: "org_ops/logs/invalid.log".into(),
+        content_type: "text/plain".into(),
+        size_bytes: 128,
+        sha256: sha256_fill('c'),
+        metadata: json!({}),
+        created_at: now,
+        expires_at: None,
+    };
+    assert!(matches!(
+        repos.artifacts().create(&invalid_artifact).await,
+        Err(DbError::Conflict(_))
+    ));
 
     // Artifact references + expiration purge
     let expired_artifact = ArtifactReference {
@@ -1028,6 +1109,46 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             if constraint == "idx_execution_runs_active_ticket"
     ));
 
+    // 4b. Composite FK rejects an execution binding a ticket to a mismatched goal in the same org.
+    let wrong_goal_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_wrong_goal").unwrap(),
+        org_id.clone(),
+        goal_stopped.clone(),
+        t_root.clone(),
+        vec![],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().insert_execution_run(&wrong_goal_run).await,
+        Err(DbError::Conflict(_))
+    ));
+
+    // 4c. Stale Completed write derived from an old Running snapshot cannot overwrite UnknownHold.
+    let stale_complete = ExecutionRecord::from_persisted(
+        active_hold.execution_id().clone(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_free.clone(),
+        vec![],
+        hermes_a.clone(),
+        Some(host_shared.clone()),
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().update_execution_run(&stale_complete).await,
+        Err(DbError::Execution(_))
+    ));
+
     // 5. Persist goal stop and root ticket stop controls.
     repos
         .work()
@@ -1087,6 +1208,26 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             .await
             .unwrap()
     );
+
+    // Regressing an already-terminal execution back to Running is rejected fail-closed.
+    let regress_running = ExecutionRecord::from_persisted(
+        active_hold.execution_id().clone(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_free.clone(),
+        vec![],
+        hermes_a.clone(),
+        Some(host_shared.clone()),
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos.work().update_execution_run(&regress_running).await,
+        Err(DbError::Execution(_))
+    ));
 
     // Now a fresh active run on `host_shared` (using `hermes_b` on `t_free`) succeeds!
     let fresh_run = ExecutionRecord::from_persisted(
@@ -1233,6 +1374,21 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
             ..
         }
     ));
+
+    // Empty head_history array must be rejected by DB CHECK constraint (cardinality check).
+    let empty_history_res = sqlx::query(
+        r#"
+        INSERT INTO review_gates (
+            repository, pr_number, org_id, author, head_sha, head_generation, head_history
+        )
+        VALUES ('example-org/dispatch', 999, $1, 'pr-author', $2, 0, ARRAY[]::TEXT[])
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(sha1.as_str())
+    .execute(&db.pool)
+    .await;
+    assert!(empty_history_res.is_err());
 
     db.cleanup().await;
 }

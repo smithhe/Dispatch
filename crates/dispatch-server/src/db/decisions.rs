@@ -156,8 +156,10 @@ impl DecisionRepository {
     }
 
     /// Atomically persists the resolution recorded on `card` only if the stored row is still
-    /// unresolved (`resolution IS NULL`). Returns `Ok(true)` if transitioned or `Ok(false)` if
-    /// already resolved or absent.
+    /// unresolved (`resolution IS NULL`) and its immutable fields (`org_id`, `project_id`,
+    /// `goal_id`, `ticket_id`, `requested_by`, `title`, and `kind`) match the authoritative
+    /// persisted card. Returns `Ok(true)` if transitioned or `Ok(false)` if already resolved or
+    /// absent.
     pub async fn resolve_decision_card(
         &self,
         card: &DecisionCard,
@@ -170,23 +172,73 @@ impl DecisionRepository {
         };
         let resolution_json = serde_json::to_value(record)?;
 
+        let mut tx = self.pool.begin().await?;
+        let existing_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                title, payload, resolution
+            FROM decision_cards
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(card.id().as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(existing_row) = existing_row else {
+            return Ok(false);
+        };
+        let stored = map_decision_card_row(&existing_row)?;
+        if stored.resolution().is_some() {
+            return Ok(false);
+        }
+
+        if stored.org_id() != card.org_id()
+            || stored.project_id() != card.project_id()
+            || stored.goal_id() != card.goal_id()
+            || stored.ticket_id() != card.ticket_id()
+            || stored.requested_by() != card.requested_by()
+            || stored.title() != card.title()
+            || stored.kind() != card.kind()
+        {
+            return Err(DbError::Conflict(format!(
+                "decision card `{}` immutable fields do not match persisted row",
+                card.id()
+            )));
+        }
+
+        // Re-validate the resolution against the authoritative persisted card payload and metadata.
+        let validated_value = json!({
+            "id": stored.id(),
+            "org_id": stored.org_id(),
+            "project_id": stored.project_id(),
+            "goal_id": stored.goal_id(),
+            "ticket_id": stored.ticket_id(),
+            "requested_by": stored.requested_by(),
+            "title": stored.title(),
+            "kind": stored.kind(),
+            "resolution": resolution_json,
+        });
+        let _: DecisionCard = serde_json::from_value(validated_value)?;
+
         let res = sqlx::query(
             r#"
             UPDATE decision_cards
             SET resolution = $2, resolved_at = $3, updated_at = NOW()
             WHERE id = $1
-              AND org_id = $4
               AND resolution IS NULL
             "#,
         )
         .bind(card.id().as_str())
         .bind(sqlx::types::Json(resolution_json))
         .bind(resolved_at)
-        .bind(card.org_id().as_str())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
 
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 

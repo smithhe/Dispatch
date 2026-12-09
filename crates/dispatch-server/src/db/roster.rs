@@ -265,7 +265,10 @@ impl RosterRepository {
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        let org_row = sqlx::query("SELECT org_id FROM agents WHERE id = $1 FOR UPDATE")
+        // Read immutable `org_id` without a row lock first, then acquire locks strictly in
+        // deterministic order (`organizations` -> `agents ORDER BY id ASC`) to prevent deadlocks
+        // under concurrent reporting updates within the same organization.
+        let org_row = sqlx::query("SELECT org_id FROM agents WHERE id = $1")
             .bind(agent_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
@@ -277,9 +280,18 @@ impl RosterRepository {
         };
         let org_id = OrgId::new(org_row.try_get::<String, _>("org_id")?)?;
 
-        // Lock all agents in this org to serialize reporting-hierarchy mutations and validate
-        // acyclicity before writing.
+        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(org_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+
         let mut roster = load_org_roster_in_tx(&mut tx, &org_id, true).await?;
+        if roster.agent(agent_id).is_none() {
+            return Err(DbError::NotFound {
+                entity: "agent",
+                id: agent_id.to_string(),
+            });
+        }
         roster.set_manager(agent_id, manager_id.cloned())?;
 
         sqlx::query(

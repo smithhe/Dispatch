@@ -731,6 +731,22 @@ impl ExecutionLocks {
                 }
                 child_cursor = ancestor;
             }
+            if let Some(existing_parent) = locks.ticket_parents.get(child_cursor) {
+                let forms_cycle = std::iter::once(&record.ticket_id)
+                    .chain(record.ancestor_ticket_ids.iter())
+                    .any(|ticket| locks.has_recorded_ancestor(existing_parent, ticket));
+                if forms_cycle {
+                    return Err(ExecutionError::TicketParentCycle {
+                        ticket_id: child_cursor.clone(),
+                        ancestor_ticket_id: existing_parent.clone(),
+                    });
+                }
+                return Err(ExecutionError::TicketParentMismatch {
+                    ticket_id: child_cursor.clone(),
+                    expected_parent_id: existing_parent.clone(),
+                    actual_parent_id: None,
+                });
+            }
 
             if record.outcome.holds_ownership_lock() {
                 if let Some(held_by) = locks.ticket_locks.get(&record.ticket_id) {
@@ -4510,7 +4526,7 @@ mod tests {
         // Mismatched stop scope
         let scope_err = ExecutionLocks::from_persisted(PersistedExecutionState {
             stopped_goals: vec![(
-                goal,
+                goal.clone(),
                 StopControl::new(StopScope::Ticket, "wrong scope").unwrap(),
             )],
             ..Default::default()
@@ -4521,6 +4537,80 @@ mod tests {
             ExecutionError::InvalidStopScope {
                 expected: StopScope::Goal,
                 actual: StopScope::Ticket,
+            }
+        );
+
+        // Multi-hop parent cycle: persisted ticket C -> A combined with execution chain A -> B -> C.
+        let t_a = TicketId::new("t_cyc_a").unwrap();
+        let t_b = TicketId::new("t_cyc_b").unwrap();
+        let t_c = TicketId::new("t_cyc_c").unwrap();
+        let exec_cycle = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_cyc").unwrap(),
+            org.clone(),
+            goal.clone(),
+            t_a.clone(),
+            vec![t_b, t_c.clone()],
+            agent_a.clone(),
+            None,
+            ExecutionOutcome::Running,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let multi_hop_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            tickets: vec![PersistedTicketBinding {
+                ticket_id: t_c.clone(),
+                org_id: org.clone(),
+                goal_id: goal.clone(),
+                parent_ticket_id: Some(t_a.clone()),
+            }],
+            executions: vec![exec_cycle],
+            ..Default::default()
+        })
+        .expect_err("multi-hop cycle across tickets and execution ancestors must fail closed");
+        assert_eq!(
+            multi_hop_err,
+            ExecutionError::TicketParentCycle {
+                ticket_id: t_c,
+                ancestor_ticket_id: t_a,
+            }
+        );
+
+        // Truncated ancestor chain: persisted ticket child -> parent combined with execution child with [].
+        let t_parent = TicketId::new("t_trunc_parent").unwrap();
+        let t_child = TicketId::new("t_trunc_child").unwrap();
+        let exec_trunc = ExecutionRecord::from_persisted(
+            ExecutionId::new("run_trunc").unwrap(),
+            org.clone(),
+            goal.clone(),
+            t_child.clone(),
+            vec![],
+            agent_a,
+            None,
+            ExecutionOutcome::Running,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let trunc_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+            tickets: vec![PersistedTicketBinding {
+                ticket_id: t_child.clone(),
+                org_id: org,
+                goal_id: goal,
+                parent_ticket_id: Some(t_parent.clone()),
+            }],
+            executions: vec![exec_trunc],
+            ..Default::default()
+        })
+        .expect_err("truncated execution ancestor chain must fail closed");
+        assert_eq!(
+            trunc_err,
+            ExecutionError::TicketParentMismatch {
+                ticket_id: t_child,
+                expected_parent_id: t_parent,
+                actual_parent_id: None,
             }
         );
     }

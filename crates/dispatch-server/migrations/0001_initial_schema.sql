@@ -175,6 +175,7 @@ CREATE TABLE tickets (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (org_id, id),
+    UNIQUE (org_id, goal_id, id),
     UNIQUE (org_id, project_id, goal_id, id),
     FOREIGN KEY (org_id, project_id, goal_id) REFERENCES goals (org_id, project_id, id) ON DELETE CASCADE,
     FOREIGN KEY (org_id, project_id, goal_id, parent_ticket_id)
@@ -251,7 +252,7 @@ CREATE TABLE execution_runs (
     finished_at TIMESTAMPTZ,
     UNIQUE (org_id, id),
     FOREIGN KEY (org_id, goal_id) REFERENCES goals (org_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY (org_id, ticket_id) REFERENCES tickets (org_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, goal_id, ticket_id) REFERENCES tickets (org_id, goal_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, agent_id) REFERENCES agents (org_id, id) ON DELETE RESTRICT,
     CHECK (outcome <> 'running' OR stop_requested IS NULL),
     CHECK (outcome <> 'cancelling' OR stop_requested IS NOT NULL),
@@ -262,6 +263,7 @@ CREATE TABLE execution_runs (
         outcome NOT IN ('completed', 'failed', 'cancelled')
         OR ((hold_reason IS NULL) = (reconciliation_note IS NULL))
     ),
+    CHECK ((outcome IN ('completed', 'failed', 'cancelled')) = (finished_at IS NOT NULL)),
     CHECK (hold_reason IS NULL OR btrim(hold_reason) <> ''),
     CHECK (reconciliation_note IS NULL OR btrim(reconciliation_note) <> '')
 );
@@ -333,6 +335,7 @@ CREATE TABLE decision_cards (
     FOREIGN KEY (org_id, project_id, goal_id) REFERENCES goals (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, ticket_id) REFERENCES tickets (org_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, requested_by) REFERENCES agents (org_id, id) ON DELETE RESTRICT,
+    CHECK (payload->>'kind' = card_kind),
     CHECK ((resolution IS NULL) = (resolved_at IS NULL))
 );
 
@@ -399,8 +402,12 @@ CREATE TABLE review_gates (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (repository, pr_number),
     FOREIGN KEY (org_id, ticket_id) REFERENCES tickets (org_id, id) ON DELETE RESTRICT,
-    CHECK (array_length(head_history, 1) = head_generation + 1),
-    CHECK (head_history[array_length(head_history, 1)] = head_sha)
+    CHECK (
+        cardinality(head_history) = head_generation + 1
+        AND array_lower(head_history, 1) = 1
+        AND head_history[cardinality(head_history)] IS NOT NULL
+        AND head_history[cardinality(head_history)] = head_sha
+    )
 );
 
 CREATE INDEX idx_review_gates_org_ticket ON review_gates (org_id, ticket_id) WHERE ticket_id IS NOT NULL;
@@ -439,9 +446,11 @@ CREATE TABLE artifact_references (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at TIMESTAMPTZ,
     FOREIGN KEY (org_id, project_id) REFERENCES project_policies (org_id, project_id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, goal_id) REFERENCES goals (org_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, goal_id) REFERENCES goals (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, ticket_id) REFERENCES tickets (org_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY (org_id, execution_id) REFERENCES execution_runs (org_id, id) ON DELETE RESTRICT
+    FOREIGN KEY (org_id, execution_id) REFERENCES execution_runs (org_id, id) ON DELETE RESTRICT,
+    CHECK (goal_id IS NULL OR project_id IS NOT NULL)
 );
 
 CREATE INDEX idx_artifact_references_execution ON artifact_references (execution_id) WHERE execution_id IS NOT NULL;
