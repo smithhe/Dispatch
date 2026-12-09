@@ -1,0 +1,291 @@
+//! Revocable worker bearer-token store abstraction and in-memory reference implementation.
+//!
+//! Designed for `dispatch-mcp` worker bridges:
+//! - Tokens are bound to a specific `(OrgId, AgentId)` pair.
+//! - Only SHA-256 digests are persisted and compared in constant time.
+//! - Supports expiration and immediate revocation.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use dispatch_core::{AgentId, CredentialId, OrgId};
+use tokio::sync::RwLock;
+
+use super::crypto::{SecretToken, constant_time_eq_digest};
+use super::session::AuthStoreError;
+
+/// Stored metadata and digest for a revocable worker bearer token.
+///
+/// Never stores raw bearer token material and redacts its digest in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkerTokenRecord {
+    pub token_id: CredentialId,
+    token_hash: [u8; 32],
+    pub org_id: OrgId,
+    pub agent_id: AgentId,
+    pub label: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl WorkerTokenRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        token_id: CredentialId,
+        token_hash: [u8; 32],
+        org_id: OrgId,
+        agent_id: AgentId,
+        label: Option<String>,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            token_id,
+            token_hash,
+            org_id,
+            agent_id,
+            label,
+            created_at,
+            expires_at,
+            revoked_at: None,
+        }
+    }
+
+    pub fn token_hash(&self) -> &[u8; 32] {
+        &self.token_hash
+    }
+
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none() && now < self.expires_at
+    }
+}
+
+impl fmt::Debug for WorkerTokenRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerTokenRecord")
+            .field("token_id", &self.token_id)
+            .field("token_hash", &"[REDACTED]")
+            .field("org_id", &self.org_id)
+            .field("agent_id", &self.agent_id)
+            .field("label", &self.label)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+/// One-time issuance result pairing the stored [`WorkerTokenRecord`] with the raw
+/// bearer token to hand off to the worker runtime.
+#[derive(Debug, Clone)]
+pub struct IssuedWorkerToken {
+    pub record: WorkerTokenRecord,
+    pub bearer_token: SecretToken,
+}
+
+/// Async persistence boundary for worker bearer tokens (ready for PostgreSQL/SQLx implementation).
+#[async_trait]
+pub trait WorkerTokenStore: Send + Sync {
+    async fn insert(&self, record: WorkerTokenRecord) -> Result<(), AuthStoreError>;
+
+    async fn find_by_token_hash(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<WorkerTokenRecord>, AuthStoreError>;
+
+    async fn find_by_id(
+        &self,
+        token_id: &CredentialId,
+    ) -> Result<Option<WorkerTokenRecord>, AuthStoreError>;
+
+    async fn revoke(
+        &self,
+        token_id: &CredentialId,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<bool, AuthStoreError>;
+
+    async fn revoke_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<u64, AuthStoreError>;
+
+    async fn list_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Vec<WorkerTokenRecord>, AuthStoreError>;
+
+    async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, AuthStoreError>;
+}
+
+#[derive(Default)]
+struct InMemoryWorkerTokenIndex {
+    by_id: HashMap<CredentialId, WorkerTokenRecord>,
+    by_hash: HashMap<[u8; 32], CredentialId>,
+}
+
+/// Reference in-memory [`WorkerTokenStore`] for development and offline integration tests.
+///
+/// Uses an `O(1)` SHA-256 digest index paired with constant-time digest verification, lazily
+/// prunes expired entries on insert, and retains unexpired revoked records until `expires_at`.
+#[derive(Default)]
+pub struct InMemoryWorkerTokenStore {
+    inner: RwLock<InMemoryWorkerTokenIndex>,
+}
+
+impl InMemoryWorkerTokenStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of stored worker token records (intended for diagnostics and tests).
+    pub async fn len(&self) -> usize {
+        self.inner.read().await.by_id.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.inner.read().await.by_id.is_empty()
+    }
+}
+
+impl fmt::Debug for InMemoryWorkerTokenStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryWorkerTokenStore")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl WorkerTokenStore for InMemoryWorkerTokenStore {
+    async fn insert(&self, record: WorkerTokenRecord) -> Result<(), AuthStoreError> {
+        let mut guard = self.inner.write().await;
+        let now = record.created_at;
+        let mut expired_hashes = Vec::new();
+        guard.by_id.retain(|_, existing| {
+            let keep = existing.expires_at > now;
+            if !keep {
+                expired_hashes.push(*existing.token_hash());
+            }
+            keep
+        });
+        for hash in expired_hashes {
+            guard.by_hash.remove(&hash);
+        }
+
+        if guard.by_id.contains_key(&record.token_id)
+            || guard.by_hash.contains_key(record.token_hash())
+        {
+            return Err(AuthStoreError::DuplicateId);
+        }
+        guard
+            .by_hash
+            .insert(*record.token_hash(), record.token_id.clone());
+        guard.by_id.insert(record.token_id.clone(), record);
+        Ok(())
+    }
+
+    async fn find_by_token_hash(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<WorkerTokenRecord>, AuthStoreError> {
+        let guard = self.inner.read().await;
+        let Some(token_id) = guard.by_hash.get(token_hash) else {
+            return Ok(None);
+        };
+        let Some(record) = guard.by_id.get(token_id) else {
+            return Ok(None);
+        };
+        if constant_time_eq_digest(record.token_hash(), token_hash) {
+            Ok(Some(record.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn find_by_id(
+        &self,
+        token_id: &CredentialId,
+    ) -> Result<Option<WorkerTokenRecord>, AuthStoreError> {
+        let guard = self.inner.read().await;
+        Ok(guard.by_id.get(token_id).cloned())
+    }
+
+    async fn revoke(
+        &self,
+        token_id: &CredentialId,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<bool, AuthStoreError> {
+        let mut guard = self.inner.write().await;
+        let token_hash = match guard.by_id.get_mut(token_id) {
+            Some(record) if record.revoked_at.is_none() => {
+                record.revoked_at = Some(revoked_at);
+                *record.token_hash()
+            }
+            _ => return Ok(false),
+        };
+        guard.by_hash.remove(&token_hash);
+        Ok(true)
+    }
+
+    async fn revoke_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<u64, AuthStoreError> {
+        let mut guard = self.inner.write().await;
+        let mut hashes_to_remove = Vec::new();
+        for record in guard.by_id.values_mut() {
+            if &record.org_id == org_id
+                && &record.agent_id == agent_id
+                && record.revoked_at.is_none()
+            {
+                record.revoked_at = Some(revoked_at);
+                hashes_to_remove.push(*record.token_hash());
+            }
+        }
+        let count = hashes_to_remove.len() as u64;
+        for hash in hashes_to_remove {
+            guard.by_hash.remove(&hash);
+        }
+        Ok(count)
+    }
+
+    async fn list_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Vec<WorkerTokenRecord>, AuthStoreError> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<WorkerTokenRecord> = guard
+            .by_id
+            .values()
+            .filter(|r| &r.org_id == org_id && &r.agent_id == agent_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| a.created_at);
+        Ok(out)
+    }
+
+    async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, AuthStoreError> {
+        let mut guard = self.inner.write().await;
+        let before = guard.by_id.len();
+        let mut purged_hashes = Vec::new();
+        guard.by_id.retain(|_, record| {
+            let keep = record.expires_at > now;
+            if !keep {
+                purged_hashes.push(*record.token_hash());
+            }
+            keep
+        });
+        for hash in purged_hashes {
+            guard.by_hash.remove(&hash);
+        }
+        Ok((before - guard.by_id.len()) as u64)
+    }
+}
