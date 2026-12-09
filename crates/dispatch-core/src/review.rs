@@ -471,12 +471,14 @@ impl ReviewGate {
         &self.reviews
     }
 
-    /// Returns whether `recorded` targeted the active PR head SHA at its submission generation.
+    /// Returns whether `recorded` belongs to `self.pr` and targeted the active PR head SHA at its
+    /// submission generation.
     pub fn targeted_active_head(&self, recorded: &RecordedReview) -> bool {
-        usize::try_from(recorded.head_generation)
-            .ok()
-            .and_then(|idx| self.head_history.get(idx))
-            == Some(&recorded.review.commit_sha)
+        recorded.review.pr == self.pr
+            && usize::try_from(recorded.head_generation)
+                .ok()
+                .and_then(|idx| self.head_history.get(idx))
+                == Some(&recorded.review.commit_sha)
     }
 
     /// Updates the pull request's head commit SHA, increments `head_generation`, and appends the
@@ -564,9 +566,12 @@ impl ReviewGate {
     }
 
     /// Convenience wrapper for strictly in-order review ingestion at the current
-    /// `self.head_generation`. Out-of-order webhook pipelines should call
+    /// `self.head_generation`. Out-of-order webhook pipelines must call
     /// [`Self::record_review_at_generation`] with the authoritative submission-time generation.
-    pub fn record_review(&mut self, review: ReviewRecord) -> Result<(), ReviewGateError> {
+    pub fn record_review_for_current_generation(
+        &mut self,
+        review: ReviewRecord,
+    ) -> Result<(), ReviewGateError> {
         self.record_review_at_generation(review, self.head_generation)
     }
 
@@ -821,7 +826,7 @@ mod tests {
             }
         );
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rev_1",
             42,
             "reviewer_a",
@@ -833,7 +838,7 @@ mod tests {
         assert!(gate.can_merge(&sha1).is_err());
 
         assert_eq!(
-            gate.record_review(review(
+            gate.record_review_for_current_generation(review(
                 "rev_wrong_pr",
                 99,
                 "reviewer_a",
@@ -849,7 +854,7 @@ mod tests {
         );
 
         assert_eq!(
-            gate.record_review(review(
+            gate.record_review_for_current_generation(review(
                 "rev_self",
                 42,
                 "AUTHOR_AGENT",
@@ -863,7 +868,7 @@ mod tests {
             })
         );
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rev_2",
             42,
             "reviewer_a",
@@ -899,7 +904,7 @@ mod tests {
             })
         );
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rev_3",
             42,
             "reviewer_b",
@@ -910,7 +915,7 @@ mod tests {
         .unwrap();
         assert!(gate.can_merge(&sha2).is_err());
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rev_4",
             42,
             "reviewer_a",
@@ -929,7 +934,7 @@ mod tests {
         let sha3 = sha('e');
         let mut gate = sample_gate(sha1.clone(), 1);
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r1",
             42,
             "Bob",
@@ -939,7 +944,7 @@ mod tests {
         ))
         .unwrap();
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r2",
             42,
             "bob",
@@ -951,7 +956,7 @@ mod tests {
         assert!(gate.can_merge(&sha1).is_err());
 
         gate.advance_head(sha2.clone()).unwrap();
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r3",
             42,
             "Alice",
@@ -971,8 +976,15 @@ mod tests {
         );
 
         // A newer Approve from Bob on OLD `sha1` (seq 12) while head is `sha2` MUST NOT clear RC.
-        gate.record_review(review("r3b", 42, "bob", sha1, ReviewVerdict::Approve, 12))
-            .unwrap();
+        gate.record_review_for_current_generation(review(
+            "r3b",
+            42,
+            "bob",
+            sha1,
+            ReviewVerdict::Approve,
+            12,
+        ))
+        .unwrap();
         assert_eq!(
             gate.evaluate(),
             ReviewGateDecision::Locked {
@@ -984,7 +996,7 @@ mod tests {
         );
 
         assert_eq!(
-            gate.record_review(review(
+            gate.record_review_for_current_generation(review(
                 "r_dup_seq",
                 42,
                 "bob",
@@ -998,7 +1010,7 @@ mod tests {
             })
         );
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r4",
             42,
             "bob",
@@ -1018,7 +1030,7 @@ mod tests {
 
         gate.advance_head(sha3.clone()).unwrap();
         assert_eq!(gate.stale_approvals().len(), 2);
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r5",
             42,
             "alice",
@@ -1037,7 +1049,7 @@ mod tests {
         let sha2 = sha('2');
         let mut gate = sample_gate(sha1.clone(), 1);
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rc1",
             42,
             "bob",
@@ -1046,7 +1058,7 @@ mod tests {
             1,
         ))
         .unwrap();
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "app1",
             42,
             "bob",
@@ -1078,7 +1090,7 @@ mod tests {
         assert_eq!(decoded, gate);
 
         decoded
-            .record_review(review(
+            .record_review_for_current_generation(review(
                 "app_alice",
                 42,
                 "alice",
@@ -1099,7 +1111,7 @@ mod tests {
         let sha3 = sha('3');
         let mut gate = sample_gate(sha1.clone(), 1);
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rc1",
             42,
             "bob",
@@ -1111,7 +1123,7 @@ mod tests {
         gate.advance_head(sha2.clone()).unwrap();
         gate.advance_head(sha3.clone()).unwrap();
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "stale_app",
             42,
             "bob",
@@ -1120,7 +1132,7 @@ mod tests {
             2,
         ))
         .unwrap();
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "alice_app",
             42,
             "alice",
@@ -1146,7 +1158,7 @@ mod tests {
         let sha_b = sha('b');
         let mut gate = sample_gate(sha_a.clone(), 1);
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "app_gen0",
             42,
             "alice",
@@ -1186,7 +1198,7 @@ mod tests {
         gate.advance_head(sha_b.clone()).unwrap();
         assert_eq!(gate.head_generation(), 1);
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rc_b",
             42,
             "bob",
@@ -1198,7 +1210,7 @@ mod tests {
 
         gate.advance_head(sha_a.clone()).unwrap();
         assert_eq!(gate.head_generation(), 2);
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "app_a_gen2",
             42,
             "bob",
@@ -1244,7 +1256,7 @@ mod tests {
         let mut gate2 = sample_gate(sha_a.clone(), 1);
         gate2.advance_head(sha_b.clone()).unwrap();
         gate2
-            .record_review(review(
+            .record_review_for_current_generation(review(
                 "late_app_a",
                 42,
                 "alice",
@@ -1282,8 +1294,9 @@ mod tests {
             .can_merge(&sha_b)
             .expect("retried early approval unlocks gen 1");
 
-        // 4. Delayed RequestChanges(A, seq=1) submitted at gen 0 arriving during gen 1 after
-        //    Approve(A, seq=2) at gen 0 MUST NOT resurrect ChangesRequested, and round-trips cleanly.
+        // 4. Delayed RequestChanges(A, seq=1) submitted at gen 0 arriving during gen 1 AFTER
+        //    both Approve(A, seq=2) (gen 0) and Alice's Approve(B) (gen 1) produces non-monotonic
+        //    recorded generations `[0, 1, 0]`, stays cleared, and round-trips cleanly.
         let mut gate4 = sample_gate(sha_a.clone(), 1);
         gate4
             .record_review_at_generation(
@@ -1300,6 +1313,16 @@ mod tests {
             .unwrap();
         gate4.advance_head(sha_b.clone()).unwrap();
         gate4
+            .record_review_for_current_generation(review(
+                "alice_b",
+                42,
+                "alice",
+                sha_b.clone(),
+                ReviewVerdict::Approve,
+                1,
+            ))
+            .unwrap();
+        gate4
             .record_review_at_generation(
                 review(
                     "rc_a_seq1_delayed",
@@ -1312,16 +1335,12 @@ mod tests {
                 0,
             )
             .unwrap();
-        gate4
-            .record_review(review(
-                "alice_b",
-                42,
-                "alice",
-                sha_b.clone(),
-                ReviewVerdict::Approve,
-                1,
-            ))
-            .unwrap();
+        let gens: Vec<i64> = gate4
+            .reviews()
+            .iter()
+            .map(RecordedReview::head_generation)
+            .collect();
+        assert_eq!(gens, vec![0, 1, 0]);
         gate4
             .can_merge(&sha_b)
             .expect("delayed gen-0 RequestChanges stays cleared by newer gen-0 Approve");
@@ -1329,6 +1348,13 @@ mod tests {
         let decoded: ReviewGate =
             serde_json::from_str(&encoded).expect("roundtrip out-of-order gate");
         assert_eq!(decoded, gate4);
+
+        // `targeted_active_head` must also enforce PR equality for externally supplied records.
+        let foreign_recorded: RecordedReview = serde_json::from_str(&format!(
+            r#"{{"review":{{"id":"r_foreign","pr":{{"repository":"acme/dispatch","number":99}},"reviewer":"alice","commit_sha":"{sha_b}","verdict":"APPROVE","submitted_seq":1}},"head_generation":1}}"#
+        ))
+        .unwrap();
+        assert!(!gate4.targeted_active_head(&foreign_recorded));
     }
 
     #[test]
@@ -1337,7 +1363,7 @@ mod tests {
         let sha2 = sha('2');
         let mut gate = sample_gate(sha1.clone(), 1);
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "app_gen0",
             42,
             "bob",
@@ -1347,7 +1373,7 @@ mod tests {
         ))
         .unwrap();
         gate.advance_head(sha2.clone()).unwrap();
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rc_gen1_a",
             42,
             "bob",
@@ -1356,7 +1382,7 @@ mod tests {
             1,
         ))
         .unwrap();
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "rc_gen1_b",
             42,
             "bob",
@@ -1388,7 +1414,7 @@ mod tests {
         let sha2 = sha('d');
         let mut gate = sample_gate(sha1.clone(), 2);
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r1",
             42,
             "Alice",
@@ -1397,7 +1423,7 @@ mod tests {
             1,
         ))
         .unwrap();
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r2",
             42,
             "alice",
@@ -1409,7 +1435,7 @@ mod tests {
         assert_eq!(gate.active_approvers_for_head(), vec!["alice"]);
         assert!(gate.can_merge(&sha1).is_err());
 
-        gate.record_review(review(
+        gate.record_review_for_current_generation(review(
             "r3",
             42,
             "ALICE",
@@ -1593,8 +1619,15 @@ mod tests {
 
         // Valid ReviewGate round-trips cleanly.
         let mut gate = sample_gate(sha1.clone(), 1);
-        gate.record_review(review("r_ok", 42, "alice", sha1, ReviewVerdict::Approve, 1))
-            .unwrap();
+        gate.record_review_for_current_generation(review(
+            "r_ok",
+            42,
+            "alice",
+            sha1,
+            ReviewVerdict::Approve,
+            1,
+        ))
+        .unwrap();
         let serialized = serde_json::to_string(&gate).expect("serialize gate");
         let roundtripped: ReviewGate = serde_json::from_str(&serialized).expect("roundtrip gate");
         assert_eq!(roundtripped, gate);
