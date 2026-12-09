@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::domain::ActionType;
 use crate::guardrails::{ExecutionGuardrails, GoalGuardrails};
-use crate::ids::{GoalId, ProjectId, TicketId};
+use crate::ids::{GoalId, OrgId, ProjectId, TicketId};
 
 /// Errors returned by repository, environment, and policy scope boundary validation.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -21,6 +21,14 @@ pub enum PolicyError {
     )]
     InvalidEnvironment,
     #[error(
+        "policy scope contains conflicting environment tiers for `{name}`: {first:?} vs {second:?}"
+    )]
+    ConflictingEnvironmentTier {
+        name: String,
+        first: EnvironmentTier,
+        second: EnvironmentTier,
+    },
+    #[error(
         "scope widening rejected (repos: {unauthorized_repositories:?}, envs: {unauthorized_environments:?}, actions: {unauthorized_actions:?})"
     )]
     ScopeWidened {
@@ -28,6 +36,8 @@ pub enum PolicyError {
         unauthorized_environments: BTreeSet<TargetEnvironment>,
         unauthorized_actions: BTreeSet<ActionType>,
     },
+    #[error("scope belongs to organization {actual}, expected {expected}")]
+    OrgMismatch { expected: OrgId, actual: OrgId },
     #[error("scope belongs to project {actual}, expected {expected}")]
     ProjectMismatch {
         expected: ProjectId,
@@ -148,13 +158,57 @@ impl fmt::Display for RepoIdentifier {
     }
 }
 
-/// Canonical lowercase target environment name (e.g. `local`, `development`, `staging`, `production`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(try_from = "String")]
-pub struct TargetEnvironment(String);
+/// Explicit operational tier of a [`TargetEnvironment`], replacing string-prefix heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentTier {
+    Development,
+    Staging,
+    Production,
+}
+
+impl EnvironmentTier {
+    pub const ALL: [Self; 3] = [Self::Development, Self::Staging, Self::Production];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Staging => "staging",
+            Self::Production => "production",
+        }
+    }
+
+    pub const fn is_production(self) -> bool {
+        matches!(self, Self::Production)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTargetEnvironment {
+    name: String,
+    tier: EnvironmentTier,
+}
+
+/// Canonical lowercase target environment name paired with an explicit [`EnvironmentTier`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawTargetEnvironment")]
+pub struct TargetEnvironment {
+    name: String,
+    tier: EnvironmentTier,
+}
+
+impl TryFrom<RawTargetEnvironment> for TargetEnvironment {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawTargetEnvironment) -> Result<Self, Self::Error> {
+        Self::new(raw.name, raw.tier)
+    }
+}
 
 impl TargetEnvironment {
-    pub fn parse(raw: impl AsRef<str>) -> Result<Self, PolicyError> {
+    /// Constructs a validated target environment with an explicit [`EnvironmentTier`].
+    pub fn new(raw: impl AsRef<str>, tier: EnvironmentTier) -> Result<Self, PolicyError> {
         let lower = raw.as_ref().to_ascii_lowercase();
         let bytes = lower.as_bytes();
         let valid = !bytes.is_empty()
@@ -167,85 +221,95 @@ impl TargetEnvironment {
         if !valid {
             return Err(PolicyError::InvalidEnvironment);
         }
-        Ok(Self(lower))
+        Ok(Self { name: lower, tier })
     }
 
     pub fn local() -> Self {
-        Self("local".to_string())
+        Self {
+            name: "local".to_string(),
+            tier: EnvironmentTier::Development,
+        }
     }
 
     pub fn development() -> Self {
-        Self("development".to_string())
+        Self {
+            name: "development".to_string(),
+            tier: EnvironmentTier::Development,
+        }
     }
 
     pub fn staging() -> Self {
-        Self("staging".to_string())
+        Self {
+            name: "staging".to_string(),
+            tier: EnvironmentTier::Staging,
+        }
     }
 
     pub fn production() -> Self {
-        Self("production".to_string())
+        Self {
+            name: "production".to_string(),
+            tier: EnvironmentTier::Production,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.name
     }
 
-    /// Returns true when this environment name designates a production tier: any
-    /// delimiter-separated `prod` / `production` (or numbered `prod1` / `production2`) segment
-    /// not immediately preceded by `non`, `pre`, or `not` (with consecutive delimiters collapsed).
-    pub fn is_production_like(&self) -> bool {
-        let segments: Vec<&str> = self
-            .0
-            .split(['-', '_', '.'])
-            .filter(|seg| !seg.is_empty())
-            .collect();
-        segments.iter().enumerate().any(|(i, &seg)| {
-            is_prod_segment(seg) && (i == 0 || !matches!(segments[i - 1], "non" | "pre" | "not"))
-        })
+    pub const fn tier(&self) -> EnvironmentTier {
+        self.tier
     }
-}
 
-impl Serialize for TargetEnvironment {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+    pub const fn is_production(&self) -> bool {
+        self.tier.is_production()
     }
-}
 
-impl TryFrom<String> for TargetEnvironment {
-    type Error = PolicyError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(value)
-    }
-}
-
-impl FromStr for TargetEnvironment {
-    type Err = PolicyError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
+    /// Returns true when `action` is permitted to target this environment's [`EnvironmentTier`].
+    ///
+    /// - [`ActionType::DeployProduction`] requires [`EnvironmentTier::Production`].
+    /// - [`ActionType::DeployStaging`] requires a non-production tier
+    ///   ([`EnvironmentTier::Development`] or [`EnvironmentTier::Staging`]).
+    /// - Other actions may target any environment tier permitted by the policy scope.
+    pub const fn allows_action(&self, action: ActionType) -> bool {
+        match action {
+            ActionType::DeployProduction => matches!(self.tier, EnvironmentTier::Production),
+            ActionType::DeployStaging => matches!(
+                self.tier,
+                EnvironmentTier::Development | EnvironmentTier::Staging
+            ),
+            _ => true,
+        }
     }
 }
 
 impl fmt::Display for TargetEnvironment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{} ({})", self.name, self.tier.as_str())
     }
 }
 
-fn is_prod_segment(seg: &str) -> bool {
-    if let Some(suffix) = seg.strip_prefix("production") {
-        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit());
-    }
-    if let Some(suffix) = seg.strip_prefix("prod") {
-        return suffix.is_empty() || suffix.bytes().all(|b| b.is_ascii_digit());
-    }
-    false
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicyScope {
+    #[serde(default)]
+    repositories: BTreeSet<RepoIdentifier>,
+    #[serde(default)]
+    environments: BTreeSet<TargetEnvironment>,
+    #[serde(default)]
+    actions: BTreeSet<ActionType>,
 }
 
 /// Policy scope boundary governing allowed repositories, target environments, and action types.
+///
+/// Invariant: every environment `name` inside `environments` maps to a single [`EnvironmentTier`]
+/// (conflicting tiers for the same environment name are rejected at construction and
+/// deserialization).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawPolicyScope")]
 pub struct PolicyScope {
     #[serde(default)]
     repositories: BTreeSet<RepoIdentifier>,
@@ -253,6 +317,33 @@ pub struct PolicyScope {
     environments: BTreeSet<TargetEnvironment>,
     #[serde(default)]
     actions: BTreeSet<ActionType>,
+}
+
+impl TryFrom<RawPolicyScope> for PolicyScope {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawPolicyScope) -> Result<Self, Self::Error> {
+        Self::new(raw.repositories, raw.environments, raw.actions)
+    }
+}
+
+fn validate_unique_environment_names(
+    environments: &BTreeSet<TargetEnvironment>,
+) -> Result<(), PolicyError> {
+    let mut seen: BTreeMap<&str, EnvironmentTier> = BTreeMap::new();
+    for env in environments {
+        if let Some(&first) = seen.get(env.name())
+            && first != env.tier()
+        {
+            return Err(PolicyError::ConflictingEnvironmentTier {
+                name: env.name().to_string(),
+                first,
+                second: env.tier(),
+            });
+        }
+        seen.insert(env.name(), env.tier());
+    }
+    Ok(())
 }
 
 /// Concrete operation checked against a [`PolicyScope`].
@@ -268,12 +359,14 @@ impl PolicyScope {
         repositories: impl IntoIterator<Item = RepoIdentifier>,
         environments: impl IntoIterator<Item = TargetEnvironment>,
         actions: impl IntoIterator<Item = ActionType>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, PolicyError> {
+        let environments: BTreeSet<TargetEnvironment> = environments.into_iter().collect();
+        validate_unique_environment_names(&environments)?;
+        Ok(Self {
             repositories: repositories.into_iter().collect(),
-            environments: environments.into_iter().collect(),
+            environments,
             actions: actions.into_iter().collect(),
-        }
+        })
     }
 
     pub fn repositories(&self) -> &BTreeSet<RepoIdentifier> {
@@ -365,12 +458,7 @@ impl PolicyScope {
             return Err(PolicyError::MissingEnvironmentTarget(check.action));
         }
         if let Some(ref env) = check.environment {
-            let env_compatible = match check.action {
-                ActionType::DeployProduction => env.is_production_like(),
-                ActionType::DeployStaging => !env.is_production_like(),
-                _ => true,
-            };
-            if !env_compatible {
+            if !env.allows_action(check.action) {
                 return Err(PolicyError::ActionEnvironmentMismatch {
                     action: check.action,
                     environment: env.clone(),
@@ -385,9 +473,11 @@ impl PolicyScope {
     }
 }
 
-/// Top-level policy ceiling configured for a project.
+/// Top-level policy ceiling configured for a project within an organization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectPolicy {
+    pub org_id: OrgId,
     pub project_id: ProjectId,
     pub scope: PolicyScope,
     #[serde(default)]
@@ -397,8 +487,9 @@ pub struct ProjectPolicy {
 }
 
 impl ProjectPolicy {
-    pub fn new(project_id: ProjectId, scope: PolicyScope) -> Self {
+    pub fn new(org_id: OrgId, project_id: ProjectId, scope: PolicyScope) -> Self {
         Self {
+            org_id,
             project_id,
             scope,
             execution_guardrails: ExecutionGuardrails::default(),
@@ -409,10 +500,12 @@ impl ProjectPolicy {
 
 /// Policy scope derived for a goal under a [`ProjectPolicy`].
 ///
-/// Invariant: a goal's scope must always be a subset of (or equal to) its parent project's scope.
+/// Invariant: a goal's scope must always belong to the same organization and project and be a
+/// subset of (or equal to) its parent project's scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalScope {
+    org_id: OrgId,
     goal_id: GoalId,
     project_id: ProjectId,
     scope: PolicyScope,
@@ -427,6 +520,7 @@ impl GoalScope {
     ) -> Result<Self, PolicyError> {
         requested.validate_narrowing(&project.scope)?;
         Ok(Self {
+            org_id: project.org_id.clone(),
             goal_id,
             project_id: project.project_id.clone(),
             scope: requested,
@@ -435,6 +529,12 @@ impl GoalScope {
 
     /// Re-validates this goal scope against a project policy (e.g. after deserialization or policy edits).
     pub fn validate_against_project(&self, project: &ProjectPolicy) -> Result<(), PolicyError> {
+        if self.org_id != project.org_id {
+            return Err(PolicyError::OrgMismatch {
+                expected: project.org_id.clone(),
+                actual: self.org_id.clone(),
+            });
+        }
         if self.project_id != project.project_id {
             return Err(PolicyError::ProjectMismatch {
                 expected: project.project_id.clone(),
@@ -442,6 +542,10 @@ impl GoalScope {
             });
         }
         self.scope.validate_narrowing(&project.scope)
+    }
+
+    pub fn org_id(&self) -> &OrgId {
+        &self.org_id
     }
 
     pub fn goal_id(&self) -> &GoalId {
@@ -460,6 +564,7 @@ impl GoalScope {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSubtaskScope {
+    org_id: OrgId,
     ticket_id: TicketId,
     goal_id: GoalId,
     project_id: ProjectId,
@@ -469,14 +574,16 @@ struct RawSubtaskScope {
 
 /// Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].
 ///
-/// Invariant: decomposing work into subtasks may narrow or preserve scope, never widen it.
-/// Nested subtasks retain their full `ancestor_ticket_ids` chain (ordered from immediate parent
-/// up to the top-level subtask). When restoring persisted subtasks, callers should use
-/// [`Self::validate_restored`] / [`Self::validate_chain`] with the authoritative persisted
-/// parent chain rather than trusting `ancestor_ticket_ids` in isolation.
+/// Invariant: decomposing work into subtasks preserves organization/project/goal binding and may
+/// narrow or preserve scope, never widen it. Nested subtasks retain their full
+/// `ancestor_ticket_ids` chain (ordered from immediate parent up to the top-level subtask). When
+/// restoring persisted subtasks, callers should use [`Self::validate_restored`] /
+/// [`Self::validate_chain`] with the authoritative persisted parent chain rather than trusting
+/// `ancestor_ticket_ids` in isolation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSubtaskScope")]
 pub struct SubtaskScope {
+    org_id: OrgId,
     ticket_id: TicketId,
     goal_id: GoalId,
     project_id: ProjectId,
@@ -496,6 +603,7 @@ impl TryFrom<RawSubtaskScope> for SubtaskScope {
             }
         }
         Ok(Self {
+            org_id: raw.org_id,
             ticket_id: raw.ticket_id,
             goal_id: raw.goal_id,
             project_id: raw.project_id,
@@ -514,6 +622,7 @@ impl SubtaskScope {
     ) -> Result<Self, PolicyError> {
         requested.validate_narrowing(&goal.scope)?;
         Ok(Self {
+            org_id: goal.org_id.clone(),
             ticket_id,
             goal_id: goal.goal_id.clone(),
             project_id: goal.project_id.clone(),
@@ -538,6 +647,7 @@ impl SubtaskScope {
         ancestor_ticket_ids.push(self.ticket_id.clone());
         ancestor_ticket_ids.extend(self.ancestor_ticket_ids.iter().cloned());
         Ok(Self {
+            org_id: self.org_id.clone(),
             ticket_id: child_ticket_id,
             goal_id: self.goal_id.clone(),
             project_id: self.project_id.clone(),
@@ -563,6 +673,12 @@ impl SubtaskScope {
 
     /// Re-validates a nested subtask scope against its immediate parent [`SubtaskScope`].
     pub fn validate_against_parent(&self, parent: &SubtaskScope) -> Result<(), PolicyError> {
+        if self.org_id != parent.org_id {
+            return Err(PolicyError::OrgMismatch {
+                expected: parent.org_id.clone(),
+                actual: self.org_id.clone(),
+            });
+        }
         if self.project_id != parent.project_id {
             return Err(PolicyError::ProjectMismatch {
                 expected: parent.project_id.clone(),
@@ -635,6 +751,12 @@ impl SubtaskScope {
     }
 
     fn validate_goal_binding(&self, goal: &GoalScope) -> Result<(), PolicyError> {
+        if self.org_id != goal.org_id {
+            return Err(PolicyError::OrgMismatch {
+                expected: goal.org_id.clone(),
+                actual: self.org_id.clone(),
+            });
+        }
         if self.project_id != goal.project_id {
             return Err(PolicyError::ProjectMismatch {
                 expected: goal.project_id.clone(),
@@ -648,6 +770,10 @@ impl SubtaskScope {
             });
         }
         self.scope.validate_narrowing(&goal.scope)
+    }
+
+    pub fn org_id(&self) -> &OrgId {
+        &self.org_id
     }
 
     pub fn ticket_id(&self) -> &TicketId {
@@ -698,8 +824,13 @@ mod tests {
                 ActionType::RunTests,
                 ActionType::DeployStaging,
             ],
-        );
-        ProjectPolicy::new(ProjectId::new("proj_dispatch").unwrap(), scope)
+        )
+        .unwrap();
+        ProjectPolicy::new(
+            OrgId::new("org_acme").unwrap(),
+            ProjectId::new("proj_dispatch").unwrap(),
+            scope,
+        )
     }
 
     #[test]
@@ -723,11 +854,14 @@ mod tests {
             );
         }
 
-        let env = TargetEnvironment::parse("Staging-US-1").unwrap();
+        let env = TargetEnvironment::new("Staging-US-1", EnvironmentTier::Staging).unwrap();
+        assert_eq!(env.name(), "staging-us-1");
         assert_eq!(env.as_str(), "staging-us-1");
+        assert_eq!(env.tier(), EnvironmentTier::Staging);
+        assert!(!env.is_production());
         for bad in ["", "-bad", "bad-", "has space", "a/b"] {
             assert_eq!(
-                TargetEnvironment::parse(bad),
+                TargetEnvironment::new(bad, EnvironmentTier::Staging),
                 Err(PolicyError::InvalidEnvironment)
             );
         }
@@ -750,7 +884,8 @@ mod tests {
                     ActionType::PushCode,
                     ActionType::RunTests,
                 ],
-            ),
+            )
+            .unwrap(),
         )
         .expect("narrowed goal scope valid");
 
@@ -762,7 +897,8 @@ mod tests {
                 [RepoIdentifier::parse("acme/dispatch").unwrap()],
                 [],
                 [ActionType::ReadRepo, ActionType::RunTests],
-            ),
+            )
+            .unwrap(),
         )
         .expect("narrowed subtask scope valid");
 
@@ -774,7 +910,8 @@ mod tests {
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
                     [],
                     [ActionType::ReadRepo, ActionType::PushCode],
-                ),
+                )
+                .unwrap(),
             )
             .expect_err("child cannot widen beyond parent subtask");
         assert_eq!(
@@ -794,7 +931,8 @@ mod tests {
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
                     [],
                     [ActionType::ReadRepo],
-                ),
+                )
+                .unwrap(),
             )
             .expect("valid nested child");
         assert_eq!(
@@ -815,6 +953,7 @@ mod tests {
         // Tampered restored child that widens back to PushCode (allowed by goal, denied by parent)
         // is caught by validate_against_parent().
         let tampered_json = r#"{
+            "org_id": "org_acme",
             "ticket_id": "ticket_1b",
             "goal_id": "goal_1",
             "project_id": "proj_dispatch",
@@ -835,8 +974,9 @@ mod tests {
             })
         );
 
-        // Omitting `ancestor_ticket_ids` or passing an unknown legacy field fails closed on deserialize.
+        // Omitting `ancestor_ticket_ids` or `org_id` fails closed on deserialize.
         let missing_ancestors_json = r#"{
+            "org_id": "org_acme",
             "ticket_id": "ticket_1b",
             "goal_id": "goal_1",
             "project_id": "proj_dispatch",
@@ -851,6 +991,7 @@ mod tests {
         // Tampered payload with emptied `ancestor_ticket_ids: []` is caught by `validate_restored`
         // when the caller supplies the authoritative persisted parent chain.
         let emptied_ancestors_json = r#"{
+            "org_id": "org_acme",
             "ticket_id": "ticket_1b",
             "goal_id": "goal_1",
             "project_id": "proj_dispatch",
@@ -879,7 +1020,8 @@ mod tests {
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
                     [],
                     [ActionType::ReadRepo],
-                ),
+                )
+                .unwrap(),
             )
             .expect("valid grandchild");
         assert!(matches!(
@@ -917,7 +1059,8 @@ mod tests {
                 [bad_repo.clone()],
                 [TargetEnvironment::production()],
                 [ActionType::ModifyInfrastructure],
-            ),
+            )
+            .unwrap(),
         )
         .expect_err("widening across all dimensions must fail");
         assert_eq!(
@@ -983,49 +1126,43 @@ mod tests {
             ))
         );
 
-        // Production-like detection covers prefixes, suffixes, infixes, numbered tiers, and
-        // compound names containing an unnegated prod segment, while excluding explicit
-        // non-production names (including repeated delimiters like `non--prod` / `pre-.production`).
-        let prod_eu = TargetEnvironment::parse("production-eu").unwrap();
-        let prod_short = TargetEnvironment::parse("prod").unwrap();
-        let us_east_prod = TargetEnvironment::parse("us-east-prod").unwrap();
-        let app_prod = TargetEnvironment::parse("app.prod").unwrap();
-        let prod1 = TargetEnvironment::parse("prod1").unwrap();
-        let prod_preprod_sync = TargetEnvironment::parse("production-preprod-sync").unwrap();
-        let non_prod_prod = TargetEnvironment::parse("non-prod-prod").unwrap();
-        let non_prod = TargetEnvironment::parse("non-prod").unwrap();
-        let non_double_prod = TargetEnvironment::parse("non--prod").unwrap();
-        let pre_dot_production = TargetEnvironment::parse("pre-.production").unwrap();
-        let pre_prod = TargetEnvironment::parse("pre-prod").unwrap();
+        // Explicit `EnvironmentTier` classification handles arbitrary environment names without
+        // regex/prefix heuristics (`prd`, `prd-us-east`, `live`, `prodblue`, `pre-prod`, etc.).
+        let prd = TargetEnvironment::new("prd", EnvironmentTier::Production).unwrap();
+        let prd_us_east =
+            TargetEnvironment::new("prd-us-east", EnvironmentTier::Production).unwrap();
+        let live = TargetEnvironment::new("live", EnvironmentTier::Production).unwrap();
+        let prodblue = TargetEnvironment::new("prodblue", EnvironmentTier::Production).unwrap();
+        let pre_prod = TargetEnvironment::new("pre-prod", EnvironmentTier::Staging).unwrap();
+        let staging_eu = TargetEnvironment::new("staging-eu", EnvironmentTier::Staging).unwrap();
+        let dev_mirror =
+            TargetEnvironment::new("dev-prod-mirror", EnvironmentTier::Development).unwrap();
         let wide_deploy = PolicyScope::new(
             [],
             [
+                TargetEnvironment::local(),
+                TargetEnvironment::development(),
                 TargetEnvironment::staging(),
                 TargetEnvironment::production(),
-                prod_eu.clone(),
-                prod_short.clone(),
-                us_east_prod.clone(),
-                app_prod.clone(),
-                prod1.clone(),
-                prod_preprod_sync.clone(),
-                non_prod_prod.clone(),
-                non_prod.clone(),
-                non_double_prod.clone(),
-                pre_dot_production.clone(),
+                prd.clone(),
+                prd_us_east.clone(),
+                live.clone(),
+                prodblue.clone(),
                 pre_prod.clone(),
+                staging_eu.clone(),
+                dev_mirror.clone(),
             ],
             [ActionType::DeployStaging, ActionType::DeployProduction],
-        );
+        )
+        .unwrap();
         for prod_env in [
             TargetEnvironment::production(),
-            prod_eu,
-            prod_short,
-            us_east_prod,
-            app_prod,
-            prod1,
-            prod_preprod_sync,
-            non_prod_prod,
+            prd,
+            prd_us_east,
+            live,
+            prodblue,
         ] {
+            assert!(prod_env.is_production());
             assert_eq!(
                 wide_deploy.authorizes(&ScopeCheck {
                     action: ActionType::DeployStaging,
@@ -1043,22 +1180,24 @@ mod tests {
                     repository: None,
                     environment: Some(prod_env),
                 })
-                .expect("DeployProduction allowed for production-like environment");
+                .expect("DeployProduction allowed for Production tier environment");
         }
         for non_prod_env in [
+            TargetEnvironment::local(),
+            TargetEnvironment::development(),
             TargetEnvironment::staging(),
-            non_prod,
-            non_double_prod,
-            pre_dot_production,
             pre_prod,
+            staging_eu,
+            dev_mirror,
         ] {
+            assert!(!non_prod_env.is_production());
             wide_deploy
                 .authorizes(&ScopeCheck {
                     action: ActionType::DeployStaging,
                     repository: None,
                     environment: Some(non_prod_env.clone()),
                 })
-                .expect("DeployStaging allowed for non-production environment");
+                .expect("DeployStaging allowed for Development/Staging tier environment");
             assert_eq!(
                 wide_deploy.authorizes(&ScopeCheck {
                     action: ActionType::DeployProduction,
@@ -1072,6 +1211,70 @@ mod tests {
             );
         }
 
+        // Tier spoofing protection: same environment name with a different tier is NOT allowed,
+        // and a single PolicyScope cannot classify the same environment name under two tiers.
+        let canary_staging = TargetEnvironment::new("canary", EnvironmentTier::Staging).unwrap();
+        let canary_prod = TargetEnvironment::new("canary", EnvironmentTier::Production).unwrap();
+        assert_eq!(
+            PolicyScope::new([], [canary_staging.clone(), canary_prod.clone()], []),
+            Err(PolicyError::ConflictingEnvironmentTier {
+                name: "canary".to_string(),
+                first: EnvironmentTier::Staging,
+                second: EnvironmentTier::Production,
+            })
+        );
+        assert!(
+            serde_json::from_str::<PolicyScope>(
+                r#"{
+                    "repositories": [],
+                    "environments": [
+                        {"name": "prod", "tier": "production"},
+                        {"name": "prod", "tier": "staging"}
+                    ],
+                    "actions": ["deploy_staging"]
+                }"#
+            )
+            .is_err()
+        );
+        let staging_only = PolicyScope::new(
+            [],
+            [canary_staging],
+            [ActionType::DeployStaging, ActionType::DeployProduction],
+        )
+        .unwrap();
+        assert_eq!(
+            staging_only.authorizes(&ScopeCheck {
+                action: ActionType::DeployProduction,
+                repository: None,
+                environment: Some(canary_prod.clone()),
+            }),
+            Err(PolicyError::EnvironmentNotAllowed(canary_prod.clone()))
+        );
+        assert!(
+            PolicyScope::new([], [canary_prod], [ActionType::DeployProduction])
+                .unwrap()
+                .validate_narrowing(&staging_only)
+                .is_err()
+        );
+
+        // TargetEnvironment serde enforces explicit tier, normalizes name, and denies unknown fields.
+        let encoded_env = serde_json::to_string(
+            &TargetEnvironment::new("Prd-US-East", EnvironmentTier::Production).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(encoded_env, r#"{"name":"prd-us-east","tier":"production"}"#);
+        let decoded_env: TargetEnvironment = serde_json::from_str(&encoded_env).unwrap();
+        assert_eq!(decoded_env.name(), "prd-us-east");
+        assert_eq!(decoded_env.tier(), EnvironmentTier::Production);
+        assert!(serde_json::from_str::<TargetEnvironment>(r#""production""#).is_err());
+        assert!(serde_json::from_str::<TargetEnvironment>(r#"{"name":"production"}"#).is_err());
+        assert!(
+            serde_json::from_str::<TargetEnvironment>(
+                r#"{"name":"production","tier":"production","extra":true}"#
+            )
+            .is_err()
+        );
+
         let other = PolicyScope::new(
             [RepoIdentifier::parse("acme/dispatch").unwrap()],
             [
@@ -1079,7 +1282,8 @@ mod tests {
                 TargetEnvironment::production(),
             ],
             [ActionType::ReadRepo, ActionType::ModifyInfrastructure],
-        );
+        )
+        .unwrap();
         let intersection = project.scope.intersect(&other);
         assert!(intersection.is_subset_of(&project.scope));
         assert!(intersection.is_subset_of(&other));
@@ -1088,13 +1292,101 @@ mod tests {
             &BTreeSet::from([ActionType::ReadRepo])
         );
 
-        // PolicyScope and GoalScope reject unknown fields on deserialization.
+        // PolicyScope, ProjectPolicy, and GoalScope reject unknown fields on deserialization.
         assert!(serde_json::from_str::<PolicyScope>(r#"{"actions":[],"extra":true}"#).is_err());
         assert!(
-            serde_json::from_str::<GoalScope>(
-                r#"{"goal_id":"g1","project_id":"p1","scope":{},"extra":1}"#
+            serde_json::from_str::<ProjectPolicy>(
+                r#"{"org_id":"o1","project_id":"p1","scope":{},"extra":1}"#
             )
             .is_err()
+        );
+        assert!(
+            serde_json::from_str::<GoalScope>(
+                r#"{"org_id":"o1","goal_id":"g1","project_id":"p1","scope":{},"extra":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn org_id_binding_propagates_and_rejects_cross_org_narrowing_or_tampering() {
+        let project = sample_project_policy();
+        let org_acme = OrgId::new("org_acme").unwrap();
+        let org_other = OrgId::new("org_other").unwrap();
+
+        let goal = GoalScope::derive(
+            GoalId::new("goal_org").unwrap(),
+            &project,
+            project.scope.clone(),
+        )
+        .unwrap();
+        assert_eq!(goal.org_id(), &org_acme);
+        goal.validate_against_project(&project).unwrap();
+
+        let parent = SubtaskScope::derive(
+            TicketId::new("t_parent").unwrap(),
+            &goal,
+            project.scope.clone(),
+        )
+        .unwrap();
+        assert_eq!(parent.org_id(), &org_acme);
+        parent.validate_against_goal(&goal).unwrap();
+
+        let child = parent
+            .narrow_child(TicketId::new("t_child").unwrap(), project.scope.clone())
+            .unwrap();
+        assert_eq!(child.org_id(), &org_acme);
+        child.validate_chain(&[&parent], &goal).unwrap();
+
+        // Cross-org ProjectPolicy rejects GoalScope belonging to a different org.
+        let other_project = ProjectPolicy::new(
+            org_other.clone(),
+            project.project_id.clone(),
+            project.scope.clone(),
+        );
+        assert_eq!(
+            goal.validate_against_project(&other_project),
+            Err(PolicyError::OrgMismatch {
+                expected: org_other.clone(),
+                actual: org_acme.clone(),
+            })
+        );
+
+        // Cross-org GoalScope rejects SubtaskScope belonging to a different org.
+        let other_goal = GoalScope::derive(
+            GoalId::new("goal_org").unwrap(),
+            &other_project,
+            other_project.scope.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            parent.validate_against_goal(&other_goal),
+            Err(PolicyError::OrgMismatch {
+                expected: org_other.clone(),
+                actual: org_acme.clone(),
+            })
+        );
+
+        // Tampered child SubtaskScope claiming another org fails parent validation.
+        let tampered_child_json = r#"{
+            "org_id": "org_other",
+            "ticket_id": "t_child",
+            "goal_id": "goal_org",
+            "project_id": "proj_dispatch",
+            "ancestor_ticket_ids": ["t_parent"],
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo"]
+            }
+        }"#;
+        let tampered_child: SubtaskScope = serde_json::from_str(tampered_child_json).unwrap();
+        assert_eq!(
+            tampered_child.validate_against_parent(&parent),
+            Err(PolicyError::OrgMismatch {
+                expected: org_acme,
+                actual: org_other,
+            })
         );
     }
 }

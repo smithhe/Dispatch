@@ -26,8 +26,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # Keep in sync with rust-toolchain.toml
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
@@ -110,8 +112,10 @@ jobs:
           pnpm --filter @dispatch/web build
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # Keep in sync with rust-toolchain.toml
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache desktop Cargo artifacts

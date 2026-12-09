@@ -105,7 +105,9 @@ pub enum WorkflowError {
     InvalidTransition { from: TicketStage, to: TicketStage },
     #[error("blocked ticket must be unblocked via unblock() to restore its prior stage")]
     MustUnblockFirst,
-    #[error("tickets must transition to Done via complete() so completion gates are enforced")]
+    #[error(
+        "tickets must transition to Done via complete_code_with_gate() or complete_non_code() so completion gates are enforced"
+    )]
     UseCompleteForDone,
     #[error(
         "code tickets cannot use complete_non_code(); a merged PR and verification are required"
@@ -153,8 +155,9 @@ impl TryFrom<RawTicketWorkflow> for TicketWorkflow {
 impl TicketWorkflow {
     /// Creates a new code-ticket workflow in an active non-`Blocked`, non-`Done` stage.
     ///
-    /// Use [`Self::new_blocked`] for blocked tickets, [`Self::complete`] to reach `Done`, or
-    /// [`Self::restore`] when hydrating a persisted workflow record.
+    /// Use [`Self::new_blocked`] for blocked tickets, [`Self::complete_code_with_gate`] or
+    /// [`Self::complete_non_code`] to reach `Done`, or [`Self::restore`] when hydrating a
+    /// persisted workflow record.
     pub fn new(stage: TicketStage) -> Result<Self, WorkflowError> {
         Self::new_with_kind(stage, TicketKind::Code)
     }
@@ -225,8 +228,8 @@ impl TicketWorkflow {
     /// `Backlog <-> Ready <-> InProgress <-> InReview`.
     ///
     /// Transitions into `Blocked` must use [`Self::block`], leaving `Blocked` must use
-    /// [`Self::unblock`], and transitioning to `Done` must use [`Self::complete`],
-    /// [`Self::complete_code_with_gate`], or [`Self::complete_non_code`].
+    /// [`Self::unblock`], and transitioning to `Done` must use
+    /// [`Self::complete_code_with_gate`] or [`Self::complete_non_code`].
     pub fn transition_to(&mut self, target: TicketStage) -> Result<(), WorkflowError> {
         if self.stage == TicketStage::Blocked {
             return Err(WorkflowError::MustUnblockFirst);
@@ -468,6 +471,9 @@ mod tests {
             TicketWorkflow::new(TicketStage::Done),
             Err(WorkflowError::UseCompleteForDone)
         );
+        let done_err = WorkflowError::UseCompleteForDone.to_string();
+        assert!(done_err.contains("complete_code_with_gate()"));
+        assert!(done_err.contains("complete_non_code()"));
 
         let mut backlog = TicketWorkflow::new(TicketStage::Backlog).expect("backlog");
         assert_eq!(
