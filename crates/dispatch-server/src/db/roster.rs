@@ -368,12 +368,9 @@ async fn load_org_roster_in_tx(
             id: org_id.to_string(),
         });
     }
-    let team_rows = sqlx::query(
-        "SELECT id, org_id, name, team_key FROM teams WHERE org_id = $1 ORDER BY id ASC",
-    )
-    .bind(org_id.as_str())
-    .fetch_all(&mut **tx)
-    .await?;
+    // Query and lock `agents` before querying `teams`: because `agents (org_id, team_id)`
+    // references `teams (org_id, id) ON DELETE RESTRICT`, reading `teams` afterwards guarantees
+    // every team referenced by `agent_rows` is visible even under `READ COMMITTED`.
     let agent_sql = if for_update {
         r#"
         SELECT
@@ -398,6 +395,13 @@ async fn load_org_roster_in_tx(
         .bind(org_id.as_str())
         .fetch_all(&mut **tx)
         .await?;
+
+    let team_rows = sqlx::query(
+        "SELECT id, org_id, name, team_key FROM teams WHERE org_id = $1 ORDER BY id ASC",
+    )
+    .bind(org_id.as_str())
+    .fetch_all(&mut **tx)
+    .await?;
 
     hydrate_roster(&org_rows, &team_rows, &agent_rows)
 }

@@ -1129,7 +1129,8 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         Err(DbError::Conflict(_))
     ));
 
-    // 4b2. insert_execution_run rejects truncated ancestor_ticket_ids for nested child ticket.
+    // 4b2. insert_execution_run rejects truncated ancestor_ticket_ids for nested child ticket
+    // and extra ancestors on a root ticket, while accepting the exact persisted parent chain.
     let truncated_child_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_truncated_child").unwrap(),
         org_id.clone(),
@@ -1151,6 +1152,48 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             .await,
         Err(DbError::Conflict(_))
     ));
+
+    let extra_ancestor_root_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_extra_ancestor").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_root.clone(),
+        vec![t_free.clone()],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos
+            .work()
+            .insert_execution_run(&extra_ancestor_root_run)
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+
+    let valid_child_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_child_completed").unwrap(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_child.clone(),
+        vec![t_root.clone()],
+        codex_1.clone(),
+        None,
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    repos
+        .work()
+        .insert_execution_run(&valid_child_run)
+        .await
+        .unwrap();
 
     // 4c. Stale Completed write derived from an old Running snapshot cannot overwrite UnknownHold.
     let stale_complete = ExecutionRecord::from_persisted(
@@ -1194,8 +1237,12 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
 
     // 6. Simulate server restart by rehydrating `ExecutionLocks` directly from PostgreSQL.
     let mut locks: ExecutionLocks = repos.work().rehydrate_execution_locks(true).await.unwrap();
-    assert_eq!(locks.executions().count(), 2);
+    assert_eq!(locks.executions().count(), 3);
     assert_eq!(locks.active_executions().len(), 1);
+    assert_eq!(
+        locks.execution(valid_child_run.execution_id()),
+        Some(&valid_child_run)
+    );
     assert_eq!(
         locks.active_execution_for_agent(&hermes_a),
         Some(active_hold.execution_id())
