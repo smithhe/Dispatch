@@ -280,7 +280,7 @@ impl RosterRepository {
         };
         let org_id = OrgId::new(org_row.try_get::<String, _>("org_id")?)?;
 
-        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
             .bind(org_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
@@ -382,7 +382,7 @@ async fn load_org_roster_in_tx(
         FROM agents
         WHERE org_id = $1
         ORDER BY id ASC
-        FOR UPDATE
+        FOR NO KEY UPDATE
         "#
     } else {
         r#"

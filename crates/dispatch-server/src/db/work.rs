@@ -1,5 +1,7 @@
 //! Goals, routines, tickets, execution runs, stop controls, and startup lock rehydration.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use dispatch_core::execution::{PersistedExecutionState, PersistedTicketBinding};
 use dispatch_core::{
@@ -490,10 +492,68 @@ impl WorkRepository {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Inserts a new [`ExecutionRecord`]. PostgreSQL partial unique indexes fail closed with
-    /// [`DbError::ActiveExecutionConflict`] if the agent, ticket, or shared host already holds
-    /// an active (`Running`, `Cancelling`, or `UnknownHold`) execution.
+    /// Inserts a new [`ExecutionRecord`] inside a transaction, verifying `ancestor_ticket_ids`
+    /// against the authoritative persisted `tickets.parent_ticket_id` chain (`FOR SHARE`).
+    /// PostgreSQL partial unique indexes fail closed with [`DbError::ActiveExecutionConflict`] if
+    /// the agent, ticket, or shared host already holds an active (`Running`, `Cancelling`, or
+    /// `UnknownHold`) execution.
     pub async fn insert_execution_run(&self, record: &ExecutionRecord) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        // Walk and lock (`FOR SHARE`) the authoritative ticket ancestry chain in `tickets` so
+        // persisted `ancestor_ticket_ids` always matches the durable hierarchy (preventing
+        // startup `rehydrate_execution_locks` failures from truncated or stale chains).
+        let mut authoritative_ancestors: Vec<TicketId> = Vec::new();
+        let mut visited: BTreeSet<TicketId> = BTreeSet::new();
+        let mut cursor = Some(record.ticket_id().clone());
+        while let Some(current_id) = cursor {
+            if !visited.insert(current_id.clone()) {
+                return Err(ExecutionError::TicketParentCycle {
+                    ticket_id: record.ticket_id().clone(),
+                    ancestor_ticket_id: current_id,
+                }
+                .into());
+            }
+            let row = sqlx::query(
+                r#"
+                SELECT parent_ticket_id
+                FROM tickets
+                WHERE id = $1 AND org_id = $2 AND goal_id = $3
+                FOR SHARE
+                "#,
+            )
+            .bind(current_id.as_str())
+            .bind(record.org_id().as_str())
+            .bind(record.goal_id().as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(row) = row else {
+                return Err(DbError::Conflict(format!(
+                    "ticket `{current_id}` does not exist under org `{}` and goal `{}`",
+                    record.org_id(),
+                    record.goal_id()
+                )));
+            };
+            let parent = row
+                .try_get::<Option<String>, _>("parent_ticket_id")?
+                .map(TicketId::new)
+                .transpose()?;
+            if let Some(ref parent_id) = parent {
+                authoritative_ancestors.push(parent_id.clone());
+            }
+            cursor = parent;
+        }
+
+        if authoritative_ancestors.as_slice() != record.ancestor_ticket_ids() {
+            return Err(DbError::Conflict(format!(
+                "execution `{}` ancestor_ticket_ids {:?} do not match persisted ticket hierarchy {:?}",
+                record.execution_id(),
+                record.ancestor_ticket_ids(),
+                authoritative_ancestors
+            )));
+        }
+
         let ancestors: Vec<String> = record
             .ancestor_ticket_ids()
             .iter()
@@ -532,9 +592,11 @@ impl WorkRepository {
         .bind(record.hold_reason())
         .bind(record.reconciliation_note())
         .bind(finished_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
+
+        tx.commit().await?;
         Ok(())
     }
 

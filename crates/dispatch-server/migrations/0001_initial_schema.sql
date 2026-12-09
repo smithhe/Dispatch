@@ -251,6 +251,9 @@ CREATE TABLE execution_runs (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at TIMESTAMPTZ,
     UNIQUE (org_id, id),
+    UNIQUE (org_id, goal_id, id),
+    UNIQUE (org_id, ticket_id, id),
+    UNIQUE (org_id, goal_id, ticket_id, id),
     FOREIGN KEY (org_id, goal_id) REFERENCES goals (org_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, goal_id, ticket_id) REFERENCES tickets (org_id, goal_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, agent_id) REFERENCES agents (org_id, id) ON DELETE RESTRICT,
@@ -334,8 +337,13 @@ CREATE TABLE decision_cards (
     FOREIGN KEY (org_id, project_id) REFERENCES project_policies (org_id, project_id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, goal_id) REFERENCES goals (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, ticket_id) REFERENCES tickets (org_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, project_id, goal_id, ticket_id) REFERENCES tickets (org_id, project_id, goal_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, requested_by) REFERENCES agents (org_id, id) ON DELETE RESTRICT,
-    CHECK (payload->>'kind' = card_kind),
+    CHECK (
+        jsonb_typeof(payload) = 'object'
+        AND payload->>'kind' IS NOT NULL
+        AND payload->>'kind' = card_kind
+    ),
     CHECK ((resolution IS NULL) = (resolved_at IS NULL))
 );
 
@@ -365,7 +373,10 @@ CREATE TABLE pending_questions (
     FOREIGN KEY (org_id, project_id) REFERENCES project_policies (org_id, project_id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, goal_id) REFERENCES goals (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, ticket_id) REFERENCES tickets (org_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, project_id, goal_id, ticket_id) REFERENCES tickets (org_id, project_id, goal_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, execution_id) REFERENCES execution_runs (org_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, goal_id, execution_id) REFERENCES execution_runs (org_id, goal_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, ticket_id, execution_id) REFERENCES execution_runs (org_id, ticket_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, decision_card_id) REFERENCES decision_cards (org_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, asked_by) REFERENCES agents (org_id, id) ON DELETE RESTRICT,
     CHECK (
@@ -446,10 +457,12 @@ CREATE TABLE artifact_references (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at TIMESTAMPTZ,
     FOREIGN KEY (org_id, project_id) REFERENCES project_policies (org_id, project_id) ON DELETE RESTRICT,
-    FOREIGN KEY (org_id, goal_id) REFERENCES goals (org_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, project_id, goal_id) REFERENCES goals (org_id, project_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, ticket_id) REFERENCES tickets (org_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, project_id, goal_id, ticket_id) REFERENCES tickets (org_id, project_id, goal_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, execution_id) REFERENCES execution_runs (org_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, goal_id, execution_id) REFERENCES execution_runs (org_id, goal_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, ticket_id, execution_id) REFERENCES execution_runs (org_id, ticket_id, id) ON DELETE RESTRICT,
     CHECK (goal_id IS NULL OR project_id IS NOT NULL)
 );
 

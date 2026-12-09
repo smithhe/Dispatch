@@ -180,10 +180,12 @@ impl DecisionRepository {
                 title, payload, resolution
             FROM decision_cards
             WHERE id = $1
+              AND org_id = $2
             FOR UPDATE
             "#,
         )
         .bind(card.id().as_str())
+        .bind(card.org_id().as_str())
         .fetch_optional(&mut *tx)
         .await?;
 
@@ -191,12 +193,8 @@ impl DecisionRepository {
             return Ok(false);
         };
         let stored = map_decision_card_row(&existing_row)?;
-        if stored.resolution().is_some() {
-            return Ok(false);
-        }
 
-        if stored.org_id() != card.org_id()
-            || stored.project_id() != card.project_id()
+        if stored.project_id() != card.project_id()
             || stored.goal_id() != card.goal_id()
             || stored.ticket_id() != card.ticket_id()
             || stored.requested_by() != card.requested_by()
@@ -207,6 +205,10 @@ impl DecisionRepository {
                 "decision card `{}` immutable fields do not match persisted row",
                 card.id()
             )));
+        }
+
+        if stored.resolution().is_some() {
+            return Ok(false);
         }
 
         // Re-validate the resolution against the authoritative persisted card payload and metadata.
