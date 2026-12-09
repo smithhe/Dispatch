@@ -12,7 +12,9 @@ use crate::policy::{RepoIdentifier, TargetEnvironment};
 pub enum DecisionError {
     #[error("{field} must not be empty")]
     EmptyField { field: &'static str },
-    #[error("operator identity must not contain control characters")]
+    #[error(
+        "operator identity must contain only printable ASCII characters without control chars or whitespace"
+    )]
     InvalidOperatorId,
     #[error("decision card {0} is already resolved")]
     AlreadyResolved(DecisionCardId),
@@ -68,7 +70,7 @@ pub struct OperatorId(String);
 impl OperatorId {
     pub fn new(raw: impl Into<String>) -> Result<Self, DecisionError> {
         let raw = raw.into();
-        if raw.chars().any(char::is_control) {
+        if raw.bytes().any(|b| b.is_ascii_control() || !b.is_ascii()) {
             return Err(DecisionError::InvalidOperatorId);
         }
         let trimmed = raw.trim();
@@ -76,6 +78,9 @@ impl OperatorId {
             return Err(DecisionError::EmptyField {
                 field: "resolved_by",
             });
+        }
+        if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(DecisionError::InvalidOperatorId);
         }
         Ok(Self(trimmed.to_string()))
     }
@@ -1204,15 +1209,24 @@ mod tests {
             })
         );
 
-        // OperatorId trims whitespace on construction and rejects control chars.
+        // OperatorId trims whitespace on construction and rejects control/non-ASCII/format chars.
         let op = DecisionActor::operator("  alice  ").unwrap();
         assert_eq!(op.as_str(), "alice");
         let op_json = serde_json::to_string(&op).unwrap();
         assert_eq!(serde_json::from_str::<DecisionActor>(&op_json).unwrap(), op);
-        assert_eq!(
-            DecisionActor::operator("alice\n"),
-            Err(DecisionError::InvalidOperatorId)
-        );
+        for bad_op in [
+            "alice\n",
+            "agent_infra\u{200b}",
+            "\u{feff}agent_infra",
+            "agent\u{202e}infra",
+            "alice bob",
+        ] {
+            assert_eq!(
+                DecisionActor::operator(bad_op),
+                Err(DecisionError::InvalidOperatorId),
+                "expected operator {bad_op:?} to be rejected"
+            );
+        }
 
         // Expired resolution carrying `resolved_by` must be rejected on deserialization.
         let expired_with_actor = r#"{
