@@ -1,0 +1,824 @@
+//! Mandatory, deterministic secret and token redaction pipeline for Dispatch artifacts.
+//!
+//! Every text/log/JSON artifact passes through [`Redactor`] **before** SHA-256 hashing or upload
+//! to private object storage, and before any diagnostic metadata or backend error is logged.
+//!
+//! All detectors operate on the original input text and emit byte spans that are merged before a
+//! single replacement pass. Span merging prevents partial-prefix `[REDACTED]` suffix collisions
+//! (for example `Bearer lin_oauth_abc.def.ghi` or `https://user:ghp_secret@host`), guarantees
+//! linear-time execution, and makes re-redaction of already-scrubbed content idempotent.
+
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+/// Canonical replacement marker substituted for every detected secret span.
+pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Categories of sensitive credentials detected and scrubbed by [`Redactor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactionCategory {
+    ExtraSecret,
+    AuthorizationHeader,
+    CookieHeader,
+    DispatchToken,
+    LinearToken,
+    GitHubToken,
+    ProviderApiKey,
+    CloudCredential,
+    Jwt,
+    PemPrivateKey,
+    UrlUserinfo,
+    SensitiveQueryParam,
+}
+
+/// Errors returned when raw bytes cannot be safely inspected for text redaction.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RedactionError {
+    #[error("payload is not valid UTF-8 and cannot be safely redacted as text")]
+    InvalidUtf8,
+}
+
+/// Output of running [`Redactor`] on an artifact payload.
+///
+/// [`fmt::Debug`] intentionally omits payload bytes so callers cannot accidentally flood logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactionResult {
+    pub redacted_bytes: Vec<u8>,
+    pub redaction_count: usize,
+    pub redacted_categories: Vec<RedactionCategory>,
+}
+
+impl RedactionResult {
+    /// Returns the redacted bytes viewed as UTF-8 text.
+    pub fn redacted_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.redacted_bytes)
+    }
+}
+
+impl fmt::Debug for RedactionResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactionResult")
+            .field("redacted_bytes_len", &self.redacted_bytes.len())
+            .field("redaction_count", &self.redaction_count)
+            .field("redacted_categories", &self.redacted_categories)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RedactionSpan {
+    start: usize,
+    end: usize,
+    category: RedactionCategory,
+}
+
+/// Deterministic secret/token redactor with optional caller-supplied extra secrets.
+///
+/// Extra secrets are stored in [`Zeroizing`] buffers and never printed in [`fmt::Debug`].
+#[derive(Clone, Default)]
+pub struct Redactor {
+    extra_secrets: Vec<Zeroizing<String>>,
+}
+
+impl fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Redactor")
+            .field("extra_secrets_count", &self.extra_secrets.len())
+            .finish()
+    }
+}
+
+impl Redactor {
+    /// Creates a redactor with all built-in credential detectors enabled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a redactor with built-in detectors plus caller-supplied raw secret strings.
+    pub fn with_extra_secrets<I, S>(secrets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut redactor = Self::new();
+        for secret in secrets {
+            redactor.push_extra_secret(secret);
+        }
+        redactor
+    }
+
+    /// Registers an additional raw secret value to scrub verbatim from any redacted payload.
+    pub fn push_extra_secret(&mut self, secret: impl Into<String>) {
+        let raw = secret.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER {
+            return;
+        }
+        let candidate = Zeroizing::new(trimmed.to_string());
+        if !self
+            .extra_secrets
+            .iter()
+            .any(|existing| existing.as_str() == candidate.as_str())
+        {
+            self.extra_secrets.push(candidate);
+        }
+    }
+
+    /// Runs the mandatory secret/token redaction pipeline on UTF-8 text.
+    pub fn redact_str(&self, input: &str) -> RedactionResult {
+        let mut spans = Vec::new();
+
+        collect_extra_secret_spans(input, &self.extra_secrets, &mut spans);
+        collect_pem_private_key_spans(input, &mut spans);
+        collect_authorization_spans(input, &mut spans);
+        collect_cookie_spans(input, &mut spans);
+        collect_prefixed_token_spans(input, &mut spans);
+        collect_cloud_credential_spans(input, &mut spans);
+        collect_jwt_spans(input, &mut spans);
+        collect_url_userinfo_spans(input, &mut spans);
+        collect_sensitive_query_param_spans(input, &mut spans);
+
+        spans.retain(|span| {
+            span.start < span.end
+                && span.end <= input.len()
+                && input.is_char_boundary(span.start)
+                && input.is_char_boundary(span.end)
+                && &input[span.start..span.end] != REDACTED_PLACEHOLDER
+        });
+
+        if spans.is_empty() {
+            return RedactionResult {
+                redacted_bytes: input.as_bytes().to_vec(),
+                redaction_count: 0,
+                redacted_categories: Vec::new(),
+            };
+        }
+
+        spans.sort_unstable_by_key(|span| (span.start, Reverse(span.end)));
+
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        let mut categories = BTreeSet::new();
+
+        for span in spans {
+            categories.insert(span.category);
+            if let Some((_, cur_end)) = merged.last_mut()
+                && span.start <= *cur_end
+            {
+                if span.end > *cur_end {
+                    *cur_end = span.end;
+                }
+            } else {
+                merged.push((span.start, span.end));
+            }
+        }
+
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0;
+        for &(start, end) in &merged {
+            out.push_str(&input[cursor..start]);
+            out.push_str(REDACTED_PLACEHOLDER);
+            cursor = end;
+        }
+        out.push_str(&input[cursor..]);
+
+        RedactionResult {
+            redacted_bytes: out.into_bytes(),
+            redaction_count: merged.len(),
+            redacted_categories: categories.into_iter().collect(),
+        }
+    }
+
+    /// Validates that `bytes` is UTF-8 and runs [`Self::redact_str`], failing closed on invalid
+    /// UTF-8 so uninspectable binary payloads can never silently bypass text redaction.
+    pub fn redact_utf8_bytes(&self, bytes: &[u8]) -> Result<RedactionResult, RedactionError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| RedactionError::InvalidUtf8)?;
+        Ok(self.redact_str(text))
+    }
+
+    /// Recursively redacts all string leaves inside a JSON value (for metadata persistence and
+    /// structured diagnostic logging).
+    pub fn redact_json_value(&self, value: &Value) -> (Value, usize, BTreeSet<RedactionCategory>) {
+        let mut total_count = 0;
+        let mut categories = BTreeSet::new();
+        let redacted = self.redact_json_inner(value, &mut total_count, &mut categories);
+        (redacted, total_count, categories)
+    }
+
+    fn redact_json_inner(
+        &self,
+        value: &Value,
+        total_count: &mut usize,
+        categories: &mut BTreeSet<RedactionCategory>,
+    ) -> Value {
+        match value {
+            Value::String(text) => {
+                let res = self.redact_str(text);
+                *total_count += res.redaction_count;
+                categories.extend(res.redacted_categories.iter().copied());
+                let scrubbed = String::from_utf8(res.redacted_bytes)
+                    .expect("redacting valid UTF-8 always yields valid UTF-8");
+                Value::String(scrubbed)
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| self.redact_json_inner(item, total_count, categories))
+                    .collect(),
+            ),
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        let key_res = self.redact_str(k);
+                        *total_count += key_res.redaction_count;
+                        categories.extend(key_res.redacted_categories.iter().copied());
+                        let scrubbed_key = String::from_utf8(key_res.redacted_bytes)
+                            .expect("redacting valid UTF-8 always yields valid UTF-8");
+                        let scrubbed_val = self.redact_json_inner(v, total_count, categories);
+                        (scrubbed_key, scrubbed_val)
+                    })
+                    .collect(),
+            ),
+            primitive => primitive.clone(),
+        }
+    }
+}
+
+fn collect_extra_secret_spans(
+    input: &str,
+    extra_secrets: &[Zeroizing<String>],
+    spans: &mut Vec<RedactionSpan>,
+) {
+    for secret in extra_secrets {
+        let needle = secret.as_str();
+        if needle.is_empty() {
+            continue;
+        }
+        for (start, matched) in input.match_indices(needle) {
+            spans.push(RedactionSpan {
+                start,
+                end: start + matched.len(),
+                category: RedactionCategory::ExtraSecret,
+            });
+        }
+    }
+}
+
+static PEM_FULL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+    )
+    .expect("valid PEM full regex")
+});
+
+static PEM_TRUNCATED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\r?\n|\\r\\n|\\n)(?:[A-Za-z0-9+/=]{16,}[ \t]*|Proc-Type:[^\r\n\\]*|DEK-Info:[^\r\n\\]*|[ \t]*))+",
+    )
+    .expect("valid PEM truncated regex")
+});
+
+fn collect_pem_private_key_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    for mat in PEM_FULL_RE.find_iter(input) {
+        spans.push(RedactionSpan {
+            start: mat.start(),
+            end: mat.end(),
+            category: RedactionCategory::PemPrivateKey,
+        });
+    }
+    for mat in PEM_TRUNCATED_RE.find_iter(input) {
+        spans.push(RedactionSpan {
+            start: mat.start(),
+            end: mat.end(),
+            category: RedactionCategory::PemPrivateKey,
+        });
+    }
+}
+
+static AUTH_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:"(?:proxy-)?authorization"|'(?:proxy-)?authorization'|\b(?:proxy-)?authorization)[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
+    )
+    .expect("valid quoted authorization regex")
+});
+
+static AUTH_HEADER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:proxy-)?authorization(?:[ \t]|\\t)*:(?:[ \t]|\\t)*")
+        .expect("valid authorization header prefix regex")
+});
+
+static SENSITIVE_HEADER_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)"|'(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)'|\b(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf))[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
+    )
+    .expect("valid quoted sensitive header regex")
+});
+
+static SENSITIVE_HEADER_UNQUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)(?:[ \t]|\\t)*:(?:[ \t]|\\t)*",
+    )
+    .expect("valid unquoted sensitive header regex")
+});
+
+static AUTH_SCHEME_IN_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(bearer|basic|token|digest|negotiate|apikey|api-key|aws4-hmac-sha256)(?:[ \t]+|\\[tnr]+|(?:\r?\n[ \t]+)+)+",
+    )
+    .expect("valid auth scheme regex")
+});
+
+static STANDALONE_BASIC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)basic(?:[ \t]+|\\t+)([A-Za-z0-9+/]{12,}={0,2}|[A-Za-z0-9+/]{4,}={1,2})(?:$|[\s"',;}\)>]|\\[nrt"])"#,
+    )
+    .expect("valid standalone basic regex")
+});
+
+fn is_token_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(byte, b'"' | b'\'' | b',' | b';' | b'}' | b')' | b'>' | b'<')
+}
+
+fn is_valid_token_start(bytes: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let prev = bytes[start - 1];
+    if !(prev.is_ascii_alphanumeric() || prev == b'_') {
+        return true;
+    }
+    start >= 2 && bytes[start - 2] == b'\\' && matches!(prev, b'n' | b'r' | b't')
+}
+
+fn scan_token_len(rest: &[u8]) -> usize {
+    let mut len = 0;
+    while len < rest.len() {
+        let b = rest[len];
+        if is_token_delimiter(b) {
+            break;
+        }
+        if b == b'\\' && matches!(rest.get(len + 1), Some(b'n' | b'r' | b't' | b'"' | b'\'')) {
+            break;
+        }
+        len += 1;
+    }
+    len
+}
+
+fn consume_ows_len(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        } else if bytes[pos] == b'\\' && matches!(bytes.get(pos + 1), Some(b't' | b'n' | b'r')) {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    pos - start
+}
+
+fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    // 1. Quoted Authorization header/JSON field values.
+    for caps in AUTH_QUOTED_RE.captures_iter(input) {
+        let Some(val_match) = caps.get(1).or_else(|| caps.get(2)) else {
+            continue;
+        };
+        let val = val_match.as_str();
+        if let Some(scheme_match) = AUTH_SCHEME_IN_VALUE_RE.find(val) {
+            let cred_start = val_match.start() + scheme_match.end();
+            if cred_start < val_match.end() {
+                spans.push(RedactionSpan {
+                    start: cred_start,
+                    end: val_match.end(),
+                    category: RedactionCategory::AuthorizationHeader,
+                });
+            }
+        } else {
+            spans.push(RedactionSpan {
+                start: val_match.start(),
+                end: val_match.end(),
+                category: RedactionCategory::AuthorizationHeader,
+            });
+        }
+    }
+
+    // 2. Unquoted HTTP `Authorization:` / `Proxy-Authorization:` headers (including opaque tokens
+    //    without a `Bearer`/`Basic` prefix and RFC 9110 tab OWS).
+    let bytes = input.as_bytes();
+    for mat in AUTH_HEADER_PREFIX_RE.find_iter(input) {
+        if !is_valid_token_start(bytes, mat.start()) {
+            continue;
+        }
+        let rest = &input[mat.end()..];
+        let first_byte = match rest.as_bytes().first() {
+            Some(b) => *b,
+            None => continue,
+        };
+        if matches!(first_byte, b'"' | b'\'' | b'\r' | b'\n') {
+            continue;
+        }
+        if let Some(scheme_caps) = AUTH_SCHEME_IN_VALUE_RE.captures(rest) {
+            let scheme = scheme_caps.get(1).map_or("", |m| m.as_str());
+            let scheme_end = scheme_caps.get(0).map_or(0, |m| m.end());
+            let after_scheme = &rest[scheme_end..];
+            let cred_start = mat.end() + scheme_end;
+            if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {
+                let len = after_scheme
+                    .bytes()
+                    .take_while(|b| !matches!(b, b'\r' | b'\n' | b'"' | b'\''))
+                    .count();
+                if len > 0 {
+                    spans.push(RedactionSpan {
+                        start: cred_start,
+                        end: cred_start + len,
+                        category: RedactionCategory::AuthorizationHeader,
+                    });
+                }
+            } else {
+                let token_len = scan_token_len(after_scheme.as_bytes());
+                if token_len > 0 {
+                    let candidate = &after_scheme[..token_len];
+                    let trailing_ows = consume_ows_len(after_scheme.as_bytes(), token_len);
+                    // Guard against `Authorization: Bearer \nBearer <real_token>`.
+                    if !(candidate.eq_ignore_ascii_case("bearer") && trailing_ows > 0) {
+                        spans.push(RedactionSpan {
+                            start: cred_start,
+                            end: cred_start + token_len,
+                            category: RedactionCategory::AuthorizationHeader,
+                        });
+                    }
+                }
+            }
+        } else {
+            // Opaque non-prefixed credential (e.g., `Authorization: opaque_secret_123`).
+            let token_len = scan_token_len(rest.as_bytes());
+            if token_len > 0 {
+                spans.push(RedactionSpan {
+                    start: mat.end(),
+                    end: mat.end() + token_len,
+                    category: RedactionCategory::AuthorizationHeader,
+                });
+            }
+        }
+    }
+
+    // 3. Additional sensitive API/auth headers (`X-Api-Key`, `X-Auth-Token`, `X-Amz-Security-Token`, etc.).
+    for caps in SENSITIVE_HEADER_QUOTED_RE.captures_iter(input) {
+        if let Some(val) = caps.get(1).or_else(|| caps.get(2)) {
+            spans.push(RedactionSpan {
+                start: val.start(),
+                end: val.end(),
+                category: RedactionCategory::AuthorizationHeader,
+            });
+        }
+    }
+    for mat in SENSITIVE_HEADER_UNQUOTED_RE.find_iter(input) {
+        if !is_valid_token_start(bytes, mat.start()) {
+            continue;
+        }
+        let rest = &input[mat.end()..];
+        let first_byte = match rest.as_bytes().first() {
+            Some(b) => *b,
+            None => continue,
+        };
+        if matches!(first_byte, b'"' | b'\'' | b'\r' | b'\n') {
+            continue;
+        }
+        let token_len = scan_token_len(rest.as_bytes());
+        if token_len > 0 {
+            spans.push(RedactionSpan {
+                start: mat.end(),
+                end: mat.end() + token_len,
+                category: RedactionCategory::AuthorizationHeader,
+            });
+        }
+    }
+
+    // 4. Standalone `Bearer <token>` (including RFC 9110 tab OWS `Bearer\t<tok>`, JSON-escaped
+    //    `Bearer\\t<tok>`, and `obs-fold`).
+    collect_standalone_bearer_spans(input, spans);
+
+    // 5. Standalone `Basic <base64>` values.
+    for caps in STANDALONE_BASIC_RE.captures_iter(input) {
+        if let Some(whole) = caps.get(0)
+            && is_valid_token_start(bytes, whole.start())
+            && let Some(val) = caps.get(1)
+        {
+            spans.push(RedactionSpan {
+                start: val.start(),
+                end: val.end(),
+                category: RedactionCategory::AuthorizationHeader,
+            });
+        }
+    }
+}
+
+fn collect_standalone_bearer_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    const BEARER: &[u8] = b"bearer";
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i + BEARER.len() < bytes.len() {
+        if is_valid_token_start(bytes, i) && bytes[i..i + BEARER.len()].eq_ignore_ascii_case(BEARER)
+        {
+            let ows_len = consume_ows_len(bytes, i + BEARER.len());
+            if ows_len == 0 {
+                i += 1;
+                continue;
+            }
+            let token_start = i + BEARER.len() + ows_len;
+            let token_len = scan_token_len(&bytes[token_start..]);
+            if token_len > 0 {
+                let candidate = &input[token_start..token_start + token_len];
+                let after = token_start + token_len;
+                // Do not swallow a consecutive `Bearer` keyword in `Bearer \nBearer <tok>`.
+                if candidate.eq_ignore_ascii_case("bearer") && consume_ows_len(bytes, after) > 0 {
+                    i = token_start;
+                    continue;
+                }
+                spans.push(RedactionSpan {
+                    start: token_start,
+                    end: after,
+                    category: RedactionCategory::AuthorizationHeader,
+                });
+                i = after;
+                continue;
+            }
+            i = token_start;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+static COOKIE_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:"(set-cookie|cookie)"|'(set-cookie|cookie)'|\b(set-cookie|cookie))[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
+    )
+    .expect("valid quoted cookie regex")
+});
+
+static COOKIE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(set-cookie|cookie)(?:[ \t]|\\t)*:(?:[ \t]|\\t)*([^\r\n"'}]+)"#)
+        .expect("valid cookie header regex")
+});
+
+fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    let bytes = input.as_bytes();
+    for caps in COOKIE_QUOTED_RE.captures_iter(input) {
+        let name = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .map_or("", |m| m.as_str());
+        let Some(val) = caps.get(4).or_else(|| caps.get(5)) else {
+            continue;
+        };
+        collect_cookie_value_spans(
+            val.as_str(),
+            val.start(),
+            name.eq_ignore_ascii_case("set-cookie"),
+            spans,
+        );
+    }
+
+    for caps in COOKIE_HEADER_RE.captures_iter(input) {
+        let Some(whole) = caps.get(0) else {
+            continue;
+        };
+        if !is_valid_token_start(bytes, whole.start()) {
+            continue;
+        }
+        let name = caps.get(1).map_or("", |m| m.as_str());
+        let Some(val) = caps.get(2) else {
+            continue;
+        };
+        // Stop before a JSON-escaped newline/carriage-return inside a JSON string field.
+        let raw_val = val.as_str();
+        let line_end = raw_val
+            .find("\\n")
+            .into_iter()
+            .chain(raw_val.find("\\r"))
+            .min()
+            .unwrap_or(raw_val.len());
+        collect_cookie_value_spans(
+            &raw_val[..line_end],
+            val.start(),
+            name.eq_ignore_ascii_case("set-cookie"),
+            spans,
+        );
+    }
+}
+
+fn collect_cookie_value_spans(
+    header_val: &str,
+    base_offset: usize,
+    is_set_cookie: bool,
+    spans: &mut Vec<RedactionSpan>,
+) {
+    let mut offset = 0;
+    for (idx, segment) in header_val.split(';').enumerate() {
+        if is_set_cookie && idx > 0 {
+            break;
+        }
+        let seg_start = base_offset + offset;
+        let trimmed_leading = segment.trim_start();
+        let leading_ws = segment.len() - trimmed_leading.len();
+
+        if let Some(eq_pos) = trimmed_leading.find('=') {
+            let after_eq = &trimmed_leading[eq_pos + 1..];
+            let val_len = scan_token_len(after_eq.as_bytes());
+            if val_len > 0 {
+                let start = seg_start + leading_ws + eq_pos + 1;
+                spans.push(RedactionSpan {
+                    start,
+                    end: start + val_len,
+                    category: RedactionCategory::CookieHeader,
+                });
+            }
+        } else if idx == 0 {
+            let token_len = scan_token_len(trimmed_leading.as_bytes());
+            if token_len > 0 {
+                let start = seg_start + leading_ws;
+                spans.push(RedactionSpan {
+                    start,
+                    end: start + token_len,
+                    category: RedactionCategory::CookieHeader,
+                });
+            }
+        }
+
+        offset += segment.len() + 1;
+    }
+}
+
+static DISPATCH_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"dsp_(?:sess|own|wrk|csrf|tx|fv)_[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*")
+        .expect("valid dispatch token regex")
+});
+
+static LINEAR_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"lin_(?:api|oauth)_[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*")
+        .expect("valid linear token regex")
+});
+
+static GITHUB_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*")
+        .expect("valid github token regex")
+});
+
+static PROVIDER_NAMED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:sk-(?:ant|proj|svcacct|admin|live|test)-[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*|AIza[0-9A-Za-z_-]{35}\b|xox[baprs]-[0-9A-Za-z-]{10,}\b)",
+    )
+    .expect("valid named provider key regex")
+});
+
+static PROVIDER_GENERIC_SK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"sk-[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]+)*").expect("valid generic sk key regex")
+});
+
+fn collect_prefixed_token_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    let bytes = input.as_bytes();
+    for (re, category) in [
+        (&*DISPATCH_TOKEN_RE, RedactionCategory::DispatchToken),
+        (&*LINEAR_TOKEN_RE, RedactionCategory::LinearToken),
+        (&*GITHUB_TOKEN_RE, RedactionCategory::GitHubToken),
+        (&*PROVIDER_NAMED_KEY_RE, RedactionCategory::ProviderApiKey),
+        (&*PROVIDER_GENERIC_SK_RE, RedactionCategory::ProviderApiKey),
+    ] {
+        for mat in re.find_iter(input) {
+            if is_valid_token_start(bytes, mat.start()) {
+                spans.push(RedactionSpan {
+                    start: mat.start(),
+                    end: mat.end(),
+                    category,
+                });
+            }
+        }
+    }
+}
+
+static AWS_ACCESS_KEY_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b").expect("valid aws access key id regex")
+});
+
+static B2_APPLICATION_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"K00[0-9][A-Za-z0-9+/=_-]{20,}\b").expect("valid b2 application key regex")
+});
+
+static AWS_SIGV4_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bCredential=([A-Za-z0-9_+/=-]{8,})/").expect("valid sigv4 credential regex")
+});
+
+static CLOUD_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:"(?:object_store_(?:access_key_id|secret_access_key)|aws_(?:access_key_id|secret_access_key|session_token)|b2_(?:application_key|application_key_id)|secret_access_key|access_key_id|application_key|client_secret)"|'(?:object_store_(?:access_key_id|secret_access_key)|aws_(?:access_key_id|secret_access_key|session_token)|b2_(?:application_key|application_key_id)|secret_access_key|access_key_id|application_key|client_secret)'|\b(?:object_store_(?:access_key_id|secret_access_key)|aws_(?:access_key_id|secret_access_key|session_token)|b2_(?:application_key|application_key_id)|secret_access_key|access_key_id|application_key|client_secret))[ \t]*[:=][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;}\)>&#\\]+))"#,
+    )
+    .expect("valid cloud assignment regex")
+});
+
+fn collect_cloud_credential_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    let bytes = input.as_bytes();
+    for mat in AWS_ACCESS_KEY_ID_RE.find_iter(input) {
+        if is_valid_token_start(bytes, mat.start()) {
+            spans.push(RedactionSpan {
+                start: mat.start(),
+                end: mat.end(),
+                category: RedactionCategory::CloudCredential,
+            });
+        }
+    }
+    for mat in B2_APPLICATION_KEY_RE.find_iter(input) {
+        if is_valid_token_start(bytes, mat.start()) {
+            spans.push(RedactionSpan {
+                start: mat.start(),
+                end: mat.end(),
+                category: RedactionCategory::CloudCredential,
+            });
+        }
+    }
+    for caps in AWS_SIGV4_CREDENTIAL_RE.captures_iter(input) {
+        if let Some(val) = caps.get(1) {
+            spans.push(RedactionSpan {
+                start: val.start(),
+                end: val.end(),
+                category: RedactionCategory::CloudCredential,
+            });
+        }
+    }
+    for caps in CLOUD_ASSIGNMENT_RE.captures_iter(input) {
+        if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
+            spans.push(RedactionSpan {
+                start: val.start(),
+                end: val.end(),
+                category: RedactionCategory::CloudCredential,
+            });
+        }
+    }
+}
+
+static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
+        .expect("valid jwt regex")
+});
+
+fn collect_jwt_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    let bytes = input.as_bytes();
+    for mat in JWT_RE.find_iter(input) {
+        if is_valid_token_start(bytes, mat.start()) {
+            spans.push(RedactionSpan {
+                start: mat.start(),
+                end: mat.end(),
+                category: RedactionCategory::Jwt,
+            });
+        }
+    }
+}
+
+static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,15}://([^/\s@"'<>\\]*:[^/\s@"'<>\\]+)@"#)
+        .expect("valid url userinfo regex")
+});
+
+fn collect_url_userinfo_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    for caps in URL_USERINFO_RE.captures_iter(input) {
+        if let Some(val) = caps.get(1) {
+            spans.push(RedactionSpan {
+                start: val.start(),
+                end: val.end(),
+                category: RedactionCategory::UrlUserinfo,
+            });
+        }
+    }
+}
+
+static SENSITIVE_QUERY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)[?&](?:access_token|refresh_token|id_token|token|auth_token|api_key|apikey|secret|client_secret|code|code_verifier|session_token|password|passwd|pwd|signature|sig|x-amz-signature|x-amz-security-token|x-amz-credential|awsaccesskeyid|x-goog-signature|x-goog-credential|authorization)=([^&#\s"'<>}\)\\]+)"#,
+    )
+    .expect("valid sensitive query param regex")
+});
+
+fn collect_sensitive_query_param_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
+    for caps in SENSITIVE_QUERY_PARAM_RE.captures_iter(input) {
+        if let Some(val) = caps.get(1) {
+            spans.push(RedactionSpan {
+                start: val.start(),
+                end: val.end(),
+                category: RedactionCategory::SensitiveQueryParam,
+            });
+        }
+    }
+}
