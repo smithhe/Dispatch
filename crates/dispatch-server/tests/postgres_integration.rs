@@ -908,7 +908,8 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
             .await,
         Err(DbError::Workflow(_))
     ));
-    let done_wf = TicketWorkflow::new_with_kind(TicketStage::Done, TicketKind::NonCode).unwrap();
+    let mut done_wf = unblocked_wf.clone();
+    done_wf.complete_non_code(true).unwrap();
     assert!(
         repos
             .work()
