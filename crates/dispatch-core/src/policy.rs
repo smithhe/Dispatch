@@ -311,11 +311,8 @@ struct RawPolicyScope {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawPolicyScope")]
 pub struct PolicyScope {
-    #[serde(default)]
     repositories: BTreeSet<RepoIdentifier>,
-    #[serde(default)]
     environments: BTreeSet<TargetEnvironment>,
-    #[serde(default)]
     actions: BTreeSet<ActionType>,
 }
 
@@ -987,6 +984,40 @@ mod tests {
             }
         }"#;
         assert!(serde_json::from_str::<SubtaskScope>(missing_ancestors_json).is_err());
+
+        let missing_org_subtask_json = r#"{
+            "ticket_id": "ticket_1b",
+            "goal_id": "goal_1",
+            "project_id": "proj_dispatch",
+            "ancestor_ticket_ids": [],
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo"]
+            }
+        }"#;
+        assert!(serde_json::from_str::<SubtaskScope>(missing_org_subtask_json).is_err());
+
+        let missing_org_goal_json = r#"{
+            "goal_id": "goal_1",
+            "project_id": "proj_dispatch",
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo"]
+            }
+        }"#;
+        assert!(serde_json::from_str::<GoalScope>(missing_org_goal_json).is_err());
+
+        let missing_org_project_json = r#"{
+            "project_id": "proj_dispatch",
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo"]
+            }
+        }"#;
+        assert!(serde_json::from_str::<ProjectPolicy>(missing_org_project_json).is_err());
 
         // Tampered payload with emptied `ancestor_ticket_ids: []` is caught by `validate_restored`
         // when the caller supplies the authoritative persisted parent chain.

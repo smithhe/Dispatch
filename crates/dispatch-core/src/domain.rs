@@ -60,6 +60,20 @@ pub enum ActionType {
 }
 
 impl ActionType {
+    pub const ALL: [Self; 11] = [
+        Self::ReadRepo,
+        Self::CreateBranch,
+        Self::PushCode,
+        Self::OpenPullRequest,
+        Self::CommentPullRequest,
+        Self::MergePullRequest,
+        Self::RunTests,
+        Self::DeployStaging,
+        Self::DeployProduction,
+        Self::ModifyInfrastructure,
+        Self::ManageTickets,
+    ];
+
     /// Returns true when this action mutates infrastructure and requires exact-plan SHA approval.
     pub const fn requires_exact_plan_approval(self) -> bool {
         matches!(self, Self::ModifyInfrastructure)
@@ -230,5 +244,40 @@ mod tests {
             json,
             r#"["running","cancelling","completed","failed","cancelled","unknown_hold"]"#
         );
+    }
+
+    #[test]
+    fn action_type_is_privileged_exhaustive() {
+        let mut privileged_count = 0usize;
+        let mut non_privileged_count = 0usize;
+
+        for action in ActionType::ALL {
+            let expected_privileged = match action {
+                ActionType::MergePullRequest
+                | ActionType::DeployProduction
+                | ActionType::ModifyInfrastructure => true,
+                ActionType::ReadRepo
+                | ActionType::CreateBranch
+                | ActionType::PushCode
+                | ActionType::OpenPullRequest
+                | ActionType::CommentPullRequest
+                | ActionType::RunTests
+                | ActionType::DeployStaging
+                | ActionType::ManageTickets => false,
+            };
+            assert_eq!(
+                action.is_privileged(),
+                expected_privileged,
+                "unexpected is_privileged() result for {action:?}"
+            );
+            if expected_privileged {
+                assert!(action.is_mutating(), "{action:?} must also be mutating");
+                privileged_count += 1;
+            } else {
+                non_privileged_count += 1;
+            }
+        }
+        assert_eq!(privileged_count, 3);
+        assert_eq!(non_privileged_count, ActionType::ALL.len() - 3);
     }
 }
