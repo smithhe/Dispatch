@@ -1,0 +1,55 @@
+name: Kani Verification
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "crates/dispatch-core/**"
+      - "verification/kani/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/kani.yml"
+  pull_request:
+    paths:
+      - "crates/dispatch-core/**"
+      - "verification/kani/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/kani.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  KANI_VERSION: "0.68.0"
+
+jobs:
+  kani:
+    name: Kani Formal Verification (dispatch-core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep in sync with rust-toolchain.toml
+          toolchain: 1.100.1
+
+      - name: Install Kani verifier
+        run: |
+          cargo install --locked --version "${KANI_VERSION}" kani-verifier
+          cargo kani setup
+
+      - name: Run Kani proof harnesses
+        run: ./verification/kani/check.sh

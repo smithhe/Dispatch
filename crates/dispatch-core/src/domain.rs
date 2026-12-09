@@ -231,4 +231,37 @@ mod tests {
             r#"["running","cancelling","completed","failed","cancelled","unknown_hold"]"#
         );
     }
+
+    #[test]
+    fn action_type_is_privileged_exhaustive() {
+        let privileged = [
+            ActionType::MergePullRequest,
+            ActionType::DeployProduction,
+            ActionType::ModifyInfrastructure,
+        ];
+        let non_privileged = [
+            ActionType::ReadRepo,
+            ActionType::CreateBranch,
+            ActionType::PushCode,
+            ActionType::OpenPullRequest,
+            ActionType::CommentPullRequest,
+            ActionType::RunTests,
+            ActionType::DeployStaging,
+            ActionType::ManageTickets,
+        ];
+
+        for action in privileged {
+            assert!(
+                action.is_privileged(),
+                "{action:?} must be classified as privileged"
+            );
+            assert!(action.is_mutating(), "{action:?} must also be mutating");
+        }
+        for action in non_privileged {
+            assert!(
+                !action.is_privileged(),
+                "{action:?} must not be classified as privileged"
+            );
+        }
+    }
 }

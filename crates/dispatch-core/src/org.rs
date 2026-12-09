@@ -1537,4 +1537,146 @@ mod tests {
             Err(RosterError::AgentNotFound(unknown))
         );
     }
+
+    #[test]
+    fn delegation_edge_cases_cover_inactive_assignee_multi_hop_and_peer_boundaries() {
+        let (mut roster, lead_id, worker_id, _, worker_cred) = sample_roster();
+        let org_id = OrgId::new("org_acme").unwrap();
+        let team_core = TeamId::new("team_core").unwrap();
+        let team_infra = TeamId::new("team_infra").unwrap();
+        roster
+            .register_team(Team::new(team_infra.clone(), org_id.clone(), "Infra", "INFRA").unwrap())
+            .unwrap();
+
+        // Add a 2-level manager above `lead_id` (`director -> lead -> worker`).
+        let director_id = AgentId::new("agent_director").unwrap();
+        let director = Agent::new(
+            director_id.clone(),
+            org_id.clone(),
+            team_core.clone(),
+            "Engineering Director",
+            "director",
+            RuntimeKind::Codex,
+        )
+        .unwrap()
+        .with_permissions([ActionType::ReadRepo, ActionType::ManageTickets]);
+        roster.register_agent(director).unwrap();
+        roster
+            .set_manager(&lead_id, Some(director_id.clone()))
+            .unwrap();
+
+        // Add a second manager in `team_core` and a report under them (same-team peer under a
+        // different manager than `worker_id`).
+        let other_lead_id = AgentId::new("agent_other_lead").unwrap();
+        let other_lead = Agent::new(
+            other_lead_id.clone(),
+            org_id.clone(),
+            team_core.clone(),
+            "Other Core Lead",
+            "coordinator",
+            RuntimeKind::Codex,
+        )
+        .unwrap()
+        .with_manager(director_id.clone())
+        .unwrap()
+        .with_permissions([ActionType::ReadRepo]);
+        roster.register_agent(other_lead).unwrap();
+
+        let diff_mgr_peer_id = AgentId::new("agent_core_other_mgr").unwrap();
+        let diff_mgr_peer = Agent::new(
+            diff_mgr_peer_id.clone(),
+            org_id.clone(),
+            team_core,
+            "Other Subtree Core Worker",
+            "engineer",
+            RuntimeKind::Codex,
+        )
+        .unwrap()
+        .with_manager(other_lead_id)
+        .unwrap()
+        .with_permissions([ActionType::ReadRepo]);
+        roster.register_agent(diff_mgr_peer).unwrap();
+
+        // Add an agent in a DIFFERENT team (`team_infra`) sharing the SAME manager (`lead_id`)
+        // as `worker_id`.
+        let diff_team_same_mgr_id = AgentId::new("agent_infra_same_mgr").unwrap();
+        let diff_team_same_mgr = Agent::new(
+            diff_team_same_mgr_id.clone(),
+            org_id,
+            team_infra,
+            "Infra Worker Under Core Lead",
+            "engineer",
+            RuntimeKind::Codex,
+        )
+        .unwrap()
+        .with_manager(lead_id.clone())
+        .unwrap()
+        .with_permissions([ActionType::ReadRepo]);
+        roster.register_agent(diff_team_same_mgr).unwrap();
+
+        let no_creds = BTreeSet::new();
+        let worker_creds = BTreeSet::from([worker_cred]);
+        let read_only = BTreeSet::from([ActionType::ReadRepo]);
+
+        // 1. Multi-hop (2-level) downward delegation succeeds (`director -> worker`).
+        roster
+            .authorize_delegated_dispatch(&director_id, &worker_id, &worker_creds, &read_only)
+            .expect("transitive manager may delegate two hops downward");
+
+        // 2. Multi-hop (2-level) upward delegation is rejected (`worker -> director`).
+        assert_eq!(
+            roster.authorize_delegated_dispatch(&worker_id, &director_id, &no_creds, &read_only),
+            Err(RosterError::UpwardDelegation {
+                requester: worker_id.clone(),
+                assignee: director_id.clone(),
+            })
+        );
+
+        // 3. Same-team peers under DIFFERENT managers cannot delegate laterally.
+        assert_eq!(
+            roster.authorize_delegated_dispatch(
+                &worker_id,
+                &diff_mgr_peer_id,
+                &no_creds,
+                &read_only,
+            ),
+            Err(RosterError::UnauthorizedDelegation {
+                requester: worker_id.clone(),
+                assignee: diff_mgr_peer_id,
+            })
+        );
+
+        // 4. Different-team peers sharing the SAME manager cannot delegate laterally.
+        assert_eq!(
+            roster.authorize_delegated_dispatch(
+                &worker_id,
+                &diff_team_same_mgr_id,
+                &no_creds,
+                &read_only,
+            ),
+            Err(RosterError::UnauthorizedDelegation {
+                requester: worker_id.clone(),
+                assignee: diff_team_same_mgr_id,
+            })
+        );
+
+        // 5. Inactive (`Paused` and `Disabled`) assignee is rejected even when requester is manager.
+        for inactive_status in [AgentStatus::Paused, AgentStatus::Disabled] {
+            roster
+                .set_agent_status(&worker_id, inactive_status)
+                .unwrap();
+            assert_eq!(
+                roster.authorize_delegated_dispatch(
+                    &lead_id,
+                    &worker_id,
+                    &worker_creds,
+                    &read_only
+                ),
+                Err(RosterError::AgentNotActive {
+                    agent_id: worker_id.clone(),
+                    status: inactive_status,
+                })
+            );
+        }
+    }
 }
