@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -20,6 +20,14 @@ pub enum PolicyError {
         "target environment must be 1..=64 ASCII alphanumeric, '-', '_', or '.' characters starting and ending with an alphanumeric character"
     )]
     InvalidEnvironment,
+    #[error(
+        "policy scope contains conflicting environment tiers for `{name}`: {first:?} vs {second:?}"
+    )]
+    ConflictingEnvironmentTier {
+        name: String,
+        first: EnvironmentTier,
+        second: EnvironmentTier,
+    },
     #[error(
         "scope widening rejected (repos: {unauthorized_repositories:?}, envs: {unauthorized_environments:?}, actions: {unauthorized_actions:?})"
     )]
@@ -284,9 +292,24 @@ impl fmt::Display for TargetEnvironment {
     }
 }
 
-/// Policy scope boundary governing allowed repositories, target environments, and action types.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawPolicyScope {
+    #[serde(default)]
+    repositories: BTreeSet<RepoIdentifier>,
+    #[serde(default)]
+    environments: BTreeSet<TargetEnvironment>,
+    #[serde(default)]
+    actions: BTreeSet<ActionType>,
+}
+
+/// Policy scope boundary governing allowed repositories, target environments, and action types.
+///
+/// Invariant: every environment `name` inside `environments` maps to a single [`EnvironmentTier`]
+/// (conflicting tiers for the same environment name are rejected at construction and
+/// deserialization).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawPolicyScope")]
 pub struct PolicyScope {
     #[serde(default)]
     repositories: BTreeSet<RepoIdentifier>,
@@ -294,6 +317,33 @@ pub struct PolicyScope {
     environments: BTreeSet<TargetEnvironment>,
     #[serde(default)]
     actions: BTreeSet<ActionType>,
+}
+
+impl TryFrom<RawPolicyScope> for PolicyScope {
+    type Error = PolicyError;
+
+    fn try_from(raw: RawPolicyScope) -> Result<Self, Self::Error> {
+        Self::new(raw.repositories, raw.environments, raw.actions)
+    }
+}
+
+fn validate_unique_environment_names(
+    environments: &BTreeSet<TargetEnvironment>,
+) -> Result<(), PolicyError> {
+    let mut seen: BTreeMap<&str, EnvironmentTier> = BTreeMap::new();
+    for env in environments {
+        if let Some(&first) = seen.get(env.name())
+            && first != env.tier()
+        {
+            return Err(PolicyError::ConflictingEnvironmentTier {
+                name: env.name().to_string(),
+                first,
+                second: env.tier(),
+            });
+        }
+        seen.insert(env.name(), env.tier());
+    }
+    Ok(())
 }
 
 /// Concrete operation checked against a [`PolicyScope`].
@@ -309,12 +359,14 @@ impl PolicyScope {
         repositories: impl IntoIterator<Item = RepoIdentifier>,
         environments: impl IntoIterator<Item = TargetEnvironment>,
         actions: impl IntoIterator<Item = ActionType>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, PolicyError> {
+        let environments: BTreeSet<TargetEnvironment> = environments.into_iter().collect();
+        validate_unique_environment_names(&environments)?;
+        Ok(Self {
             repositories: repositories.into_iter().collect(),
-            environments: environments.into_iter().collect(),
+            environments,
             actions: actions.into_iter().collect(),
-        }
+        })
     }
 
     pub fn repositories(&self) -> &BTreeSet<RepoIdentifier> {
@@ -772,7 +824,8 @@ mod tests {
                 ActionType::RunTests,
                 ActionType::DeployStaging,
             ],
-        );
+        )
+        .unwrap();
         ProjectPolicy::new(
             OrgId::new("org_acme").unwrap(),
             ProjectId::new("proj_dispatch").unwrap(),
@@ -831,7 +884,8 @@ mod tests {
                     ActionType::PushCode,
                     ActionType::RunTests,
                 ],
-            ),
+            )
+            .unwrap(),
         )
         .expect("narrowed goal scope valid");
 
@@ -843,7 +897,8 @@ mod tests {
                 [RepoIdentifier::parse("acme/dispatch").unwrap()],
                 [],
                 [ActionType::ReadRepo, ActionType::RunTests],
-            ),
+            )
+            .unwrap(),
         )
         .expect("narrowed subtask scope valid");
 
@@ -855,7 +910,8 @@ mod tests {
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
                     [],
                     [ActionType::ReadRepo, ActionType::PushCode],
-                ),
+                )
+                .unwrap(),
             )
             .expect_err("child cannot widen beyond parent subtask");
         assert_eq!(
@@ -875,7 +931,8 @@ mod tests {
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
                     [],
                     [ActionType::ReadRepo],
-                ),
+                )
+                .unwrap(),
             )
             .expect("valid nested child");
         assert_eq!(
@@ -963,7 +1020,8 @@ mod tests {
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
                     [],
                     [ActionType::ReadRepo],
-                ),
+                )
+                .unwrap(),
             )
             .expect("valid grandchild");
         assert!(matches!(
@@ -1001,7 +1059,8 @@ mod tests {
                 [bad_repo.clone()],
                 [TargetEnvironment::production()],
                 [ActionType::ModifyInfrastructure],
-            ),
+            )
+            .unwrap(),
         )
         .expect_err("widening across all dimensions must fail");
         assert_eq!(
@@ -1094,7 +1153,8 @@ mod tests {
                 dev_mirror.clone(),
             ],
             [ActionType::DeployStaging, ActionType::DeployProduction],
-        );
+        )
+        .unwrap();
         for prod_env in [
             TargetEnvironment::production(),
             prd,
@@ -1151,14 +1211,37 @@ mod tests {
             );
         }
 
-        // Tier spoofing protection: same environment name with a different tier is NOT allowed.
+        // Tier spoofing protection: same environment name with a different tier is NOT allowed,
+        // and a single PolicyScope cannot classify the same environment name under two tiers.
         let canary_staging = TargetEnvironment::new("canary", EnvironmentTier::Staging).unwrap();
         let canary_prod = TargetEnvironment::new("canary", EnvironmentTier::Production).unwrap();
+        assert_eq!(
+            PolicyScope::new([], [canary_staging.clone(), canary_prod.clone()], []),
+            Err(PolicyError::ConflictingEnvironmentTier {
+                name: "canary".to_string(),
+                first: EnvironmentTier::Staging,
+                second: EnvironmentTier::Production,
+            })
+        );
+        assert!(
+            serde_json::from_str::<PolicyScope>(
+                r#"{
+                    "repositories": [],
+                    "environments": [
+                        {"name": "prod", "tier": "production"},
+                        {"name": "prod", "tier": "staging"}
+                    ],
+                    "actions": ["deploy_staging"]
+                }"#
+            )
+            .is_err()
+        );
         let staging_only = PolicyScope::new(
             [],
             [canary_staging],
             [ActionType::DeployStaging, ActionType::DeployProduction],
-        );
+        )
+        .unwrap();
         assert_eq!(
             staging_only.authorizes(&ScopeCheck {
                 action: ActionType::DeployProduction,
@@ -1169,6 +1252,7 @@ mod tests {
         );
         assert!(
             PolicyScope::new([], [canary_prod], [ActionType::DeployProduction])
+                .unwrap()
                 .validate_narrowing(&staging_only)
                 .is_err()
         );
@@ -1198,7 +1282,8 @@ mod tests {
                 TargetEnvironment::production(),
             ],
             [ActionType::ReadRepo, ActionType::ModifyInfrastructure],
-        );
+        )
+        .unwrap();
         let intersection = project.scope.intersect(&other);
         assert!(intersection.is_subset_of(&project.scope));
         assert!(intersection.is_subset_of(&other));

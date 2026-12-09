@@ -60,7 +60,7 @@ pub enum RosterError {
         assignee: AgentId,
     },
     #[error(
-        "agent {requester} is not authorized to delegate to {assignee} (must be a reporting manager or same-team peer)"
+        "agent {requester} is not authorized to delegate to {assignee} (must be a reporting manager or same-team peer sharing a reporting manager)"
     )]
     UnauthorizedDelegation {
         requester: AgentId,
@@ -839,8 +839,10 @@ impl OrgRoster {
     ///   the same organization, and be [`AgentStatus::Active`].
     /// - `required_actions` must be non-empty so capability checks cannot be bypassed.
     /// - `requester` must be either a direct/transitive reporting manager of `assignee` or a
-    ///   same-team peer (same `team_id` and same `reports_to`). Upward delegation to a direct or
-    ///   transitive manager and cross-team / cross-subtree lateral delegation are rejected.
+    ///   same-team peer sharing a concrete reporting manager (`team_id` equal and
+    ///   `reports_to.is_some()` with equal `reports_to`). Upward delegation to a direct or
+    ///   transitive manager, cross-team / cross-subtree lateral delegation, and peer delegation
+    ///   between unmanaged root agents (`reports_to: None`) are rejected.
     /// - Confused-deputy / privilege-escalation guard: for every action in `required_actions`,
     ///   `requester` must either directly hold that action OR be a reporting manager of `assignee`
     ///   holding [`ActionType::ManageTickets`] supervising a non-privileged action (see
@@ -897,6 +899,7 @@ impl OrgRoster {
         }
         let is_manager = self.is_manager_of(requester, assignee)?;
         let is_same_team_peer = req_agent.team_id == target_agent.team_id
+            && req_agent.reports_to.is_some()
             && req_agent.reports_to == target_agent.reports_to;
         if !is_manager && !is_same_team_peer {
             return Err(RosterError::UnauthorizedDelegation {
@@ -1340,7 +1343,8 @@ mod tests {
             })
         );
 
-        // 4. Cross-team / unrelated-subtree lateral delegation is rejected.
+        // 4. Cross-team / unrelated-subtree lateral delegation and unmanaged root-to-root
+        //    delegation (`reports_to: None == None`) on the same team are rejected.
         assert_eq!(
             roster.authorize_delegated_dispatch(
                 &worker_id,
@@ -1351,6 +1355,30 @@ mod tests {
             Err(RosterError::UnauthorizedDelegation {
                 requester: worker_id.clone(),
                 assignee: infra_worker_id.clone(),
+            })
+        );
+        let detached_peer_id = AgentId::new("agent_detached_core").unwrap();
+        let detached_peer = Agent::new(
+            detached_peer_id.clone(),
+            OrgId::new("org_acme").unwrap(),
+            team_core,
+            "Detached Core Agent",
+            "engineer",
+            RuntimeKind::Codex,
+        )
+        .unwrap()
+        .with_permissions([ActionType::DeployProduction, ActionType::ManageTickets]);
+        roster.register_agent(detached_peer).unwrap();
+        assert_eq!(
+            roster.authorize_delegated_dispatch(
+                &detached_peer_id,
+                &lead_id,
+                &no_creds,
+                &BTreeSet::from([ActionType::ManageTickets]),
+            ),
+            Err(RosterError::UnauthorizedDelegation {
+                requester: detached_peer_id,
+                assignee: lead_id.clone(),
             })
         );
 

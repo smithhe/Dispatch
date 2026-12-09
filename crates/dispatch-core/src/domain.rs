@@ -98,10 +98,17 @@ impl ActionType {
     /// `ModifyInfrastructure`) and therefore cannot be delegated purely via supervisory
     /// [`ActionType::ManageTickets`] permission without the delegator also holding the action.
     pub const fn is_privileged(self) -> bool {
-        matches!(
-            self,
-            Self::MergePullRequest | Self::DeployProduction | Self::ModifyInfrastructure
-        )
+        match self {
+            Self::MergePullRequest | Self::DeployProduction | Self::ModifyInfrastructure => true,
+            Self::ReadRepo
+            | Self::CreateBranch
+            | Self::PushCode
+            | Self::OpenPullRequest
+            | Self::CommentPullRequest
+            | Self::RunTests
+            | Self::DeployStaging
+            | Self::ManageTickets => false,
+        }
     }
 }
 
