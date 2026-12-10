@@ -1795,8 +1795,16 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
     assert!(pretty_parsed["log"].is_string());
 
     // 15. Unix working-directory `PWD=/workspace` and `pwd: /app` are preserved while actual
-    //     password assignments (`pwd=secret123`, `DB_PWD=secret456`) are still scrubbed.
-    let pwd_log = "PWD=/workspace\npwd: /app\npwd=my_plain_pwd_1\nDB_PWD=my_db_pwd_2\n";
+    //     password assignments (`pwd=secret123`, `DB_PWD=secret456`, ODBC `PWD=secret`) are scrubbed.
+    let pwd_log = concat!(
+        "PWD=/workspace\n",
+        "pwd: /app\n",
+        "pwd=my_plain_pwd_1\n",
+        "DB_PWD=my_db_pwd_2\n",
+        "Server=db;UID=sa;PWD=odbc_secret_val;\n",
+        r#"{"stdout":"{\"PWD\":\"/workspace\"}"}"#,
+        "\n",
+    );
     let pwd_out = redactor.redact_str(pwd_log);
     let pwd_str = pwd_out.redacted_str().unwrap();
     assert!(
@@ -1807,6 +1815,177 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
         pwd_str.contains("pwd: /app"),
         "unexpectedly scrubbed pwd path: {pwd_str}"
     );
+    assert!(
+        pwd_str.contains(r#"\"PWD\":\"/workspace\""#),
+        "unexpectedly scrubbed escaped-JSON PWD path: {pwd_str}"
+    );
     assert!(!pwd_str.contains("my_plain_pwd_1"));
     assert!(!pwd_str.contains("my_db_pwd_2"));
+    assert!(
+        !pwd_str.contains("odbc_secret_val"),
+        "ODBC uppercase PWD leaked: {pwd_str}"
+    );
+    let upper_pwd_json = redactor.redact_json_str(r#"{"PWD":"json_upper_pwd_secret"}"#);
+    assert!(
+        !upper_pwd_json
+            .redacted_str()
+            .unwrap()
+            .contains("json_upper_pwd_secret"),
+        "JSON uppercase PWD leaked"
+    );
+
+    // 16. Duplicate JSON keys in both JSON and NDJSON never bypass redaction via raw pass-through.
+    for dup_payload in [
+        r#"{"password":"dup_opaque_secret","password":""}"#,
+        r#"{"log":"ghp_dupSecretToken0123456789","log":"ok"}"#,
+        r#"{"a":"sk-live-dupSecretKey0123456789","\u0061":"ok"}"#,
+    ] {
+        let json_res = redactor.redact_json_str(dup_payload);
+        let json_out = json_res.redacted_str().unwrap();
+        for leaked in [
+            "dup_opaque_secret",
+            "ghp_dupSecretToken0123456789",
+            "sk-live-dupSecretKey0123456789",
+        ] {
+            assert!(
+                !json_out.contains(leaked),
+                "duplicate JSON key leaked `{leaked}`: {json_out}"
+            );
+        }
+        let _: serde_json::Value =
+            serde_json::from_str(json_out).expect("redacted duplicate-key JSON must be valid");
+    }
+    let dup_ndjson = concat!(
+        r#"{"password":"ndjson_dup_secret","password":""}"#,
+        "\n",
+        r#"{"a":"sk-live-ndjsonDupSecret12345","\u0061":"ok"}"#,
+        "\n",
+    );
+    let dup_ndjson_out = redactor.redact_ndjson_str(dup_ndjson);
+    let dup_ndjson_str = dup_ndjson_out.redacted_str().unwrap();
+    assert!(!dup_ndjson_str.contains("ndjson_dup_secret"));
+    assert!(!dup_ndjson_str.contains("sk-live-ndjsonDupSecret12345"));
+
+    // 17. Multiline non-JSON secrets (PEM, HTTP obs-fold, multiline extra secrets) inside NDJSON
+    //     are accumulated across contiguous non-JSON lines and fully redacted.
+    let multiline_extra = "MULTI_LINE_PART_ONE\nMULTI_LINE_PART_TWO";
+    let ndjson_redactor = Redactor::with_extra_secrets([multiline_extra]);
+    let mixed_ndjson = concat!(
+        r#"{"headers":[{"name":"Authorization","value":"line1_opaque_secret"}]}"#,
+        "\n",
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9secretpemline1\n",
+        "-----END PRIVATE KEY-----\n",
+        "Authorization: Bearer\n",
+        "  obs_fold_ndjson_token_999\n",
+        "MULTI_LINE_PART_ONE\n",
+        "MULTI_LINE_PART_TWO\n",
+        r#"{"ok":true}"#,
+        "\n",
+    );
+    let mixed_out = ndjson_redactor.redact_ndjson_str(mixed_ndjson);
+    let mixed_str = mixed_out.redacted_str().unwrap();
+    for secret in [
+        "line1_opaque_secret",
+        "secretpemline1",
+        "obs_fold_ndjson_token_999",
+        "MULTI_LINE_PART_ONE",
+        "MULTI_LINE_PART_TWO",
+    ] {
+        assert!(
+            !mixed_str.contains(secret),
+            "mixed NDJSON leaked `{secret}`: {mixed_str}"
+        );
+    }
+    assert!(mixed_str.contains(r#"{"ok":true}"#));
+
+    // 18. Numeric JSON credentials and numeric extra_secrets are scrubbed while benign numbers,
+    //     booleans, and nulls remain untouched.
+    let num_redactor = Redactor::with_extra_secrets(["778899"]);
+    let num_json = json!({
+        "password": 123456,
+        "api_key": 987654321,
+        "Authorization": 555444,
+        "cookies": {
+            "session_pin": 445566,
+            "enabled": true,
+            "empty": null
+        },
+        "pin_ref": 778899,
+        "status": 200,
+        "ok": true,
+        "none": null
+    })
+    .to_string();
+    let num_out = num_redactor.redact_json_str(&num_json);
+    let num_parsed: serde_json::Value =
+        serde_json::from_str(num_out.redacted_str().unwrap()).unwrap();
+    assert_eq!(num_parsed["password"], "[REDACTED]");
+    assert_eq!(num_parsed["api_key"], "[REDACTED]");
+    assert_eq!(num_parsed["Authorization"], "[REDACTED]");
+    assert_eq!(num_parsed["cookies"]["session_pin"], "[REDACTED]");
+    assert_eq!(num_parsed["cookies"]["enabled"], true);
+    assert!(num_parsed["cookies"]["empty"].is_null());
+    assert_eq!(num_parsed["pin_ref"], "[REDACTED]");
+    assert_eq!(num_parsed["status"], 200);
+    assert_eq!(num_parsed["ok"], true);
+    assert!(num_parsed["none"].is_null());
+
+    // 19. Dictionary-shaped `"cookies"` maps and nested `"cookies"` containers redact all values
+    //     while HAR 1.2 cookie objects still preserve non-value metadata (`name`, `domain`, `expires`).
+    let cookie_shapes = json!({
+        "cookies": {
+            "session_id": "dict_cookie_secret",
+            "csrf": "dict_csrf_secret",
+            "request": [
+                {
+                    "name": "sid",
+                    "value": "nested_har_cookie_secret",
+                    "domain": "example.com",
+                    "expires": 1700000000
+                }
+            ],
+            "response": {
+                "auth_cookie": "nested_map_cookie_secret"
+            }
+        }
+    });
+    let (cookie_redacted, _, _) = redactor.redact_json_value(&cookie_shapes);
+    assert_eq!(cookie_redacted["cookies"]["session_id"], "[REDACTED]");
+    assert_eq!(cookie_redacted["cookies"]["csrf"], "[REDACTED]");
+    assert_eq!(cookie_redacted["cookies"]["request"][0]["name"], "sid");
+    assert_eq!(
+        cookie_redacted["cookies"]["request"][0]["value"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        cookie_redacted["cookies"]["request"][0]["domain"],
+        "example.com"
+    );
+    assert_eq!(
+        cookie_redacted["cookies"]["request"][0]["expires"],
+        1700000000
+    );
+    assert_eq!(
+        cookie_redacted["cookies"]["response"]["auth_cookie"],
+        "[REDACTED]"
+    );
+
+    // 20. JSON-escaped `\n` / `\r` inside `\"...\"` values are redacted without leaking.
+    let escaped_nl_cases = [
+        (r#"{"stderr":"X-Api-Key: \"key\npart2\""}"#, "part2"),
+        (r#"{"stderr":"export API_KEY=\"tok\r\n123\""}"#, "123"),
+        (r#"{"stderr":"Authorization: \"opaque\nline2\""}"#, "line2"),
+        (r#"{"stderr":"Cookie: \"sid=val\npart2\""}"#, "part2"),
+    ];
+    for (raw, needle) in escaped_nl_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(needle),
+            "escaped newline inside \\\"...\\\" leaked `{needle}`: {text}"
+        );
+        let _: serde_json::Value =
+            serde_json::from_str(text).expect("redacted escaped-newline JSON must be valid");
+    }
 }
