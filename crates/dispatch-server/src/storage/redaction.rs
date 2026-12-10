@@ -1493,10 +1493,18 @@ fn scan_token_with_obs_fold_len(
             let is_lone_closing_delimiter =
                 !in_active_container && matches!(bytes[after_fold], b'}' | b')' | b']') && {
                     let mut cur = after_fold + 1;
+                    while cur < bytes.len() && matches!(bytes[cur], b'}' | b')' | b']') {
+                        cur += 1;
+                    }
+                    if cur < bytes.len() && matches!(bytes[cur], b',' | b';') {
+                        cur += 1;
+                    }
                     while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
                         cur += 1;
                     }
-                    cur >= bytes.len() || matches!(bytes[cur], b'\r' | b'\n')
+                    cur >= bytes.len()
+                        || matches!(bytes[cur], b'\r' | b'\n')
+                        || (bytes[cur] == b'\\' && matches!(bytes.get(cur + 1), Some(b'r' | b'n')))
                 };
             if is_lone_closing_delimiter {
                 break;
@@ -1506,6 +1514,7 @@ fn scan_token_with_obs_fold_len(
                 base_offset + after_fold,
                 enclosing_quote,
                 crossed_raw_newline,
+                true,
                 quote_tracker,
             );
             if sub_len > 0 {
@@ -1643,14 +1652,51 @@ fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
 /// wrapper quote on a plausible container/wrapper boundary (start of line or preceded by
 /// `{`, `[`, `:`, `,`, `=`, `(`, or horizontal whitespace—ignoring English apostrophes like
 /// `Don't` and stray unit quotes like `5"`).
+fn is_valid_quote_open_boundary(bytes: &[u8], pos: usize, line_start: usize) -> bool {
+    if pos == line_start {
+        return true;
+    }
+    let is_delim = |b: u8| matches!(b, b' ' | b'\t' | b'{' | b'[' | b':' | b',' | b'=' | b'(');
+    if is_delim(bytes[pos - 1]) {
+        return true;
+    }
+    // Accept 1-char Python string prefixes (`b`, `r`, `f`, `u`, case-insensitive) preceded by a
+    // valid container/wrapper delimiter.
+    if matches!(
+        bytes[pos - 1].to_ascii_lowercase(),
+        b'b' | b'r' | b'f' | b'u'
+    ) && (pos - 1 == line_start || is_delim(bytes[pos - 2]))
+    {
+        return true;
+    }
+    // Accept 2-char Python string prefixes (`br`, `rb`, `fr`, `rf`, case-insensitive) preceded by
+    // a valid container/wrapper delimiter.
+    if pos >= line_start + 2 {
+        let pair = [
+            bytes[pos - 2].to_ascii_lowercase(),
+            bytes[pos - 1].to_ascii_lowercase(),
+        ];
+        if matches!(
+            pair,
+            [b'b', b'r'] | [b'r', b'b'] | [b'f', b'r'] | [b'r', b'f']
+        ) && (pos - 2 == line_start || is_delim(bytes[pos - 3]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct EnclosingQuoteTracker<'a> {
     bytes: &'a [u8],
     cursor: usize,
     open_quote: Option<u8>,
     index_line_start: usize,
     index_line_end: usize,
-    line_close_map: std::collections::HashMap<usize, usize>,
-    container_stack: Vec<(usize, u8)>,
+    index_cursor: usize,
+    line_closes: Vec<(usize, usize)>,
+    line_lookup_idx: usize,
+    container_stack: Vec<(usize, u8, usize)>,
 }
 
 impl<'a> EnclosingQuoteTracker<'a> {
@@ -1661,7 +1707,9 @@ impl<'a> EnclosingQuoteTracker<'a> {
             open_quote: None,
             index_line_start: 0,
             index_line_end: 0,
-            line_close_map: std::collections::HashMap::new(),
+            index_cursor: 0,
+            line_closes: Vec::new(),
+            line_lookup_idx: 0,
             container_stack: Vec::new(),
         }
     }
@@ -1702,10 +1750,7 @@ impl<'a> EnclosingQuoteTracker<'a> {
         self.open_quote
     }
 
-    /// Lazily indexes matching quoted-string and balanced-container (`{`/`[`/`(`) closing offsets
-    /// for the physical line containing `abs_pos` in a single $O(\text{line\_len})$ pass so every
-    /// subsequent closing-quote lookup on that line is $O(1)$ without size, depth, or budget caps.
-    fn ensure_line_index(&mut self, abs_pos: usize) {
+    fn ensure_line_bounds(&mut self, abs_pos: usize) {
         if abs_pos >= self.index_line_start && abs_pos < self.index_line_end {
             return;
         }
@@ -1720,45 +1765,125 @@ impl<'a> EnclosingQuoteTracker<'a> {
         }
         self.index_line_start = line_start;
         self.index_line_end = line_end.max(line_start + 1);
-        self.line_close_map.clear();
+        self.index_cursor = line_start;
+        self.line_lookup_idx = 0;
+        // `Vec::clear` is O(1) (no capacity memset); release oversized buffers between lines.
+        if self.line_closes.capacity() > 4096 {
+            self.line_closes = Vec::new();
+        } else {
+            self.line_closes.clear();
+        }
+        self.container_stack.clear();
+    }
+
+    /// Lazily resolves the matching closing offset for the quote (`"`/`'`) or container opener
+    /// (`{`/`[`/`(`) at `val` on the current physical line.
+    ///
+    /// Advances `self.index_cursor` monotonically only until `val` closes, caching any nested
+    /// openers encountered along the way in strictly increasing `open_pos` order so:
+    /// - short immediate successors stay $O(1)$ in time and memory,
+    /// - nested sibling containers share a single $O(\text{line\_len})$ scan, and
+    /// - switching lines resets in $O(1)$ without hash-table clearing overhead.
+    fn resolve_close_on_line(&mut self, val: usize) -> Option<usize> {
+        self.ensure_line_bounds(val);
+        if val < self.index_cursor {
+            if self.line_lookup_idx < self.line_closes.len()
+                && self.line_closes[self.line_lookup_idx].0 <= val
+            {
+                while self.line_lookup_idx < self.line_closes.len()
+                    && self.line_closes[self.line_lookup_idx].0 < val
+                {
+                    self.line_lookup_idx += 1;
+                }
+                if let Some(&(o, c)) = self.line_closes.get(self.line_lookup_idx)
+                    && o == val
+                {
+                    return (c != usize::MAX).then_some(c);
+                }
+            }
+            return self
+                .line_closes
+                .binary_search_by_key(&val, |&(o, _)| o)
+                .ok()
+                .and_then(|idx| {
+                    let c = self.line_closes[idx].1;
+                    (c != usize::MAX).then_some(c)
+                });
+        }
+
+        let line_start = self.index_line_start;
+        let line_end = self.index_line_end.min(self.bytes.len());
+        if val >= line_end {
+            return None;
+        }
+        self.index_cursor = val;
         self.container_stack.clear();
 
-        let mut in_quote: Option<(usize, u8)> = None;
-        let mut i = line_start;
-        while i < line_end {
-            let b = self.bytes[i];
-            if let Some((q_start, q)) = in_quote {
+        let first = self.bytes[val];
+        if matches!(first, b'"' | b'\'') {
+            let slot = self.line_closes.len();
+            self.line_closes.push((val, usize::MAX));
+            let mut i = val + 1;
+            while i < line_end {
+                let b = self.bytes[i];
                 if b == b'\\' {
                     if i + 1 < line_end {
                         i += 2;
                         continue;
                     }
-                    break;
+                    self.index_cursor = line_end;
+                    return None;
+                }
+                if b == first {
+                    self.line_closes[slot].1 = i;
+                    self.index_cursor = i + 1;
+                    return Some(i);
+                }
+                i += 1;
+            }
+            self.index_cursor = line_end;
+            return None;
+        }
+
+        let root_slot = self.line_closes.len();
+        let mut in_quote: Option<(usize, u8)> = None;
+        let mut i = val;
+        while i < line_end {
+            let b = self.bytes[i];
+            if let Some((q_slot, q)) = in_quote {
+                if b == b'\\' {
+                    if i + 1 < line_end {
+                        i += 2;
+                        continue;
+                    }
+                    self.container_stack.clear();
+                    self.index_cursor = line_end;
+                    return None;
                 }
                 if b == q {
-                    self.line_close_map.insert(q_start, i);
+                    self.line_closes[q_slot].1 = i;
                     in_quote = None;
                 }
                 i += 1;
                 continue;
             }
             if b == b'\\' {
-                if i + 1 < line_end {
-                    i += 2;
-                } else {
-                    break;
-                }
-                continue;
+                // Outside-quote backslash inside a container is malformed; invalidate open
+                // containers so malformed `{...}` cannot falsely close.
+                self.container_stack.clear();
+                self.index_cursor = (i + 1).min(line_end);
+                return None;
             }
             match b {
                 b'"' | b'\'' => {
-                    let valid_open_boundary = i == line_start
-                        || matches!(
-                            self.bytes[i - 1],
-                            b' ' | b'\t' | b'{' | b'[' | b':' | b',' | b'=' | b'('
-                        );
-                    if valid_open_boundary {
-                        in_quote = Some((i, b));
+                    if is_valid_quote_open_boundary(self.bytes, i, line_start) {
+                        let q_slot = self.line_closes.len();
+                        self.line_closes.push((i, usize::MAX));
+                        in_quote = Some((q_slot, b));
+                    } else {
+                        self.container_stack.clear();
+                        self.index_cursor = i + 1;
+                        return None;
                     }
                 }
                 b'{' | b'[' | b'(' => {
@@ -1767,22 +1892,34 @@ impl<'a> EnclosingQuoteTracker<'a> {
                         b'[' => b']',
                         _ => b')',
                     };
-                    self.container_stack.push((i, expected_close));
+                    let slot = self.line_closes.len();
+                    self.line_closes.push((i, usize::MAX));
+                    self.container_stack.push((i, expected_close, slot));
                 }
                 b'}' | b']' | b')' => {
-                    if let Some(&(open_pos, expected)) = self.container_stack.last()
+                    if let Some(&(_, expected, slot)) = self.container_stack.last()
                         && expected == b
                     {
                         self.container_stack.pop();
-                        self.line_close_map.insert(open_pos, i);
+                        self.line_closes[slot].1 = i;
+                        if self.container_stack.is_empty() {
+                            self.index_cursor = i + 1;
+                            let c = self.line_closes[root_slot].1;
+                            return (c != usize::MAX).then_some(c);
+                        }
                     } else {
                         self.container_stack.clear();
+                        self.index_cursor = i + 1;
+                        return None;
                     }
                 }
                 _ => {}
             }
             i += 1;
         }
+        self.container_stack.clear();
+        self.index_cursor = line_end;
+        None
     }
 
     fn is_container_item_end(&self, mut pos: usize) -> bool {
@@ -1833,13 +1970,9 @@ impl<'a> EnclosingQuoteTracker<'a> {
             return true;
         }
         match self.bytes[val] {
-            b'"' | b'\'' | b'{' | b'[' | b'(' => {
-                self.ensure_line_index(abs_quote_pos);
-                self.line_close_map
-                    .get(&val)
-                    .copied()
-                    .is_some_and(|close_pos| self.is_container_item_end(close_pos + 1))
-            }
+            b'"' | b'\'' | b'{' | b'[' | b'(' => self
+                .resolve_close_on_line(val)
+                .is_some_and(|close_pos| self.is_container_item_end(close_pos + 1)),
             b'-' | b'0'..=b'9' => {
                 let mut i = val + 1;
                 while i < self.bytes.len()
@@ -1900,6 +2033,7 @@ fn scan_auth_header_value_len(
     base_offset: usize,
     enclosing_quote: Option<u8>,
     mut crossed_raw_newline: bool,
+    mut crossed_obs_fold: bool,
     quote_tracker: &mut EnclosingQuoteTracker<'_>,
 ) -> usize {
     let bytes = rest.as_bytes();
@@ -1913,6 +2047,7 @@ fn scan_auth_header_value_len(
             if matches!(bytes[pos], b'\r' | b'\n') {
                 crossed_raw_newline = true;
             }
+            crossed_obs_fold = true;
             pos += fold_len;
             after_obs_fold = true;
             continue;
@@ -1928,6 +2063,7 @@ fn scan_auth_header_value_len(
             if matches!(bytes.get(pos + 1), Some(b'\r' | b'\n')) {
                 if let Some(fold_len) = obs_fold_continuation_len(bytes, pos + 1) {
                     crossed_raw_newline = true;
+                    crossed_obs_fold = true;
                     pos += 1 + fold_len;
                     after_obs_fold = true;
                     continue;
@@ -2006,7 +2142,7 @@ fn scan_auth_header_value_len(
             }
             break;
         }
-        if b == b'}' && !in_escaped_quote && enclosing_quote.is_none() && !crossed_raw_newline {
+        if b == b'}' && !in_escaped_quote && enclosing_quote.is_none() && !crossed_obs_fold {
             break;
         }
         if !matches!(b, b' ' | b'\t') {
@@ -2134,11 +2270,15 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             let cred_start = mat.end() + scheme_match.end();
             let scheme_crossed_raw_nl =
                 crossed_raw_nl || scheme_match.as_str().contains(['\r', '\n']);
+            let scheme_crossed_fold = has_obs_fold
+                || scheme_match.as_str().contains('\n')
+                || scheme_match.as_str().contains("\\n");
             let len = scan_auth_header_value_len(
                 after_scheme,
                 cred_start,
                 enclosing_quote,
                 scheme_crossed_raw_nl,
+                scheme_crossed_fold,
                 &mut auth_quote_tracker,
             );
             if len > 0 {
@@ -2156,6 +2296,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
                 mat.end(),
                 enclosing_quote,
                 crossed_raw_nl,
+                has_obs_fold,
                 &mut auth_quote_tracker,
             );
             if len > 0 {
@@ -2235,6 +2376,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
                     mat.end(),
                     enclosing_quote,
                     crossed_raw_nl,
+                    has_obs_fold,
                     &mut sensitive_quote_tracker,
                 )
             } else {
