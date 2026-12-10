@@ -1502,9 +1502,24 @@ fn scan_token_with_obs_fold_len(
                     while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
                         cur += 1;
                     }
-                    cur >= bytes.len()
+                    let ends_at_eol = cur >= bytes.len()
                         || matches!(bytes[cur], b'\r' | b'\n')
-                        || (bytes[cur] == b'\\' && matches!(bytes.get(cur + 1), Some(b'r' | b'n')))
+                        || (bytes[cur] == b'\\' && matches!(bytes.get(cur + 1), Some(b'r' | b'n')));
+                    if !ends_at_eol {
+                        false
+                    } else if let Some(next_fold_len) = obs_fold_continuation_len(bytes, cur) {
+                        // When another indented line follows `},`, only treat the closer as
+                        // structural when it is dedented relative to the header line and the
+                        // following line starts a closing delimiter or structured `field:` entry.
+                        let header_indent =
+                            leading_hws_len(quote_tracker.bytes, quote_tracker.cursor_line_start);
+                        let closer_indent =
+                            trailing_hws_len(quote_tracker.bytes, base_offset + after_fold);
+                        closer_indent < header_indent
+                            && looks_like_structured_field_or_closer(bytes, cur + next_fold_len)
+                    } else {
+                        true
+                    }
                 };
             if is_lone_closing_delimiter {
                 break;
@@ -1652,6 +1667,85 @@ fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
 /// wrapper quote on a plausible container/wrapper boundary (start of line or preceded by
 /// `{`, `[`, `:`, `,`, `=`, `(`, or horizontal whitespace—ignoring English apostrophes like
 /// `Don't` and stray unit quotes like `5"`).
+fn leading_hws_len(bytes: &[u8], line_start: usize) -> usize {
+    let mut cur = line_start.min(bytes.len());
+    while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+        cur += 1;
+    }
+    cur - line_start.min(bytes.len())
+}
+
+fn trailing_hws_len(bytes: &[u8], pos: usize) -> usize {
+    let end = pos.min(bytes.len());
+    let mut cur = end;
+    while cur > 0 && matches!(bytes[cur - 1], b' ' | b'\t') {
+        cur -= 1;
+    }
+    end - cur
+}
+
+fn looks_like_structured_field_or_closer(bytes: &[u8], start: usize) -> bool {
+    let Some(&first) = bytes.get(start) else {
+        return true;
+    };
+    if matches!(first, b'}' | b')' | b']') {
+        return true;
+    }
+    let mut i = start;
+    if matches!(first, b'"' | b'\'') {
+        let q = first;
+        i += 1;
+        while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+    } else {
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+        {
+            i += 1;
+        }
+    }
+    if i == start {
+        return false;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b':')
+}
+
+fn contains_obs_fold(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (0..bytes.len()).any(|i| obs_fold_continuation_len(bytes, i).is_some())
+}
+
+fn python_string_prefix_len(bytes: &[u8], val: usize) -> Option<usize> {
+    let b0 = bytes.get(val)?.to_ascii_lowercase();
+    if matches!(b0, b'b' | b'r' | b'f' | b'u') && matches!(bytes.get(val + 1), Some(b'"' | b'\'')) {
+        return Some(1);
+    }
+    if let (Some(&c1), Some(&c2)) = (bytes.get(val + 1), bytes.get(val + 2))
+        && matches!(c2, b'"' | b'\'')
+    {
+        let pair = [b0, c1.to_ascii_lowercase()];
+        if matches!(
+            pair,
+            [b'b', b'r'] | [b'r', b'b'] | [b'f', b'r'] | [b'r', b'f']
+        ) {
+            return Some(2);
+        }
+    }
+    None
+}
+
 fn is_valid_quote_open_boundary(bytes: &[u8], pos: usize, line_start: usize) -> bool {
     if pos == line_start {
         return true;
@@ -1690,6 +1784,7 @@ fn is_valid_quote_open_boundary(bytes: &[u8], pos: usize, line_start: usize) -> 
 struct EnclosingQuoteTracker<'a> {
     bytes: &'a [u8],
     cursor: usize,
+    cursor_line_start: usize,
     open_quote: Option<u8>,
     index_line_start: usize,
     index_line_end: usize,
@@ -1704,6 +1799,7 @@ impl<'a> EnclosingQuoteTracker<'a> {
         Self {
             bytes,
             cursor: 0,
+            cursor_line_start: 0,
             open_quote: None,
             index_line_start: 0,
             index_line_end: 0,
@@ -1721,6 +1817,7 @@ impl<'a> EnclosingQuoteTracker<'a> {
             if matches!(b, b'\r' | b'\n') {
                 self.open_quote = None;
                 self.cursor += 1;
+                self.cursor_line_start = self.cursor;
                 continue;
             }
             if b == b'\\' {
@@ -1735,15 +1832,10 @@ impl<'a> EnclosingQuoteTracker<'a> {
                 if b == q {
                     self.open_quote = None;
                 }
-            } else if matches!(b, b'"' | b'\'') {
-                let valid_open_boundary = self.cursor == 0
-                    || matches!(
-                        self.bytes[self.cursor - 1],
-                        b'\r' | b'\n' | b' ' | b'\t' | b'{' | b'[' | b':' | b',' | b'=' | b'('
-                    );
-                if valid_open_boundary {
-                    self.open_quote = Some(b);
-                }
+            } else if matches!(b, b'"' | b'\'')
+                && is_valid_quote_open_boundary(self.bytes, self.cursor, self.cursor_line_start)
+            {
+                self.open_quote = Some(b);
             }
             self.cursor += 1;
         }
@@ -1985,12 +2077,19 @@ impl<'a> EnclosingQuoteTracker<'a> {
                 }
                 self.is_container_item_end(i)
             }
-            _ => ["true", "false", "null", "True", "False", "None"]
-                .iter()
-                .any(|kw| {
-                    self.bytes[val..].starts_with(kw.as_bytes())
-                        && self.is_container_item_end(val + kw.len())
-                }),
+            _ => {
+                if let Some(prefix_len) = python_string_prefix_len(self.bytes, val) {
+                    return self
+                        .resolve_close_on_line(val + prefix_len)
+                        .is_some_and(|close_pos| self.is_container_item_end(close_pos + 1));
+                }
+                ["true", "false", "null", "True", "False", "None"]
+                    .iter()
+                    .any(|kw| {
+                        self.bytes[val..].starts_with(kw.as_bytes())
+                            && self.is_container_item_end(val + kw.len())
+                    })
+            }
         }
     }
 }
@@ -2270,9 +2369,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             let cred_start = mat.end() + scheme_match.end();
             let scheme_crossed_raw_nl =
                 crossed_raw_nl || scheme_match.as_str().contains(['\r', '\n']);
-            let scheme_crossed_fold = has_obs_fold
-                || scheme_match.as_str().contains('\n')
-                || scheme_match.as_str().contains("\\n");
+            let scheme_crossed_fold = has_obs_fold || contains_obs_fold(scheme_match.as_str());
             let len = scan_auth_header_value_len(
                 after_scheme,
                 cred_start,
