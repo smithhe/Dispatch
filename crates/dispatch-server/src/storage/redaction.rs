@@ -1441,14 +1441,16 @@ fn scan_token_len(rest: &[u8]) -> usize {
 
 /// Scans an unquoted sensitive header value token while consuming RFC 7230 `obs-fold`
 /// continuations (`\r?\n` or JSON-escaped `\r\n`/`\n` followed by horizontal whitespace, even
-/// after trailing horizontal spaces), delegating quoted or escaped-quoted folded continuations
-/// to `scan_auth_header_value_len`, never consuming a trailing fold that ends at an enclosing
-/// container quote, delimiter, or EOF, and stopping on single-line whitespace delimiters so
-/// trailing same-line text is preserved.
+/// after trailing horizontal spaces), delegating folded continuation lines (quoted, escaped-quoted,
+/// or non-delimiter tokens) to `scan_auth_header_value_len`, never consuming a trailing fold that
+/// ends at an enclosing container quote, structural delimiter, or EOF, and stopping on single-line
+/// whitespace delimiters so trailing same-line text is preserved.
 fn scan_token_with_obs_fold_len(
     rest: &str,
+    base_offset: usize,
     enclosing_quote: Option<u8>,
     mut crossed_raw_newline: bool,
+    quote_tracker: &mut EnclosingQuoteTracker<'_>,
 ) -> usize {
     let bytes = rest.as_bytes();
     let mut pos = 0;
@@ -1464,39 +1466,49 @@ fn scan_token_with_obs_fold_len(
                 break;
             }
         }
-        if let Some(fold_len) = obs_fold_continuation_len(bytes, ws_end) {
-            if matches!(bytes[ws_end], b'\r' | b'\n') {
-                crossed_raw_newline = true;
+        if let Some(mut fold_len) = obs_fold_continuation_len(bytes, ws_end) {
+            let mut after_fold = ws_end;
+            loop {
+                if matches!(bytes[after_fold], b'\r' | b'\n') {
+                    crossed_raw_newline = true;
+                }
+                after_fold += fold_len;
+                if let Some(next_fold) = obs_fold_continuation_len(bytes, after_fold) {
+                    fold_len = next_fold;
+                } else {
+                    break;
+                }
             }
-            let after_fold = ws_end + fold_len;
             if after_fold >= bytes.len() {
                 break;
             }
-            if is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, after_fold) {
+            if quote_tracker.is_enclosing_quote_close(
+                enclosing_quote,
+                crossed_raw_newline,
+                base_offset + after_fold,
+            ) {
                 break;
             }
             if matches!(bytes[after_fold], b'"' | b'\'')
                 || bytes[after_fold..].starts_with(br#"\""#)
+                || !is_token_delimiter(bytes[after_fold])
             {
                 let sub_len = scan_auth_header_value_len(
                     &rest[after_fold..],
+                    base_offset + after_fold,
                     enclosing_quote,
                     crossed_raw_newline,
+                    quote_tracker,
                 );
                 if sub_len > 0 {
                     return after_fold + sub_len;
                 }
-                break;
             }
-            pos = after_fold;
-            continue;
+            break;
         }
         let b = bytes[pos];
         let in_active_container = enclosing_quote.is_some() && !crossed_raw_newline;
         if in_active_container {
-            if is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos) {
-                break;
-            }
             if b.is_ascii_whitespace() || enclosing_quote == Some(b) {
                 break;
             }
@@ -1628,6 +1640,10 @@ struct EnclosingQuoteTracker<'a> {
     bytes: &'a [u8],
     cursor: usize,
     open_quote: Option<u8>,
+    budget_line_start: usize,
+    budget_line_end: usize,
+    budget_remaining: usize,
+    container_stack: Vec<u8>,
 }
 
 impl<'a> EnclosingQuoteTracker<'a> {
@@ -1636,6 +1652,10 @@ impl<'a> EnclosingQuoteTracker<'a> {
             bytes,
             cursor: 0,
             open_quote: None,
+            budget_line_start: 0,
+            budget_line_end: 0,
+            budget_remaining: 0,
+            container_stack: Vec::new(),
         }
     }
 
@@ -1674,144 +1694,202 @@ impl<'a> EnclosingQuoteTracker<'a> {
         }
         self.open_quote
     }
-}
 
-fn is_container_item_end(bytes: &[u8], mut pos: usize) -> bool {
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-        pos += 1;
+    fn ensure_line_budget(&mut self, abs_pos: usize) {
+        if abs_pos >= self.budget_line_start && abs_pos < self.budget_line_end {
+            return;
+        }
+        let clamped = abs_pos.min(self.bytes.len());
+        let mut line_start = clamped;
+        while line_start > 0 && !matches!(self.bytes[line_start - 1], b'\r' | b'\n') {
+            line_start -= 1;
+        }
+        let mut line_end = clamped;
+        while line_end < self.bytes.len() && !matches!(self.bytes[line_end], b'\r' | b'\n') {
+            line_end += 1;
+        }
+        self.budget_line_start = line_start;
+        self.budget_line_end = line_end.max(line_start + 1);
+        // Allow up to 2 * line_len byte inspections across all closing-quote checks on a single
+        // physical line: large enough for realistic multi-KB/MB sibling strings and nested
+        // containers, while strictly bounding total work across the entire input to O(n).
+        self.budget_remaining = (line_end - line_start).saturating_mul(2).max(64);
     }
-    pos >= bytes.len() || matches!(bytes[pos], b':' | b',' | b'}' | b']' | b')' | b'\r' | b'\n')
-}
 
-fn balanced_container_closes_on_line(bytes: &[u8], start: usize) -> bool {
-    const MAX_LOOKAHEAD: usize = 512;
-    const MAX_DEPTH: usize = 16;
-    let limit = start.saturating_add(MAX_LOOKAHEAD).min(bytes.len());
-    let mut stack = [0u8; MAX_DEPTH];
-    let mut depth = 0usize;
-    let mut in_quote: Option<u8> = None;
-    let mut i = start;
-    while i < limit {
-        let b = bytes[i];
-        if matches!(b, b'\r' | b'\n') {
+    fn charge_budget(&mut self, steps: usize) -> bool {
+        if self.budget_remaining < steps {
+            self.budget_remaining = 0;
             return false;
         }
-        if let Some(q) = in_quote {
-            if b == b'\\' {
-                if i + 1 < limit && !matches!(bytes[i + 1], b'\r' | b'\n') {
-                    i += 2;
-                    continue;
-                }
+        self.budget_remaining -= steps;
+        true
+    }
+
+    fn is_container_item_end(&mut self, mut pos: usize) -> bool {
+        while pos < self.bytes.len() && matches!(self.bytes[pos], b' ' | b'\t') {
+            if !self.charge_budget(1) {
                 return false;
             }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
+            pos += 1;
         }
-        match b {
-            b'"' | b'\'' => in_quote = Some(b),
-            b'{' | b'[' | b'(' => {
-                if depth >= MAX_DEPTH {
-                    return false;
-                }
-                stack[depth] = match b {
-                    b'{' => b'}',
-                    b'[' => b']',
-                    _ => b')',
-                };
-                depth += 1;
-            }
-            b'}' | b']' | b')' => {
-                if depth == 0 || stack[depth - 1] != b {
-                    return false;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    return is_container_item_end(bytes, i + 1);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+        pos >= self.bytes.len()
+            || matches!(
+                self.bytes[pos],
+                b':' | b',' | b'}' | b']' | b')' | b'\r' | b'\n'
+            )
     }
-    false
-}
 
-/// Returns `true` when `bytes[quote_pos]` closes an active enclosing single- or double-quoted
-/// container string on the same physical line (i.e. `enclosing_quote == Some(bytes[quote_pos])`,
-/// no raw `\r`/`\n` has been crossed since the header began, and horizontal whitespace leads to
-/// EOF, `}`, `]`, `)`, EOL, or `,` followed by a valid JSON/Python container successor).
-fn is_enclosing_quote_close(
-    enclosing_quote: Option<u8>,
-    crossed_raw_newline: bool,
-    bytes: &[u8],
-    quote_pos: usize,
-) -> bool {
-    const MAX_STRING_LOOKAHEAD: usize = 512;
-    let Some(q) = enclosing_quote else {
-        return false;
-    };
-    if crossed_raw_newline || bytes.get(quote_pos) != Some(&q) {
-        return false;
-    }
-    let mut next = quote_pos + 1;
-    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
-        next += 1;
-    }
-    if next >= bytes.len() || matches!(bytes[next], b'}' | b']' | b')' | b'\r' | b'\n') {
-        return true;
-    }
-    if bytes[next] != b',' {
-        return false;
-    }
-    let mut val = next + 1;
-    while val < bytes.len() && matches!(bytes[val], b' ' | b'\t') {
-        val += 1;
-    }
-    if val >= bytes.len() || matches!(bytes[val], b'\r' | b'\n') {
-        return true;
-    }
-    match bytes[val] {
-        b'"' | b'\'' => {
-            let item_q = bytes[val];
-            let limit = val.saturating_add(MAX_STRING_LOOKAHEAD).min(bytes.len());
-            let mut i = val + 1;
-            while i < limit {
-                if bytes[i] == b'\\' {
-                    if i + 1 < limit && !matches!(bytes[i + 1], b'\r' | b'\n') {
+    fn balanced_container_closes_on_line(&mut self, start: usize) -> bool {
+        self.container_stack.clear();
+        let mut in_quote: Option<u8> = None;
+        let mut i = start;
+        while i < self.bytes.len() {
+            if !self.charge_budget(1) {
+                return false;
+            }
+            let b = self.bytes[i];
+            if matches!(b, b'\r' | b'\n') {
+                return false;
+            }
+            if let Some(q) = in_quote {
+                if b == b'\\' {
+                    if i + 1 < self.bytes.len()
+                        && !matches!(self.bytes[i + 1], b'\r' | b'\n')
+                        && self.charge_budget(1)
+                    {
                         i += 2;
                         continue;
                     }
                     return false;
                 }
-                if matches!(bytes[i], b'\r' | b'\n') {
-                    return false;
-                }
-                if bytes[i] == item_q {
-                    return is_container_item_end(bytes, i + 1);
+                if b == q {
+                    in_quote = None;
                 }
                 i += 1;
+                continue;
             }
-            false
-        }
-        b'{' | b'[' | b'(' => balanced_container_closes_on_line(bytes, val),
-        b'-' | b'0'..=b'9' => {
-            let mut i = val + 1;
-            while i < bytes.len()
-                && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-            {
-                i += 1;
+            match b {
+                b'"' | b'\'' => in_quote = Some(b),
+                b'{' | b'[' | b'(' => {
+                    self.container_stack.push(match b {
+                        b'{' => b'}',
+                        b'[' => b']',
+                        _ => b')',
+                    });
+                }
+                b'}' | b']' | b')' => {
+                    if self.container_stack.pop() != Some(b) {
+                        return false;
+                    }
+                    if self.container_stack.is_empty() {
+                        return self.is_container_item_end(i + 1);
+                    }
+                }
+                _ => {}
             }
-            is_container_item_end(bytes, i)
+            i += 1;
         }
-        _ => ["true", "false", "null", "True", "False", "None"]
-            .iter()
-            .any(|kw| {
-                bytes[val..].starts_with(kw.as_bytes())
-                    && is_container_item_end(bytes, val + kw.len())
-            }),
+        false
+    }
+
+    /// Returns `true` when `self.bytes[abs_quote_pos]` closes an active enclosing single- or
+    /// double-quoted container string on the same physical line (i.e.
+    /// `enclosing_quote == Some(self.bytes[abs_quote_pos])`, no raw `\r`/`\n` has been crossed
+    /// since the header began, and horizontal whitespace leads to EOF, `}`, `]`, `)`, EOL, or `,`
+    /// followed by a valid JSON/Python container successor within the per-line $O(n)$ budget).
+    fn is_enclosing_quote_close(
+        &mut self,
+        enclosing_quote: Option<u8>,
+        crossed_raw_newline: bool,
+        abs_quote_pos: usize,
+    ) -> bool {
+        let Some(q) = enclosing_quote else {
+            return false;
+        };
+        if crossed_raw_newline || self.bytes.get(abs_quote_pos) != Some(&q) {
+            return false;
+        }
+        self.ensure_line_budget(abs_quote_pos);
+        let mut next = abs_quote_pos + 1;
+        while next < self.bytes.len() && matches!(self.bytes[next], b' ' | b'\t') {
+            if !self.charge_budget(1) {
+                return false;
+            }
+            next += 1;
+        }
+        if next >= self.bytes.len()
+            || matches!(self.bytes[next], b'}' | b']' | b')' | b'\r' | b'\n')
+        {
+            return true;
+        }
+        if self.bytes[next] != b',' {
+            return false;
+        }
+        let mut val = next + 1;
+        while val < self.bytes.len() && matches!(self.bytes[val], b' ' | b'\t') {
+            if !self.charge_budget(1) {
+                return false;
+            }
+            val += 1;
+        }
+        if val >= self.bytes.len() || matches!(self.bytes[val], b'\r' | b'\n') {
+            return true;
+        }
+        match self.bytes[val] {
+            b'"' | b'\'' => {
+                let item_q = self.bytes[val];
+                let mut i = val + 1;
+                while i < self.bytes.len() {
+                    if !self.charge_budget(1) {
+                        return false;
+                    }
+                    if self.bytes[i] == b'\\' {
+                        if i + 1 < self.bytes.len()
+                            && !matches!(self.bytes[i + 1], b'\r' | b'\n')
+                            && self.charge_budget(1)
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if matches!(self.bytes[i], b'\r' | b'\n') {
+                        return false;
+                    }
+                    if self.bytes[i] == item_q {
+                        return self.is_container_item_end(i + 1);
+                    }
+                    i += 1;
+                }
+                false
+            }
+            b'{' | b'[' | b'(' => self.balanced_container_closes_on_line(val),
+            b'-' | b'0'..=b'9' => {
+                let mut i = val + 1;
+                while i < self.bytes.len()
+                    && matches!(
+                        self.bytes[i],
+                        b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                    )
+                {
+                    if !self.charge_budget(1) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                self.is_container_item_end(i)
+            }
+            _ => {
+                for kw in ["true", "false", "null", "True", "False", "None"] {
+                    if self.bytes[val..].starts_with(kw.as_bytes())
+                        && self.is_container_item_end(val + kw.len())
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
     }
 }
 
@@ -1850,8 +1928,10 @@ fn obs_fold_continuation_len(bytes: &[u8], pos: usize) -> Option<usize> {
 /// a non-folded EOL or an unescaped enclosing JSON string quote/brace.
 fn scan_auth_header_value_len(
     rest: &str,
+    base_offset: usize,
     enclosing_quote: Option<u8>,
     mut crossed_raw_newline: bool,
+    quote_tracker: &mut EnclosingQuoteTracker<'_>,
 ) -> usize {
     let bytes = rest.as_bytes();
     let mut pos = 0;
@@ -1918,7 +1998,11 @@ fn scan_auth_header_value_len(
         }
         if matches!(b, b'"' | b'\'')
             && in_param_quote != Some(b)
-            && is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos)
+            && quote_tracker.is_enclosing_quote_close(
+                enclosing_quote,
+                crossed_raw_newline,
+                base_offset + pos,
+            )
         {
             break;
         }
@@ -2062,7 +2146,11 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         let crossed_raw_nl = mat.as_str().contains(['\r', '\n']);
         let enclosing_quote = auth_quote_tracker.quote_at(mat.start());
         if matches!(first_byte, b'"' | b'\'') {
-            if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, mat.end()) {
+            if auth_quote_tracker.is_enclosing_quote_close(
+                enclosing_quote,
+                crossed_raw_nl,
+                mat.end(),
+            ) {
                 continue;
             }
             if !has_obs_fold && quoted_value_closes_on_same_line(rest) {
@@ -2077,8 +2165,13 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             let cred_start = mat.end() + scheme_match.end();
             let scheme_crossed_raw_nl =
                 crossed_raw_nl || scheme_match.as_str().contains(['\r', '\n']);
-            let len =
-                scan_auth_header_value_len(after_scheme, enclosing_quote, scheme_crossed_raw_nl);
+            let len = scan_auth_header_value_len(
+                after_scheme,
+                cred_start,
+                enclosing_quote,
+                scheme_crossed_raw_nl,
+                &mut auth_quote_tracker,
+            );
             if len > 0 {
                 let span_end = cred_start + len;
                 spans.push(RedactionSpan {
@@ -2089,7 +2182,13 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
                 last_auth_covered_end = last_auth_covered_end.max(span_end);
             }
         } else {
-            let len = scan_auth_header_value_len(rest, enclosing_quote, crossed_raw_nl);
+            let len = scan_auth_header_value_len(
+                rest,
+                mat.end(),
+                enclosing_quote,
+                crossed_raw_nl,
+                &mut auth_quote_tracker,
+            );
             if len > 0 {
                 let span_end = mat.end() + len;
                 spans.push(RedactionSpan {
@@ -2147,7 +2246,11 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         let crossed_raw_nl = mat.as_str().contains(['\r', '\n']);
         let enclosing_quote = sensitive_quote_tracker.quote_at(mat.start());
         if matches!(first_byte, b'"' | b'\'') {
-            if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, mat.end()) {
+            if sensitive_quote_tracker.is_enclosing_quote_close(
+                enclosing_quote,
+                crossed_raw_nl,
+                mat.end(),
+            ) {
                 continue;
             }
             if !has_obs_fold && quoted_value_closes_on_same_line(rest) {
@@ -2158,9 +2261,21 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
         let token_len =
             if has_obs_fold || matches!(first_byte, b'"' | b'\'') || rest.starts_with(r#"\""#) {
-                scan_auth_header_value_len(rest, enclosing_quote, crossed_raw_nl)
+                scan_auth_header_value_len(
+                    rest,
+                    mat.end(),
+                    enclosing_quote,
+                    crossed_raw_nl,
+                    &mut sensitive_quote_tracker,
+                )
             } else {
-                scan_token_with_obs_fold_len(rest, enclosing_quote, crossed_raw_nl)
+                scan_token_with_obs_fold_len(
+                    rest,
+                    mat.end(),
+                    enclosing_quote,
+                    crossed_raw_nl,
+                    &mut sensitive_quote_tracker,
+                )
             };
         if token_len > 0 {
             let span_end = mat.end() + token_len;
@@ -2318,10 +2433,20 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             // Let `COOKIE_QUOTED_RE` handle single-line `"cookie": "sid=..."` / `cookie: \"sid=...\"` wrappers.
             continue;
         }
-        if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, whole.end()) {
+        if cookie_quote_tracker.is_enclosing_quote_close(
+            enclosing_quote,
+            crossed_raw_nl,
+            whole.end(),
+        ) {
             continue;
         }
-        let line_end = find_cookie_header_end(rest, enclosing_quote, crossed_raw_nl);
+        let line_end = find_cookie_header_end(
+            rest,
+            whole.end(),
+            enclosing_quote,
+            crossed_raw_nl,
+            &mut cookie_quote_tracker,
+        );
         if line_end == 0 {
             continue;
         }
@@ -2356,8 +2481,10 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 /// non-folded raw or JSON-escaped `\r`/`\n` or an unescaped enclosing JSON string quote.
 fn find_cookie_header_end(
     raw_val: &str,
+    base_offset: usize,
     enclosing_quote: Option<u8>,
     mut crossed_raw_newline: bool,
+    quote_tracker: &mut EnclosingQuoteTracker<'_>,
 ) -> usize {
     let bytes = raw_val.as_bytes();
     let mut pos = 0;
@@ -2424,7 +2551,11 @@ fn find_cookie_header_end(
         }
         if matches!(b, b'"' | b'\'')
             && !(in_raw_quote && b == b'"')
-            && is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos)
+            && quote_tracker.is_enclosing_quote_close(
+                enclosing_quote,
+                crossed_raw_newline,
+                base_offset + pos,
+            )
         {
             break;
         }

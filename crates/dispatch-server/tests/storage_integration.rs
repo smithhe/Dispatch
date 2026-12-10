@@ -3563,4 +3563,83 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "Round 19 header case over-redacted `{keep}`: {text}"
         );
     }
+
+    // 40. Round 20: unquoted `X-Api-Key` / `X-Auth-Token` mid-value `obs-fold` continuations
+    //     containing bare quotes or `}`, long (> 512-byte) / deeply nested (> 16-level) container
+    //     siblings preserved without hard cap regressions, and O(n) DoS bound on adversarial
+    //     repeated `, {` chains.
+    let round20_folded_cases = [
+        (
+            "log: \"unclosed X-Api-Key: part1\r\n  part2\"r20_folded_xapi_dq\nHost: ok_r20_1\n",
+            "r20_folded_xapi_dq",
+            "Host: ok_r20_1",
+        ),
+        (
+            "X-Api-Key: part1\r\n  part2}r20_folded_xapi_brace\nHost: ok_r20_2\n",
+            "r20_folded_xapi_brace",
+            "Host: ok_r20_2",
+        ),
+        (
+            "X-Auth-Token: part1\r\n  part2'r20_folded_xauth_sq\nHost: ok_r20_3\n",
+            "r20_folded_xauth_sq",
+            "Host: ok_r20_3",
+        ),
+    ];
+    for (raw, secret, keep) in round20_folded_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 20 folded case leaked `{secret}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 20 folded case over-redacted `{keep}`: {text}"
+        );
+    }
+
+    let long_key = "k".repeat(700);
+    let long_body = "x".repeat(700);
+    let long_cookie_dict =
+        format!("{{'h': 'Cookie: sid=r20_ck_1', '{long_key}': True, 'ok': True}}");
+    let long_cookie_dict_out = redactor.redact_str(&long_cookie_dict);
+    let long_cookie_dict_str = long_cookie_dict_out.redacted_str().unwrap();
+    assert!(!long_cookie_dict_str.contains("r20_ck_1"));
+    assert!(long_cookie_dict_str.contains(&format!("'{long_key}': True, 'ok': True}}")));
+
+    let long_cookie_list = format!("['Cookie: sid=r20_ck_2', {{'body': '{long_body}'}}]");
+    let long_cookie_list_out = redactor.redact_str(&long_cookie_list);
+    let long_cookie_list_str = long_cookie_list_out.redacted_str().unwrap();
+    assert!(!long_cookie_list_str.contains("r20_ck_2"));
+    assert!(long_cookie_list_str.contains(&format!("{{'body': '{long_body}'}}]")));
+
+    let long_fold_arr = format!(r#"["X-Api-Key: r20_fold_secret\n  ", {{"body": "{long_body}"}}]"#);
+    let long_fold_arr_out = redactor.redact_str(&long_fold_arr);
+    let long_fold_arr_str = long_fold_arr_out.redacted_str().unwrap();
+    assert!(!long_fold_arr_str.contains("r20_fold_secret"));
+    let parsed_lfa: serde_json::Value = serde_json::from_str(long_fold_arr_str)
+        .expect("long sibling JSON array after trailing fold must remain valid JSON");
+    assert_eq!(parsed_lfa[1]["body"], long_body);
+
+    let deep_nested = format!(
+        r#"["X-Api-Key: r20_deep_secret\n  ", {}1{}]"#,
+        "[".repeat(20),
+        "]".repeat(20)
+    );
+    let deep_nested_out = redactor.redact_str(&deep_nested);
+    let deep_nested_str = deep_nested_out.redacted_str().unwrap();
+    assert!(!deep_nested_str.contains("r20_deep_secret"));
+    let _: serde_json::Value = serde_json::from_str(deep_nested_str)
+        .expect("deeply nested sibling JSON array must remain valid JSON");
+
+    let mut adversarial_nested = String::from("log: \"unclosed ");
+    adversarial_nested.push_str(&"X-Api-Key: \", {".repeat(5_000));
+    adversarial_nested.push_str(&"}".repeat(5_000));
+    let adv_started = std::time::Instant::now();
+    let _ = redactor.redact_str(&adversarial_nested);
+    let adv_elapsed = adv_started.elapsed();
+    assert!(
+        adv_elapsed < std::time::Duration::from_secs(2),
+        "adversarial nested container closer took {adv_elapsed:?} (expected O(n))"
+    );
 }
