@@ -423,6 +423,17 @@ impl Redactor {
             &mut total_count,
             &mut categories,
         );
+        if matches!(redacted, Value::Object(_) | Value::Array(_))
+            && let Ok(serialized) = serde_json::to_string(&redacted)
+            && self.redacted_json_leaks_structural_extra("", value, &serialized)
+        {
+            categories.insert(RedactionCategory::ExtraSecret);
+            return (
+                Value::String(REDACTED_PLACEHOLDER.to_string()),
+                total_count.max(1),
+                categories,
+            );
+        }
         (redacted, total_count, categories)
     }
 
@@ -455,6 +466,7 @@ impl Redactor {
         serialized: &str,
     ) -> bool {
         let mut canonical_parsed: Option<String> = None;
+        let mut raw_scalar_spans: Option<Vec<(usize, usize)>> = None;
         for secret in &self.extra_secrets {
             let s = secret.as_str();
             if s.is_empty() || !s.contains(['{', '}', '[', ']', '"', ':', ',']) {
@@ -480,11 +492,12 @@ impl Redactor {
                 {
                     return true;
                 }
-            } else if !raw.is_empty()
-                && raw.contains(s)
-                && !json_value_contains_leaf_substring(parsed, s)
-            {
-                return true;
+            } else if !raw.is_empty() && raw.contains(s) {
+                let spans = raw_scalar_spans
+                    .get_or_insert_with(|| collect_raw_json_scalar_interior_spans(raw));
+                if raw_json_has_structural_match(raw, s, spans) {
+                    return true;
+                }
             }
         }
         false
@@ -814,18 +827,64 @@ fn json_value_contains_subtree(haystack: &Value, needle: &Value) -> bool {
     }
 }
 
-fn json_value_contains_leaf_substring(value: &Value, needle: &str) -> bool {
-    match value {
-        Value::String(text) => text.contains(needle),
-        Value::Number(num) => num.to_string().contains(needle),
-        Value::Array(items) => items
-            .iter()
-            .any(|item| json_value_contains_leaf_substring(item, needle)),
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| k.contains(needle) || json_value_contains_leaf_substring(v, needle)),
-        Value::Bool(_) | Value::Null => false,
+/// Collects sorted, disjoint byte ranges for every JSON string-literal interior (strictly
+/// between the opening and closing `"`) and JSON number token in `raw`.
+fn collect_raw_json_scalar_interior_spans(raw: &str) -> Vec<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        spans.push((start, i));
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                spans.push((start, i));
+            }
+            _ => i += 1,
+        }
     }
+    spans
+}
+
+/// Returns `true` if ANY occurrence of `needle` in `raw` spans outside a single JSON string
+/// interior or number token (meaning it matched across JSON structural syntax such as quotes,
+/// colons, commas, or braces).
+fn raw_json_has_structural_match(raw: &str, needle: &str, scalar_spans: &[(usize, usize)]) -> bool {
+    let mut span_idx = 0;
+    for (start, matched) in raw.match_indices(needle) {
+        let end = start + matched.len();
+        while span_idx < scalar_spans.len() && scalar_spans[span_idx].1 < end {
+            span_idx += 1;
+        }
+        let contained_in_scalar = scalar_spans
+            .get(span_idx)
+            .is_some_and(|&(s, e)| s <= start && end <= e);
+        if !contained_in_scalar {
+            return true;
+        }
+    }
+    false
 }
 
 fn update_foldable_header_state(currently_in_header: bool, line: &str) -> bool {
@@ -1261,7 +1320,7 @@ fn quoted_value_closes_on_same_line(rest: &str) -> bool {
             continue;
         }
         if b == quote {
-            return i > 1 || !followed_by_obs_fold_after_ws(bytes, i + 1);
+            return !followed_by_obs_fold_after_ws(bytes, i + 1);
         }
         i += 1;
     }
@@ -1270,7 +1329,7 @@ fn quoted_value_closes_on_same_line(rest: &str) -> bool {
 
 /// Returns `true` when `rest` starts with `\"` (JSON-escaped double quote) and closes that
 /// escaped quote on the same physical line using ONLY sequences accepted by
-/// `ESCAPED_JSON_VALUE_PATTERN`, and when empty (`\"\"`) is not followed by an `obs-fold`.
+/// `ESCAPED_JSON_VALUE_PATTERN`, and is not followed by an `obs-fold`.
 fn escaped_quoted_value_closes_on_same_line(rest: &str) -> bool {
     let bytes = rest.as_bytes();
     if !bytes.starts_with(br#"\""#) {
@@ -1297,7 +1356,7 @@ fn escaped_quoted_value_closes_on_same_line(rest: &str) -> bool {
             continue;
         }
         if bytes[i..].starts_with(br#"\""#) {
-            return i > 2 || !followed_by_obs_fold_after_ws(bytes, i + 2);
+            return !followed_by_obs_fold_after_ws(bytes, i + 2);
         }
         if bytes[i] == b'\\'
             && let Some(&next) = bytes.get(i + 1)
@@ -1396,8 +1455,17 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
         }
         if matches!(b, b'"' | b'\'') {
             let starts_quoted_value = pos == 0 || bytes[pos - 1] == b'=';
-            if starts_quoted_value && !(b == b'"' && looks_like_closing_json_quote(bytes, pos)) {
+            if b == b'"' && looks_like_closing_json_quote(bytes, pos) {
+                break;
+            }
+            if starts_quoted_value {
                 in_param_quote = Some(b);
+                pos += 1;
+                continue;
+            }
+            if b == b'"' && rest.starts_with(r#"\""#) {
+                // Inside a malformed/unclosed escaped-quoted fallback (e.g. `\"bare"quote\"`),
+                // continue past a mid-value bare `"` that is not an enclosing JSON string close.
                 pos += 1;
                 continue;
             }
@@ -1513,6 +1581,8 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
                 // Let `AUTH_QUOTED_RE` handle single-line `"Authorization": "val"` / `Authorization: "val"`.
                 continue;
             }
+        } else if !has_obs_fold && escaped_quoted_value_closes_on_same_line(rest) {
+            continue;
         }
         if let Some(scheme_match) = AUTH_SCHEME_IN_VALUE_RE.find(rest) {
             let after_scheme = &rest[scheme_match.end()..];
@@ -1589,12 +1659,15 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             if !has_obs_fold && quoted_value_closes_on_same_line(rest) {
                 continue;
             }
+        } else if !has_obs_fold && escaped_quoted_value_closes_on_same_line(rest) {
+            continue;
         }
-        let token_len = if has_obs_fold || matches!(first_byte, b'"' | b'\'') {
-            scan_auth_header_value_len(rest)
-        } else {
-            scan_token_with_obs_fold_len(rest.as_bytes())
-        };
+        let token_len =
+            if has_obs_fold || matches!(first_byte, b'"' | b'\'') || rest.starts_with(r#"\""#) {
+                scan_auth_header_value_len(rest)
+            } else {
+                scan_token_with_obs_fold_len(rest.as_bytes())
+            };
         if token_len > 0 {
             let span_end = mat.end() + token_len;
             spans.push(RedactionSpan {
