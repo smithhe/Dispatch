@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::auth::crypto::generate_public_id;
@@ -37,6 +38,8 @@ pub use self::redaction::{
 pub const DEFAULT_MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum explicit binary artifact size (8 MiB).
 pub const DEFAULT_MAX_BINARY_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum concurrent blocking binary image sanitization jobs per [`ArtifactStore`].
+pub const DEFAULT_MAX_CONCURRENT_BINARY_SANITIZATIONS: usize = 4;
 
 const ALLOWED_TEXT_MEDIA_TYPES: &[&str] = &[
     "text/plain",
@@ -97,6 +100,7 @@ pub enum StorageError {
 pub struct ArtifactStoreOptions {
     pub max_artifact_bytes: usize,
     pub max_binary_artifact_bytes: usize,
+    pub max_concurrent_binary_sanitizations: usize,
     pub extra_secrets: Vec<Zeroizing<String>>,
 }
 
@@ -119,6 +123,7 @@ impl Default for ArtifactStoreOptions {
         Self {
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             max_binary_artifact_bytes: DEFAULT_MAX_BINARY_ARTIFACT_BYTES,
+            max_concurrent_binary_sanitizations: DEFAULT_MAX_CONCURRENT_BINARY_SANITIZATIONS,
             extra_secrets: Vec::new(),
         }
     }
@@ -129,6 +134,10 @@ impl fmt::Debug for ArtifactStoreOptions {
         f.debug_struct("ArtifactStoreOptions")
             .field("max_artifact_bytes", &self.max_artifact_bytes)
             .field("max_binary_artifact_bytes", &self.max_binary_artifact_bytes)
+            .field(
+                "max_concurrent_binary_sanitizations",
+                &self.max_concurrent_binary_sanitizations,
+            )
             .field("extra_secrets_count", &self.extra_secrets.len())
             .finish()
     }
@@ -392,6 +401,7 @@ pub struct ArtifactStore {
     log_retention_days: u32,
     max_artifact_bytes: usize,
     max_binary_artifact_bytes: usize,
+    binary_sanitize_semaphore: Arc<Semaphore>,
     redactor: Redactor,
 }
 
@@ -426,6 +436,7 @@ impl ArtifactStore {
         let ArtifactStoreOptions {
             max_artifact_bytes,
             max_binary_artifact_bytes,
+            max_concurrent_binary_sanitizations,
             extra_secrets,
         } = options;
 
@@ -437,6 +448,11 @@ impl ArtifactStore {
         if max_binary_artifact_bytes == 0 || max_binary_artifact_bytes > max_artifact_bytes {
             return Err(StorageError::InvalidConfig(
                 "max_binary_artifact_bytes must be in 1..=max_artifact_bytes".to_string(),
+            ));
+        }
+        if max_concurrent_binary_sanitizations == 0 {
+            return Err(StorageError::InvalidConfig(
+                "max_concurrent_binary_sanitizations must be >= 1".to_string(),
             ));
         }
 
@@ -463,6 +479,9 @@ impl ArtifactStore {
             log_retention_days: config.log_retention_days,
             max_artifact_bytes,
             max_binary_artifact_bytes,
+            binary_sanitize_semaphore: Arc::new(Semaphore::new(
+                max_concurrent_binary_sanitizations,
+            )),
             redactor,
         })
     }
@@ -511,67 +530,85 @@ impl ArtifactStore {
             effective_redactor.push_extra_secret(secret.as_str());
         }
 
-        let (upload_bytes, normalized_content_type, redaction_count, mut categories) =
-            match request.payload {
-                ArtifactPayload::Text {
-                    bytes,
-                    content_type,
-                } => {
-                    let normalized_ct = normalize_and_validate_content_type(
-                        &content_type,
-                        ALLOWED_TEXT_MEDIA_TYPES,
-                        "text",
-                    )?;
-                    if bytes.len() > self.max_artifact_bytes {
-                        return Err(StorageError::PayloadTooLarge {
-                            actual_bytes: bytes.len(),
-                            max_bytes: self.max_artifact_bytes,
-                        });
-                    }
-                    let redacted = effective_redactor.redact_utf8_bytes(&bytes)?;
-                    if redacted.redacted_bytes.len() > self.max_artifact_bytes {
-                        return Err(StorageError::PayloadTooLarge {
-                            actual_bytes: redacted.redacted_bytes.len(),
-                            max_bytes: self.max_artifact_bytes,
-                        });
-                    }
-                    (
-                        redacted.redacted_bytes,
-                        normalized_ct,
-                        redacted.redaction_count,
-                        redacted.redacted_categories,
-                    )
+        let (upload_bytes, normalized_content_type, redaction_count, mut categories) = match request
+            .payload
+        {
+            ArtifactPayload::Text {
+                bytes,
+                content_type,
+            } => {
+                let normalized_ct = normalize_and_validate_content_type(
+                    &content_type,
+                    ALLOWED_TEXT_MEDIA_TYPES,
+                    "text",
+                )?;
+                if bytes.len() > self.max_artifact_bytes {
+                    return Err(StorageError::PayloadTooLarge {
+                        actual_bytes: bytes.len(),
+                        max_bytes: self.max_artifact_bytes,
+                    });
                 }
-                ArtifactPayload::Binary {
-                    bytes,
-                    content_type,
-                } => {
-                    if retention_class == ArtifactRetentionClass::VerboseLog {
-                        return Err(StorageError::BinaryNotAllowedForLogs);
+                let text = std::str::from_utf8(&bytes).map_err(|_| RedactionError::InvalidUtf8)?;
+                let media_type = normalized_ct.split(';').next().unwrap_or("").trim();
+                let redacted = match media_type {
+                    "application/json" => effective_redactor.redact_json_str(text),
+                    "application/x-ndjson" | "application/ndjson" => {
+                        effective_redactor.redact_ndjson_str(text)
                     }
-                    let normalized_ct = normalize_and_validate_content_type(
-                        &content_type,
-                        ALLOWED_BINARY_MEDIA_TYPES,
-                        "binary",
-                    )?;
-                    if bytes.len() > self.max_binary_artifact_bytes {
-                        return Err(StorageError::PayloadTooLarge {
-                            actual_bytes: bytes.len(),
-                            max_bytes: self.max_binary_artifact_bytes,
-                        });
-                    }
-                    let max_binary_bytes = self.max_binary_artifact_bytes;
-                    let ct_for_task = normalized_ct.clone();
-                    let sanitized_bytes = tokio::task::spawn_blocking(move || {
-                        binary::sanitize_binary_image(&bytes, &ct_for_task, max_binary_bytes)
-                    })
+                    _ => effective_redactor.redact_str(text),
+                };
+                if redacted.redacted_bytes.len() > self.max_artifact_bytes {
+                    return Err(StorageError::PayloadTooLarge {
+                        actual_bytes: redacted.redacted_bytes.len(),
+                        max_bytes: self.max_artifact_bytes,
+                    });
+                }
+                (
+                    redacted.redacted_bytes,
+                    normalized_ct,
+                    redacted.redaction_count,
+                    redacted.redacted_categories,
+                )
+            }
+            ArtifactPayload::Binary {
+                bytes,
+                content_type,
+            } => {
+                if retention_class == ArtifactRetentionClass::VerboseLog {
+                    return Err(StorageError::BinaryNotAllowedForLogs);
+                }
+                let normalized_ct = normalize_and_validate_content_type(
+                    &content_type,
+                    ALLOWED_BINARY_MEDIA_TYPES,
+                    "binary",
+                )?;
+                if bytes.len() > self.max_binary_artifact_bytes {
+                    return Err(StorageError::PayloadTooLarge {
+                        actual_bytes: bytes.len(),
+                        max_bytes: self.max_binary_artifact_bytes,
+                    });
+                }
+                let permit = Arc::clone(&self.binary_sanitize_semaphore)
+                    .acquire_owned()
                     .await
                     .map_err(|_| {
-                        StorageError::Backend("binary image sanitization task failed".to_string())
-                    })??;
-                    (sanitized_bytes, normalized_ct, 0, Vec::new())
-                }
-            };
+                        StorageError::Backend(
+                            "binary image sanitization semaphore closed".to_string(),
+                        )
+                    })?;
+                let max_binary_bytes = self.max_binary_artifact_bytes;
+                let ct_for_task = normalized_ct.clone();
+                let sanitized_bytes = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    binary::sanitize_binary_image(&bytes, &ct_for_task, max_binary_bytes)
+                })
+                .await
+                .map_err(|_| {
+                    StorageError::Backend("binary image sanitization task failed".to_string())
+                })??;
+                (sanitized_bytes, normalized_ct, 0, Vec::new())
+            }
+        };
 
         let (redacted_metadata, meta_redactions, meta_categories) =
             effective_redactor.redact_json_value(&request.metadata);
