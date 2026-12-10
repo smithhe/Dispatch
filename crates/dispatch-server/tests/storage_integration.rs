@@ -2087,6 +2087,14 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
                         "topLevelSite": "https://example.com",
                         "hasCrossSiteAncestor": false
                     }
+                },
+                {
+                    "name": "bad_pk_har",
+                    "value": "bad_pk_val",
+                    "partitionKey": {
+                        "topLevelSite": "https://example.com",
+                        "session": "pk_opaque_session_secret"
+                    }
                 }
             ]
         }
@@ -2127,6 +2135,10 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
     assert_eq!(
         typed_redacted["bad_type_array"]["cookies"][2]["partitionKey"]["topLevelSite"],
         "https://example.com"
+    );
+    assert_eq!(
+        typed_redacted["bad_type_array"]["cookies"][3]["partitionKey"]["session"],
+        "[REDACTED]"
     );
 
     // 24. Single- and double-encoded JSON RFC 6265 quoted cookie values with escaped inner quotes
@@ -2170,4 +2182,36 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
     }
     assert!(quoted_mid_str.contains(r#"{"ok":true}"#));
     assert!(quoted_mid_str.contains(r#"{"done":true}"#));
+
+    // 26. Partially overlapping multiline extra secrets on valid JSON NDJSON lines must not drop
+    //     redaction for unrelated structured JSON credentials (`\uXXXX` keys, cookie maps) on the
+    //     remainder of those lines, while preserving adjacent clean JSON lines.
+    let partial_redactor = Redactor::with_extra_secrets(["BEGIN_ML\n{", "}\nEND_ML"]);
+    let partial_ndjson = concat!(
+        "BEGIN_ML\n",
+        r#"{"\u0061uthorization":"opaque_auth_overlap"}"#,
+        "\n",
+        r#"{"ok":true}"#,
+        "\n",
+        r#"{"cookies":{"sid":"opaque_cookie_overlap"}}"#,
+        "\n",
+        "END_ML\n",
+        r#"{"done":true}"#,
+        "\n",
+    );
+    let partial_out = partial_redactor.redact_ndjson_str(partial_ndjson);
+    let partial_str = partial_out.redacted_str().unwrap();
+    for secret in [
+        "BEGIN_ML",
+        "END_ML",
+        "opaque_auth_overlap",
+        "opaque_cookie_overlap",
+    ] {
+        assert!(
+            !partial_str.contains(secret),
+            "partially overlapping multiline NDJSON leaked `{secret}`: {partial_str}"
+        );
+    }
+    assert!(partial_str.contains(r#"{"ok":true}"#));
+    assert!(partial_str.contains(r#"{"done":true}"#));
 }
