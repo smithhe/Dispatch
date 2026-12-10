@@ -3809,8 +3809,8 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
         ),
         (
             r#"msg={Authorization: Bearer\n} next=ok_r23_8"#,
-            "Authorization: [REDACTED]",
-            "} next=ok_r23_8",
+            r#"\n[REDACTED]"#,
+            r#"\n} next=ok_r23_8"#,
         ),
     ];
     for (raw, forbidden, keep) in round23_cases {
@@ -3823,6 +3823,89 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
         assert!(
             text.contains(keep),
             "Round 23 case over-redacted `{keep}`: {text}"
+        );
+    }
+
+    // 44. Round 24: full lone-closer & chained-closer validation, logical indentation across raw
+    //     and JSON-escaped `\n`/`\t`, sibling container openers (`{status: 200}` / `{\n  status: 201}`),
+    //     strict quoted-key newline guards, and non-folded `\n` rejection in `AUTH_SCHEME_IN_VALUE_RE`.
+    let round24_cases = [
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  }leaked_r24_brace\r\nHost: ok_r24_1\n",
+            "leaked_r24_brace",
+            "Host: ok_r24_1",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  },\r\n  leaked_r24_chained\r\nHost: ok_r24_2\n",
+            "leaked_r24_chained",
+            "Host: ok_r24_2",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {\r\n  leaked_r24_open_brace\r\nHost: ok_r24_2b\n",
+            "leaked_r24_open_brace",
+            "Host: ok_r24_2b",
+        ),
+        (
+            r#"    X-Api-Key: part1\n\t\t\t},\n  foo: leaked_r24_tab\nHost: ok_r24_3"#,
+            "leaked_r24_tab",
+            r#"\nHost: ok_r24_3"#,
+        ),
+        (
+            r#"    prefix\nX-Api-Key: part1\n  },\n  foo: leaked_r24_esc_nl\nHost: ok_r24_4"#,
+            "leaked_r24_esc_nl",
+            r#"\nHost: ok_r24_4"#,
+        ),
+        (
+            r#"Request {\n    headers: {\n        X-Api-Key: secret_r24_esc_dbg\n    },\n    path: "/health",\n}"#,
+            "secret_r24_esc_dbg",
+            r#"\n    },\n    path: "/health",\n}"#,
+        ),
+        (
+            "[\n    {\n        X-Api-Key: secret_r24_arr1\n    },\n    {status: 200}\n]\n",
+            "secret_r24_arr1",
+            "    },\n    {status: 200}\n]",
+        ),
+        (
+            "[\n    {\n        X-Api-Key: secret_r24_arr2\n    },\n    {\n        status: 201\n    }\n]\n",
+            "secret_r24_arr2",
+            "    },\n    {\n        status: 201\n    }\n]",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  \"leaked_r24_bs\\\nkey\": \"val\"\nHost: ok_r24_7\n",
+            "leaked_r24_bs",
+            "Host: ok_r24_7",
+        ),
+        (
+            r#"    X-Api-Key: part1\n  },\n  "leaked_r24_escnl\n  key": "val"\nHost: ok_r24_8"#,
+            "leaked_r24_escnl",
+            r#"\nHost: ok_r24_8"#,
+        ),
+        (
+            r#"Authorization: Bearer\nHost: ok_r24_next_header"#,
+            "Authorization: Bearer\n[REDACTED]",
+            r#"\nHost: ok_r24_next_header"#,
+        ),
+        (
+            r#"msg=(Authorization: Bearer\n) next=ok_r24_paren"#,
+            "Authorization: Bearer\n[REDACTED]",
+            r#"\n) next=ok_r24_paren"#,
+        ),
+        (
+            r#"msg={Authorization: Bearer\n  \n} next=ok_r24_fold_nl"#,
+            "Authorization: Bearer\n  [REDACTED]",
+            r#"\n} next=ok_r24_fold_nl"#,
+        ),
+    ];
+    for (raw, forbidden, keep) in round24_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(forbidden),
+            "Round 24 case failed forbidden check `{forbidden}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 24 case over-redacted `{keep}`: {text}"
         );
     }
 }
