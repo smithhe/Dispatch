@@ -2839,11 +2839,11 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
         .expect("trailing \\n\\t in JSON X-Api-Key must remain valid JSON");
     assert_eq!(parsed_fb["log"], "X-Api-Key: [REDACTED]\n\t");
 
-    let next_line_preserve = "X-Api-Key: secret_tail_2\n  \"keep_next\"\n";
+    let next_line_preserve = "X-Api-Key: secret_tail_2\n  }\n";
     let next_line_out = redactor.redact_str(next_line_preserve);
     let next_line_str = next_line_out.redacted_str().unwrap();
     assert!(!next_line_str.contains("secret_tail_2"));
-    assert!(next_line_str.contains("\n  \"keep_next\"\n"));
+    assert!(next_line_str.contains("\n  }\n"));
 
     let space_before_fold = "X-Api-Key: sp_part1 \r\n  sp_part2\r\nHost: ok.example\n";
     let space_before_out = redactor.redact_str(space_before_fold);
@@ -2877,10 +2877,12 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
     assert!(folded_quoted_str.contains("Host: ok2"));
     assert!(folded_quoted_str.contains("Host: ok3"));
 
-    // 23. Indented `\uXXXX`-escaped JSON scalar strings after log-prefixed foldable headers.
+    // 23. Indented `\uXXXX`-escaped JSON scalar strings after log-prefixed foldable headers
+    //     (where same-line trailing metadata stops the header scanner before the fold, so NDJSON
+    //     scalar decoding must still scrub `\uXXXX` secrets while keeping benign scalars intact).
     let scalar_redactor = Redactor::with_extra_secrets(["opaque_scalar_secret"]);
     let scalar_ndjson = concat!(
-        "INFO X-Api-Key: head_tok\n",
+        "INFO X-Api-Key: head_tok status=200\n",
         "  \"\\u006fpaque_scalar_secret\"\n",
         "  \"dsp_\\u0077rk_leakedToken12345\"\n",
         "  \"keep_benign_scalar\"\n",
@@ -3149,5 +3151,152 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
                 "Round 15 case over-redacted `{keep}`: {text}"
             );
         }
+    }
+
+    // 34. All structural fragment quote-state shapes and JSON escape/control normalization in
+    //     `redact_json_value`, without false-positiving on mismatched string spaces.
+    let round16_meta_cases: &[(&str, serde_json::Value)] = &[
+        (
+            r#"hello world", "note": "opaque_r16_1"#,
+            json!({ "a": "hello world", "note": "opaque_r16_1" }),
+        ),
+        (
+            r#"true, "note": "opaque_r16_2"#,
+            json!({ "a": true, "note": "opaque_r16_2" }),
+        ),
+        (
+            r#"1, "note": "opaque_r16_3"#,
+            json!({ "a": 1, "note": "opaque_r16_3" }),
+        ),
+        (
+            r#"}, "note": "opaque_r16_4"#,
+            json!({ "a": {}, "note": "opaque_r16_4" }),
+        ),
+        (
+            r#"", "note": "opaque_r16_5""#.strip_prefix('"').expect("strip leading quote"),
+            json!({ "a": "x", "note": "opaque_r16_5" }),
+        ),
+        (
+            r#""url": "https:\/\/example.com\/r16_secret""#,
+            json!({ "url": "https://example.com/r16_secret" }),
+        ),
+        (
+            r#""note": "r16_secret\u0021""#,
+            json!({ "note": "r16_secret!" }),
+        ),
+        (
+            "\"note\": \"r16_tab\tsecret\"",
+            json!({ "note": "r16_tab\tsecret" }),
+        ),
+    ];
+    for (frag, payload) in round16_meta_cases {
+        let frag_r = Redactor::with_extra_secrets([*frag]);
+        let (val, cnt, cats) = frag_r.redact_json_value(payload);
+        assert_eq!(
+            val, REDACTED_PLACEHOLDER,
+            "Round 16 structural fragment `{frag}` leaked in {payload}"
+        );
+        assert!(cnt >= 1);
+        assert!(cats.contains(&RedactionCategory::ExtraSecret));
+    }
+
+    // Negative check: `"note":"a b"` must NOT falsely redact `{"note":"ab"}`.
+    let non_match_r = Redactor::with_extra_secrets([r#""note":"a b""#]);
+    let (non_match_val, non_match_cnt, _) = non_match_r.redact_json_value(&json!({ "note": "ab" }));
+    assert_eq!(non_match_val, json!({ "note": "ab" }));
+    assert_eq!(non_match_cnt, 0);
+
+    // 35. Round 16 header edge cases: `,`/`}`/`]` inside quoted continuations & mid-value bare
+    //     quotes, explicit `in_escaped_quote` tracking (mid-header bypasses + no single-quote
+    //     over-redaction), folded continuations after RFC 6265 quoted cookie values without `;`,
+    //     and unquoted sensitive headers followed by folded quoted/escaped-quoted continuations.
+    let round16_header_cases = [
+        (
+            "X-Api-Key: \"a\"\r\n  \",opaque_r16_comma\"\nHost: ok_r16_1\n",
+            "opaque_r16_comma",
+            "Host: ok_r16_1",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \"}opaque_r16_brace\"\nHost: ok_r16_2\n",
+            "opaque_r16_brace",
+            "Host: ok_r16_2",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \"]opaque_r16_bracket\"\nHost: ok_r16_3\n",
+            "opaque_r16_bracket",
+            "Host: ok_r16_3",
+        ),
+        (
+            "Cookie: \"sid=a\"\r\n  \"}sid2=opaque_r16_ck_brace\"\nHost: ok_r16_4\n",
+            "opaque_r16_ck_brace",
+            "Host: ok_r16_4",
+        ),
+        (
+            "Cookie: \\\"sid=abc\",leaked_r16_bare_comma\\\"\nHost: ok_r16_5\n",
+            "leaked_r16_bare_comma",
+            "Host: ok_r16_5",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \\\"abc'leaked_r16_fold_sq\\\"\nHost: ok_r16_6\n",
+            "leaked_r16_fold_sq",
+            "Host: ok_r16_6",
+        ),
+        (
+            "Authorization: Token token=\\\"abc'leaked_r16_param_sq\\\"\nHost: ok_r16_7\n",
+            "leaked_r16_param_sq",
+            "Host: ok_r16_7",
+        ),
+        (
+            "Cookie: sid=1; sid2=\\\"abc\"leaked_r16_mid_cookie\\\"\nHost: ok_r16_8\n",
+            "leaked_r16_mid_cookie",
+            "Host: ok_r16_8",
+        ),
+        (
+            "Cookie: sid=1; sid2=\\\"dbl_bs\\\\\"; sid3=leaked_r16_mid_dbl_bs\\\"\nHost: ok_r16_9\n",
+            "leaked_r16_mid_dbl_bs",
+            "Host: ok_r16_9",
+        ),
+        (
+            "{'h': 'X-Api-Key: \\\"r16_sq_a\\\"\\r\\n  \\\"r16_sq_b\\\"', 'ok': true}",
+            "r16_sq_b",
+            "'ok': true",
+        ),
+        (
+            "Cookie: sid=\"a\"\r\n  \"sid2=leaked_r16_after_q_ck\"\nHost: ok_r16_11\n",
+            "leaked_r16_after_q_ck",
+            "Host: ok_r16_11",
+        ),
+        (
+            "Cookie: sid=\\\"a\\\"\r\n  \\\"sid2=leaked_r16_after_esc_ck\\\"\nHost: ok_r16_12\n",
+            "leaked_r16_after_esc_ck",
+            "Host: ok_r16_12",
+        ),
+        (
+            "X-Api-Key: part1\r\n  \"leaked_r16_unq_fold_dq\"\nHost: ok_r16_13\n",
+            "leaked_r16_unq_fold_dq",
+            "Host: ok_r16_13",
+        ),
+        (
+            "X-Api-Key: part1\r\n  'leaked_r16_unq_fold_sq'\nHost: ok_r16_14\n",
+            "leaked_r16_unq_fold_sq",
+            "Host: ok_r16_14",
+        ),
+        (
+            "X-Api-Key: part1\r\n  \\\"leaked_r16_unq_fold_esc\\\"\nHost: ok_r16_15\n",
+            "leaked_r16_unq_fold_esc",
+            "Host: ok_r16_15",
+        ),
+    ];
+    for (raw, secret, keep) in round16_header_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 16 header case leaked `{secret}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 16 header case over-redacted `{keep}`: {text}"
+        );
     }
 }
