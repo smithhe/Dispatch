@@ -104,6 +104,17 @@ pub trait SyncStore: Send + Sync {
         steps: &[TicketWorkflow],
     ) -> Result<bool, DbError>;
 
+    /// Atomically validates/updates the ticket workflow AND upserts the durable outage outbox
+    /// entry inside a single database transaction so a crash or write failure can never leave
+    /// a transitioned ticket missing its outbox mutation.
+    async fn apply_ticket_workflow_steps_with_outbox(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+        mutation: &BufferedOutboundMutation,
+    ) -> Result<bool, DbError>;
+
     async fn update_ticket_metadata(
         &self,
         org_id: &OrgId,
@@ -282,50 +293,7 @@ impl SyncStore for PostgresSyncStore {
         &self,
         mutation: &BufferedOutboundMutation,
     ) -> Result<(), DbError> {
-        let coalesced = i32::try_from(mutation.coalesced_count).unwrap_or(i32::MAX);
-        sqlx::query(
-            r#"
-            INSERT INTO linear_sync_outbox (
-                org_id,
-                team_id,
-                ticket_id,
-                linear_issue_id,
-                target_stage,
-                target_linear_state_id,
-                expected_prior_stage,
-                enqueued_at,
-                coalesced_count
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (org_id, ticket_id) DO UPDATE SET
-                team_id = EXCLUDED.team_id,
-                linear_issue_id = EXCLUDED.linear_issue_id,
-                target_stage = EXCLUDED.target_stage,
-                target_linear_state_id = EXCLUDED.target_linear_state_id,
-                expected_prior_stage = COALESCE(
-                    linear_sync_outbox.expected_prior_stage,
-                    EXCLUDED.expected_prior_stage
-                ),
-                enqueued_at = EXCLUDED.enqueued_at,
-                coalesced_count = GREATEST(
-                    linear_sync_outbox.coalesced_count + 1,
-                    EXCLUDED.coalesced_count
-                )
-            "#,
-        )
-        .bind(mutation.org_id.as_str())
-        .bind(mutation.team_id.as_str())
-        .bind(mutation.ticket_id.as_str())
-        .bind(&mutation.linear_issue_id)
-        .bind(mutation.target_stage.as_str())
-        .bind(&mutation.target_linear_state_id)
-        .bind(mutation.expected_prior_stage.map(TicketStage::as_str))
-        .bind(mutation.enqueued_at)
-        .bind(coalesced)
-        .execute(self.work.pool())
-        .await
-        .map_err(map_write_error)?;
-        Ok(())
+        upsert_outage_mutation_on(self.work.pool(), mutation).await
     }
 
     async fn delete_outage_mutation(
@@ -428,6 +396,25 @@ impl SyncStore for PostgresSyncStore {
             .await
     }
 
+    async fn apply_ticket_workflow_steps_with_outbox(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+        mutation: &BufferedOutboundMutation,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.work.pool().begin().await?;
+        let applied =
+            WorkRepository::apply_ticket_workflow_steps_in_tx(&mut tx, org_id, ticket_id, steps)
+                .await?;
+        if !applied {
+            return Ok(false);
+        }
+        upsert_outage_mutation_on(&mut *tx, mutation).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn update_ticket_metadata(
         &self,
         org_id: &OrgId,
@@ -469,4 +456,57 @@ impl SyncStore for PostgresSyncStore {
     ) -> Result<u64, DbError> {
         self.work.set_ticket_stop(org_id, ticket_id, control).await
     }
+}
+
+async fn upsert_outage_mutation_on<'e, E>(
+    executor: E,
+    mutation: &BufferedOutboundMutation,
+) -> Result<(), DbError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let coalesced = i32::try_from(mutation.coalesced_count).unwrap_or(i32::MAX);
+    sqlx::query(
+        r#"
+        INSERT INTO linear_sync_outbox (
+            org_id,
+            team_id,
+            ticket_id,
+            linear_issue_id,
+            target_stage,
+            target_linear_state_id,
+            expected_prior_stage,
+            enqueued_at,
+            coalesced_count
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (org_id, ticket_id) DO UPDATE SET
+            team_id = EXCLUDED.team_id,
+            linear_issue_id = EXCLUDED.linear_issue_id,
+            target_stage = EXCLUDED.target_stage,
+            target_linear_state_id = EXCLUDED.target_linear_state_id,
+            expected_prior_stage = COALESCE(
+                linear_sync_outbox.expected_prior_stage,
+                EXCLUDED.expected_prior_stage
+            ),
+            enqueued_at = EXCLUDED.enqueued_at,
+            coalesced_count = GREATEST(
+                linear_sync_outbox.coalesced_count + 1,
+                EXCLUDED.coalesced_count
+            )
+        "#,
+    )
+    .bind(mutation.org_id.as_str())
+    .bind(mutation.team_id.as_str())
+    .bind(mutation.ticket_id.as_str())
+    .bind(&mutation.linear_issue_id)
+    .bind(mutation.target_stage.as_str())
+    .bind(&mutation.target_linear_state_id)
+    .bind(mutation.expected_prior_stage.map(TicketStage::as_str))
+    .bind(mutation.enqueued_at)
+    .bind(coalesced)
+    .execute(executor)
+    .await
+    .map_err(map_write_error)?;
+    Ok(())
 }

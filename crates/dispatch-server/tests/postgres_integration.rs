@@ -2732,13 +2732,31 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
         target_stage: TicketStage::InReview,
         target_linear_state_id: "st-review".into(),
         expected_prior_stage: Some(TicketStage::InProgress),
-        enqueued_at: now,
+        enqueued_at: wm1,
         coalesced_count: 0,
     };
-    sync_store
-        .upsert_outage_mutation(&outbox_item)
+    let mut step_review = work
+        .get_ticket(&org, &parent_id)
         .await
-        .unwrap();
+        .unwrap()
+        .unwrap()
+        .workflow;
+    step_review.transition_to(TicketStage::InReview).unwrap();
+    assert!(
+        sync_store
+            .apply_ticket_workflow_steps_with_outbox(&org, &parent_id, &[step_review], &outbox_item)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        work.get_ticket(&org, &parent_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InReview
+    );
     assert_eq!(sync_store.list_outage_mutations().await.unwrap().len(), 1);
     sync_store
         .delete_outage_mutation(&org, &parent_id)

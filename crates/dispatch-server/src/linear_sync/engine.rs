@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{
@@ -11,8 +12,9 @@ use dispatch_core::{
     TicketId, TicketStage, TicketWorkflow,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc};
 
+use crate::db::DbError;
 use crate::linear_subscriptions::{LinearIssueEventSnapshot, NormalizedLinearEvent, ResourceKind};
 
 use super::graphql::{LinearGraphqlClient, UpdateLinearIssueInput};
@@ -112,10 +114,23 @@ pub enum InboundSyncOutcome {
     },
 }
 
+/// Deferred local workflow repair recorded when Linear's `issueUpdate` succeeded on the healthy
+/// path but local DB persistence still failed after bounded retryable retries.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLocalRepair {
+    pub(crate) org_id: OrgId,
+    pub(crate) ticket_id: TicketId,
+    pub(crate) linear_state_id: String,
+    pub(crate) previous_stage: TicketStage,
+    pub(crate) target_stage: TicketStage,
+    pub(crate) steps: Vec<TicketWorkflow>,
+}
+
 pub(crate) struct EngineRuntimeState {
     pub(crate) health: SyncHealth,
     pub(crate) outage_queue: OutageMutationQueue,
     pub(crate) echo_cache: EchoSuppressionCache,
+    pub(crate) pending_local_repairs: HashMap<String, PendingLocalRepair>,
     pub(crate) last_issue_watermark: Option<DateTime<Utc>>,
     pub(crate) last_applied_updated_at: HashMap<String, DateTime<Utc>>,
     pub(crate) team_by_linear_team: HashMap<String, (OrgId, TeamId)>,
@@ -130,6 +145,7 @@ pub struct LinearSyncEngine<G, S> {
     pub(crate) state: Arc<Mutex<EngineRuntimeState>>,
     pub(crate) reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) issue_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) outage_reservation_notify: Arc<Notify>,
     pub(crate) notifications_tx: Option<mpsc::Sender<SyncNotification>>,
 }
 
@@ -142,7 +158,50 @@ impl<G, S> Clone for LinearSyncEngine<G, S> {
             state: Arc::clone(&self.state),
             reconcile_lock: Arc::clone(&self.reconcile_lock),
             issue_locks: Arc::clone(&self.issue_locks),
+            outage_reservation_notify: Arc::clone(&self.outage_reservation_notify),
             notifications_tx: self.notifications_tx.clone(),
+        }
+    }
+}
+
+struct OutageSlotReservationGuard {
+    state: Arc<Mutex<EngineRuntimeState>>,
+    notify: Arc<Notify>,
+    org_id: OrgId,
+    ticket_id: TicketId,
+    disarmed: bool,
+}
+
+impl OutageSlotReservationGuard {
+    fn new(
+        state: Arc<Mutex<EngineRuntimeState>>,
+        notify: Arc<Notify>,
+        org_id: OrgId,
+        ticket_id: TicketId,
+    ) -> Self {
+        Self {
+            state,
+            notify,
+            org_id,
+            ticket_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for OutageSlotReservationGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            if let Ok(mut state) = self.state.lock() {
+                state
+                    .outage_queue
+                    .cancel_reservation(&self.org_id, &self.ticket_id);
+            }
+            self.notify.notify_waiters();
         }
     }
 }
@@ -168,6 +227,7 @@ where
                 config.echo_marker_capacity,
                 config.echo_marker_ttl,
             ),
+            pending_local_repairs: HashMap::new(),
             last_issue_watermark: None,
             last_applied_updated_at: HashMap::new(),
             team_by_linear_team: HashMap::new(),
@@ -180,6 +240,7 @@ where
             state: Arc::new(Mutex::new(runtime)),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             issue_locks: Arc::new(Mutex::new(HashMap::new())),
+            outage_reservation_notify: Arc::new(Notify::new()),
             notifications_tx: None,
         })
     }
@@ -212,8 +273,7 @@ where
         let watermark = self.store.load_issue_watermark().await?;
         let outbox = self.store.list_outage_mutations().await?;
 
-        let mut loaded_outbox = 0_usize;
-        let transitioned_degraded = {
+        let (loaded_outbox, transitioned_degraded) = {
             let mut state = self.state.lock().expect("lock sync state");
             for binding in &bindings {
                 state.team_by_linear_team.insert(
@@ -224,16 +284,15 @@ where
             if let Some(ts) = watermark {
                 advance_watermark(&mut state.last_issue_watermark, ts);
             }
-            for mutation in outbox {
-                state.outage_queue.enqueue(mutation)?;
-                loaded_outbox = loaded_outbox.saturating_add(1);
-            }
-            if loaded_outbox > 0 && state.health == SyncHealth::Healthy {
-                state.health = SyncHealth::Degraded;
-                true
-            } else {
-                false
-            }
+            let loaded = state.outage_queue.rehydrate(outbox);
+            let transitioned =
+                if !state.outage_queue.is_empty() && state.health == SyncHealth::Healthy {
+                    state.health = SyncHealth::Degraded;
+                    true
+                } else {
+                    false
+                };
+            (loaded, transitioned)
         };
 
         if transitioned_degraded {
@@ -523,30 +582,30 @@ where
         };
 
         let Some(echo_seq) = maybe_echo_seq else {
-            if let Err(err) = self
-                .store
-                .apply_ticket_workflow_steps(org_id, ticket_id, &steps)
-                .await
-            {
-                self.state
-                    .lock()
-                    .expect("lock sync state")
-                    .outage_queue
-                    .cancel_reservation(org_id, ticket_id);
-                return Err(err.into());
-            }
+            let reservation_guard = OutageSlotReservationGuard::new(
+                Arc::clone(&self.state),
+                Arc::clone(&self.outage_reservation_notify),
+                org_id.clone(),
+                ticket_id.clone(),
+            );
             let outcome = self
-                .commit_buffered_mutation(BufferedOutboundMutation {
-                    org_id: org_id.clone(),
-                    team_id: team_id.clone(),
-                    ticket_id: ticket_id.clone(),
-                    linear_issue_id: linear_issue_id.to_string(),
-                    target_stage,
-                    target_linear_state_id: mapping.linear_state_id.clone(),
-                    expected_prior_stage: Some(previous_stage),
-                    enqueued_at: Utc::now(),
-                    coalesced_count: 0,
-                })
+                .commit_outage_workflow_and_mutation(
+                    org_id,
+                    ticket_id,
+                    &steps,
+                    BufferedOutboundMutation {
+                        org_id: org_id.clone(),
+                        team_id: team_id.clone(),
+                        ticket_id: ticket_id.clone(),
+                        linear_issue_id: linear_issue_id.to_string(),
+                        target_stage,
+                        target_linear_state_id: mapping.linear_state_id.clone(),
+                        expected_prior_stage: Some(previous_stage),
+                        enqueued_at: Utc::now(),
+                        coalesced_count: 0,
+                    },
+                    reservation_guard,
+                )
                 .await?;
             return Ok(OutboundSyncOutcome::BufferedDuringOutage {
                 stage: target_stage,
@@ -565,40 +624,91 @@ where
             .await
         {
             Ok(result) => {
-                self.store
-                    .apply_ticket_workflow_steps(org_id, ticket_id, &steps)
-                    .await?;
+                match self
+                    .apply_ticket_workflow_steps_with_retry(org_id, ticket_id, &steps)
+                    .await
                 {
-                    let mut state = self.state.lock().expect("lock sync state");
-                    state
-                        .echo_cache
-                        .confirm(linear_issue_id, echo_seq, result.updated_at);
-                    if let Some(ts) = result.updated_at {
-                        advance_watermark(&mut state.last_issue_watermark, ts);
-                        record_applied_timestamp(
-                            &mut state.last_applied_updated_at,
-                            linear_issue_id,
-                            ts,
-                            self.config.echo_marker_capacity,
-                        );
+                    Ok(true) => {
+                        {
+                            let mut state = self.state.lock().expect("lock sync state");
+                            state.pending_local_repairs.remove(linear_issue_id);
+                            state
+                                .echo_cache
+                                .confirm(linear_issue_id, echo_seq, result.updated_at);
+                            if let Some(ts) = result.updated_at {
+                                advance_watermark(&mut state.last_issue_watermark, ts);
+                                record_applied_timestamp(
+                                    &mut state.last_applied_updated_at,
+                                    linear_issue_id,
+                                    ts,
+                                    self.config.echo_marker_capacity,
+                                );
+                            }
+                        }
+                        if let Some(ts) = result.updated_at {
+                            let _ = self.store.save_issue_watermark(ts).await;
+                        }
+                        self.notify(SyncNotification::TicketStageSynced {
+                            org_id: org_id.clone(),
+                            ticket_id: ticket_id.clone(),
+                            linear_issue_id: linear_issue_id.to_string(),
+                            from: previous_stage,
+                            to: target_stage,
+                            direction: SyncDirection::Outbound,
+                        });
+                        Ok(OutboundSyncOutcome::Pushed {
+                            stage: target_stage,
+                            linear_state_id: mapping.linear_state_id,
+                            updated_at: result.updated_at,
+                        })
+                    }
+                    Ok(false) => {
+                        {
+                            let mut state = self.state.lock().expect("lock sync state");
+                            state.echo_cache.cancel(linear_issue_id, echo_seq);
+                            state.pending_local_repairs.remove(linear_issue_id);
+                        }
+                        Err(LinearBidirectionalError::TicketNotFound {
+                            org_id: org_id.clone(),
+                            ticket_id: ticket_id.clone(),
+                        })
+                    }
+                    Err(db_err) if is_retryable_db_error(&db_err) => {
+                        // Linear already applied `target_stage`, but local DB failed after
+                        // bounded retries. Keep the echo confirmed (preventing false `Stop Ticket`)
+                        // and register a pending local repair so the arriving echo or next
+                        // reconciliation heals local DB cleanly.
+                        {
+                            let mut state = self.state.lock().expect("lock sync state");
+                            state
+                                .echo_cache
+                                .confirm(linear_issue_id, echo_seq, result.updated_at);
+                            state.pending_local_repairs.insert(
+                                linear_issue_id.to_string(),
+                                PendingLocalRepair {
+                                    org_id: org_id.clone(),
+                                    ticket_id: ticket_id.clone(),
+                                    linear_state_id: mapping.linear_state_id.clone(),
+                                    previous_stage,
+                                    target_stage,
+                                    steps,
+                                },
+                            );
+                        }
+                        Err(db_err.into())
+                    }
+                    Err(db_err) => {
+                        // Non-retryable DB failure: cancel the pending echo marker so inbound
+                        // events are not suppressed for the full echo TTL while local state is
+                        // out of sync with Linear.
+                        {
+                            let mut state = self.state.lock().expect("lock sync state");
+                            state.echo_cache.cancel(linear_issue_id, echo_seq);
+                            state.pending_local_repairs.remove(linear_issue_id);
+                        }
+                        Err(db_err.into())
                     }
                 }
-                if let Some(ts) = result.updated_at {
-                    let _ = self.store.save_issue_watermark(ts).await;
-                }
-                self.notify(SyncNotification::TicketStageSynced {
-                    org_id: org_id.clone(),
-                    ticket_id: ticket_id.clone(),
-                    linear_issue_id: linear_issue_id.to_string(),
-                    from: previous_stage,
-                    to: target_stage,
-                    direction: SyncDirection::Outbound,
-                });
-                Ok(OutboundSyncOutcome::Pushed {
-                    stage: target_stage,
-                    linear_state_id: mapping.linear_state_id,
-                    updated_at: result.updated_at,
-                })
             }
             Err(err) if err.is_transient_transport_error() => {
                 let reason = err.to_string();
@@ -619,32 +729,31 @@ where
                     });
                 }
                 reserve_result?;
-
-                if let Err(db_err) = self
-                    .store
-                    .apply_ticket_workflow_steps(org_id, ticket_id, &steps)
-                    .await
-                {
-                    self.state
-                        .lock()
-                        .expect("lock sync state")
-                        .outage_queue
-                        .cancel_reservation(org_id, ticket_id);
-                    return Err(db_err.into());
-                }
+                let reservation_guard = OutageSlotReservationGuard::new(
+                    Arc::clone(&self.state),
+                    Arc::clone(&self.outage_reservation_notify),
+                    org_id.clone(),
+                    ticket_id.clone(),
+                );
 
                 let outcome = self
-                    .commit_buffered_mutation(BufferedOutboundMutation {
-                        org_id: org_id.clone(),
-                        team_id: team_id.clone(),
-                        ticket_id: ticket_id.clone(),
-                        linear_issue_id: linear_issue_id.to_string(),
-                        target_stage,
-                        target_linear_state_id: mapping.linear_state_id.clone(),
-                        expected_prior_stage: Some(previous_stage),
-                        enqueued_at: Utc::now(),
-                        coalesced_count: 0,
-                    })
+                    .commit_outage_workflow_and_mutation(
+                        org_id,
+                        ticket_id,
+                        &steps,
+                        BufferedOutboundMutation {
+                            org_id: org_id.clone(),
+                            team_id: team_id.clone(),
+                            ticket_id: ticket_id.clone(),
+                            linear_issue_id: linear_issue_id.to_string(),
+                            target_stage,
+                            target_linear_state_id: mapping.linear_state_id.clone(),
+                            expected_prior_stage: Some(previous_stage),
+                            enqueued_at: Utc::now(),
+                            coalesced_count: 0,
+                        },
+                        reservation_guard,
+                    )
                     .await?;
                 Ok(OutboundSyncOutcome::BufferedAfterTransientFailure {
                     stage: target_stage,
@@ -664,17 +773,60 @@ where
         }
     }
 
-    async fn commit_buffered_mutation(
+    async fn apply_ticket_workflow_steps_with_retry(
         &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+    ) -> Result<bool, DbError> {
+        const RETRY_DELAYS_MS: [u64; 2] = [10, 30];
+        let mut attempt = 0_usize;
+        loop {
+            match self
+                .store
+                .apply_ticket_workflow_steps(org_id, ticket_id, steps)
+                .await
+            {
+                Ok(applied) => return Ok(applied),
+                Err(err) if is_retryable_db_error(&err) && attempt < RETRY_DELAYS_MS.len() => {
+                    tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt])).await;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn commit_outage_workflow_and_mutation(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
         mutation: BufferedOutboundMutation,
+        mut reservation_guard: OutageSlotReservationGuard,
     ) -> Result<super::outage::EnqueueOutcome, LinearBidirectionalError> {
-        let outcome = self
-            .state
-            .lock()
-            .expect("lock sync state")
-            .outage_queue
-            .enqueue(mutation)?;
-        self.store.upsert_outage_mutation(&outcome.stored).await?;
+        let applied = self
+            .store
+            .apply_ticket_workflow_steps_with_outbox(org_id, ticket_id, steps, &mutation)
+            .await?;
+        if !applied {
+            return Err(LinearBidirectionalError::TicketNotFound {
+                org_id: org_id.clone(),
+                ticket_id: ticket_id.clone(),
+            });
+        }
+
+        let outcome = {
+            let mut state = self.state.lock().expect("lock sync state");
+            state
+                .pending_local_repairs
+                .remove(&mutation.linear_issue_id);
+            reservation_guard.disarm();
+            state.outage_queue.enqueue(mutation)
+        };
+        self.outage_reservation_notify.notify_waiters();
+        let outcome = outcome?;
+
         if let Some((evicted_org, evicted_ticket)) = &outcome.evicted {
             let _ = self
                 .store
@@ -708,21 +860,19 @@ where
         }
 
         if event.has_server_timestamp {
-            let is_stale = {
-                let mut state = self.state.lock().expect("lock sync state");
-                advance_watermark(&mut state.last_issue_watermark, event.updated_at);
-                state
-                    .last_applied_updated_at
-                    .get(&event.entity_id)
-                    .is_some_and(|&last| event.updated_at < last)
-            };
+            let is_stale = self
+                .state
+                .lock()
+                .expect("lock sync state")
+                .last_applied_updated_at
+                .get(&event.entity_id)
+                .is_some_and(|&last| event.updated_at < last);
             if is_stale {
                 return Ok(InboundSyncOutcome::IgnoredStaleEvent {
                     linear_issue_id: event.entity_id.clone(),
                     event_updated_at: event.updated_at,
                 });
             }
-            let _ = self.store.save_issue_watermark(event.updated_at).await;
         }
 
         let mut snapshot = event.issue.clone();
@@ -762,6 +912,7 @@ where
             .get_ticket_by_linear_issue_id(&org_id, &event.entity_id)
             .await?
         else {
+            self.commit_issue_watermark(event).await;
             return Ok(InboundSyncOutcome::IgnoredUnlinkedIssue {
                 linear_issue_id: event.entity_id.clone(),
             });
@@ -792,16 +943,33 @@ where
             });
         }
 
-        // Unmapped Linear state (e.g. `Canceled` / `Duplicate`): still invalidate echo markers
-        // and stop any active execution before returning `IgnoredUnmappedState`.
+        // Unmapped Linear state (e.g. `Canceled` / `Duplicate`): stop any active execution on the
+        // ticket or its descendant subtree regardless of stage before returning
+        // `IgnoredUnmappedState`.
         let Some(mapping) = self
             .store
             .find_mapping_by_linear_state(&org_id, &team_id, linear_state_id)
             .await?
         else {
+            let mut external_stop = None;
+            if has_active_execution {
+                let reason = ExternalStopReason::MovedToUnmappedState {
+                    previous: current_stage,
+                    linear_state_id: linear_state_id.clone(),
+                    linear_state_name: snapshot.state_name.clone(),
+                };
+                external_stop = Some(
+                    self.trigger_ticket_stop(&org_id, &ticket.id, &event.entity_id, reason)
+                        .await?,
+                );
+            }
+            if reassignment_reason.is_some() {
+                self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
+            }
             {
                 let mut state = self.state.lock().expect("lock sync state");
                 state.echo_cache.invalidate(&event.entity_id);
+                state.pending_local_repairs.remove(&event.entity_id);
                 if event.has_server_timestamp {
                     record_applied_timestamp(
                         &mut state.last_applied_updated_at,
@@ -811,27 +979,7 @@ where
                     );
                 }
             }
-            let mut external_stop = None;
-            if has_active_execution {
-                let stop_reason = if current_stage == TicketStage::InProgress {
-                    Some(ExternalStopReason::MovedToUnmappedState {
-                        previous: current_stage,
-                        linear_state_id: linear_state_id.clone(),
-                        linear_state_name: snapshot.state_name.clone(),
-                    })
-                } else {
-                    reassignment_reason.clone()
-                };
-                if let Some(reason) = stop_reason {
-                    external_stop = Some(
-                        self.trigger_ticket_stop(&org_id, &ticket.id, &event.entity_id, reason)
-                            .await?,
-                    );
-                }
-            }
-            if reassignment_reason.is_some() {
-                self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
-            }
+            self.commit_issue_watermark(event).await;
             return Ok(InboundSyncOutcome::IgnoredUnmappedState {
                 linear_state_id: linear_state_id.clone(),
                 external_stop,
@@ -841,6 +989,38 @@ where
         let observed_stage = mapping.stage;
 
         if reassignment_reason.is_none() && echo_match == EchoMatchResult::Echo {
+            let pending_repair = self
+                .state
+                .lock()
+                .expect("lock sync state")
+                .pending_local_repairs
+                .get(&event.entity_id)
+                .filter(|r| r.linear_state_id == *linear_state_id)
+                .cloned();
+            if let Some(repair) = pending_repair {
+                if ticket.workflow.stage() != repair.target_stage {
+                    self.store
+                        .apply_ticket_workflow_steps(
+                            &repair.org_id,
+                            &repair.ticket_id,
+                            &repair.steps,
+                        )
+                        .await?;
+                    self.notify(SyncNotification::TicketStageSynced {
+                        org_id: repair.org_id.clone(),
+                        ticket_id: repair.ticket_id.clone(),
+                        linear_issue_id: event.entity_id.clone(),
+                        from: repair.previous_stage,
+                        to: repair.target_stage,
+                        direction: SyncDirection::Outbound,
+                    });
+                }
+                self.state
+                    .lock()
+                    .expect("lock sync state")
+                    .pending_local_repairs
+                    .remove(&event.entity_id);
+            }
             let _ = self
                 .apply_metadata_updates(&org_id, &ticket.id, &ticket, &snapshot)
                 .await?;
@@ -853,6 +1033,7 @@ where
                     self.config.echo_marker_capacity,
                 );
             }
+            self.commit_issue_watermark(event).await;
             return Ok(InboundSyncOutcome::SuppressedEcho {
                 ticket_id: ticket.id,
                 linear_issue_id: event.entity_id.clone(),
@@ -861,11 +1042,9 @@ where
         }
 
         if observed_stage != current_stage {
-            self.state
-                .lock()
-                .expect("lock sync state")
-                .echo_cache
-                .invalidate(&event.entity_id);
+            let mut state = self.state.lock().expect("lock sync state");
+            state.echo_cache.invalidate(&event.entity_id);
+            state.pending_local_repairs.remove(&event.entity_id);
         }
 
         let stop_reason = if has_active_execution {
@@ -940,6 +1119,7 @@ where
                 self.config.echo_marker_capacity,
             );
         }
+        self.commit_issue_watermark(event).await;
 
         Ok(InboundSyncOutcome::Applied {
             ticket_id: ticket.id,
@@ -1114,6 +1294,17 @@ where
         }
     }
 
+    async fn commit_issue_watermark(&self, event: &NormalizedLinearEvent) {
+        if !event.has_server_timestamp {
+            return;
+        }
+        {
+            let mut state = self.state.lock().expect("lock sync state");
+            advance_watermark(&mut state.last_issue_watermark, event.updated_at);
+        }
+        let _ = self.store.save_issue_watermark(event.updated_at).await;
+    }
+
     pub(crate) fn notify(&self, event: SyncNotification) {
         if let Some(ref tx) = self.notifications_tx
             && let Err(err) = tx.try_send(event)
@@ -1121,6 +1312,16 @@ where
             tracing::warn!(error = %err, "dropping Linear sync notification (channel full or closed)");
         }
     }
+}
+
+fn is_retryable_db_error(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::Retryable(_)
+            | DbError::Sqlx(
+                sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed
+            )
+    )
 }
 
 pub(crate) fn advance_watermark(slot: &mut Option<DateTime<Utc>>, ts: DateTime<Utc>) {

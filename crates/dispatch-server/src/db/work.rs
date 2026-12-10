@@ -570,7 +570,23 @@ impl WorkRepository {
         steps: &[TicketWorkflow],
     ) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
+        let applied =
+            Self::apply_ticket_workflow_steps_in_tx(&mut tx, org_id, ticket_id, steps).await?;
+        if applied {
+            tx.commit().await?;
+        }
+        Ok(applied)
+    }
 
+    /// Validates and updates a ticket's workflow inside a caller-managed PostgreSQL transaction so
+    /// related durability records (such as durable outbox rows) can commit atomically with the
+    /// workflow change.
+    pub(crate) async fn apply_ticket_workflow_steps_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+    ) -> Result<bool, DbError> {
         let existing_row = sqlx::query(
             r#"
             SELECT
@@ -585,14 +601,13 @@ impl WorkRepository {
         )
         .bind(org_id.as_str())
         .bind(ticket_id.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
 
         let Some(existing_row) = existing_row else {
             return Ok(false);
         };
         let Some(final_workflow) = steps.last() else {
-            tx.commit().await?;
             return Ok(true);
         };
 
@@ -623,11 +638,10 @@ impl WorkRepository {
         .bind(b_owner)
         .bind(b_next)
         .bind(b_prior)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_write_error)?;
 
-        tx.commit().await?;
         Ok(true)
     }
 

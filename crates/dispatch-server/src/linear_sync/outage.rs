@@ -101,15 +101,26 @@ impl OutageMutationQueue {
         self.evicted_count
     }
 
+    /// Returns `true` when at least one outbound caller has reserved a slot and has not yet
+    /// committed or cancelled its mutation.
+    pub fn has_pending_reservations(&self) -> bool {
+        !self.reserved_keys.is_empty()
+    }
+
     /// Reserves a slot for `(org_id, ticket_id)` before committing a local workflow update so
-    /// [`OutageOverflowPolicy::RejectNew`] fails closed before mutating the database.
+    /// [`OutageOverflowPolicy::RejectNew`] fails closed before mutating the database, and
+    /// reconciliation waits for in-flight reservations before transitioning to `Healthy`.
     pub fn reserve_slot(
         &mut self,
         org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<(), LinearBidirectionalError> {
         let key = (org_id.clone(), ticket_id.clone());
-        if self.entries.contains_key(&key) || self.reserved_keys.contains(&key) {
+        if self.entries.contains_key(&key) {
+            self.reserved_keys.insert(key);
+            return Ok(());
+        }
+        if self.reserved_keys.contains(&key) {
             return Ok(());
         }
         let extra_reserved = self
@@ -132,6 +143,27 @@ impl OutageMutationQueue {
     pub fn cancel_reservation(&mut self, org_id: &OrgId, ticket_id: &TicketId) {
         self.reserved_keys
             .remove(&(org_id.clone(), ticket_id.clone()));
+    }
+
+    /// Rehydrates persisted durable outbox rows on startup without rejecting on capacity,
+    /// evicting older durable entries, or bumping `coalesced_count`.
+    pub fn rehydrate(&mut self, mutations: Vec<BufferedOutboundMutation>) -> usize {
+        let mut loaded = 0_usize;
+        for mutation in mutations {
+            let key = (mutation.org_id.clone(), mutation.ticket_id.clone());
+            self.reserved_keys.remove(&key);
+            if let Some(existing) = self.entries.get_mut(&key) {
+                existing.mutation = mutation;
+            } else {
+                self.next_seq = self.next_seq.saturating_add(1);
+                let seq = self.next_seq;
+                self.order.push_back((key.clone(), seq));
+                self.entries.insert(key, QueuedMutation { mutation, seq });
+            }
+            loaded = loaded.saturating_add(1);
+        }
+        self.compact_order_if_needed();
+        loaded
     }
 
     /// Buffers `mutation`, coalescing in place if a pending mutation already exists for the same
@@ -160,28 +192,28 @@ impl OutageMutationQueue {
             });
         }
 
-        let extra_reserved = self
-            .reserved_keys
-            .iter()
-            .filter(|k| !self.entries.contains_key(*k))
-            .count();
         let mut evicted = None;
-        if self.entries.len().saturating_add(extra_reserved) >= self.max_entries {
-            match self.overflow_policy {
-                OutageOverflowPolicy::RejectNew if !had_reservation => {
+        match self.overflow_policy {
+            OutageOverflowPolicy::RejectNew => {
+                let extra_reserved = self
+                    .reserved_keys
+                    .iter()
+                    .filter(|k| !self.entries.contains_key(*k))
+                    .count();
+                let limit_reached = if had_reservation {
+                    // Slot was reserved up front; only check actual entries length.
+                    self.entries.len() >= self.max_entries
+                } else {
+                    self.entries.len().saturating_add(extra_reserved) >= self.max_entries
+                };
+                if limit_reached {
                     return Err(LinearBidirectionalError::OutageQueueFull {
                         capacity: self.max_entries,
                     });
                 }
-                OutageOverflowPolicy::RejectNew => {
-                    // Slot was reserved up front; only check actual entries length.
-                    if self.entries.len() >= self.max_entries {
-                        return Err(LinearBidirectionalError::OutageQueueFull {
-                            capacity: self.max_entries,
-                        });
-                    }
-                }
-                OutageOverflowPolicy::DropOldest => {
+            }
+            OutageOverflowPolicy::DropOldest => {
+                if self.entries.len() >= self.max_entries {
                     while let Some((oldest_key, oldest_seq)) = self.order.pop_front() {
                         if self
                             .entries
@@ -209,6 +241,35 @@ impl OutageMutationQueue {
             evicted,
             stored,
         })
+    }
+
+    /// Peeks at the oldest buffered mutation in FIFO order without removing it.
+    pub fn peek_front(&mut self) -> Option<&BufferedOutboundMutation> {
+        while let Some((key, seq)) = self.order.front() {
+            if self.entries.get(key).is_some_and(|e| e.seq == *seq) {
+                return self.entries.get(key).map(|q| &q.mutation);
+            }
+            self.order.pop_front();
+        }
+        None
+    }
+
+    /// Looks up a buffered entry by `(org_id, ticket_id)` without removing it.
+    pub fn get(&self, org_id: &OrgId, ticket_id: &TicketId) -> Option<&BufferedOutboundMutation> {
+        self.entries
+            .get(&(org_id.clone(), ticket_id.clone()))
+            .map(|q| &q.mutation)
+    }
+
+    /// Removes a specific `(org_id, ticket_id)` entry from both the map and FIFO order queue.
+    pub fn remove(
+        &mut self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Option<BufferedOutboundMutation> {
+        let key = (org_id.clone(), ticket_id.clone());
+        self.order.retain(|(k, _)| k != &key);
+        self.entries.remove(&key).map(|q| q.mutation)
     }
 
     /// Pops and returns the oldest buffered mutation in FIFO order.
@@ -729,5 +790,54 @@ mod tests {
             ),
             EchoMatchResult::External
         );
+    }
+
+    #[test]
+    fn outage_queue_rehydrate_reservations_and_drop_oldest_invariants() {
+        let org = OrgId::new("org_1").unwrap();
+        let t1 = TicketId::new("tkt_1").unwrap();
+        let t2 = TicketId::new("tkt_2").unwrap();
+        let t3 = TicketId::new("tkt_3").unwrap();
+
+        // 1. Rehydrate loads > capacity without rejecting, evicting, or bumping coalesced_count.
+        let mut reject_q = OutageMutationQueue::new(1, OutageOverflowPolicy::RejectNew);
+        let mut m1 = sample_mutation("tkt_1", TicketStage::Ready, "st-r", TicketStage::Backlog);
+        m1.coalesced_count = 2;
+        let m2 = sample_mutation("tkt_2", TicketStage::Ready, "st-r", TicketStage::Backlog);
+        assert_eq!(reject_q.rehydrate(vec![m1, m2]), 2);
+        assert_eq!(reject_q.len(), 2);
+        assert_eq!(reject_q.get(&org, &t1).unwrap().coalesced_count, 2);
+        // Reserving an already-buffered key still records it in `reserved_keys`.
+        reject_q.reserve_slot(&org, &t1).unwrap();
+        assert!(reject_q.has_pending_reservations());
+        reject_q.cancel_reservation(&org, &t1);
+        assert!(!reject_q.has_pending_reservations());
+
+        // 2. DropOldest never evicts prematurely when `entries.len() < max_entries` even if
+        //    multiple concurrent callers hold reservations.
+        let mut drop_q = OutageMutationQueue::new(2, OutageOverflowPolicy::DropOldest);
+        drop_q
+            .enqueue(sample_mutation(
+                "tkt_1",
+                TicketStage::Ready,
+                "st-r",
+                TicketStage::Backlog,
+            ))
+            .unwrap();
+        drop_q.reserve_slot(&org, &t2).unwrap();
+        drop_q.reserve_slot(&org, &t3).unwrap();
+        let outcome = drop_q
+            .enqueue(sample_mutation(
+                "tkt_2",
+                TicketStage::Ready,
+                "st-r",
+                TicketStage::Backlog,
+            ))
+            .unwrap();
+        assert!(outcome.evicted.is_none());
+        assert_eq!(drop_q.len(), 2);
+        assert_eq!(drop_q.evicted_count(), 0);
+        drop_q.cancel_reservation(&org, &t3);
+        assert!(!drop_q.has_pending_reservations());
     }
 }

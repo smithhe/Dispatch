@@ -65,6 +65,14 @@ impl InMemoryLinearGraphqlClient {
             .insert(issue.id.clone(), issue);
     }
 
+    pub fn remove_issue(&self, issue_id: &str) -> Option<LinearIssueSnapshot> {
+        self.inner
+            .write()
+            .expect("lock mock linear state")
+            .issues
+            .remove(issue_id)
+    }
+
     pub fn get_issue_sync(&self, issue_id: &str) -> Option<LinearIssueSnapshot> {
         self.inner
             .read()
@@ -579,6 +587,53 @@ impl SyncStore for InMemorySyncStore {
         }
         ticket.workflow = final_workflow.clone();
         ticket.updated_at = Utc::now();
+        Ok(true)
+    }
+
+    async fn apply_ticket_workflow_steps_with_outbox(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+        mutation: &BufferedOutboundMutation,
+    ) -> Result<bool, DbError> {
+        let mut state = self.inner.write().expect("lock in-memory sync store");
+        let Some(ticket) = state.tickets.get(&(org_id.clone(), ticket_id.clone())) else {
+            return Ok(false);
+        };
+        if let Some(final_workflow) = steps.last() {
+            let mut cursor = ticket.workflow.clone();
+            for step in steps {
+                validate_workflow_transition(ticket_id, &cursor, step)?;
+                cursor = step.clone();
+            }
+            if let Some(ticket_mut) = state.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) {
+                ticket_mut.workflow = final_workflow.clone();
+                ticket_mut.updated_at = Utc::now();
+            }
+        }
+        if let Some((_, existing)) = state
+            .outbox
+            .iter_mut()
+            .find(|(_, m)| m.org_id == mutation.org_id && m.ticket_id == mutation.ticket_id)
+        {
+            existing.team_id = mutation.team_id.clone();
+            existing.linear_issue_id = mutation.linear_issue_id.clone();
+            existing.target_stage = mutation.target_stage;
+            existing.target_linear_state_id = mutation.target_linear_state_id.clone();
+            if existing.expected_prior_stage.is_none() {
+                existing.expected_prior_stage = mutation.expected_prior_stage;
+            }
+            existing.enqueued_at = mutation.enqueued_at;
+            existing.coalesced_count = existing
+                .coalesced_count
+                .saturating_add(1)
+                .max(mutation.coalesced_count);
+        } else {
+            state.next_outbox_seq = state.next_outbox_seq.saturating_add(1);
+            let seq = state.next_outbox_seq;
+            state.outbox.push((seq, mutation.clone()));
+        }
         Ok(true)
     }
 
