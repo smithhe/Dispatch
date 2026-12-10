@@ -27,7 +27,8 @@ use crate::linear_subscriptions::{
 };
 
 pub use engine::{
-    InboundSyncOutcome, LinearSyncEngine, OutboundSyncOutcome, TicketAssignmentExpectation,
+    InboundSyncOutcome, LinearSyncEngine, OutboundSyncOutcome, RehydrationSummary,
+    TicketAssignmentExpectation,
 };
 pub use graphql::{
     CreateWorkflowStateInput, LinearGraphqlClient, LinearIssueSnapshot, LinearIssueUpdateResult,
@@ -39,11 +40,13 @@ pub use mapping::{
 };
 pub use memory::{InMemoryLinearGraphqlClient, InMemorySyncStore};
 pub use outage::{
-    BufferedOutboundMutation, EchoMatchResult, EchoSuppressionCache, OutageMutationQueue,
-    OutageOverflowPolicy,
+    BufferedOutboundMutation, EchoMatchResult, EchoSuppressionCache, EnqueueOutcome,
+    OutageMutationQueue, OutageOverflowPolicy,
 };
-pub use reconcile::{OutageConflict, ReconciliationReport};
-pub use store::{PostgresSyncStore, SyncStore};
+pub use reconcile::{
+    FailedOutboundFlush, OutageConflict, OutageConflictReason, ReconciliationReport,
+};
+pub use store::{PostgresSyncStore, SyncStore, TeamBindingRecord};
 
 /// Default TTL for short-lived outbound echo/correlation markers.
 pub const DEFAULT_ECHO_MARKER_TTL: Duration = Duration::from_secs(60);
@@ -71,7 +74,8 @@ pub struct LinearSyncConfig {
     pub blocked_state_color: String,
     /// Linear workflow state type used when provisioning a dedicated `Blocked` state.
     pub blocked_state_type: String,
-    /// Optional Linear actor/app ID that represents Dispatch's managed delegate.
+    /// Optional Linear actor/app ID that represents Dispatch's managed delegate for actively
+    /// executing tickets without an explicit per-ticket override.
     pub dispatch_actor_id: Option<String>,
     /// Maximum number of issues fetched per page during reconnect catch-up.
     pub catchup_limit_per_resource: usize,
@@ -185,6 +189,14 @@ pub enum ExternalStopReason {
         observed: TicketStage,
         linear_state_id: String,
     },
+    MovedToUnmappedState {
+        previous: TicketStage,
+        linear_state_id: String,
+        linear_state_name: Option<String>,
+    },
+    RemoteIssueDeleted {
+        previous: TicketStage,
+    },
     DelegateReassigned {
         expected_delegate: Option<String>,
         observed_delegate: Option<String>,
@@ -206,6 +218,20 @@ impl fmt::Display for ExternalStopReason {
                 f,
                 "external Linear edit moved ticket from {:?} to {:?} (state `{linear_state_id}`)",
                 previous, observed
+            ),
+            Self::MovedToUnmappedState {
+                previous,
+                linear_state_id,
+                linear_state_name,
+            } => write!(
+                f,
+                "external Linear edit moved ticket from {:?} to unmapped state `{linear_state_id}` ({:?})",
+                previous, linear_state_name
+            ),
+            Self::RemoteIssueDeleted { previous } => write!(
+                f,
+                "linked Linear issue was deleted while ticket was {:?}",
+                previous
             ),
             Self::DelegateReassigned {
                 expected_delegate,
@@ -261,7 +287,8 @@ pub enum SyncNotification {
         ticket_id: TicketId,
         linear_issue_id: String,
         buffered_target: TicketStage,
-        external_stage: TicketStage,
+        external_stage: Option<TicketStage>,
+        reason: String,
     },
 }
 

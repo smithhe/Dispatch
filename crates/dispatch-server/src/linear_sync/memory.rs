@@ -21,7 +21,8 @@ use super::graphql::{
     CreateWorkflowStateInput, LinearGraphqlClient, LinearIssueSnapshot, LinearIssueUpdateResult,
     LinearWorkflowState, UpdateLinearIssueInput,
 };
-use super::store::SyncStore;
+use super::outage::BufferedOutboundMutation;
+use super::store::{SyncStore, TeamBindingRecord};
 
 /// Deterministic in-memory mock implementation of [`LinearGraphqlClient`] for tests.
 #[derive(Debug, Clone, Default)]
@@ -260,6 +261,10 @@ pub struct InMemorySyncStore {
 #[derive(Debug, Default)]
 struct InMemoryState {
     mappings: HashMap<(OrgId, TeamId), Vec<LinearTeamStatusMapping>>,
+    team_bindings: HashMap<(OrgId, TeamId), TeamBindingRecord>,
+    issue_watermark: Option<DateTime<Utc>>,
+    outbox: Vec<(u64, BufferedOutboundMutation)>,
+    next_outbox_seq: u64,
     tickets: HashMap<(OrgId, TicketId), TicketRecord>,
     executions: Vec<ExecutionRecord>,
     ticket_stops: HashMap<(OrgId, TicketId), StopControl>,
@@ -424,6 +429,102 @@ impl SyncStore for InMemorySyncStore {
             }))
     }
 
+    async fn save_team_binding(&self, binding: &TeamBindingRecord) -> Result<(), DbError> {
+        let mut state = self.inner.write().expect("lock in-memory sync store");
+        if state.team_bindings.values().any(|existing| {
+            existing.linear_team_id == binding.linear_team_id
+                && (existing.org_id != binding.org_id || existing.team_id != binding.team_id)
+        }) {
+            return Err(DbError::Conflict(format!(
+                "linear_team_id `{}` already bound to another team",
+                binding.linear_team_id
+            )));
+        }
+        state.team_bindings.insert(
+            (binding.org_id.clone(), binding.team_id.clone()),
+            binding.clone(),
+        );
+        Ok(())
+    }
+
+    async fn list_team_bindings(&self) -> Result<Vec<TeamBindingRecord>, DbError> {
+        let state = self.inner.read().expect("lock in-memory sync store");
+        let mut bindings: Vec<TeamBindingRecord> = state.team_bindings.values().cloned().collect();
+        bindings.sort_by(|a, b| {
+            a.org_id
+                .as_str()
+                .cmp(b.org_id.as_str())
+                .then_with(|| a.team_id.as_str().cmp(b.team_id.as_str()))
+        });
+        Ok(bindings)
+    }
+
+    async fn save_issue_watermark(&self, watermark: DateTime<Utc>) -> Result<(), DbError> {
+        let mut state = self.inner.write().expect("lock in-memory sync store");
+        state.issue_watermark = Some(match state.issue_watermark {
+            Some(existing) if existing > watermark => existing,
+            _ => watermark,
+        });
+        Ok(())
+    }
+
+    async fn load_issue_watermark(&self) -> Result<Option<DateTime<Utc>>, DbError> {
+        Ok(self
+            .inner
+            .read()
+            .expect("lock in-memory sync store")
+            .issue_watermark)
+    }
+
+    async fn upsert_outage_mutation(
+        &self,
+        mutation: &BufferedOutboundMutation,
+    ) -> Result<(), DbError> {
+        let mut state = self.inner.write().expect("lock in-memory sync store");
+        if let Some((_, existing)) = state
+            .outbox
+            .iter_mut()
+            .find(|(_, m)| m.org_id == mutation.org_id && m.ticket_id == mutation.ticket_id)
+        {
+            existing.team_id = mutation.team_id.clone();
+            existing.linear_issue_id = mutation.linear_issue_id.clone();
+            existing.target_stage = mutation.target_stage;
+            existing.target_linear_state_id = mutation.target_linear_state_id.clone();
+            if existing.expected_prior_stage.is_none() {
+                existing.expected_prior_stage = mutation.expected_prior_stage;
+            }
+            existing.enqueued_at = mutation.enqueued_at;
+            existing.coalesced_count = existing
+                .coalesced_count
+                .saturating_add(1)
+                .max(mutation.coalesced_count);
+            return Ok(());
+        }
+        state.next_outbox_seq = state.next_outbox_seq.saturating_add(1);
+        let seq = state.next_outbox_seq;
+        state.outbox.push((seq, mutation.clone()));
+        Ok(())
+    }
+
+    async fn delete_outage_mutation(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<(), DbError> {
+        let mut state = self.inner.write().expect("lock in-memory sync store");
+        state
+            .outbox
+            .retain(|(_, m)| &m.org_id != org_id || &m.ticket_id != ticket_id);
+        Ok(())
+    }
+
+    async fn list_outage_mutations(&self) -> Result<Vec<BufferedOutboundMutation>, DbError> {
+        let state = self.inner.read().expect("lock in-memory sync store");
+        let mut sorted = state.outbox.clone();
+        sorted.sort_by_key(|(seq, _)| *seq);
+        Ok(sorted.into_iter().map(|(_, m)| m).collect())
+    }
+
     async fn get_ticket(
         &self,
         org_id: &OrgId,
@@ -454,12 +555,29 @@ impl SyncStore for InMemorySyncStore {
         ticket_id: &TicketId,
         workflow: &TicketWorkflow,
     ) -> Result<bool, DbError> {
+        self.apply_ticket_workflow_steps(org_id, ticket_id, std::slice::from_ref(workflow))
+            .await
+    }
+
+    async fn apply_ticket_workflow_steps(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+    ) -> Result<bool, DbError> {
         let mut state = self.inner.write().expect("lock in-memory sync store");
         let Some(ticket) = state.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) else {
             return Ok(false);
         };
-        validate_workflow_transition(ticket_id, &ticket.workflow, workflow)?;
-        ticket.workflow = workflow.clone();
+        let Some(final_workflow) = steps.last() else {
+            return Ok(true);
+        };
+        let mut cursor = ticket.workflow.clone();
+        for step in steps {
+            validate_workflow_transition(ticket_id, &cursor, step)?;
+            cursor = step.clone();
+        }
+        ticket.workflow = final_workflow.clone();
         ticket.updated_at = Utc::now();
         Ok(true)
     }
@@ -513,10 +631,29 @@ impl SyncStore for InMemorySyncStore {
         ticket_id: &TicketId,
     ) -> Result<bool, DbError> {
         let state = self.inner.read().expect("lock in-memory sync store");
+        let mut subtree: HashSet<TicketId> = HashSet::from([ticket_id.clone()]);
+        loop {
+            let mut added = false;
+            for ticket in state.tickets.values() {
+                if &ticket.org_id == org_id
+                    && ticket
+                        .parent_ticket_id
+                        .as_ref()
+                        .is_some_and(|parent| subtree.contains(parent))
+                    && subtree.insert(ticket.id.clone())
+                {
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
         Ok(state.executions.iter().any(|run| {
             run.org_id() == org_id
-                && run.ticket_id() == ticket_id
                 && run.outcome().holds_ownership_lock()
+                && (subtree.contains(run.ticket_id())
+                    || run.ancestor_ticket_ids().contains(ticket_id))
         }))
     }
 

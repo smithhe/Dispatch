@@ -550,6 +550,9 @@ pub struct LinearIssueEventSnapshot {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// True when the payload explicitly included a `description` key (distinguishing `null` from omitted).
+    #[serde(default)]
+    pub has_description_field: bool,
 }
 
 /// Extracts typed workflow-relevant fields from a Linear `Issue` JSON node.
@@ -583,6 +586,7 @@ pub(crate) fn extract_issue_event_snapshot(node: &Value) -> Option<LinearIssueEv
             .get("description")
             .and_then(Value::as_str)
             .map(str::to_string),
+        has_description_field: obj.contains_key("description"),
     })
 }
 

@@ -115,6 +115,10 @@ impl WorkRepository {
         Self { pool }
     }
 
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn create_goal(&self, goal: &GoalRecord) -> Result<(), DbError> {
         sqlx::query(
             r#"
@@ -552,6 +556,19 @@ impl WorkRepository {
         ticket_id: &TicketId,
         workflow: &TicketWorkflow,
     ) -> Result<bool, DbError> {
+        self.apply_ticket_workflow_steps(org_id, ticket_id, std::slice::from_ref(workflow))
+            .await
+    }
+
+    /// Atomically validates and applies a sequence of [`TicketWorkflow`] transitions inside a
+    /// single `FOR UPDATE` transaction so multi-stage moves never commit observable intermediate
+    /// stages or leave a ticket partially transitioned on failure.
+    pub async fn apply_ticket_workflow_steps(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+    ) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
 
         let existing_row = sqlx::query(
@@ -574,10 +591,18 @@ impl WorkRepository {
         let Some(existing_row) = existing_row else {
             return Ok(false);
         };
-        let existing = map_ticket_row(&existing_row)?.workflow;
-        validate_ticket_workflow_transition(ticket_id, &existing, workflow)?;
+        let Some(final_workflow) = steps.last() else {
+            tx.commit().await?;
+            return Ok(true);
+        };
 
-        let (b_reason, b_owner, b_next, b_prior) = split_blocker(workflow.blocker());
+        let mut cursor = map_ticket_row(&existing_row)?.workflow;
+        for step in steps {
+            validate_ticket_workflow_transition(ticket_id, &cursor, step)?;
+            cursor = step.clone();
+        }
+
+        let (b_reason, b_owner, b_next, b_prior) = split_blocker(final_workflow.blocker());
         sqlx::query(
             r#"
             UPDATE tickets
@@ -593,7 +618,7 @@ impl WorkRepository {
         )
         .bind(org_id.as_str())
         .bind(ticket_id.as_str())
-        .bind(workflow.stage().as_str())
+        .bind(final_workflow.stage().as_str())
         .bind(b_reason)
         .bind(b_owner)
         .bind(b_next)
@@ -996,6 +1021,46 @@ impl WorkRepository {
         .await?;
 
         rows.iter().map(map_execution_row).collect()
+    }
+
+    /// Returns `true` when any active or held execution (`running`, `cancelling`, or
+    /// `unknown_hold`) exists on `ticket_id`, any durable descendant ticket under
+    /// `tickets.parent_ticket_id`, or any run recording `ticket_id` in `ancestor_ticket_ids`.
+    pub async fn has_active_execution_in_subtree(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            WITH RECURSIVE subtree(id, goal_id) AS (
+                SELECT id, goal_id
+                FROM tickets
+                WHERE org_id = $1 AND id = $2
+                UNION
+                SELECT t.id, t.goal_id
+                FROM tickets t
+                INNER JOIN subtree s ON t.parent_ticket_id = s.id AND t.goal_id = s.goal_id
+                WHERE t.org_id = $1
+            )
+            SELECT EXISTS (
+                SELECT 1
+                FROM execution_runs er
+                WHERE er.org_id = $1
+                  AND er.outcome IN ('running', 'cancelling', 'unknown_hold')
+                  AND (
+                      er.ticket_id IN (SELECT id FROM subtree)
+                      OR $2 = ANY(er.ancestor_ticket_ids)
+                  )
+            ) AS has_active
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(row.try_get::<bool, _>("has_active")?)
     }
 
     /// Atomically persists a `Stop Goal` control and propagates it to all active executions under

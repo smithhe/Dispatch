@@ -1,13 +1,17 @@
-//! Production bidirectional Linear sync engine: outbound mutations with echo suppression,
-//! inbound event application, and external-edit `Stop Ticket` cancellation + hold propagation.
+//! Production bidirectional Linear sync engine: per-issue serialized outbound mutations with
+//! echo suppression, monotonic inbound event application, durable startup rehydration, and
+//! external-edit `Stop Ticket` cancellation + hold propagation.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
-use dispatch_core::{OrgId, StopControl, StopScope, TeamId, TicketId, TicketStage};
+use dispatch_core::{
+    GitCommitSha, OrgId, PullRequestRef, ReviewGate, ReviewPolicy, StopControl, StopScope, TeamId,
+    TicketId, TicketStage, TicketWorkflow,
+};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedMutexGuard, mpsc};
 
 use crate::linear_subscriptions::{LinearIssueEventSnapshot, NormalizedLinearEvent, ResourceKind};
 
@@ -19,7 +23,7 @@ use super::mapping::{
 use super::outage::{
     BufferedOutboundMutation, EchoMatchResult, EchoSuppressionCache, OutageMutationQueue,
 };
-use super::store::SyncStore;
+use super::store::{SyncStore, TeamBindingRecord};
 use super::{
     ExternalStopReason, ExternalStopTriggered, LinearBidirectionalError, LinearSyncConfig,
     SyncDirection, SyncHealth, SyncNotification,
@@ -31,6 +35,14 @@ use super::{
 pub struct TicketAssignmentExpectation {
     pub expected_delegate_id: Option<String>,
     pub expected_assignee_id: Option<String>,
+}
+
+/// Summary returned by [`LinearSyncEngine::rehydrate_from_store`] on startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RehydrationSummary {
+    pub team_bindings_loaded: usize,
+    pub outage_mutations_loaded: usize,
+    pub watermark_loaded: Option<DateTime<Utc>>,
 }
 
 /// Result of pushing a Dispatch ticket workflow change toward Linear.
@@ -65,14 +77,21 @@ pub enum OutboundSyncOutcome {
 pub enum InboundSyncOutcome {
     IgnoredNonIssue,
     IgnoredMissingIssueState,
+    IgnoredStaleEvent {
+        linear_issue_id: String,
+        event_updated_at: DateTime<Utc>,
+    },
     IgnoredUnenrolledTeam {
         linear_team_id: Option<String>,
     },
     IgnoredUnlinkedIssue {
         linear_issue_id: String,
     },
+    /// Linear issue moved into a state not mapped to Dispatch's 6 stages (e.g. `Canceled` or
+    /// `Duplicate`). Any active execution on the ticket or its subtree is still stopped.
     IgnoredUnmappedState {
         linear_state_id: String,
+        external_stop: Option<ExternalStopTriggered>,
     },
     /// Inbound event matched Dispatch's own recent outbound write and was suppressed as an echo.
     SuppressedEcho {
@@ -98,18 +117,34 @@ pub(crate) struct EngineRuntimeState {
     pub(crate) outage_queue: OutageMutationQueue,
     pub(crate) echo_cache: EchoSuppressionCache,
     pub(crate) last_issue_watermark: Option<DateTime<Utc>>,
+    pub(crate) last_applied_updated_at: HashMap<String, DateTime<Utc>>,
     pub(crate) team_by_linear_team: HashMap<String, (OrgId, TeamId)>,
     pub(crate) expected_assignments: HashMap<String, TicketAssignmentExpectation>,
 }
 
 /// Production bidirectional Linear synchronization coordinator.
-#[derive(Clone)]
 pub struct LinearSyncEngine<G, S> {
     pub(crate) config: LinearSyncConfig,
     pub(crate) graphql: Arc<G>,
     pub(crate) store: Arc<S>,
     pub(crate) state: Arc<Mutex<EngineRuntimeState>>,
+    pub(crate) reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) issue_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) notifications_tx: Option<mpsc::Sender<SyncNotification>>,
+}
+
+impl<G, S> Clone for LinearSyncEngine<G, S> {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            graphql: Arc::clone(&self.graphql),
+            store: Arc::clone(&self.store),
+            state: Arc::clone(&self.state),
+            reconcile_lock: Arc::clone(&self.reconcile_lock),
+            issue_locks: Arc::clone(&self.issue_locks),
+            notifications_tx: self.notifications_tx.clone(),
+        }
+    }
 }
 
 impl<G, S> LinearSyncEngine<G, S>
@@ -134,6 +169,7 @@ where
                 config.echo_marker_ttl,
             ),
             last_issue_watermark: None,
+            last_applied_updated_at: HashMap::new(),
             team_by_linear_team: HashMap::new(),
             expected_assignments: HashMap::new(),
         };
@@ -142,6 +178,8 @@ where
             graphql,
             store,
             state: Arc::new(Mutex::new(runtime)),
+            reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            issue_locks: Arc::new(Mutex::new(HashMap::new())),
             notifications_tx: None,
         })
     }
@@ -162,6 +200,57 @@ where
 
     pub fn store(&self) -> &Arc<S> {
         &self.store
+    }
+
+    /// Rehydrates persisted team bindings, issue watermark, and buffered outage outbox entries
+    /// from [`SyncStore`] on startup. If any buffered outage mutations remain, health starts in
+    /// [`SyncHealth::Degraded`] until [`Self::reconcile_after_reconnect`] flushes them.
+    pub async fn rehydrate_from_store(
+        &self,
+    ) -> Result<RehydrationSummary, LinearBidirectionalError> {
+        let bindings = self.store.list_team_bindings().await?;
+        let watermark = self.store.load_issue_watermark().await?;
+        let outbox = self.store.list_outage_mutations().await?;
+
+        let mut loaded_outbox = 0_usize;
+        let transitioned_degraded = {
+            let mut state = self.state.lock().expect("lock sync state");
+            for binding in &bindings {
+                state.team_by_linear_team.insert(
+                    binding.linear_team_id.clone(),
+                    (binding.org_id.clone(), binding.team_id.clone()),
+                );
+            }
+            if let Some(ts) = watermark {
+                advance_watermark(&mut state.last_issue_watermark, ts);
+            }
+            for mutation in outbox {
+                state.outage_queue.enqueue(mutation)?;
+                loaded_outbox = loaded_outbox.saturating_add(1);
+            }
+            if loaded_outbox > 0 && state.health == SyncHealth::Healthy {
+                state.health = SyncHealth::Degraded;
+                true
+            } else {
+                false
+            }
+        };
+
+        if transitioned_degraded {
+            self.notify(SyncNotification::HealthChanged {
+                previous: SyncHealth::Healthy,
+                current: SyncHealth::Degraded,
+                reason: format!(
+                    "rehydrated {loaded_outbox} pending outage mutation(s); reconciliation required"
+                ),
+            });
+        }
+
+        Ok(RehydrationSummary {
+            team_bindings_loaded: bindings.len(),
+            outage_mutations_loaded: loaded_outbox,
+            watermark_loaded: watermark,
+        })
     }
 
     /// Returns current sync connectivity and reconciliation health.
@@ -193,8 +282,8 @@ where
     }
 
     /// Enrolls a Linear team by provisioning (or detecting) its dedicated `Blocked` state,
-    /// mapping all 6 canonical stages, persisting mappings via [`SyncStore`], and binding
-    /// `linear_team_id -> (org_id, team_id)` for inbound event routing.
+    /// mapping all 6 canonical stages, persisting mappings and team binding via [`SyncStore`],
+    /// and binding `linear_team_id -> (org_id, team_id)` for inbound event routing.
     pub async fn enroll_team(
         &self,
         org_id: OrgId,
@@ -213,6 +302,13 @@ where
             overrides,
         )
         .await?;
+        self.store
+            .save_team_binding(&TeamBindingRecord {
+                org_id: org_id.clone(),
+                team_id: team_id.clone(),
+                linear_team_id: linear_team_id.clone(),
+            })
+            .await?;
         self.register_team_binding(org_id, team_id, linear_team_id);
         Ok(summary)
     }
@@ -253,7 +349,9 @@ where
         self.transition_health(SyncHealth::Degraded, reason.into());
     }
 
-    /// Pushes a canonical active/completion stage transition from Dispatch to Linear.
+    /// Pushes a canonical active-stage transition (`Backlog <-> Ready <-> InProgress <-> InReview`)
+    /// from Dispatch to Linear. Transitions to `Done` must use [`Self::push_complete_code_ticket`]
+    /// or [`Self::push_complete_non_code_ticket`].
     pub async fn push_stage_transition(
         &self,
         org_id: &OrgId,
@@ -261,34 +359,15 @@ where
         ticket_id: &TicketId,
         target_stage: TicketStage,
     ) -> Result<OutboundSyncOutcome, LinearBidirectionalError> {
-        let ticket = self
-            .store
-            .get_ticket(org_id, ticket_id)
-            .await?
-            .ok_or_else(|| LinearBidirectionalError::TicketNotFound {
-                org_id: org_id.clone(),
-                ticket_id: ticket_id.clone(),
-            })?;
-        let previous_stage = ticket.workflow.stage();
-        let steps = plan_stage_transition_steps(&ticket.workflow, target_stage, None)?;
-        for step in &steps {
-            self.store
-                .update_ticket_workflow(org_id, ticket_id, step)
-                .await?;
-        }
-        self.sync_outbound_stage(
-            org_id,
-            team_id,
-            ticket_id,
-            ticket.linear_issue_id.as_deref(),
-            previous_stage,
-            target_stage,
-        )
+        self.execute_outbound_transition(org_id, team_id, ticket_id, |workflow| {
+            let steps = plan_stage_transition_steps(workflow, target_stage, None)?;
+            Ok((steps, target_stage))
+        })
         .await
     }
 
-    /// Blocks a ticket locally (recording `prior_stage` in `BlockerState`) and pushes the team's
-    /// mapped `Blocked` workflow state to Linear (or buffers during an outage).
+    /// Blocks a ticket (recording `prior_stage` in `BlockerState`) and pushes the team's mapped
+    /// `Blocked` workflow state to Linear (or buffers during an outage).
     pub async fn push_block_ticket(
         &self,
         org_id: &OrgId,
@@ -296,40 +375,107 @@ where
         ticket_id: &TicketId,
         blocker: BlockerContext,
     ) -> Result<OutboundSyncOutcome, LinearBidirectionalError> {
-        let ticket = self
-            .store
-            .get_ticket(org_id, ticket_id)
-            .await?
-            .ok_or_else(|| LinearBidirectionalError::TicketNotFound {
-                org_id: org_id.clone(),
-                ticket_id: ticket_id.clone(),
-            })?;
-        let previous_stage = ticket.workflow.stage();
-        let mut next_workflow = ticket.workflow.clone();
-        next_workflow.block(blocker.reason, blocker.owner, blocker.next_action)?;
-        self.store
-            .update_ticket_workflow(org_id, ticket_id, &next_workflow)
-            .await?;
-
-        self.sync_outbound_stage(
-            org_id,
-            team_id,
-            ticket_id,
-            ticket.linear_issue_id.as_deref(),
-            previous_stage,
-            TicketStage::Blocked,
-        )
+        self.execute_outbound_transition(org_id, team_id, ticket_id, move |workflow| {
+            let mut next = workflow.clone();
+            next.block(blocker.reason, blocker.owner, blocker.next_action)?;
+            Ok((vec![next], TicketStage::Blocked))
+        })
         .await
     }
 
-    /// Unblocks a ticket locally (restoring its recorded `prior_stage`) and pushes that restored
-    /// stage's mapped workflow state back to Linear (or buffers during an outage).
+    /// Unblocks a ticket (restoring its recorded `prior_stage`) and pushes that restored stage's
+    /// mapped workflow state back to Linear (or buffers during an outage).
     pub async fn push_unblock_ticket(
         &self,
         org_id: &OrgId,
         team_id: &TeamId,
         ticket_id: &TicketId,
     ) -> Result<OutboundSyncOutcome, LinearBidirectionalError> {
+        self.execute_outbound_transition(org_id, team_id, ticket_id, |workflow| {
+            let mut next = workflow.clone();
+            let restored = next.unblock()?;
+            Ok((vec![next], restored))
+        })
+        .await
+    }
+
+    /// Completes a [`dispatch_core::TicketKind::Code`] ticket through
+    /// [`TicketWorkflow::complete_code_with_gate`] and pushes `Done` to Linear.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn push_complete_code_ticket(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        ticket_id: &TicketId,
+        expected_pr: &PullRequestRef,
+        expected_head_sha: &GitCommitSha,
+        required_policy: ReviewPolicy,
+        gate: &ReviewGate,
+        pr_merged: bool,
+        verified: bool,
+    ) -> Result<OutboundSyncOutcome, LinearBidirectionalError> {
+        self.execute_outbound_transition(org_id, team_id, ticket_id, |workflow| {
+            let mut next = workflow.clone();
+            next.complete_code_with_gate(
+                expected_pr,
+                expected_head_sha,
+                required_policy,
+                gate,
+                pr_merged,
+                verified,
+            )?;
+            Ok((vec![next], TicketStage::Done))
+        })
+        .await
+    }
+
+    /// Completes a [`dispatch_core::TicketKind::NonCode`] ticket through
+    /// [`TicketWorkflow::complete_non_code`] and pushes `Done` to Linear.
+    pub async fn push_complete_non_code_ticket(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        ticket_id: &TicketId,
+        verified: bool,
+    ) -> Result<OutboundSyncOutcome, LinearBidirectionalError> {
+        self.execute_outbound_transition(org_id, team_id, ticket_id, |workflow| {
+            let mut next = workflow.clone();
+            next.complete_non_code(verified)?;
+            Ok((vec![next], TicketStage::Done))
+        })
+        .await
+    }
+
+    /// Validates mapping, workflow transitions, and queue capacity / Linear RPC before committing
+    /// local workflow state so failures (`MissingStageMapping`, `OutageQueueFull`, or permanent
+    /// GraphQL errors) never leave local and remote state diverged.
+    async fn execute_outbound_transition<F>(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        ticket_id: &TicketId,
+        plan_fn: F,
+    ) -> Result<OutboundSyncOutcome, LinearBidirectionalError>
+    where
+        F: FnOnce(
+            &TicketWorkflow,
+        ) -> Result<(Vec<TicketWorkflow>, TicketStage), LinearBidirectionalError>,
+    {
+        let initial_ticket = self
+            .store
+            .get_ticket(org_id, ticket_id)
+            .await?
+            .ok_or_else(|| LinearBidirectionalError::TicketNotFound {
+                org_id: org_id.clone(),
+                ticket_id: ticket_id.clone(),
+            })?;
+
+        // Serialize per Linear issue with concurrent inbound/reconcile work before re-reading state.
+        let _issue_guard = match initial_ticket.linear_issue_id.as_deref() {
+            Some(issue_id) => Some(self.lock_issue(issue_id).await),
+            None => None,
+        };
+
         let ticket = self
             .store
             .get_ticket(org_id, ticket_id)
@@ -338,38 +484,20 @@ where
                 org_id: org_id.clone(),
                 ticket_id: ticket_id.clone(),
             })?;
+
         let previous_stage = ticket.workflow.stage();
-        let mut next_workflow = ticket.workflow.clone();
-        let restored_stage = next_workflow.unblock()?;
-        self.store
-            .update_ticket_workflow(org_id, ticket_id, &next_workflow)
-            .await?;
+        let (steps, target_stage) = plan_fn(&ticket.workflow)?;
 
-        self.sync_outbound_stage(
-            org_id,
-            team_id,
-            ticket_id,
-            ticket.linear_issue_id.as_deref(),
-            previous_stage,
-            restored_stage,
-        )
-        .await
-    }
-
-    async fn sync_outbound_stage(
-        &self,
-        org_id: &OrgId,
-        team_id: &TeamId,
-        ticket_id: &TicketId,
-        linear_issue_id: Option<&str>,
-        previous_stage: TicketStage,
-        target_stage: TicketStage,
-    ) -> Result<OutboundSyncOutcome, LinearBidirectionalError> {
-        let Some(linear_issue_id) = linear_issue_id else {
+        let Some(linear_issue_id) = ticket.linear_issue_id.as_deref() else {
+            self.store
+                .apply_ticket_workflow_steps(org_id, ticket_id, &steps)
+                .await?;
             return Ok(OutboundSyncOutcome::LocalOnly {
                 stage: target_stage,
             });
         };
+
+        // Validate team stage mapping BEFORE mutating local state.
         let mapping = self
             .store
             .find_mapping_by_stage(org_id, team_id, target_stage)
@@ -379,10 +507,36 @@ where
                 stage: target_stage,
             })?;
 
-        let echo_seq = {
+        // Check health: if degraded/reconciling, reserve outage-queue capacity BEFORE committing locally.
+        let maybe_echo_seq = {
             let mut state = self.state.lock().expect("lock sync state");
             if state.health != SyncHealth::Healthy {
-                let coalesced = state.outage_queue.enqueue(BufferedOutboundMutation {
+                state.outage_queue.reserve_slot(org_id, ticket_id)?;
+                None
+            } else {
+                Some(
+                    state
+                        .echo_cache
+                        .record_pending(linear_issue_id, &mapping.linear_state_id),
+                )
+            }
+        };
+
+        let Some(echo_seq) = maybe_echo_seq else {
+            if let Err(err) = self
+                .store
+                .apply_ticket_workflow_steps(org_id, ticket_id, &steps)
+                .await
+            {
+                self.state
+                    .lock()
+                    .expect("lock sync state")
+                    .outage_queue
+                    .cancel_reservation(org_id, ticket_id);
+                return Err(err.into());
+            }
+            let outcome = self
+                .commit_buffered_mutation(BufferedOutboundMutation {
                     org_id: org_id.clone(),
                     team_id: team_id.clone(),
                     ticket_id: ticket_id.clone(),
@@ -392,18 +546,16 @@ where
                     expected_prior_stage: Some(previous_stage),
                     enqueued_at: Utc::now(),
                     coalesced_count: 0,
-                })?;
-                return Ok(OutboundSyncOutcome::BufferedDuringOutage {
-                    stage: target_stage,
-                    linear_state_id: mapping.linear_state_id,
-                    coalesced,
-                });
-            }
-            state
-                .echo_cache
-                .record_pending(linear_issue_id, &mapping.linear_state_id)
+                })
+                .await?;
+            return Ok(OutboundSyncOutcome::BufferedDuringOutage {
+                stage: target_stage,
+                linear_state_id: mapping.linear_state_id,
+                coalesced: outcome.coalesced,
+            });
         };
 
+        // Healthy path: push to Linear first so non-transient GraphQL failures never diverge local DB.
         match self
             .graphql
             .update_issue(UpdateLinearIssueInput::state_transition(
@@ -413,6 +565,9 @@ where
             .await
         {
             Ok(result) => {
+                self.store
+                    .apply_ticket_workflow_steps(org_id, ticket_id, &steps)
+                    .await?;
                 {
                     let mut state = self.state.lock().expect("lock sync state");
                     state
@@ -420,7 +575,16 @@ where
                         .confirm(linear_issue_id, echo_seq, result.updated_at);
                     if let Some(ts) = result.updated_at {
                         advance_watermark(&mut state.last_issue_watermark, ts);
+                        record_applied_timestamp(
+                            &mut state.last_applied_updated_at,
+                            linear_issue_id,
+                            ts,
+                            self.config.echo_marker_capacity,
+                        );
                     }
+                }
+                if let Some(ts) = result.updated_at {
+                    let _ = self.store.save_issue_watermark(ts).await;
                 }
                 self.notify(SyncNotification::TicketStageSynced {
                     org_id: org_id.clone(),
@@ -438,12 +602,39 @@ where
             }
             Err(err) if err.is_transient_transport_error() => {
                 let reason = err.to_string();
-                let (previous_health, coalesced) = {
+                let (previous_health, reserve_result) = {
                     let mut state = self.state.lock().expect("lock sync state");
                     state.echo_cache.cancel(linear_issue_id, echo_seq);
                     let prev = state.health;
                     state.health = SyncHealth::Degraded;
-                    let coalesced = state.outage_queue.enqueue(BufferedOutboundMutation {
+                    let reserved = state.outage_queue.reserve_slot(org_id, ticket_id);
+                    (prev, reserved)
+                };
+                // Always emit HealthChanged after releasing the lock even if reserve_slot failed!
+                if previous_health != SyncHealth::Degraded {
+                    self.notify(SyncNotification::HealthChanged {
+                        previous: previous_health,
+                        current: SyncHealth::Degraded,
+                        reason: reason.clone(),
+                    });
+                }
+                reserve_result?;
+
+                if let Err(db_err) = self
+                    .store
+                    .apply_ticket_workflow_steps(org_id, ticket_id, &steps)
+                    .await
+                {
+                    self.state
+                        .lock()
+                        .expect("lock sync state")
+                        .outage_queue
+                        .cancel_reservation(org_id, ticket_id);
+                    return Err(db_err.into());
+                }
+
+                let outcome = self
+                    .commit_buffered_mutation(BufferedOutboundMutation {
                         org_id: org_id.clone(),
                         team_id: team_id.clone(),
                         ticket_id: ticket_id.clone(),
@@ -453,20 +644,12 @@ where
                         expected_prior_stage: Some(previous_stage),
                         enqueued_at: Utc::now(),
                         coalesced_count: 0,
-                    })?;
-                    (prev, coalesced)
-                };
-                if previous_health != SyncHealth::Degraded {
-                    self.notify(SyncNotification::HealthChanged {
-                        previous: previous_health,
-                        current: SyncHealth::Degraded,
-                        reason: reason.clone(),
-                    });
-                }
+                    })
+                    .await?;
                 Ok(OutboundSyncOutcome::BufferedAfterTransientFailure {
                     stage: target_stage,
                     linear_state_id: mapping.linear_state_id,
-                    coalesced,
+                    coalesced: outcome.coalesced,
                     error: reason,
                 })
             }
@@ -481,10 +664,42 @@ where
         }
     }
 
+    async fn commit_buffered_mutation(
+        &self,
+        mutation: BufferedOutboundMutation,
+    ) -> Result<super::outage::EnqueueOutcome, LinearBidirectionalError> {
+        let outcome = self
+            .state
+            .lock()
+            .expect("lock sync state")
+            .outage_queue
+            .enqueue(mutation)?;
+        self.store.upsert_outage_mutation(&outcome.stored).await?;
+        if let Some((evicted_org, evicted_ticket)) = &outcome.evicted {
+            let _ = self
+                .store
+                .delete_outage_mutation(evicted_org, evicted_ticket)
+                .await;
+        }
+        Ok(outcome)
+    }
+
     /// Consumes a single [`NormalizedLinearEvent`] from either live `linear_subscriptions`
-    /// delivery or HTTP catch-up, suppressing Dispatch's own echoes and applying external edits
-    /// (including `Stop Ticket` cancellation + hold when an active run is interrupted).
+    /// delivery or HTTP catch-up, serializing per Linear issue, enforcing per-issue timestamp
+    /// monotonicity, suppressing Dispatch's own echoes, and applying external edits (including
+    /// `Stop Ticket` cancellation + hold when an active run or descendant run is interrupted).
     pub async fn handle_inbound_event(
+        &self,
+        event: &NormalizedLinearEvent,
+    ) -> Result<InboundSyncOutcome, LinearBidirectionalError> {
+        if event.resource != ResourceKind::Issue {
+            return Ok(InboundSyncOutcome::IgnoredNonIssue);
+        }
+        let _issue_guard = self.lock_issue(&event.entity_id).await;
+        self.handle_inbound_event_locked(event).await
+    }
+
+    pub(crate) async fn handle_inbound_event_locked(
         &self,
         event: &NormalizedLinearEvent,
     ) -> Result<InboundSyncOutcome, LinearBidirectionalError> {
@@ -493,8 +708,21 @@ where
         }
 
         if event.has_server_timestamp {
-            let mut state = self.state.lock().expect("lock sync state");
-            advance_watermark(&mut state.last_issue_watermark, event.updated_at);
+            let is_stale = {
+                let mut state = self.state.lock().expect("lock sync state");
+                advance_watermark(&mut state.last_issue_watermark, event.updated_at);
+                state
+                    .last_applied_updated_at
+                    .get(&event.entity_id)
+                    .is_some_and(|&last| event.updated_at < last)
+            };
+            if is_stale {
+                return Ok(InboundSyncOutcome::IgnoredStaleEvent {
+                    linear_issue_id: event.entity_id.clone(),
+                    event_updated_at: event.updated_at,
+                });
+            }
+            let _ = self.store.save_issue_watermark(event.updated_at).await;
         }
 
         let mut snapshot = event.issue.clone();
@@ -539,43 +767,92 @@ where
             });
         };
 
-        let Some(mapping) = self
-            .store
-            .find_mapping_by_linear_state(&org_id, &team_id, linear_state_id)
-            .await?
-        else {
-            return Ok(InboundSyncOutcome::IgnoredUnmappedState {
-                linear_state_id: linear_state_id.clone(),
-            });
-        };
-
-        let observed_stage = mapping.stage;
         let current_stage = ticket.workflow.stage();
+        let has_active_execution = self.store.has_active_execution(&org_id, &ticket.id).await?;
+        let enforce_default_actor =
+            has_active_execution && current_stage == TicketStage::InProgress;
+        let reassignment_reason =
+            self.detect_assignment_change(&event.entity_id, &snapshot, enforce_default_actor);
 
-        // Check delegate/assignee reassignment before deciding echo suppression so a human
-        // reassigning an issue without changing state is never misclassified as an echo.
-        let reassignment_reason = self.detect_assignment_change(&event.entity_id, &snapshot);
-
-        let is_echo = if reassignment_reason.is_none() {
-            let mut state = self.state.lock().expect("lock sync state");
-            let matched = state.echo_cache.check_echo(
+        let echo_match = self
+            .state
+            .lock()
+            .expect("lock sync state")
+            .echo_cache
+            .check_echo(
                 &event.entity_id,
                 linear_state_id,
                 event.updated_at,
                 event.has_server_timestamp,
             );
-            if matched == EchoMatchResult::External && observed_stage != current_stage {
+        if echo_match == EchoMatchResult::Stale {
+            return Ok(InboundSyncOutcome::IgnoredStaleEvent {
+                linear_issue_id: event.entity_id.clone(),
+                event_updated_at: event.updated_at,
+            });
+        }
+
+        // Unmapped Linear state (e.g. `Canceled` / `Duplicate`): still invalidate echo markers
+        // and stop any active execution before returning `IgnoredUnmappedState`.
+        let Some(mapping) = self
+            .store
+            .find_mapping_by_linear_state(&org_id, &team_id, linear_state_id)
+            .await?
+        else {
+            {
+                let mut state = self.state.lock().expect("lock sync state");
                 state.echo_cache.invalidate(&event.entity_id);
+                if event.has_server_timestamp {
+                    record_applied_timestamp(
+                        &mut state.last_applied_updated_at,
+                        &event.entity_id,
+                        event.updated_at,
+                        self.config.echo_marker_capacity,
+                    );
+                }
             }
-            matched == EchoMatchResult::Echo
-        } else {
-            false
+            let mut external_stop = None;
+            if has_active_execution {
+                let stop_reason = if current_stage == TicketStage::InProgress {
+                    Some(ExternalStopReason::MovedToUnmappedState {
+                        previous: current_stage,
+                        linear_state_id: linear_state_id.clone(),
+                        linear_state_name: snapshot.state_name.clone(),
+                    })
+                } else {
+                    reassignment_reason.clone()
+                };
+                if let Some(reason) = stop_reason {
+                    external_stop = Some(
+                        self.trigger_ticket_stop(&org_id, &ticket.id, &event.entity_id, reason)
+                            .await?,
+                    );
+                }
+            }
+            if reassignment_reason.is_some() {
+                self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
+            }
+            return Ok(InboundSyncOutcome::IgnoredUnmappedState {
+                linear_state_id: linear_state_id.clone(),
+                external_stop,
+            });
         };
 
-        if is_echo {
+        let observed_stage = mapping.stage;
+
+        if reassignment_reason.is_none() && echo_match == EchoMatchResult::Echo {
             let _ = self
                 .apply_metadata_updates(&org_id, &ticket.id, &ticket, &snapshot)
                 .await?;
+            if event.has_server_timestamp {
+                let mut state = self.state.lock().expect("lock sync state");
+                record_applied_timestamp(
+                    &mut state.last_applied_updated_at,
+                    &event.entity_id,
+                    event.updated_at,
+                    self.config.echo_marker_capacity,
+                );
+            }
             return Ok(InboundSyncOutcome::SuppressedEcho {
                 ticket_id: ticket.id,
                 linear_issue_id: event.entity_id.clone(),
@@ -583,8 +860,14 @@ where
             });
         }
 
-        // External edit: evaluate `Stop Ticket` cancellation + hold if an execution is active.
-        let has_active_execution = self.store.has_active_execution(&org_id, &ticket.id).await?;
+        if observed_stage != current_stage {
+            self.state
+                .lock()
+                .expect("lock sync state")
+                .echo_cache
+                .invalidate(&event.entity_id);
+        }
+
         let stop_reason = if has_active_execution {
             if current_stage == TicketStage::InProgress && observed_stage != TicketStage::InProgress
             {
@@ -602,21 +885,10 @@ where
 
         let mut external_stop = None;
         if let Some(reason) = stop_reason {
-            let control = StopControl::new(StopScope::Ticket, reason.to_string())?;
-            let affected = self
-                .store
-                .set_ticket_stop(&org_id, &ticket.id, &control)
-                .await?;
-            let triggered = ExternalStopTriggered {
-                org_id: org_id.clone(),
-                ticket_id: ticket.id.clone(),
-                linear_issue_id: event.entity_id.clone(),
-                reason,
-                affected_executions: affected,
-                triggered_at: Utc::now(),
-            };
-            self.notify(SyncNotification::ExternalStopTriggered(triggered.clone()));
-            external_stop = Some(triggered);
+            external_stop = Some(
+                self.trigger_ticket_stop(&org_id, &ticket.id, &event.entity_id, reason)
+                    .await?,
+            );
         }
 
         if reassignment_reason.is_some() {
@@ -632,11 +904,9 @@ where
         if observed_stage != current_stage {
             match plan_stage_transition_steps(&ticket.workflow, observed_stage, None) {
                 Ok(steps) => {
-                    for step in &steps {
-                        self.store
-                            .update_ticket_workflow(&org_id, &ticket.id, step)
-                            .await?;
-                    }
+                    self.store
+                        .apply_ticket_workflow_steps(&org_id, &ticket.id, &steps)
+                        .await?;
                     final_stage = observed_stage;
                     self.notify(SyncNotification::TicketStageSynced {
                         org_id: org_id.clone(),
@@ -659,6 +929,16 @@ where
                     stage_update_rejected = Some(err.to_string());
                 }
             }
+        }
+
+        if event.has_server_timestamp {
+            let mut state = self.state.lock().expect("lock sync state");
+            record_applied_timestamp(
+                &mut state.last_applied_updated_at,
+                &event.entity_id,
+                event.updated_at,
+                self.config.echo_marker_capacity,
+            );
         }
 
         Ok(InboundSyncOutcome::Applied {
@@ -686,10 +966,50 @@ where
         Ok(processed)
     }
 
+    pub(crate) async fn lock_issue(&self, linear_issue_id: &str) -> OwnedMutexGuard<()> {
+        let mutex = {
+            let mut locks = self.issue_locks.lock().expect("lock issue_locks");
+            if locks.len() > 256 {
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            Arc::clone(
+                locks
+                    .entry(linear_issue_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        mutex.lock_owned().await
+    }
+
+    pub(crate) async fn trigger_ticket_stop(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        linear_issue_id: &str,
+        reason: ExternalStopReason,
+    ) -> Result<ExternalStopTriggered, LinearBidirectionalError> {
+        let control = StopControl::new(StopScope::Ticket, reason.to_string())?;
+        let affected = self
+            .store
+            .set_ticket_stop(org_id, ticket_id, &control)
+            .await?;
+        let triggered = ExternalStopTriggered {
+            org_id: org_id.clone(),
+            ticket_id: ticket_id.clone(),
+            linear_issue_id: linear_issue_id.to_string(),
+            reason,
+            affected_executions: affected,
+            triggered_at: Utc::now(),
+        };
+        self.notify(SyncNotification::ExternalStopTriggered(triggered.clone()));
+        Ok(triggered)
+    }
+
     pub(crate) fn detect_assignment_change(
         &self,
         linear_issue_id: &str,
         snapshot: &LinearIssueEventSnapshot,
+        enforce_default_actor: bool,
     ) -> Option<ExternalStopReason> {
         let tracked = self
             .state
@@ -699,10 +1019,14 @@ where
             .get(linear_issue_id)
             .cloned();
 
-        let expected_delegate = tracked
-            .as_ref()
-            .and_then(|t| t.expected_delegate_id.clone())
-            .or_else(|| self.config.dispatch_actor_id.clone());
+        // Distinguish an explicitly tracked ticket (whose `expected_delegate_id` may intentionally
+        // be `None` after an external unassign) from an untracked ticket (which only falls back to
+        // `config.dispatch_actor_id` while actively executing in `InProgress`).
+        let expected_delegate = match tracked.as_ref() {
+            Some(exp) => exp.expected_delegate_id.clone(),
+            None if enforce_default_actor => self.config.dispatch_actor_id.clone(),
+            None => None,
+        };
 
         if snapshot.has_delegate_field
             && expected_delegate.is_some()
@@ -728,7 +1052,7 @@ where
         None
     }
 
-    fn update_assignment_expectation_from_snapshot(
+    pub(crate) fn update_assignment_expectation_from_snapshot(
         &self,
         linear_issue_id: &str,
         snapshot: &LinearIssueEventSnapshot,
@@ -757,10 +1081,14 @@ where
             .title
             .as_deref()
             .filter(|t| !t.trim().is_empty() && *t != ticket.title.as_str());
-        let desc_update = snapshot
-            .description
-            .as_deref()
-            .filter(|d| *d != ticket.description.as_str());
+        // Distinguish explicit `"description": null` (`has_description_field && description.is_none()`)
+        // from an omitted description field so clearing a description in Linear clears it locally.
+        let desc_candidate = if snapshot.has_description_field {
+            Some(snapshot.description.as_deref().unwrap_or(""))
+        } else {
+            snapshot.description.as_deref()
+        };
+        let desc_update = desc_candidate.filter(|d| *d != ticket.description.as_str());
         if title_update.is_none() && desc_update.is_none() {
             return Ok(false);
         }
@@ -800,4 +1128,23 @@ pub(crate) fn advance_watermark(slot: &mut Option<DateTime<Utc>>, ts: DateTime<U
         Some(existing) if existing > ts => existing,
         _ => ts,
     });
+}
+
+pub(crate) fn record_applied_timestamp(
+    map: &mut HashMap<String, DateTime<Utc>>,
+    linear_issue_id: &str,
+    ts: DateTime<Utc>,
+    max_entries: usize,
+) {
+    let cap = max_entries.max(256);
+    if !map.contains_key(linear_issue_id)
+        && map.len() >= cap
+        && let Some(oldest_key) = map.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+    let entry = map.entry(linear_issue_id.to_string()).or_insert(ts);
+    if ts > *entry {
+        *entry = ts;
+    }
 }

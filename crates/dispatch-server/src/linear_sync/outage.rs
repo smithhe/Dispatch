@@ -1,7 +1,7 @@
-//! Bounded outage mutation queue (with per-ticket coalescing) and short-lived outbound
-//! echo/correlation suppression cache.
+//! Bounded outage mutation queue (with per-ticket coalescing, capacity reservation, and
+//! sequence-tracked FIFO eviction) and multi-slot short-lived outbound echo suppression cache.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -9,6 +9,10 @@ use dispatch_core::{OrgId, TeamId, TicketId, TicketStage};
 use serde::{Deserialize, Serialize};
 
 use super::LinearBidirectionalError;
+
+/// Maximum number of recent outbound write markers retained per Linear issue so rapid
+/// back-to-back transitions (e.g. `Ready -> InProgress -> InReview`) keep prior echoes recognized.
+const MAX_ECHO_MARKERS_PER_ISSUE: usize = 8;
 
 /// Overflow backpressure policy for [`OutageMutationQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,14 +41,34 @@ pub struct BufferedOutboundMutation {
     pub coalesced_count: u32,
 }
 
+#[derive(Debug, Clone)]
+struct QueuedMutation {
+    mutation: BufferedOutboundMutation,
+    seq: u64,
+}
+
+/// Outcome of enqueueing a mutation into [`OutageMutationQueue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueueOutcome {
+    /// `true` if this mutation coalesced onto an already-buffered entry for the same ticket.
+    pub coalesced: bool,
+    /// If [`OutageOverflowPolicy::DropOldest`] evicted an older ticket to make room, its key.
+    pub evicted: Option<(OrgId, TicketId)>,
+    /// The resulting buffered entry stored in the queue (reflecting any coalesced baseline).
+    pub stored: BufferedOutboundMutation,
+}
+
 /// Bounded FIFO buffer for outbound Linear mutations during outages, coalescing repeated
-/// transitions for the same `(org_id, ticket_id)` in place.
+/// transitions for the same `(org_id, ticket_id)` in place with sequence-tracked ordering and
+/// pre-commit capacity reservation.
 #[derive(Debug, Clone)]
 pub struct OutageMutationQueue {
     max_entries: usize,
     overflow_policy: OutageOverflowPolicy,
-    entries: HashMap<(OrgId, TicketId), BufferedOutboundMutation>,
-    order: VecDeque<(OrgId, TicketId)>,
+    entries: HashMap<(OrgId, TicketId), QueuedMutation>,
+    order: VecDeque<((OrgId, TicketId), u64)>,
+    reserved_keys: HashSet<(OrgId, TicketId)>,
+    next_seq: u64,
     evicted_count: u64,
 }
 
@@ -55,6 +79,8 @@ impl OutageMutationQueue {
             overflow_policy,
             entries: HashMap::new(),
             order: VecDeque::new(),
+            reserved_keys: HashSet::new(),
+            next_seq: 0,
             evicted_count: 0,
         }
     }
@@ -75,39 +101,96 @@ impl OutageMutationQueue {
         self.evicted_count
     }
 
+    /// Reserves a slot for `(org_id, ticket_id)` before committing a local workflow update so
+    /// [`OutageOverflowPolicy::RejectNew`] fails closed before mutating the database.
+    pub fn reserve_slot(
+        &mut self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<(), LinearBidirectionalError> {
+        let key = (org_id.clone(), ticket_id.clone());
+        if self.entries.contains_key(&key) || self.reserved_keys.contains(&key) {
+            return Ok(());
+        }
+        let extra_reserved = self
+            .reserved_keys
+            .iter()
+            .filter(|k| !self.entries.contains_key(*k))
+            .count();
+        if self.entries.len().saturating_add(extra_reserved) >= self.max_entries
+            && self.overflow_policy == OutageOverflowPolicy::RejectNew
+        {
+            return Err(LinearBidirectionalError::OutageQueueFull {
+                capacity: self.max_entries,
+            });
+        }
+        self.reserved_keys.insert(key);
+        Ok(())
+    }
+
+    /// Releases a previously acquired slot reservation if local persistence failed.
+    pub fn cancel_reservation(&mut self, org_id: &OrgId, ticket_id: &TicketId) {
+        self.reserved_keys
+            .remove(&(org_id.clone(), ticket_id.clone()));
+    }
+
     /// Buffers `mutation`, coalescing in place if a pending mutation already exists for the same
     /// `(org_id, ticket_id)` while preserving the original `expected_prior_stage` baseline.
     pub fn enqueue(
         &mut self,
         mutation: BufferedOutboundMutation,
-    ) -> Result<bool, LinearBidirectionalError> {
+    ) -> Result<EnqueueOutcome, LinearBidirectionalError> {
         let key = (mutation.org_id.clone(), mutation.ticket_id.clone());
+        let had_reservation = self.reserved_keys.remove(&key);
+
         if let Some(existing) = self.entries.get_mut(&key) {
-            existing.team_id = mutation.team_id;
-            existing.linear_issue_id = mutation.linear_issue_id;
-            existing.target_stage = mutation.target_stage;
-            existing.target_linear_state_id = mutation.target_linear_state_id;
-            existing.enqueued_at = mutation.enqueued_at;
-            existing.coalesced_count = existing.coalesced_count.saturating_add(1);
-            // Keep the earliest `expected_prior_stage` so conflict detection compares against
-            // Linear's pre-outage state rather than an intermediate local transition.
-            if existing.expected_prior_stage.is_none() {
-                existing.expected_prior_stage = mutation.expected_prior_stage;
+            existing.mutation.team_id = mutation.team_id;
+            existing.mutation.linear_issue_id = mutation.linear_issue_id;
+            existing.mutation.target_stage = mutation.target_stage;
+            existing.mutation.target_linear_state_id = mutation.target_linear_state_id;
+            existing.mutation.enqueued_at = mutation.enqueued_at;
+            existing.mutation.coalesced_count = existing.mutation.coalesced_count.saturating_add(1);
+            if existing.mutation.expected_prior_stage.is_none() {
+                existing.mutation.expected_prior_stage = mutation.expected_prior_stage;
             }
-            return Ok(true);
+            return Ok(EnqueueOutcome {
+                coalesced: true,
+                evicted: None,
+                stored: existing.mutation.clone(),
+            });
         }
 
-        if self.entries.len() >= self.max_entries {
+        let extra_reserved = self
+            .reserved_keys
+            .iter()
+            .filter(|k| !self.entries.contains_key(*k))
+            .count();
+        let mut evicted = None;
+        if self.entries.len().saturating_add(extra_reserved) >= self.max_entries {
             match self.overflow_policy {
-                OutageOverflowPolicy::RejectNew => {
+                OutageOverflowPolicy::RejectNew if !had_reservation => {
                     return Err(LinearBidirectionalError::OutageQueueFull {
                         capacity: self.max_entries,
                     });
                 }
+                OutageOverflowPolicy::RejectNew => {
+                    // Slot was reserved up front; only check actual entries length.
+                    if self.entries.len() >= self.max_entries {
+                        return Err(LinearBidirectionalError::OutageQueueFull {
+                            capacity: self.max_entries,
+                        });
+                    }
+                }
                 OutageOverflowPolicy::DropOldest => {
-                    while let Some(oldest_key) = self.order.pop_front() {
-                        if self.entries.remove(&oldest_key).is_some() {
+                    while let Some((oldest_key, oldest_seq)) = self.order.pop_front() {
+                        if self
+                            .entries
+                            .get(&oldest_key)
+                            .is_some_and(|e| e.seq == oldest_seq)
+                        {
+                            self.entries.remove(&oldest_key);
                             self.evicted_count = self.evicted_count.saturating_add(1);
+                            evicted = Some(oldest_key);
                             break;
                         }
                     }
@@ -115,38 +198,55 @@ impl OutageMutationQueue {
             }
         }
 
-        self.order.push_back(key.clone());
-        self.entries.insert(key, mutation);
-        Ok(false)
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.order.push_back((key.clone(), seq));
+        let stored = mutation.clone();
+        self.entries.insert(key, QueuedMutation { mutation, seq });
+        self.compact_order_if_needed();
+        Ok(EnqueueOutcome {
+            coalesced: false,
+            evicted,
+            stored,
+        })
+    }
+
+    /// Pops and returns the oldest buffered mutation in FIFO order.
+    pub fn pop_front(&mut self) -> Option<BufferedOutboundMutation> {
+        while let Some((key, seq)) = self.order.pop_front() {
+            if self.entries.get(&key).is_some_and(|e| e.seq == seq) {
+                return self.entries.remove(&key).map(|q| q.mutation);
+            }
+        }
+        None
     }
 
     /// Removes and returns all buffered mutations in FIFO order.
     pub fn drain_all(&mut self) -> Vec<BufferedOutboundMutation> {
         let mut drained = Vec::with_capacity(self.entries.len());
-        while let Some(key) = self.order.pop_front() {
-            if let Some(mutation) = self.entries.remove(&key) {
-                drained.push(mutation);
-            }
+        while let Some(mutation) = self.pop_front() {
+            drained.push(mutation);
         }
         drained
     }
 
     /// Re-inserts un-flushed mutations at the front of the queue (preserving original order)
-    /// when a reconnect flush is interrupted by another transport failure.
+    /// when a reconnect flush is interrupted by a transport failure.
     pub fn requeue_front(&mut self, remaining: Vec<BufferedOutboundMutation>) {
         for mutation in remaining.into_iter().rev() {
             let key = (mutation.org_id.clone(), mutation.ticket_id.clone());
             if let Some(newer) = self.entries.get_mut(&key) {
-                // A newer local mutation arrived while we were flushing; preserve the earlier
-                // pre-outage baseline on the newer entry.
                 if mutation.expected_prior_stage.is_some() {
-                    newer.expected_prior_stage = mutation.expected_prior_stage;
+                    newer.mutation.expected_prior_stage = mutation.expected_prior_stage;
                 }
                 continue;
             }
-            self.order.push_front(key.clone());
-            self.entries.insert(key, mutation);
+            self.next_seq = self.next_seq.saturating_add(1);
+            let seq = self.next_seq;
+            self.order.push_front((key.clone(), seq));
+            self.entries.insert(key, QueuedMutation { mutation, seq });
         }
+        self.compact_order_if_needed();
     }
 
     /// Looks up a buffered entry matching `linear_issue_id` without removing it.
@@ -156,11 +256,11 @@ impl OutageMutationQueue {
     ) -> Option<&BufferedOutboundMutation> {
         self.entries
             .values()
-            .find(|v| v.linear_issue_id == linear_issue_id)
+            .find(|v| v.mutation.linear_issue_id == linear_issue_id)
+            .map(|v| &v.mutation)
     }
 
-    /// Drops any buffered entry matching `linear_issue_id` (used when an external edit wins during
-    /// reconciliation).
+    /// Drops any buffered entry matching `linear_issue_id` from both the map and FIFO order queue.
     pub fn remove_by_linear_issue_id(
         &mut self,
         linear_issue_id: &str,
@@ -168,9 +268,17 @@ impl OutageMutationQueue {
         let found_key = self
             .entries
             .iter()
-            .find(|(_, v)| v.linear_issue_id == linear_issue_id)
+            .find(|(_, v)| v.mutation.linear_issue_id == linear_issue_id)
             .map(|(k, _)| k.clone())?;
-        self.entries.remove(&found_key)
+        self.order.retain(|(k, _)| k != &found_key);
+        self.entries.remove(&found_key).map(|q| q.mutation)
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > self.max_entries.saturating_mul(4).max(16) {
+            self.order
+                .retain(|(k, seq)| self.entries.get(k).is_some_and(|e| e.seq == *seq));
+        }
     }
 }
 
@@ -179,6 +287,9 @@ impl OutageMutationQueue {
 pub enum EchoMatchResult {
     /// Matches a recent Dispatch outbound write and should be suppressed as an echo.
     Echo,
+    /// Strictly older than a confirmed Dispatch outbound write on the same issue (delayed pre-write
+    /// frame); must be ignored without invalidating newer markers or reverting state.
+    Stale,
     /// Does not match any active Dispatch outbound write (treat as an external edit).
     External,
 }
@@ -191,14 +302,16 @@ struct EchoMarker {
     seq: u64,
 }
 
-/// Bounded TTL cache of Dispatch's own outbound Linear writes used to suppress subscription
-/// echoes without misclassifying subsequent external edits.
+/// Bounded TTL cache of Dispatch's own outbound Linear writes (retaining multiple recent markers
+/// per issue) used to suppress subscription echoes and ignore stale pre-write frames without
+/// misclassifying genuine external edits.
 #[derive(Debug, Clone)]
 pub struct EchoSuppressionCache {
     max_entries: usize,
     ttl: Duration,
-    by_issue: HashMap<String, EchoMarker>,
+    by_issue: HashMap<String, VecDeque<EchoMarker>>,
     order: VecDeque<(String, u64)>,
+    total_markers: usize,
     next_seq: u64,
 }
 
@@ -209,6 +322,7 @@ impl EchoSuppressionCache {
             ttl,
             by_issue: HashMap::new(),
             order: VecDeque::new(),
+            total_markers: 0,
             next_seq: 0,
         }
     }
@@ -232,36 +346,43 @@ impl EchoSuppressionCache {
     ) -> u64 {
         self.evict_expired(now);
         let issue_id = linear_issue_id.into();
-        if !self.by_issue.contains_key(&issue_id) {
-            while self.by_issue.len() >= self.max_entries {
-                let Some((oldest_issue, oldest_seq)) = self.order.pop_front() else {
-                    break;
-                };
-                if self
-                    .by_issue
-                    .get(&oldest_issue)
-                    .is_some_and(|m| m.seq == oldest_seq)
-                {
-                    self.by_issue.remove(&oldest_issue);
-                }
-            }
+
+        // Cap per-issue marker history first.
+        if let Some(markers) = self.by_issue.get_mut(&issue_id)
+            && markers.len() >= MAX_ECHO_MARKERS_PER_ISSUE
+            && markers.pop_front().is_some()
+        {
+            self.total_markers = self.total_markers.saturating_sub(1);
+        }
+
+        // Enforce global capacity bound across all issues.
+        while self.total_markers >= self.max_entries {
+            let Some((oldest_issue, oldest_seq)) = self.order.pop_front() else {
+                break;
+            };
+            self.remove_marker(&oldest_issue, oldest_seq);
         }
 
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
-        self.by_issue.insert(
-            issue_id.clone(),
-            EchoMarker {
+        self.by_issue
+            .entry(issue_id.clone())
+            .or_default()
+            .push_back(EchoMarker {
                 target_linear_state_id: target_linear_state_id.into(),
                 server_updated_at: None,
                 recorded_at: now,
                 seq,
-            },
-        );
+            });
+        self.total_markers = self.total_markers.saturating_add(1);
         self.order.push_back((issue_id, seq));
+
         if self.order.len() > self.max_entries.saturating_mul(4).max(16) {
-            self.order
-                .retain(|(issue, s)| self.by_issue.get(issue).is_some_and(|m| m.seq == *s));
+            self.order.retain(|(issue, s)| {
+                self.by_issue
+                    .get(issue)
+                    .is_some_and(|list| list.iter().any(|m| m.seq == *s))
+            });
         }
         seq
     }
@@ -273,8 +394,8 @@ impl EchoSuppressionCache {
         seq: u64,
         server_updated_at: Option<DateTime<Utc>>,
     ) {
-        if let Some(marker) = self.by_issue.get_mut(linear_issue_id)
-            && marker.seq == seq
+        if let Some(markers) = self.by_issue.get_mut(linear_issue_id)
+            && let Some(marker) = markers.iter_mut().find(|m| m.seq == seq)
         {
             marker.server_updated_at = server_updated_at;
         }
@@ -282,22 +403,19 @@ impl EchoSuppressionCache {
 
     /// Removes a pending marker when the outbound `issueUpdate` RPC failed.
     pub fn cancel(&mut self, linear_issue_id: &str, seq: u64) {
-        if self
-            .by_issue
-            .get(linear_issue_id)
-            .is_some_and(|marker| marker.seq == seq)
-        {
-            self.by_issue.remove(linear_issue_id);
+        self.remove_marker(linear_issue_id, seq);
+    }
+
+    /// Explicitly invalidates all cached echo markers for `linear_issue_id` (e.g. after observing
+    /// an external Linear edit to a different state).
+    pub fn invalidate(&mut self, linear_issue_id: &str) {
+        if let Some(removed) = self.by_issue.remove(linear_issue_id) {
+            self.total_markers = self.total_markers.saturating_sub(removed.len());
         }
     }
 
-    /// Explicitly invalidates any cached echo marker for `linear_issue_id` (e.g. after observing an
-    /// external Linear edit to a different state).
-    pub fn invalidate(&mut self, linear_issue_id: &str) {
-        self.by_issue.remove(linear_issue_id);
-    }
-
-    /// Checks whether an inbound issue state event matches a recent Dispatch outbound write.
+    /// Checks whether an inbound issue state event matches a recent Dispatch outbound write,
+    /// represents a stale pre-write event, or is an external edit.
     pub fn check_echo(
         &mut self,
         linear_issue_id: &str,
@@ -323,45 +441,81 @@ impl EchoSuppressionCache {
         now: Instant,
     ) -> EchoMatchResult {
         self.evict_expired(now);
-        let Some(marker) = self.by_issue.get(linear_issue_id) else {
+        let Some(markers) = self.by_issue.get(linear_issue_id) else {
             return EchoMatchResult::External;
         };
-        if now.saturating_duration_since(marker.recorded_at) >= self.ttl {
-            self.by_issue.remove(linear_issue_id);
-            return EchoMatchResult::External;
+
+        // 1. Check whether the event matches any active (unexpired) outbound write's target state.
+        let matches_own_write = markers.iter().rev().any(|marker| {
+            if now.saturating_duration_since(marker.recorded_at) >= self.ttl {
+                return false;
+            }
+            if marker.target_linear_state_id != observed_state_id {
+                return false;
+            }
+            match marker.server_updated_at {
+                Some(expected_ts) if has_server_timestamp => event_updated_at <= expected_ts,
+                _ => true,
+            }
+        });
+        if matches_own_write {
+            return EchoMatchResult::Echo;
         }
-        if marker.target_linear_state_id != observed_state_id {
-            return EchoMatchResult::External;
+
+        // 2. If the event has a server timestamp strictly older than any confirmed outbound write
+        //    on this issue, it is a delayed pre-write frame (never treat as external or invalidate
+        //    newer markers).
+        if has_server_timestamp {
+            let older_than_confirmed = markers.iter().any(|marker| {
+                now.saturating_duration_since(marker.recorded_at) < self.ttl
+                    && marker
+                        .server_updated_at
+                        .is_some_and(|expected_ts| event_updated_at < expected_ts)
+            });
+            if older_than_confirmed {
+                return EchoMatchResult::Stale;
+            }
         }
-        if let Some(expected_ts) = marker.server_updated_at
-            && has_server_timestamp
-            && event_updated_at > expected_ts
-        {
-            // A strictly newer server timestamp means a subsequent edit occurred after our write.
-            return EchoMatchResult::External;
-        }
-        EchoMatchResult::Echo
+
+        EchoMatchResult::External
     }
 
     pub fn len(&self) -> usize {
-        self.by_issue.len()
+        self.total_markers
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_issue.is_empty()
+        self.total_markers == 0
+    }
+
+    fn remove_marker(&mut self, issue_id: &str, seq: u64) {
+        let mut became_empty = false;
+        if let Some(markers) = self.by_issue.get_mut(issue_id) {
+            if let Some(pos) = markers.iter().position(|m| m.seq == seq) {
+                markers.remove(pos);
+                self.total_markers = self.total_markers.saturating_sub(1);
+            }
+            became_empty = markers.is_empty();
+        }
+        if became_empty {
+            self.by_issue.remove(issue_id);
+        }
     }
 
     fn evict_expired(&mut self, now: Instant) {
         while let Some((front_issue, front_seq)) = self.order.front() {
-            match self.by_issue.get(front_issue) {
-                Some(marker) if marker.seq == *front_seq => {
-                    if now.saturating_duration_since(marker.recorded_at) < self.ttl {
-                        break;
-                    }
-                    let (expired, _) = self.order.pop_front().expect("checked front");
-                    self.by_issue.remove(&expired);
+            let is_expired_head = self
+                .by_issue
+                .get(front_issue)
+                .and_then(|list| list.iter().find(|m| m.seq == *front_seq))
+                .map(|marker| now.saturating_duration_since(marker.recorded_at) >= self.ttl);
+            match is_expired_head {
+                Some(false) => break,
+                Some(true) => {
+                    let (issue, seq) = self.order.pop_front().expect("checked front");
+                    self.remove_marker(&issue, seq);
                 }
-                _ => {
+                None => {
                     self.order.pop_front();
                 }
             }
@@ -404,8 +558,8 @@ mod tests {
                     TicketStage::Ready
                 ))
                 .unwrap()
+                .coalesced
         );
-        // Second transition on same ticket coalesces and keeps original expected_prior_stage (Ready).
         assert!(
             queue
                 .enqueue(sample_mutation(
@@ -415,6 +569,7 @@ mod tests {
                     TicketStage::InProgress
                 ))
                 .unwrap()
+                .coalesced
         );
         assert_eq!(queue.len(), 1);
 
@@ -427,6 +582,7 @@ mod tests {
                     TicketStage::Backlog
                 ))
                 .unwrap()
+                .coalesced
         );
         let err = queue
             .enqueue(sample_mutation(
@@ -447,8 +603,8 @@ mod tests {
         assert_eq!(drained[0].expected_prior_stage, Some(TicketStage::Ready));
         assert_eq!(drained[0].coalesced_count, 1);
 
-        // DropOldest evicts oldest entry when full.
-        let mut drop_q = OutageMutationQueue::new(1, OutageOverflowPolicy::DropOldest);
+        // DropOldest evicts oldest entry, and remove_by_linear_issue_id cleans up stale order keys.
+        let mut drop_q = OutageMutationQueue::new(2, OutageOverflowPolicy::DropOldest);
         drop_q
             .enqueue(sample_mutation(
                 "tkt_1",
@@ -460,54 +616,65 @@ mod tests {
         drop_q
             .enqueue(sample_mutation(
                 "tkt_2",
+                TicketStage::Ready,
+                "st-r",
+                TicketStage::Backlog,
+            ))
+            .unwrap();
+        assert!(drop_q.remove_by_linear_issue_id("lin-tkt_1").is_some());
+        // Re-enqueue tkt_1 so tkt_2 is now the oldest entry.
+        drop_q
+            .enqueue(sample_mutation(
+                "tkt_1",
                 TicketStage::InProgress,
                 "st-ip",
                 TicketStage::Ready,
             ))
             .unwrap();
-        assert_eq!(drop_q.evicted_count(), 1);
-        let items = drop_q.drain_all();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].ticket_id.as_str(), "tkt_2");
+        // Adding tkt_3 must evict tkt_2 (true oldest), NOT the newly re-enqueued tkt_1!
+        let outcome = drop_q
+            .enqueue(sample_mutation(
+                "tkt_3",
+                TicketStage::Ready,
+                "st-r",
+                TicketStage::Backlog,
+            ))
+            .unwrap();
+        assert_eq!(
+            outcome.evicted.as_ref().map(|(_, t)| t.as_str()),
+            Some("tkt_2")
+        );
+        let remaining: Vec<String> = drop_q
+            .drain_all()
+            .into_iter()
+            .map(|m| m.ticket_id.as_str().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["tkt_1".to_string(), "tkt_3".to_string()]);
     }
 
     #[test]
-    fn echo_cache_matches_own_writes_and_rejects_expired_or_newer_edits() {
+    fn echo_cache_retains_rapid_writes_and_classifies_pre_write_frames_as_stale() {
         let start = Instant::now();
+        let t0 = DateTime::parse_from_rfc3339("2026-06-01T09:59:55Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let t1 = DateTime::parse_from_rfc3339("2026-06-01T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let t2 = DateTime::parse_from_rfc3339("2026-06-01T10:00:05Z")
+        let t2 = DateTime::parse_from_rfc3339("2026-06-01T10:00:02Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t3 = DateTime::parse_from_rfc3339("2026-06-01T10:00:05Z")
             .unwrap()
             .with_timezone(&Utc);
 
         let mut cache = EchoSuppressionCache::new(16, Duration::from_secs(30));
-        let seq = cache.record_pending_at("iss-1", "st-in-progress", start);
+        let seq1 = cache.record_pending_at("iss-1", "st-in-progress", start);
+        cache.confirm("iss-1", seq1, Some(t1));
+        let seq2 = cache.record_pending_at("iss-1", "st-in-review", start + Duration::from_secs(1));
+        cache.confirm("iss-1", seq2, Some(t2));
 
-        // In-flight echo (before confirm) matches target state.
-        assert_eq!(
-            cache.check_echo_at(
-                "iss-1",
-                "st-in-progress",
-                t1,
-                true,
-                start + Duration::from_secs(1)
-            ),
-            EchoMatchResult::Echo
-        );
-        // Different state does not match.
-        assert_eq!(
-            cache.check_echo_at(
-                "iss-1",
-                "st-ready",
-                t1,
-                true,
-                start + Duration::from_secs(1)
-            ),
-            EchoMatchResult::External
-        );
-
-        cache.confirm("iss-1", seq, Some(t1));
+        // Delayed echo of the first rapid transition (`st-in-progress` at t1) is still suppressed!
         assert_eq!(
             cache.check_echo_at(
                 "iss-1",
@@ -518,25 +685,47 @@ mod tests {
             ),
             EchoMatchResult::Echo
         );
-        // Strictly newer server timestamp is not suppressed.
+        // Echo of the second transition (`st-in-review` at t2) is suppressed!
         assert_eq!(
             cache.check_echo_at(
                 "iss-1",
-                "st-in-progress",
+                "st-in-review",
                 t2,
                 true,
                 start + Duration::from_secs(2)
             ),
-            EchoMatchResult::External
+            EchoMatchResult::Echo
         );
-        // Expired marker is not suppressed.
+        // Delayed pre-write frame (`st-ready` at t0 < t1/t2) is classified as Stale, NOT External!
         assert_eq!(
             cache.check_echo_at(
                 "iss-1",
-                "st-in-progress",
-                t1,
+                "st-ready",
+                t0,
                 true,
-                start + Duration::from_secs(31)
+                start + Duration::from_secs(2)
+            ),
+            EchoMatchResult::Stale
+        );
+        // Strictly newer external edit (`st-ready` at t3 > t2) is classified as External!
+        assert_eq!(
+            cache.check_echo_at(
+                "iss-1",
+                "st-ready",
+                t3,
+                true,
+                start + Duration::from_secs(2)
+            ),
+            EchoMatchResult::External
+        );
+        // Expired marker is classified as External.
+        assert_eq!(
+            cache.check_echo_at(
+                "iss-1",
+                "st-in-review",
+                t2,
+                true,
+                start + Duration::from_secs(35)
             ),
             EchoMatchResult::External
         );

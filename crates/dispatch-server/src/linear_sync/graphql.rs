@@ -179,6 +179,7 @@ impl LinearIssueSnapshot {
             has_delegate_field: true,
             title: self.title.clone(),
             description: self.description.clone(),
+            has_description_field: true,
         }
     }
 }

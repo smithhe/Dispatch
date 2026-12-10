@@ -1,18 +1,38 @@
-//! Post-outage catch-up reconciliation and conflict-checked outbound buffer flushing.
+//! Serialized post-outage catch-up reconciliation and conflict-checked outbound buffer flushing.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use dispatch_core::{OrgId, StopControl, StopScope, TicketId, TicketStage};
+use dispatch_core::{OrgId, TicketId, TicketStage};
 use serde::{Deserialize, Serialize};
 
 use crate::linear_subscriptions::{EventSource, NormalizedLinearEvent, ResourceKind};
 
-use super::engine::{InboundSyncOutcome, LinearSyncEngine, advance_watermark};
+use super::engine::{
+    InboundSyncOutcome, LinearSyncEngine, advance_watermark, record_applied_timestamp,
+};
 use super::graphql::{LinearGraphqlClient, UpdateLinearIssueInput};
+use super::outage::BufferedOutboundMutation;
 use super::store::SyncStore;
 use super::{
     ExternalStopReason, ExternalStopTriggered, LinearBidirectionalError, SyncHealth,
     SyncNotification,
 };
+
+/// Specific reason a buffered outbound outage mutation conflicted with remote Linear state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutageConflictReason {
+    StageChangedExternally {
+        external_stage: TicketStage,
+    },
+    MovedToUnmappedState {
+        linear_state_id: String,
+        linear_state_name: Option<String>,
+    },
+    RemoteIssueMissing,
+    AssignmentReassigned {
+        detail: String,
+    },
+}
 
 /// Describes a conflict discovered during reconnect reconciliation where Linear changed externally
 /// while Dispatch had a buffered outbound mutation for the same ticket.
@@ -21,8 +41,19 @@ pub struct OutageConflict {
     pub ticket_id: TicketId,
     pub linear_issue_id: String,
     pub buffered_target: TicketStage,
-    pub external_stage: TicketStage,
+    pub external_stage: Option<TicketStage>,
+    pub reason: OutageConflictReason,
     pub external_stop: Option<ExternalStopTriggered>,
+}
+
+/// Records a per-ticket non-transient failure isolated during outbound flush so sibling tickets
+/// continue flushing cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedOutboundFlush {
+    pub ticket_id: TicketId,
+    pub linear_issue_id: String,
+    pub target_stage: TicketStage,
+    pub error: String,
 }
 
 /// Summary returned by [`LinearSyncEngine::reconcile_after_reconnect`].
@@ -35,6 +66,7 @@ pub struct ReconciliationReport {
     pub outbound_already_converged: usize,
     pub conflicts: Vec<OutageConflict>,
     pub external_stops: Vec<ExternalStopTriggered>,
+    pub permanent_failures: Vec<FailedOutboundFlush>,
 }
 
 impl<G, S> LinearSyncEngine<G, S>
@@ -43,17 +75,39 @@ where
     S: SyncStore,
 {
     /// Reconciles missed inbound updates via catch-up query and flushes buffered outbound
-    /// mutations (re-checking for external conflicts) before transitioning back to
-    /// [`SyncHealth::Healthy`].
+    /// mutations one at a time (re-checking for external edits, unmapped/canceled states, deleted
+    /// issues, and assignment reassignments) before atomically transitioning to
+    /// [`SyncHealth::Healthy`] once the outage queue is confirmed empty.
+    ///
+    /// Serialized across concurrent callers via `reconcile_lock`. Any error exit always restores
+    /// [`SyncHealth::Degraded`] so health never wedges in [`SyncHealth::Reconciling`].
     pub async fn reconcile_after_reconnect(
         &self,
         since_override: Option<DateTime<Utc>>,
     ) -> Result<ReconciliationReport, LinearBidirectionalError> {
+        let _reconcile_guard = self.reconcile_lock.lock().await;
         self.transition_health(
             SyncHealth::Reconciling,
             "Linear reconnected; starting catch-up and outbound reconciliation".to_string(),
         );
 
+        match self.reconcile_inner(since_override).await {
+            Ok(report) => Ok(report),
+            Err(err) => {
+                // Never leave health wedged in `Reconciling` on any error path.
+                self.transition_health(
+                    SyncHealth::Degraded,
+                    format!("reconciliation aborted: {err}"),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    async fn reconcile_inner(
+        &self,
+        since_override: Option<DateTime<Utc>>,
+    ) -> Result<ReconciliationReport, LinearBidirectionalError> {
         let catchup_since = {
             let state = self.state.lock().expect("lock sync state");
             let base = since_override
@@ -64,26 +118,14 @@ where
             base - overlap
         };
 
-        let catchup_events = match self
+        let catchup_events = self
             .graphql
             .fetch_catchup_issues(
                 catchup_since,
                 self.config.catchup_limit_per_resource,
                 self.config.catchup_max_pages_per_resource,
             )
-            .await
-        {
-            Ok(events) => events,
-            Err(err) => {
-                if err.is_transient_transport_error() {
-                    self.transition_health(
-                        SyncHealth::Degraded,
-                        format!("reconnect catch-up failed: {err}"),
-                    );
-                }
-                return Err(err);
-            }
-        };
+            .await?;
 
         let mut report = ReconciliationReport {
             catchup_events_fetched: catchup_events.len(),
@@ -94,169 +136,338 @@ where
             self.reconcile_catchup_event(event, &mut report).await?;
         }
 
-        // Drain remaining buffered outbound mutations and flush while checking for external outage
-        // conflicts against remote issue state.
-        let buffered = self
+        // Pop buffered mutations one at a time so an error on one ticket never drops sibling
+        // tickets, and atomically transition to Healthy under the same lock once empty so
+        // mutations buffered concurrently while Reconciling are never stranded.
+        loop {
+            let next_mutation = {
+                let mut state = self.state.lock().expect("lock sync state");
+                if let Some(mutation) = state.outage_queue.pop_front() {
+                    Some(mutation)
+                } else {
+                    let prev = state.health;
+                    state.health = SyncHealth::Healthy;
+                    drop(state);
+                    if prev != SyncHealth::Healthy {
+                        self.notify(SyncNotification::HealthChanged {
+                            previous: prev,
+                            current: SyncHealth::Healthy,
+                            reason: "Linear catch-up and outbound reconciliation complete"
+                                .to_string(),
+                        });
+                    }
+                    None
+                }
+            };
+
+            let Some(mutation) = next_mutation else {
+                break;
+            };
+
+            self.flush_single_buffered_mutation(mutation, &mut report)
+                .await?;
+        }
+
+        Ok(report)
+    }
+
+    async fn flush_single_buffered_mutation(
+        &self,
+        mutation: BufferedOutboundMutation,
+        report: &mut ReconciliationReport,
+    ) -> Result<(), LinearBidirectionalError> {
+        let _issue_guard = self.lock_issue(&mutation.linear_issue_id).await;
+
+        let remote_issue = match self.graphql.get_issue(&mutation.linear_issue_id).await {
+            Ok(issue) => issue,
+            Err(err) if err.is_transient_transport_error() => {
+                self.state
+                    .lock()
+                    .expect("lock sync state")
+                    .outage_queue
+                    .requeue_front(vec![mutation]);
+                return Err(err);
+            }
+            Err(err) => {
+                // Isolate non-transient per-ticket GraphQL errors without discarding siblings.
+                let _ = self
+                    .store
+                    .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                    .await;
+                report.permanent_failures.push(FailedOutboundFlush {
+                    ticket_id: mutation.ticket_id,
+                    linear_issue_id: mutation.linear_issue_id,
+                    target_stage: mutation.target_stage,
+                    error: err.to_string(),
+                });
+                return Ok(());
+            }
+        };
+
+        let Some(remote) = remote_issue else {
+            // Remote issue was deleted in Linear during the outage: never call `update_issue`.
+            let _ = self
+                .store
+                .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                .await;
+            let stop = if self
+                .store
+                .has_active_execution(&mutation.org_id, &mutation.ticket_id)
+                .await?
+            {
+                let prev = mutation
+                    .expected_prior_stage
+                    .unwrap_or(TicketStage::InProgress);
+                Some(
+                    self.trigger_ticket_stop(
+                        &mutation.org_id,
+                        &mutation.ticket_id,
+                        &mutation.linear_issue_id,
+                        ExternalStopReason::RemoteIssueDeleted { previous: prev },
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            if let Some(ref s) = stop {
+                report.external_stops.push(s.clone());
+            }
+            self.record_conflict(
+                report,
+                &mutation,
+                None,
+                OutageConflictReason::RemoteIssueMissing,
+                stop,
+                "linked Linear issue no longer exists".to_string(),
+            );
+            return Ok(());
+        };
+
+        let remote_snapshot = remote.to_event_snapshot();
+        let has_active_execution = self
+            .store
+            .has_active_execution(&mutation.org_id, &mutation.ticket_id)
+            .await?;
+        let enforce_default_actor =
+            has_active_execution && mutation.expected_prior_stage == Some(TicketStage::InProgress);
+        let reassignment =
+            self.detect_assignment_change(&remote.id, &remote_snapshot, enforce_default_actor);
+
+        // Resolve remote Linear state mapping.
+        let remote_mapping = match remote.state_id.as_deref() {
+            Some(state_id) => {
+                self.store
+                    .find_mapping_by_linear_state(&mutation.org_id, &mutation.team_id, state_id)
+                    .await?
+            }
+            None => None,
+        };
+
+        // 1. Remote moved to an unmapped Linear state (e.g. `Canceled` / `Duplicate`): never
+        //    overwrite/resurrect it; stop any active execution and record a conflict.
+        if let Some(ref remote_state_id) = remote.state_id
+            && remote_mapping.is_none()
+        {
+            let _ = self
+                .store
+                .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                .await;
+            let stop = if has_active_execution {
+                let prev = mutation
+                    .expected_prior_stage
+                    .unwrap_or(TicketStage::InProgress);
+                Some(
+                    self.trigger_ticket_stop(
+                        &mutation.org_id,
+                        &mutation.ticket_id,
+                        &mutation.linear_issue_id,
+                        ExternalStopReason::MovedToUnmappedState {
+                            previous: prev,
+                            linear_state_id: remote_state_id.clone(),
+                            linear_state_name: remote.state_name.clone(),
+                        },
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            if let Some(ref s) = stop {
+                report.external_stops.push(s.clone());
+            }
+            let reason = OutageConflictReason::MovedToUnmappedState {
+                linear_state_id: remote_state_id.clone(),
+                linear_state_name: remote.state_name.clone(),
+            };
+            let detail = format!("remote issue moved to unmapped state `{remote_state_id}`");
+            self.record_conflict(report, &mutation, None, reason, stop, detail);
+            return Ok(());
+        }
+
+        // 2. External delegate/assignee reassignment during outage: reconcile inbound and stop.
+        if let Some(reassign_reason) = reassignment {
+            let _ = self
+                .store
+                .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                .await;
+            let synthetic_event = build_synthetic_issue_event(&remote);
+            let mut stop = match self.handle_inbound_event_locked(&synthetic_event).await? {
+                InboundSyncOutcome::Applied { external_stop, .. } => external_stop,
+                _ => None,
+            };
+            if stop.is_none() && has_active_execution {
+                stop = Some(
+                    self.trigger_ticket_stop(
+                        &mutation.org_id,
+                        &mutation.ticket_id,
+                        &mutation.linear_issue_id,
+                        reassign_reason.clone(),
+                    )
+                    .await?,
+                );
+            }
+            if let Some(ref s) = stop {
+                report.external_stops.push(s.clone());
+            }
+            let detail = reassign_reason.to_string();
+            self.record_conflict(
+                report,
+                &mutation,
+                remote_mapping.as_ref().map(|m| m.stage),
+                OutageConflictReason::AssignmentReassigned {
+                    detail: detail.clone(),
+                },
+                stop,
+                detail,
+            );
+            return Ok(());
+        }
+
+        // 3. Already converged remotely to our target state without any assignment conflict.
+        if remote.state_id.as_deref() == Some(mutation.target_linear_state_id.as_str()) {
+            let _ = self
+                .store
+                .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                .await;
+            report.outbound_already_converged = report.outbound_already_converged.saturating_add(1);
+            return Ok(());
+        }
+
+        // 4. Remote stage changed externally away from `expected_prior_stage`.
+        if let Some(ref remote_state_id) = remote.state_id
+            && let Some(ref mapping) = remote_mapping
+            && mutation
+                .expected_prior_stage
+                .is_some_and(|expected| mapping.stage != expected)
+        {
+            let _ = self
+                .store
+                .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                .await;
+            let synthetic_event = build_synthetic_issue_event(&remote);
+            let mut stop = match self.handle_inbound_event_locked(&synthetic_event).await? {
+                InboundSyncOutcome::Applied { external_stop, .. } => external_stop,
+                _ => None,
+            };
+            if stop.is_none() {
+                stop = self
+                    .maybe_trigger_outage_in_progress_stop(
+                        &mutation.org_id,
+                        &mutation.ticket_id,
+                        &mutation.linear_issue_id,
+                        mutation.expected_prior_stage,
+                        mapping.stage,
+                        remote_state_id,
+                    )
+                    .await?;
+            }
+            if let Some(ref s) = stop {
+                report.external_stops.push(s.clone());
+            }
+            let detail = format!("remote issue moved externally to {:?}", mapping.stage);
+            self.record_conflict(
+                report,
+                &mutation,
+                Some(mapping.stage),
+                OutageConflictReason::StageChangedExternally {
+                    external_stage: mapping.stage,
+                },
+                stop,
+                detail,
+            );
+            return Ok(());
+        }
+
+        // 5. No conflict: push the buffered outbound mutation with echo suppression.
+        let echo_seq = self
             .state
             .lock()
             .expect("lock sync state")
-            .outage_queue
-            .drain_all();
+            .echo_cache
+            .record_pending(&mutation.linear_issue_id, &mutation.target_linear_state_id);
 
-        let mut iter = buffered.into_iter();
-        while let Some(mutation) = iter.next() {
-            let remote_issue = match self.graphql.get_issue(&mutation.linear_issue_id).await {
-                Ok(issue) => issue,
-                Err(err) if err.is_transient_transport_error() => {
-                    let mut remaining = vec![mutation];
-                    remaining.extend(iter);
-                    self.state
-                        .lock()
-                        .expect("lock sync state")
-                        .outage_queue
-                        .requeue_front(remaining);
-                    self.transition_health(
-                        SyncHealth::Degraded,
-                        format!("transient failure checking remote issue during flush: {err}"),
-                    );
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            };
-
-            if let Some(remote) = remote_issue {
-                if remote.state_id.as_deref() == Some(mutation.target_linear_state_id.as_str()) {
-                    report.outbound_already_converged =
-                        report.outbound_already_converged.saturating_add(1);
-                    continue;
-                }
-                if let Some(ref remote_state_id) = remote.state_id
-                    && let Some(remote_mapping) = self
-                        .store
-                        .find_mapping_by_linear_state(
-                            &mutation.org_id,
-                            &mutation.team_id,
-                            remote_state_id,
-                        )
-                        .await?
+        match self
+            .graphql
+            .update_issue(UpdateLinearIssueInput::state_transition(
+                &mutation.linear_issue_id,
+                &mutation.target_linear_state_id,
+            ))
+            .await
+        {
+            Ok(res) => {
                 {
-                    let external_changed = mutation
-                        .expected_prior_stage
-                        .is_some_and(|expected| remote_mapping.stage != expected);
-                    if external_changed {
-                        let synthetic_event = NormalizedLinearEvent {
-                            dedupe_key: NormalizedLinearEvent::build_dedupe_key(
-                                ResourceKind::Issue,
-                                &remote.id,
-                                remote.updated_at,
-                            ),
-                            resource: ResourceKind::Issue,
-                            action: "update".to_string(),
-                            entity_id: remote.id.clone(),
-                            created_at: None,
-                            updated_at: remote.updated_at,
-                            has_server_timestamp: true,
-                            has_updated_at: true,
-                            observed_at: Utc::now(),
-                            source: EventSource::CatchUpQuery,
-                            field_shape: vec!["id".into(), "state".into(), "team".into()],
-                            issue: Some(remote.to_event_snapshot()),
-                        };
-                        let mut stop_result =
-                            match self.handle_inbound_event(&synthetic_event).await? {
-                                InboundSyncOutcome::Applied { external_stop, .. } => external_stop,
-                                _ => None,
-                            };
-                        if stop_result.is_none() {
-                            stop_result = self
-                                .maybe_trigger_outage_in_progress_stop(
-                                    &mutation.org_id,
-                                    &mutation.ticket_id,
-                                    &mutation.linear_issue_id,
-                                    mutation.expected_prior_stage,
-                                    remote_mapping.stage,
-                                    remote_state_id,
-                                )
-                                .await?;
-                        }
-                        if let Some(ref stop) = stop_result {
-                            report.external_stops.push(stop.clone());
-                        }
-                        self.notify(SyncNotification::OutageConflictDetected {
-                            org_id: mutation.org_id.clone(),
-                            ticket_id: mutation.ticket_id.clone(),
-                            linear_issue_id: mutation.linear_issue_id.clone(),
-                            buffered_target: mutation.target_stage,
-                            external_stage: remote_mapping.stage,
-                        });
-                        report.conflicts.push(OutageConflict {
-                            ticket_id: mutation.ticket_id,
-                            linear_issue_id: mutation.linear_issue_id,
-                            buffered_target: mutation.target_stage,
-                            external_stage: remote_mapping.stage,
-                            external_stop: stop_result,
-                        });
-                        continue;
-                    }
-                }
-            }
-
-            let echo_seq = self
-                .state
-                .lock()
-                .expect("lock sync state")
-                .echo_cache
-                .record_pending(&mutation.linear_issue_id, &mutation.target_linear_state_id);
-            match self
-                .graphql
-                .update_issue(UpdateLinearIssueInput::state_transition(
-                    &mutation.linear_issue_id,
-                    &mutation.target_linear_state_id,
-                ))
-                .await
-            {
-                Ok(res) => {
                     let mut state = self.state.lock().expect("lock sync state");
                     state
                         .echo_cache
                         .confirm(&mutation.linear_issue_id, echo_seq, res.updated_at);
                     if let Some(ts) = res.updated_at {
                         advance_watermark(&mut state.last_issue_watermark, ts);
+                        record_applied_timestamp(
+                            &mut state.last_applied_updated_at,
+                            &mutation.linear_issue_id,
+                            ts,
+                            self.config.echo_marker_capacity,
+                        );
                     }
-                    report.outbound_flushed = report.outbound_flushed.saturating_add(1);
                 }
-                Err(err) if err.is_transient_transport_error() => {
-                    let mut remaining = vec![mutation];
-                    remaining.extend(iter);
-                    {
-                        let mut state = self.state.lock().expect("lock sync state");
-                        state
-                            .echo_cache
-                            .cancel(&remaining[0].linear_issue_id, echo_seq);
-                        state.outage_queue.requeue_front(remaining);
-                    }
-                    self.transition_health(
-                        SyncHealth::Degraded,
-                        format!("transient failure flushing buffered mutation: {err}"),
-                    );
-                    return Err(err);
+                if let Some(ts) = res.updated_at {
+                    let _ = self.store.save_issue_watermark(ts).await;
                 }
-                Err(err) => {
-                    self.state
-                        .lock()
-                        .expect("lock sync state")
-                        .echo_cache
-                        .cancel(&mutation.linear_issue_id, echo_seq);
-                    return Err(err);
+                let _ = self
+                    .store
+                    .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                    .await;
+                report.outbound_flushed = report.outbound_flushed.saturating_add(1);
+                Ok(())
+            }
+            Err(err) if err.is_transient_transport_error() => {
+                {
+                    let mut state = self.state.lock().expect("lock sync state");
+                    state.echo_cache.cancel(&mutation.linear_issue_id, echo_seq);
+                    state.outage_queue.requeue_front(vec![mutation]);
                 }
+                Err(err)
+            }
+            Err(err) => {
+                self.state
+                    .lock()
+                    .expect("lock sync state")
+                    .echo_cache
+                    .cancel(&mutation.linear_issue_id, echo_seq);
+                let _ = self
+                    .store
+                    .delete_outage_mutation(&mutation.org_id, &mutation.ticket_id)
+                    .await;
+                report.permanent_failures.push(FailedOutboundFlush {
+                    ticket_id: mutation.ticket_id,
+                    linear_issue_id: mutation.linear_issue_id,
+                    target_stage: mutation.target_stage,
+                    error: err.to_string(),
+                });
+                Ok(())
             }
         }
-
-        self.transition_health(
-            SyncHealth::Healthy,
-            "Linear catch-up and outbound reconciliation complete".to_string(),
-        );
-        Ok(report)
     }
 
     async fn reconcile_catchup_event(
@@ -264,22 +475,31 @@ where
         event: &NormalizedLinearEvent,
         report: &mut ReconciliationReport,
     ) -> Result<(), LinearBidirectionalError> {
-        let buffered_match = if event.resource == ResourceKind::Issue {
-            self.state
-                .lock()
-                .expect("lock sync state")
-                .outage_queue
-                .find_by_linear_issue_id(&event.entity_id)
-                .cloned()
-        } else {
-            None
-        };
+        if event.resource != ResourceKind::Issue {
+            return Ok(());
+        }
+        let _issue_guard = self.lock_issue(&event.entity_id).await;
+
+        let buffered_match = self
+            .state
+            .lock()
+            .expect("lock sync state")
+            .outage_queue
+            .find_by_linear_issue_id(&event.entity_id)
+            .cloned();
 
         if let Some(ref buffered_mut) = buffered_match
             && let Some(ref snap) = event.issue
             && let Some(ref state_id) = snap.state_id
         {
-            let reassignment = self.detect_assignment_change(&event.entity_id, snap);
+            let has_active_execution = self
+                .store
+                .has_active_execution(&buffered_mut.org_id, &buffered_mut.ticket_id)
+                .await?;
+            let enforce_default_actor = has_active_execution
+                && buffered_mut.expected_prior_stage == Some(TicketStage::InProgress);
+            let reassignment =
+                self.detect_assignment_change(&event.entity_id, snap, enforce_default_actor);
             let mapped_stage = self
                 .store
                 .find_mapping_by_linear_state(&buffered_mut.org_id, &buffered_mut.team_id, state_id)
@@ -288,7 +508,7 @@ where
 
             if reassignment.is_none() {
                 if mapped_stage == buffered_mut.expected_prior_stage {
-                    // Pre-outage state caught in overlap window: wait for buffered flush.
+                    // Pre-outage state caught in overlap window: let outbound flush push target.
                     return Ok(());
                 }
                 if mapped_stage == Some(buffered_mut.target_stage) {
@@ -297,24 +517,33 @@ where
                         .expect("lock sync state")
                         .outage_queue
                         .remove_by_linear_issue_id(&event.entity_id);
+                    let _ = self
+                        .store
+                        .delete_outage_mutation(&buffered_mut.org_id, &buffered_mut.ticket_id)
+                        .await;
                     report.outbound_already_converged =
                         report.outbound_already_converged.saturating_add(1);
                     return Ok(());
                 }
             }
 
-            // Genuine external conflict during outage: drop buffered write so Linear wins.
+            // External conflict during outage: drop buffered write so Linear edit wins.
             self.state
                 .lock()
                 .expect("lock sync state")
                 .outage_queue
                 .remove_by_linear_issue_id(&event.entity_id);
+            let _ = self
+                .store
+                .delete_outage_mutation(&buffered_mut.org_id, &buffered_mut.ticket_id)
+                .await;
 
-            let mut stop = match self.handle_inbound_event(event).await? {
+            let mut stop = match self.handle_inbound_event_locked(event).await? {
                 InboundSyncOutcome::Applied { external_stop, .. } => {
                     report.inbound_applied = report.inbound_applied.saturating_add(1);
                     external_stop
                 }
+                InboundSyncOutcome::IgnoredUnmappedState { external_stop, .. } => external_stop,
                 InboundSyncOutcome::SuppressedEcho { .. } => {
                     report.inbound_echoes_suppressed =
                         report.inbound_echoes_suppressed.saturating_add(1);
@@ -323,7 +552,26 @@ where
                 _ => None,
             };
 
-            if let Some(external_stage) = mapped_stage {
+            let (reason, detail) = if let Some(ref reassign_reason) = reassignment {
+                if stop.is_none() && has_active_execution {
+                    stop = Some(
+                        self.trigger_ticket_stop(
+                            &buffered_mut.org_id,
+                            &buffered_mut.ticket_id,
+                            &buffered_mut.linear_issue_id,
+                            reassign_reason.clone(),
+                        )
+                        .await?,
+                    );
+                }
+                let text = reassign_reason.to_string();
+                (
+                    OutageConflictReason::AssignmentReassigned {
+                        detail: text.clone(),
+                    },
+                    text,
+                )
+            } else if let Some(external_stage) = mapped_stage {
                 if stop.is_none() {
                     stop = self
                         .maybe_trigger_outage_in_progress_stop(
@@ -336,28 +584,46 @@ where
                         )
                         .await?;
                 }
-                if let Some(ref triggered) = stop {
-                    report.external_stops.push(triggered.clone());
+                (
+                    OutageConflictReason::StageChangedExternally { external_stage },
+                    format!("remote issue moved externally to {external_stage:?}"),
+                )
+            } else {
+                if stop.is_none() && has_active_execution {
+                    let prev = buffered_mut
+                        .expected_prior_stage
+                        .unwrap_or(TicketStage::InProgress);
+                    stop = Some(
+                        self.trigger_ticket_stop(
+                            &buffered_mut.org_id,
+                            &buffered_mut.ticket_id,
+                            &buffered_mut.linear_issue_id,
+                            ExternalStopReason::MovedToUnmappedState {
+                                previous: prev,
+                                linear_state_id: state_id.clone(),
+                                linear_state_name: snap.state_name.clone(),
+                            },
+                        )
+                        .await?,
+                    );
                 }
-                self.notify(SyncNotification::OutageConflictDetected {
-                    org_id: buffered_mut.org_id.clone(),
-                    ticket_id: buffered_mut.ticket_id.clone(),
-                    linear_issue_id: buffered_mut.linear_issue_id.clone(),
-                    buffered_target: buffered_mut.target_stage,
-                    external_stage,
-                });
-                report.conflicts.push(OutageConflict {
-                    ticket_id: buffered_mut.ticket_id.clone(),
-                    linear_issue_id: buffered_mut.linear_issue_id.clone(),
-                    buffered_target: buffered_mut.target_stage,
-                    external_stage,
-                    external_stop: stop,
-                });
+                (
+                    OutageConflictReason::MovedToUnmappedState {
+                        linear_state_id: state_id.clone(),
+                        linear_state_name: snap.state_name.clone(),
+                    },
+                    format!("remote issue moved to unmapped state `{state_id}`"),
+                )
+            };
+
+            if let Some(ref triggered) = stop {
+                report.external_stops.push(triggered.clone());
             }
+            self.record_conflict(report, buffered_mut, mapped_stage, reason, stop, detail);
             return Ok(());
         }
 
-        match self.handle_inbound_event(event).await? {
+        match self.handle_inbound_event_locked(event).await? {
             InboundSyncOutcome::SuppressedEcho { .. } => {
                 report.inbound_echoes_suppressed =
                     report.inbound_echoes_suppressed.saturating_add(1);
@@ -368,9 +634,42 @@ where
                     report.external_stops.push(stop);
                 }
             }
+            InboundSyncOutcome::IgnoredUnmappedState {
+                external_stop: Some(stop),
+                ..
+            } => {
+                report.external_stops.push(stop);
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    fn record_conflict(
+        &self,
+        report: &mut ReconciliationReport,
+        mutation: &BufferedOutboundMutation,
+        external_stage: Option<TicketStage>,
+        reason: OutageConflictReason,
+        external_stop: Option<ExternalStopTriggered>,
+        detail: String,
+    ) {
+        self.notify(SyncNotification::OutageConflictDetected {
+            org_id: mutation.org_id.clone(),
+            ticket_id: mutation.ticket_id.clone(),
+            linear_issue_id: mutation.linear_issue_id.clone(),
+            buffered_target: mutation.target_stage,
+            external_stage,
+            reason: detail,
+        });
+        report.conflicts.push(OutageConflict {
+            ticket_id: mutation.ticket_id.clone(),
+            linear_issue_id: mutation.linear_issue_id.clone(),
+            buffered_target: mutation.target_stage,
+            external_stage,
+            reason,
+            external_stop,
+        });
     }
 
     async fn maybe_trigger_outage_in_progress_stop(
@@ -388,25 +687,41 @@ where
         {
             return Ok(None);
         }
-        let reason = ExternalStopReason::StageMovedOutOfInProgress {
-            previous: TicketStage::InProgress,
-            observed: external_stage,
-            linear_state_id: linear_state_id.to_string(),
-        };
-        let control = StopControl::new(StopScope::Ticket, reason.to_string())?;
-        let affected = self
-            .store
-            .set_ticket_stop(org_id, ticket_id, &control)
+        let triggered = self
+            .trigger_ticket_stop(
+                org_id,
+                ticket_id,
+                linear_issue_id,
+                ExternalStopReason::StageMovedOutOfInProgress {
+                    previous: TicketStage::InProgress,
+                    observed: external_stage,
+                    linear_state_id: linear_state_id.to_string(),
+                },
+            )
             .await?;
-        let triggered = ExternalStopTriggered {
-            org_id: org_id.clone(),
-            ticket_id: ticket_id.clone(),
-            linear_issue_id: linear_issue_id.to_string(),
-            reason,
-            affected_executions: affected,
-            triggered_at: Utc::now(),
-        };
-        self.notify(SyncNotification::ExternalStopTriggered(triggered.clone()));
         Ok(Some(triggered))
+    }
+}
+
+fn build_synthetic_issue_event(
+    remote: &super::graphql::LinearIssueSnapshot,
+) -> NormalizedLinearEvent {
+    NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            &remote.id,
+            remote.updated_at,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".to_string(),
+        entity_id: remote.id.clone(),
+        created_at: None,
+        updated_at: remote.updated_at,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::CatchUpQuery,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(remote.to_event_snapshot()),
     }
 }

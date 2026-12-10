@@ -2553,3 +2553,198 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtree_checks() {
+    use dispatch_server::linear_sync::{
+        BufferedOutboundMutation, PostgresSyncStore, SyncStore, TeamBindingRecord,
+    };
+
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let roster = repos.roster();
+    let policy_repo = repos.policy();
+    let work = repos.work();
+    let mappings = repos.linear_status_mappings();
+
+    let org = OrgId::new("org_lin_sync").unwrap();
+    let team = TeamId::new("team_lin_sync").unwrap();
+    let project = ProjectId::new("proj_lin_sync").unwrap();
+    let goal = GoalId::new("goal_lin_sync").unwrap();
+    let agent_id = AgentId::new("agt_lin_sync").unwrap();
+    let parent_id = TicketId::new("tkt_lin_parent").unwrap();
+    let child_id = TicketId::new("tkt_lin_child").unwrap();
+
+    roster
+        .create_organization(&Organization::new(org.clone(), "Sync Org", "sync-org").unwrap())
+        .await
+        .unwrap();
+    roster
+        .create_team(&Team::new(team.clone(), org.clone(), "Sync Team", "SYNC").unwrap())
+        .await
+        .unwrap();
+    let agent = Agent::new(
+        agent_id.clone(),
+        org.clone(),
+        team.clone(),
+        "Sync Agent",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap();
+    roster.create_agent(&agent).await.unwrap();
+
+    let proj_policy = ProjectPolicy::new(
+        org.clone(),
+        project.clone(),
+        PolicyScope::new(vec![], vec![], vec![ActionType::ReadRepo]).unwrap(),
+    );
+    policy_repo
+        .upsert_project_policy(&proj_policy)
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    work.create_goal(&GoalRecord {
+        id: goal.clone(),
+        org_id: org.clone(),
+        project_id: project.clone(),
+        title: "Sync Goal".into(),
+        description: String::new(),
+        status: GoalStatus::Active,
+        usage: GoalUsage::default(),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    work.create_ticket(&TicketRecord {
+        id: parent_id.clone(),
+        org_id: org.clone(),
+        project_id: project.clone(),
+        goal_id: goal.clone(),
+        parent_ticket_id: None,
+        assigned_agent_id: Some(agent_id.clone()),
+        linear_issue_id: Some("lin-pg-parent".into()),
+        title: "Parent".into(),
+        description: "Initial".into(),
+        workflow: TicketWorkflow::new(TicketStage::Backlog).unwrap(),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    work.create_ticket(&TicketRecord {
+        id: child_id.clone(),
+        org_id: org.clone(),
+        project_id: project.clone(),
+        goal_id: goal.clone(),
+        parent_ticket_id: Some(parent_id.clone()),
+        assigned_agent_id: Some(agent_id.clone()),
+        linear_issue_id: None,
+        title: "Child".into(),
+        description: String::new(),
+        workflow: TicketWorkflow::new(TicketStage::InProgress).unwrap(),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let sync_store = PostgresSyncStore::new(work.clone(), mappings);
+
+    // 1. Atomic multi-step workflow transition (`Backlog -> Ready -> InProgress`) in 1 transaction.
+    let steps = vec![
+        TicketWorkflow::new(TicketStage::Ready).unwrap(),
+        TicketWorkflow::new(TicketStage::InProgress).unwrap(),
+    ];
+    assert!(
+        sync_store
+            .apply_ticket_workflow_steps(&org, &parent_id, &steps)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        sync_store
+            .get_ticket_by_linear_issue_id(&org, "lin-pg-parent")
+            .await
+            .unwrap()
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InProgress
+    );
+
+    // 2. Active execution on child subtask is detected by parent's `has_active_execution`.
+    assert!(
+        !sync_store
+            .has_active_execution(&org, &parent_id)
+            .await
+            .unwrap()
+    );
+    let exec = ExecutionRecord::from_persisted(
+        ExecutionId::new("exec_lin_child").unwrap(),
+        org.clone(),
+        goal.clone(),
+        child_id.clone(),
+        vec![parent_id.clone()],
+        agent_id.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    work.insert_execution_run(&exec).await.unwrap();
+    assert!(
+        sync_store
+            .has_active_execution(&org, &parent_id)
+            .await
+            .unwrap()
+    );
+
+    // 3. Durable team bindings, monotonic watermark, and coalescing outbox round-trip.
+    sync_store
+        .save_team_binding(&TeamBindingRecord {
+            org_id: org.clone(),
+            team_id: team.clone(),
+            linear_team_id: "lin-team-pg".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sync_store.list_team_bindings().await.unwrap().len(), 1);
+
+    let wm1 = now;
+    let wm2 = now + chrono::Duration::seconds(15);
+    sync_store.save_issue_watermark(wm2).await.unwrap();
+    sync_store.save_issue_watermark(wm1).await.unwrap();
+    assert_eq!(sync_store.load_issue_watermark().await.unwrap(), Some(wm2));
+
+    let outbox_item = BufferedOutboundMutation {
+        org_id: org.clone(),
+        team_id: team.clone(),
+        ticket_id: parent_id.clone(),
+        linear_issue_id: "lin-pg-parent".into(),
+        target_stage: TicketStage::InReview,
+        target_linear_state_id: "st-review".into(),
+        expected_prior_stage: Some(TicketStage::InProgress),
+        enqueued_at: now,
+        coalesced_count: 0,
+    };
+    sync_store
+        .upsert_outage_mutation(&outbox_item)
+        .await
+        .unwrap();
+    assert_eq!(sync_store.list_outage_mutations().await.unwrap().len(), 1);
+    sync_store
+        .delete_outage_mutation(&org, &parent_id)
+        .await
+        .unwrap();
+    assert!(sync_store.list_outage_mutations().await.unwrap().is_empty());
+
+    db.cleanup().await;
+}

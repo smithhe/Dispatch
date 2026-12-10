@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use dispatch_core::{OrgId, TeamId, TicketKind, TicketStage, TicketWorkflow, WorkflowError};
+use dispatch_core::{OrgId, TeamId, TicketStage, TicketWorkflow, WorkflowError};
 use serde::{Deserialize, Serialize};
 
 use crate::db::LinearTeamStatusMapping;
@@ -360,23 +360,10 @@ pub fn plan_stage_transition_steps(
     }
 
     if target == TicketStage::Done {
-        let valid_completion = match cursor.kind() {
-            TicketKind::Code => cursor.stage() == TicketStage::InReview,
-            TicketKind::NonCode => matches!(
-                cursor.stage(),
-                TicketStage::InProgress | TicketStage::InReview
-            ),
-        };
-        if !valid_completion {
-            return Err(WorkflowError::InvalidCompletionStage {
-                stage: cursor.stage(),
-                kind: cursor.kind(),
-            }
-            .into());
-        }
-        let done = TicketWorkflow::restore(TicketStage::Done, cursor.kind(), None)?;
-        steps.push(done);
-        return Ok(steps);
+        // Never synthesize `Done` via `TicketWorkflow::restore`: completion must go through
+        // `TicketWorkflow::complete_code_with_gate` or `TicketWorkflow::complete_non_code` so
+        // review-gate, PR-merge, and verification invariants cannot be bypassed.
+        return Err(WorkflowError::UseCompleteForDone.into());
     }
 
     // Step across canonical active stages: Backlog (0) <-> Ready (1) <-> InProgress (2) <-> InReview (3).
