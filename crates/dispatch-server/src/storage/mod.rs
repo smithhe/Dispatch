@@ -2,6 +2,7 @@
 //! mandatory pre-upload secret/token redaction, strict retention prefix separation, size bounds,
 //! and SHA-256 integrity verification.
 
+mod binary;
 pub mod client;
 pub mod keys;
 pub mod redaction;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::auth::crypto::generate_public_id;
 use crate::db::artifacts::ArtifactReference;
@@ -95,7 +97,21 @@ pub enum StorageError {
 pub struct ArtifactStoreOptions {
     pub max_artifact_bytes: usize,
     pub max_binary_artifact_bytes: usize,
-    pub extra_secrets: Vec<String>,
+    pub extra_secrets: Vec<Zeroizing<String>>,
+}
+
+impl ArtifactStoreOptions {
+    pub fn with_extra_secrets<I, S>(mut self, secrets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.extra_secrets = secrets
+            .into_iter()
+            .map(|s| Zeroizing::new(s.into()))
+            .collect();
+        self
+    }
 }
 
 impl Default for ArtifactStoreOptions {
@@ -214,7 +230,7 @@ pub struct PutArtifactRequest {
     pub payload: ArtifactPayload,
     pub metadata: Value,
     /// Optional per-request extra secrets to scrub in addition to the store-wide redactor.
-    pub extra_secrets: Vec<String>,
+    pub extra_secrets: Vec<Zeroizing<String>>,
     /// Optional timestamp override (defaults to `Utc::now()`).
     pub created_at: Option<DateTime<Utc>>,
 }
@@ -253,7 +269,10 @@ impl PutArtifactRequest {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.extra_secrets = secrets.into_iter().map(Into::into).collect();
+        self.extra_secrets = secrets
+            .into_iter()
+            .map(|s| Zeroizing::new(s.into()))
+            .collect();
         self
     }
 
@@ -370,7 +389,8 @@ pub struct ArtifactStore {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     log_retention_days: u32,
-    options: ArtifactStoreOptions,
+    max_artifact_bytes: usize,
+    max_binary_artifact_bytes: usize,
     redactor: Redactor,
 }
 
@@ -380,7 +400,8 @@ impl fmt::Debug for ArtifactStore {
             .field("backend", &self.backend)
             .field("prefix", &self.prefix)
             .field("log_retention_days", &self.log_retention_days)
-            .field("options", &self.options)
+            .field("max_artifact_bytes", &self.max_artifact_bytes)
+            .field("max_binary_artifact_bytes", &self.max_binary_artifact_bytes)
             .field("redactor", &self.redactor)
             .finish()
     }
@@ -401,20 +422,27 @@ impl ArtifactStore {
         config: &ObjectStoreConfig,
         options: ArtifactStoreOptions,
     ) -> Result<Self, StorageError> {
-        if options.max_artifact_bytes == 0 {
+        let ArtifactStoreOptions {
+            max_artifact_bytes,
+            max_binary_artifact_bytes,
+            extra_secrets,
+        } = options;
+
+        if max_artifact_bytes == 0 {
             return Err(StorageError::InvalidConfig(
                 "max_artifact_bytes must be >= 1".to_string(),
             ));
         }
-        if options.max_binary_artifact_bytes == 0
-            || options.max_binary_artifact_bytes > options.max_artifact_bytes
-        {
+        if max_binary_artifact_bytes == 0 || max_binary_artifact_bytes > max_artifact_bytes {
             return Err(StorageError::InvalidConfig(
                 "max_binary_artifact_bytes must be in 1..=max_artifact_bytes".to_string(),
             ));
         }
 
-        let mut redactor = Redactor::with_extra_secrets(options.extra_secrets.iter().cloned());
+        let mut redactor = Redactor::new();
+        for secret in extra_secrets {
+            redactor.push_extra_secret(secret.as_str());
+        }
         if let Some(ak) = config.access_key_id.as_deref() {
             redactor.push_extra_secret(ak);
         }
@@ -432,7 +460,8 @@ impl ArtifactStore {
             store,
             prefix,
             log_retention_days: config.log_retention_days,
-            options,
+            max_artifact_bytes,
+            max_binary_artifact_bytes,
             redactor,
         })
     }
@@ -450,7 +479,7 @@ impl ArtifactStore {
     }
 
     pub const fn max_artifact_bytes(&self) -> usize {
-        self.options.max_artifact_bytes
+        self.max_artifact_bytes
     }
 
     /// Runs mandatory redaction, enforces size/content-type/key-layout invariants, computes the
@@ -478,7 +507,7 @@ impl ArtifactStore {
 
         let mut effective_redactor = self.redactor.clone();
         for secret in &request.extra_secrets {
-            effective_redactor.push_extra_secret(secret.clone());
+            effective_redactor.push_extra_secret(secret.as_str());
         }
 
         let (upload_bytes, normalized_content_type, redaction_count, mut categories) =
@@ -492,17 +521,17 @@ impl ArtifactStore {
                         ALLOWED_TEXT_MEDIA_TYPES,
                         "text",
                     )?;
-                    if bytes.len() > self.options.max_artifact_bytes {
+                    if bytes.len() > self.max_artifact_bytes {
                         return Err(StorageError::PayloadTooLarge {
                             actual_bytes: bytes.len(),
-                            max_bytes: self.options.max_artifact_bytes,
+                            max_bytes: self.max_artifact_bytes,
                         });
                     }
                     let redacted = effective_redactor.redact_utf8_bytes(&bytes)?;
-                    if redacted.redacted_bytes.len() > self.options.max_artifact_bytes {
+                    if redacted.redacted_bytes.len() > self.max_artifact_bytes {
                         return Err(StorageError::PayloadTooLarge {
                             actual_bytes: redacted.redacted_bytes.len(),
-                            max_bytes: self.options.max_artifact_bytes,
+                            max_bytes: self.max_artifact_bytes,
                         });
                     }
                     (
@@ -524,13 +553,13 @@ impl ArtifactStore {
                         ALLOWED_BINARY_MEDIA_TYPES,
                         "binary",
                     )?;
-                    if bytes.len() > self.options.max_binary_artifact_bytes {
+                    if bytes.len() > self.max_binary_artifact_bytes {
                         return Err(StorageError::PayloadTooLarge {
                             actual_bytes: bytes.len(),
-                            max_bytes: self.options.max_binary_artifact_bytes,
+                            max_bytes: self.max_binary_artifact_bytes,
                         });
                     }
-                    verify_binary_magic(&bytes, &normalized_ct)?;
+                    binary::validate_binary_image(&bytes, &normalized_ct)?;
                     (bytes, normalized_ct, 0, Vec::new())
                 }
             };
@@ -617,25 +646,25 @@ impl ArtifactStore {
             .map_err(|err| self.map_backend_error(object_key, err))?;
 
         let meta = result.meta.clone();
-        if meta.size > self.options.max_artifact_bytes as u64 {
+        if meta.size > self.max_artifact_bytes as u64 {
             return Err(StorageError::PayloadTooLarge {
                 actual_bytes: usize::try_from(meta.size).unwrap_or(usize::MAX),
-                max_bytes: self.options.max_artifact_bytes,
+                max_bytes: self.max_artifact_bytes,
             });
         }
 
         let capacity = usize::try_from(meta.size)
             .unwrap_or(0)
-            .min(self.options.max_artifact_bytes);
+            .min(self.max_artifact_bytes);
         let mut collected = Vec::with_capacity(capacity);
         let mut stream = result.into_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|err| self.map_backend_error(object_key, err))?;
             let new_len = collected.len().saturating_add(chunk.len());
-            if new_len > self.options.max_artifact_bytes {
+            if new_len > self.max_artifact_bytes {
                 return Err(StorageError::PayloadTooLarge {
                     actual_bytes: new_len,
-                    max_bytes: self.options.max_artifact_bytes,
+                    max_bytes: self.max_artifact_bytes,
                 });
             }
             collected.extend_from_slice(&chunk);
@@ -746,21 +775,4 @@ fn normalize_and_validate_content_type(
     } else {
         Ok(media_type)
     }
-}
-
-fn verify_binary_magic(bytes: &[u8], media_type: &str) -> Result<(), StorageError> {
-    let valid = match media_type {
-        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "image/webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
-        _ => false,
-    };
-
-    if !valid {
-        return Err(StorageError::BinarySignatureMismatch {
-            content_type: media_type.to_string(),
-        });
-    }
-    Ok(())
 }

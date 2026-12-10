@@ -14,6 +14,8 @@ const DEFAULT_WEB_ORIGINS: &str = "http://localhost:5173,http://tauri.localhost,
 const DEFAULT_OBJECT_STORE_PREFIX: &str = "artifacts";
 const DEFAULT_OBJECT_STORE_LOCAL_DIR: &str = "./.data/artifacts";
 const MAX_OBJECT_STORE_PREFIX_LEN: usize = 256;
+/// Maximum allowed length for any individual `/`-separated object-store key or prefix segment.
+pub const MAX_OBJECT_STORE_KEY_SEGMENT_LEN: usize = 128;
 
 /// Supported artifact storage backends compatible with the Rust `object_store` crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -979,6 +981,7 @@ fn validate_and_normalize_object_store_prefix(
 
     for segment in without_trailing.split('/') {
         if segment.is_empty()
+            || segment.len() > MAX_OBJECT_STORE_KEY_SEGMENT_LEN
             || segment == "."
             || segment == ".."
             || segment.starts_with('.')
@@ -1221,6 +1224,21 @@ mod tests {
                 "expected invalid prefix for {bad_prefix:?}"
             );
         }
+
+        // Single prefix segment exceeding `MAX_OBJECT_STORE_KEY_SEGMENT_LEN` (128) must fail closed
+        // at config load time rather than later during key construction.
+        let mut long_seg_env = HashMap::new();
+        long_seg_env.insert(
+            "OBJECT_STORE_PREFIX".into(),
+            "a".repeat(MAX_OBJECT_STORE_KEY_SEGMENT_LEN + 1),
+        );
+        assert!(matches!(
+            ServerConfig::from_map(&long_seg_env),
+            Err(ConfigError::InvalidValue {
+                key: "OBJECT_STORE_PREFIX",
+                ..
+            })
+        ));
     }
 
     #[test]
