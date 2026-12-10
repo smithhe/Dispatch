@@ -202,12 +202,13 @@ impl Redactor {
     pub fn redact_ndjson_str(&self, input: &str) -> RedactionResult {
         let mut out = String::with_capacity(input.len());
         let mut raw_buf = String::new();
+        let mut raw_extra_spans: Vec<RedactionSpan> = Vec::new();
         let mut total_count = 0usize;
         let mut categories = BTreeSet::new();
 
-        // Pre-scan byte ranges of any registered multiline `extra_secrets` so lines spanned by a
-        // multiline secret (even if an interior line happens to parse as a standalone JSON string,
-        // object, or array) remain contiguous in `raw_buf` and are scrubbed by `redact_str`.
+        // Pre-scan, sort, and merge byte ranges of any registered multiline `extra_secrets` so
+        // per-line overlap detection runs in O(1) amortized time and lines spanned by a multiline
+        // secret remain contiguous in `raw_buf`.
         let mut multiline_secret_ranges: Vec<(usize, usize)> = Vec::new();
         for secret in &self.extra_secrets {
             let needle = secret.as_str();
@@ -217,15 +218,34 @@ impl Redactor {
                 }
             }
         }
+        multiline_secret_ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+        let mut merged_ranges: Vec<(usize, usize)> =
+            Vec::with_capacity(multiline_secret_ranges.len());
+        for (start, end) in multiline_secret_ranges {
+            if let Some((_, cur_end)) = merged_ranges.last_mut()
+                && start <= *cur_end
+            {
+                if end > *cur_end {
+                    *cur_end = end;
+                }
+            } else {
+                merged_ranges.push((start, end));
+            }
+        }
 
         let flush_raw = |raw_buf: &mut String,
+                         raw_extra_spans: &mut Vec<RedactionSpan>,
                          out: &mut String,
                          total_count: &mut usize,
                          categories: &mut BTreeSet<RedactionCategory>| {
             if raw_buf.is_empty() {
+                raw_extra_spans.clear();
                 return;
             }
-            let res = self.redact_str(raw_buf);
+            let mut spans = Vec::new();
+            self.collect_all_spans(raw_buf, &mut spans);
+            spans.append(raw_extra_spans);
+            let res = apply_spans(raw_buf, spans);
             *total_count += res.redaction_count;
             categories.extend(res.redacted_categories);
             let scrubbed = String::from_utf8(res.redacted_bytes)
@@ -235,12 +255,16 @@ impl Redactor {
         };
 
         let mut seg_start = 0usize;
+        let mut range_idx = 0usize;
         for segment in input.split_inclusive('\n') {
             let seg_end = seg_start + segment.len();
-            let overlaps_multiline_secret = multiline_secret_ranges
-                .iter()
-                .any(|&(s, e)| seg_start < e && seg_end > s);
-            seg_start = seg_end;
+            while range_idx < merged_ranges.len() && merged_ranges[range_idx].1 <= seg_start {
+                range_idx += 1;
+            }
+            let overlapping_range = merged_ranges
+                .get(range_idx)
+                .copied()
+                .filter(|&(s, e)| seg_start < e && seg_end > s);
 
             let (line, trailing) = match segment.strip_suffix("\r\n") {
                 Some(stripped) => (stripped, "\r\n"),
@@ -249,12 +273,43 @@ impl Redactor {
                     None => (segment, ""),
                 },
             };
-            if !overlaps_multiline_secret
-                && !line.trim().is_empty()
+            let line_start = seg_start;
+            let line_end = seg_start + line.len();
+            seg_start = seg_end;
+
+            if let Some((range_start, range_end)) = overlapping_range {
+                let raw_line_start = raw_buf.len();
+                raw_buf.push_str(segment);
+                let fully_covered = line_start >= range_start && line_end <= range_end;
+                if !fully_covered
+                    && !line.trim().is_empty()
+                    && matches!(
+                        serde_json::from_str::<Value>(line),
+                        Ok(Value::Object(_) | Value::Array(_) | Value::String(_))
+                    )
+                {
+                    // A valid JSON line only partially overlaps a multiline extra secret:
+                    // conservatively redact the entire overlapping line alongside the secret
+                    // span so unrelated structured JSON credentials (`\uXXXX` keys, cookie
+                    // maps, etc.) on the remainder of the line cannot leak when bypassing
+                    // `redact_json_value`.
+                    raw_extra_spans.push(RedactionSpan {
+                        start: raw_line_start,
+                        end: raw_line_start + line.len(),
+                        category: RedactionCategory::ExtraSecret,
+                    });
+                }
+            } else if !line.trim().is_empty()
                 && let Ok(parsed @ (Value::Object(_) | Value::Array(_) | Value::String(_))) =
                     serde_json::from_str::<Value>(line)
             {
-                flush_raw(&mut raw_buf, &mut out, &mut total_count, &mut categories);
+                flush_raw(
+                    &mut raw_buf,
+                    &mut raw_extra_spans,
+                    &mut out,
+                    &mut total_count,
+                    &mut categories,
+                );
                 let (redacted_val, count, line_cats) = self.redact_json_value(&parsed);
                 match serde_json::to_string(&redacted_val) {
                     Ok(serialized) => {
@@ -277,7 +332,13 @@ impl Redactor {
             }
         }
 
-        flush_raw(&mut raw_buf, &mut out, &mut total_count, &mut categories);
+        flush_raw(
+            &mut raw_buf,
+            &mut raw_extra_spans,
+            &mut out,
+            &mut total_count,
+            &mut categories,
+        );
 
         RedactionResult {
             redacted_bytes: out.into_bytes(),
@@ -627,9 +688,19 @@ fn is_har_cookie_metadata_field(raw_key: &str, value: &Value) -> bool {
         }
         "partitionkey" | "partition_key" => match value {
             Value::String(_) | Value::Null => true,
-            Value::Object(obj) => obj
-                .values()
-                .all(|v| matches!(v, Value::String(_) | Value::Bool(_) | Value::Null)),
+            Value::Object(obj) => obj.iter().all(|(k, v)| {
+                let pk = k.trim().to_ascii_lowercase().replace('-', "_");
+                match pk.as_str() {
+                    "toplevelsite" | "top_level_site" | "sourceorigin" | "source_origin"
+                    | "firstpartydomain" | "first_party_domain" => {
+                        matches!(v, Value::String(_) | Value::Null)
+                    }
+                    "hascrosssiteancestor" | "has_cross_site_ancestor" => {
+                        matches!(v, Value::Bool(_) | Value::Null)
+                    }
+                    _ => false,
+                }
+            }),
             _ => false,
         },
         _ => false,
