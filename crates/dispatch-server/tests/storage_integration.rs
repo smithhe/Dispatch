@@ -3494,4 +3494,73 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "Round 18 header case over-redacted `{keep}`: {text}"
         );
     }
+
+    // 39. Round 19: wrapped plain unquoted sensitive headers (`X-Api-Key`, `X-Auth-Token`)
+    //     containing opposite quotes or bare `}`, balanced same-line container validation and
+    //     trailing-backslash EOL guard in `is_enclosing_quote_close`, and `crossed_raw_newline`
+    //     mid-value bare quote continuation after an unclosed quote on line 1.
+    let round19_header_cases = [
+        (
+            r#"{"h": "X-Api-Key: tok'r19_xapi_sq", "ok": true}"#,
+            "r19_xapi_sq",
+            r#""ok": true}"#,
+        ),
+        (
+            r#"{"h": "X-Auth-Token: tok}r19_xauth_brace", "ok": true}"#,
+            "r19_xauth_brace",
+            r#""ok": true}"#,
+        ),
+        (
+            r#"{'h': 'X-Api-Key: tok"r19_xapi_dq', 'ok': true}"#,
+            "r19_xapi_dq",
+            r#"'ok': true}"#,
+        ),
+        (
+            "log: \"unclosed X-Api-Key: \", { r19_unclosed_brace\nHost: ok_r19_4\n",
+            "r19_unclosed_brace",
+            "Host: ok_r19_4",
+        ),
+        (
+            "log: \"unclosed X-Api-Key: \", [ r19_unclosed_bracket\nHost: ok_r19_5\n",
+            "r19_unclosed_bracket",
+            "Host: ok_r19_5",
+        ),
+        (
+            "log: \"unclosed X-Api-Key: \", 'r19_bs_nl_secret\\\n  r19_bs_nl_next'\nHost: ok_r19_6\n",
+            "r19_bs_nl_secret",
+            "Host: ok_r19_6",
+        ),
+        (
+            "log: \"unclosed X-Api-Key: \", 'r19_bs_nl_secret\\\n  r19_bs_nl_next'\nHost: ok_r19_6\n",
+            "r19_bs_nl_next",
+            "Host: ok_r19_6",
+        ),
+        (
+            "log: \"unclosed Authorization: Bearer part1\r\n  part2\"r19_folded_auth\nHost: ok_r19_7\n",
+            "r19_folded_auth",
+            "Host: ok_r19_7",
+        ),
+        (
+            "log: \"unclosed Cookie: sid=a;\r\n  sid2=part2\"r19_folded_cookie\nHost: ok_r19_8\n",
+            "r19_folded_cookie",
+            "Host: ok_r19_8",
+        ),
+        (
+            r#"["X-Api-Key: r19_arr_tok", {"ok": true}]"#,
+            "r19_arr_tok",
+            r#", {"ok": true}]"#,
+        ),
+    ];
+    for (raw, secret, keep) in round19_header_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 19 header case leaked `{secret}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 19 header case over-redacted `{keep}`: {text}"
+        );
+    }
 }
