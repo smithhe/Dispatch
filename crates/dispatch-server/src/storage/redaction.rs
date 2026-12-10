@@ -180,6 +180,18 @@ impl Redactor {
     pub fn redact_json_str(&self, input: &str) -> RedactionResult {
         match serde_json::from_str::<Value>(input) {
             Ok(parsed) => {
+                if self.matches_structural_extra_secret(input, &parsed) {
+                    let mut categories = BTreeSet::new();
+                    self.collect_categories(input, &mut categories);
+                    categories.insert(RedactionCategory::ExtraSecret);
+                    let serialized = serde_json::to_string(REDACTED_PLACEHOLDER)
+                        .expect("serializing placeholder string");
+                    return RedactionResult {
+                        redacted_bytes: serialized.into_bytes(),
+                        redaction_count: 1,
+                        redacted_categories: categories.into_iter().collect(),
+                    };
+                }
                 let (redacted_val, count, categories) = self.redact_json_value(&parsed);
                 match serde_json::to_string(&redacted_val) {
                     Ok(serialized) => RedactionResult {
@@ -308,10 +320,38 @@ impl Redactor {
             } else if !line.trim().is_empty()
                 && let Ok(parsed @ (Value::Object(_) | Value::Array(_) | Value::String(_))) =
                     serde_json::from_str::<Value>(line)
-                && !(raw_buf_in_foldable_header
-                    && line.starts_with([' ', '\t'])
-                    && matches!(parsed, Value::String(_)))
             {
+                if raw_buf_in_foldable_header
+                    && line.starts_with([' ', '\t'])
+                    && let Value::String(ref inner) = parsed
+                {
+                    let raw_line_start = raw_buf.len();
+                    raw_buf.push_str(segment);
+                    raw_buf_in_foldable_header =
+                        update_foldable_header_state(raw_buf_in_foldable_header, line);
+                    // If an indented JSON string routed to `raw_buf` carries embedded JSON with
+                    // structured credentials, fail closed by redacting the entire line alongside
+                    // any header-level spans.
+                    if inner.trim_start().starts_with(['{', '['])
+                        && serde_json::from_str::<Value>(inner).is_ok()
+                    {
+                        let (_, embedded_count, embedded_cats) = self.redact_json_value(&parsed);
+                        if embedded_count > 0 {
+                            let cat = embedded_cats
+                                .iter()
+                                .copied()
+                                .next()
+                                .unwrap_or(RedactionCategory::CloudCredential);
+                            categories.extend(embedded_cats);
+                            raw_extra_spans.push(RedactionSpan {
+                                start: raw_line_start,
+                                end: raw_line_start + line.len(),
+                                category: cat,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 flush_raw(
                     &mut raw_buf,
                     &mut raw_extra_spans,
@@ -320,20 +360,30 @@ impl Redactor {
                     &mut categories,
                 );
                 raw_buf_in_foldable_header = false;
-                let (redacted_val, count, line_cats) = self.redact_json_value(&parsed);
-                match serde_json::to_string(&redacted_val) {
-                    Ok(serialized) => {
-                        total_count += count;
-                        categories.extend(line_cats);
-                        out.push_str(&serialized);
-                    }
-                    Err(_) => {
-                        let res = self.redact_str(line);
-                        total_count += res.redaction_count;
-                        categories.extend(res.redacted_categories);
-                        let scrubbed = String::from_utf8(res.redacted_bytes)
-                            .expect("redacting valid UTF-8 always yields valid UTF-8");
-                        out.push_str(&scrubbed);
+                if self.matches_structural_extra_secret(line, &parsed) {
+                    total_count += 1;
+                    self.collect_categories(line, &mut categories);
+                    categories.insert(RedactionCategory::ExtraSecret);
+                    out.push_str(
+                        &serde_json::to_string(REDACTED_PLACEHOLDER)
+                            .expect("serializing placeholder string"),
+                    );
+                } else {
+                    let (redacted_val, count, line_cats) = self.redact_json_value(&parsed);
+                    match serde_json::to_string(&redacted_val) {
+                        Ok(serialized) => {
+                            total_count += count;
+                            categories.extend(line_cats);
+                            out.push_str(&serialized);
+                        }
+                        Err(_) => {
+                            let res = self.redact_str(line);
+                            total_count += res.redaction_count;
+                            categories.extend(res.redacted_categories);
+                            let scrubbed = String::from_utf8(res.redacted_bytes)
+                                .expect("redacting valid UTF-8 always yields valid UTF-8");
+                            out.push_str(&scrubbed);
+                        }
                     }
                 }
                 out.push_str(trailing);
@@ -366,8 +416,45 @@ impl Redactor {
     pub fn redact_json_value(&self, value: &Value) -> (Value, usize, BTreeSet<RedactionCategory>) {
         let mut total_count = 0;
         let mut categories = BTreeSet::new();
+        if matches!(value, Value::Object(_) | Value::Array(_))
+            && self.matches_structural_extra_secret("", value)
+        {
+            categories.insert(RedactionCategory::ExtraSecret);
+            return (
+                Value::String(REDACTED_PLACEHOLDER.to_string()),
+                1,
+                categories,
+            );
+        }
         let redacted = self.redact_json_inner(value, None, 0, &mut total_count, &mut categories);
         (redacted, total_count, categories)
+    }
+
+    /// Returns `true` if any caller-supplied `extra_secret` containing JSON syntax matches `raw`
+    /// directly OR (when the extra secret itself parses as JSON) matches the canonical
+    /// `serde_json::to_string` representation of `parsed`.
+    fn matches_structural_extra_secret(&self, raw: &str, parsed: &Value) -> bool {
+        let mut canonical_parsed: Option<String> = None;
+        for secret in &self.extra_secrets {
+            let s = secret.as_str();
+            if s.is_empty() || !s.contains(['{', '}', '[', ']', '"', ':', ',']) {
+                continue;
+            }
+            if !raw.is_empty() && raw.contains(s) {
+                return true;
+            }
+            if s.trim_start().starts_with(['{', '['])
+                && let Ok(secret_val) = serde_json::from_str::<Value>(s)
+                && let Ok(canonical_secret) = serde_json::to_string(&secret_val)
+            {
+                let hay = canonical_parsed
+                    .get_or_insert_with(|| serde_json::to_string(parsed).unwrap_or_default());
+                if hay.contains(&canonical_secret) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn redact_json_inner(
@@ -544,16 +631,7 @@ impl Redactor {
                 if text.trim_start().starts_with(['{', '['])
                     && let Ok(embedded) = serde_json::from_str::<Value>(text)
                 {
-                    // If a caller-supplied `extra_secret` spanning JSON syntax matches the raw
-                    // embedded JSON string, fail closed so key/value recursion or whitespace
-                    // canonicalization cannot drop the match.
-                    let matched_structural_extra = self.extra_secrets.iter().any(|secret| {
-                        let s = secret.as_str();
-                        !s.is_empty()
-                            && s.contains(['{', '}', '[', ']', '"', ':', ','])
-                            && text.contains(s)
-                    });
-                    if matched_structural_extra {
+                    if self.matches_structural_extra_secret(text, &embedded) {
                         *total_count += 1;
                         self.collect_categories(text, categories);
                         categories.insert(RedactionCategory::ExtraSecret);
@@ -661,27 +739,12 @@ fn update_foldable_header_state(currently_in_header: bool, line: &str) -> bool {
     if currently_in_header && line.starts_with([' ', '\t']) {
         return true;
     }
-    let trimmed = line.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "bearer" || lower.ends_with(" bearer") || lower.ends_with("\tbearer") {
-        return true;
-    }
-    if let Some((header_name, _)) = lower.split_once(':') {
-        matches!(
-            header_name.trim(),
-            "authorization"
-                | "proxy-authorization"
-                | "cookie"
-                | "set-cookie"
-                | "x-api-key"
-                | "x-auth-token"
-                | "x-amz-security-token"
-                | "x-csrf-token"
-                | "x-dispatch-csrf"
-        )
-    } else {
-        false
-    }
+    let bytes = line.as_bytes();
+    AUTH_HEADER_PREFIX_RE
+        .find_iter(line)
+        .chain(SENSITIVE_HEADER_UNQUOTED_RE.find_iter(line))
+        .chain(COOKIE_HEADER_PREFIX_RE.find_iter(line))
+        .any(|m| is_valid_token_start(bytes, m.start()))
 }
 
 fn apply_spans(input: &str, mut spans: Vec<RedactionSpan>) -> RedactionResult {
@@ -1026,28 +1089,67 @@ fn scan_token_len(rest: &[u8]) -> usize {
 }
 
 /// Scans an unquoted sensitive header value token while consuming RFC 7230 `obs-fold`
-/// continuations (`\r?\n` or JSON-escaped `\r\n`/`\n` followed by horizontal whitespace), while
-/// still stopping on single-line whitespace delimiters so trailing same-line text is preserved.
+/// continuations (`\r?\n` or JSON-escaped `\r\n`/`\n` followed by horizontal whitespace, even
+/// after trailing horizontal spaces), never consuming a trailing fold that ends at a delimiter or
+/// EOF, and stopping on single-line whitespace delimiters so trailing same-line text is preserved.
 fn scan_token_with_obs_fold_len(rest: &[u8]) -> usize {
-    let mut len = 0;
-    while len < rest.len() {
-        if let Some(fold_len) = obs_fold_continuation_len(rest, len) {
-            len += fold_len;
+    let mut pos = 0;
+    let mut last_token_end = 0;
+    while pos < rest.len() {
+        let mut ws_end = pos;
+        while ws_end < rest.len() {
+            if matches!(rest[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            } else if rest[ws_end..].starts_with(br"\t") {
+                ws_end += 2;
+            } else {
+                break;
+            }
+        }
+        if let Some(fold_len) = obs_fold_continuation_len(rest, ws_end) {
+            pos = ws_end + fold_len;
             continue;
         }
-        let b = rest[len];
+        let b = rest[pos];
         if is_token_delimiter(b) {
             break;
         }
-        if b == b'\\' && matches!(rest.get(len + 1), Some(b'n' | b'r' | b't' | b'"' | b'\'')) {
+        if b == b'\\' && matches!(rest.get(pos + 1), Some(b'n' | b'r' | b't' | b'"' | b'\'')) {
             break;
         }
-        len += 1;
+        pos += 1;
+        last_token_end = pos;
     }
-    while len > 0 && matches!(rest[len - 1], b' ' | b'\t') {
-        len -= 1;
+    last_token_end
+}
+
+/// Returns `true` when `rest` starts with `"` or `'` and closes that quote on the same physical
+/// line (so single-line `*_QUOTED_RE` handles it). Returns `false` for folded quoted values
+/// (`"part1\r\n  part2"`) so the unquoted scanner falls through and scrubs across `obs-fold`.
+fn quoted_value_closes_on_same_line(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let Some(&quote) = bytes.first() else {
+        return false;
+    };
+    if !matches!(quote, b'"' | b'\'') {
+        return false;
     }
-    len
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\r' | b'\n') {
+            return false;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            return i > 1;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn looks_like_closing_json_quote(bytes: &[u8], quote_pos: usize) -> bool {
@@ -1236,8 +1338,8 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             if first_byte == b'"' && looks_like_closing_json_quote(bytes, mat.end()) {
                 continue;
             }
-            if !has_obs_fold {
-                // Let `AUTH_QUOTED_RE` handle `"Authorization": "val"` / `Authorization: "val"`.
+            if !has_obs_fold && quoted_value_closes_on_same_line(rest) {
+                // Let `AUTH_QUOTED_RE` handle single-line `"Authorization": "val"` / `Authorization: "val"`.
                 continue;
             }
         }
@@ -1313,11 +1415,11 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             if first_byte == b'"' && looks_like_closing_json_quote(bytes, mat.end()) {
                 continue;
             }
-            if !has_obs_fold {
+            if !has_obs_fold && quoted_value_closes_on_same_line(rest) {
                 continue;
             }
         }
-        let token_len = if has_obs_fold {
+        let token_len = if has_obs_fold || matches!(first_byte, b'"' | b'\'') {
             scan_auth_header_value_len(rest)
         } else {
             scan_token_with_obs_fold_len(rest.as_bytes())
@@ -1468,10 +1570,8 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             continue;
         }
         let has_obs_fold = whole.as_str().contains('\n') || whole.as_str().contains("\\n");
-        if !has_obs_fold
-            && (rest.starts_with('"') || rest.starts_with('\'') || rest.starts_with("\\\""))
-        {
-            // Let `COOKIE_QUOTED_RE` handle `"cookie": "sid=..."` / `cookie: \"sid=...\"` wrappers.
+        if !has_obs_fold && (quoted_value_closes_on_same_line(rest) || rest.starts_with("\\\"")) {
+            // Let `COOKIE_QUOTED_RE` handle single-line `"cookie": "sid=..."` / `cookie: \"sid=...\"` wrappers.
             continue;
         }
         if first_byte == b'"' && looks_like_closing_json_quote(bytes, whole.end()) {
