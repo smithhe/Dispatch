@@ -1492,7 +1492,15 @@ fn scan_token_with_obs_fold_len(
             continue;
         }
         let b = bytes[pos];
-        if is_token_delimiter(b) {
+        let in_active_container = enclosing_quote.is_some() && !crossed_raw_newline;
+        if in_active_container {
+            if is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos) {
+                break;
+            }
+            if b.is_ascii_whitespace() || enclosing_quote == Some(b) {
+                break;
+            }
+        } else if is_token_delimiter(b) {
             break;
         }
         if b == b'\\' && matches!(bytes.get(pos + 1), Some(b'n' | b'r' | b't' | b'"' | b'\'')) {
@@ -1675,6 +1683,62 @@ fn is_container_item_end(bytes: &[u8], mut pos: usize) -> bool {
     pos >= bytes.len() || matches!(bytes[pos], b':' | b',' | b'}' | b']' | b')' | b'\r' | b'\n')
 }
 
+fn balanced_container_closes_on_line(bytes: &[u8], start: usize) -> bool {
+    const MAX_LOOKAHEAD: usize = 512;
+    const MAX_DEPTH: usize = 16;
+    let limit = start.saturating_add(MAX_LOOKAHEAD).min(bytes.len());
+    let mut stack = [0u8; MAX_DEPTH];
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = start;
+    while i < limit {
+        let b = bytes[i];
+        if matches!(b, b'\r' | b'\n') {
+            return false;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                if i + 1 < limit && !matches!(bytes[i + 1], b'\r' | b'\n') {
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'{' | b'[' | b'(' => {
+                if depth >= MAX_DEPTH {
+                    return false;
+                }
+                stack[depth] = match b {
+                    b'{' => b'}',
+                    b'[' => b']',
+                    _ => b')',
+                };
+                depth += 1;
+            }
+            b'}' | b']' | b')' => {
+                if depth == 0 || stack[depth - 1] != b {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return is_container_item_end(bytes, i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Returns `true` when `bytes[quote_pos]` closes an active enclosing single- or double-quoted
 /// container string on the same physical line (i.e. `enclosing_quote == Some(bytes[quote_pos])`,
 /// no raw `\r`/`\n` has been crossed since the header began, and horizontal whitespace leads to
@@ -1685,6 +1749,7 @@ fn is_enclosing_quote_close(
     bytes: &[u8],
     quote_pos: usize,
 ) -> bool {
+    const MAX_STRING_LOOKAHEAD: usize = 512;
     let Some(q) = enclosing_quote else {
         return false;
     };
@@ -1711,11 +1776,15 @@ fn is_enclosing_quote_close(
     match bytes[val] {
         b'"' | b'\'' => {
             let item_q = bytes[val];
+            let limit = val.saturating_add(MAX_STRING_LOOKAHEAD).min(bytes.len());
             let mut i = val + 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
+            while i < limit {
+                if bytes[i] == b'\\' {
+                    if i + 1 < limit && !matches!(bytes[i + 1], b'\r' | b'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    return false;
                 }
                 if matches!(bytes[i], b'\r' | b'\n') {
                     return false;
@@ -1727,7 +1796,7 @@ fn is_enclosing_quote_close(
             }
             false
         }
-        b'{' | b'[' | b'(' => true,
+        b'{' | b'[' | b'(' => balanced_container_closes_on_line(bytes, val),
         b'-' | b'0'..=b'9' => {
             let mut i = val + 1;
             while i < bytes.len()
@@ -1874,14 +1943,11 @@ fn scan_auth_header_value_len(
                 after_obs_fold = false;
                 continue;
             }
-            if in_escaped_quote
-                || enclosing_quote.is_some_and(|q| q != b)
-                || (enclosing_quote.is_none() && crossed_raw_newline)
-            {
+            if in_escaped_quote || enclosing_quote.is_some_and(|q| q != b) || crossed_raw_newline {
                 // Inside an open escaped-quoted value (`\"...\"`), an opposite-quote byte inside
                 // a quoted container (e.g. `'` inside `"..."`), or a raw RFC 7230 `obs-fold`
-                // continuation line with no enclosing wrapper quote, continue past mid-value bare
-                // quotes until EOL or container close.
+                // continuation line, continue past mid-value bare quotes until EOL or container
+                // close.
                 pos += 1;
                 continue;
             }
@@ -2383,10 +2449,7 @@ fn find_cookie_header_end(
                 after_obs_fold = false;
                 continue;
             }
-            if in_escaped_quote
-                || enclosing_quote == Some(b'\'')
-                || (enclosing_quote.is_none() && crossed_raw_newline)
-            {
+            if in_escaped_quote || enclosing_quote == Some(b'\'') || crossed_raw_newline {
                 pos += 1;
                 continue;
             }
