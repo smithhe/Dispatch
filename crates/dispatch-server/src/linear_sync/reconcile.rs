@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::linear_subscriptions::{EventSource, NormalizedLinearEvent, ResourceKind};
 
 use super::engine::{
-    InboundSyncOutcome, LinearSyncEngine, advance_watermark, record_applied_timestamp,
+    InboundSyncOutcome, LinearSyncEngine, advance_watermark, is_retryable_db_error,
+    record_applied_timestamp,
 };
 use super::graphql::{LinearGraphqlClient, UpdateLinearIssueInput};
 use super::outage::BufferedOutboundMutation;
@@ -132,12 +133,14 @@ where
             ..Default::default()
         };
 
+        // Reconcile any pending local repairs BEFORE catch-up events so an expired echo marker
+        // or post-push metadata edit in catch-up never misclassifies Dispatch's own transition as
+        // an external move.
+        self.reconcile_pending_local_repairs().await?;
+
         for event in &catchup_events {
             self.reconcile_catchup_event(event, &mut report).await?;
         }
-
-        // Reconcile any pending local repairs left by a post-GraphQL DB error on the healthy path.
-        self.reconcile_pending_local_repairs().await?;
 
         // Peek buffered mutations one at a time, lock per-issue BEFORE reading/removing so
         // concurrent writes while Reconciling never lose their slot or have newer durable outbox
@@ -208,31 +211,83 @@ where
             let Some(repair) = repair else {
                 continue;
             };
-            let remote = self.graphql.get_issue(&issue_id).await?;
+            let remote = match self.graphql.get_issue(&issue_id).await {
+                Ok(remote) => remote,
+                Err(err) if err.is_transient_transport_error() => return Err(err),
+                Err(err) => {
+                    tracing::warn!(
+                        ticket_id = %repair.ticket_id,
+                        linear_issue_id = %issue_id,
+                        error = %err,
+                        "dropping unrecoverable pending local repair after permanent GraphQL error"
+                    );
+                    self.state
+                        .lock()
+                        .expect("lock sync state")
+                        .pending_local_repairs
+                        .remove(&issue_id);
+                    continue;
+                }
+            };
             if remote.as_ref().and_then(|r| r.state_id.as_deref())
                 == Some(repair.linear_state_id.as_str())
             {
-                let current_stage = self
+                let current_stage = match self
                     .store
                     .get_ticket(&repair.org_id, &repair.ticket_id)
-                    .await?
-                    .map(|t| t.workflow.stage());
-                if current_stage != Some(repair.target_stage) {
-                    self.store
-                        .apply_ticket_workflow_steps(
+                    .await
+                {
+                    Ok(ticket) => ticket.map(|t| t.workflow.stage()),
+                    Err(db_err) if is_retryable_db_error(&db_err) => return Err(db_err.into()),
+                    Err(db_err) => {
+                        tracing::warn!(
+                            ticket_id = %repair.ticket_id,
+                            linear_issue_id = %issue_id,
+                            error = %db_err,
+                            "dropping unrecoverable pending local repair after non-retryable DB read error"
+                        );
+                        self.state
+                            .lock()
+                            .expect("lock sync state")
+                            .pending_local_repairs
+                            .remove(&issue_id);
+                        continue;
+                    }
+                };
+                if let Some(stage) = current_stage
+                    && stage != repair.target_stage
+                {
+                    match self
+                        .apply_ticket_workflow_steps_with_retry(
                             &repair.org_id,
                             &repair.ticket_id,
                             &repair.steps,
                         )
-                        .await?;
-                    self.notify(SyncNotification::TicketStageSynced {
-                        org_id: repair.org_id.clone(),
-                        ticket_id: repair.ticket_id.clone(),
-                        linear_issue_id: issue_id.clone(),
-                        from: repair.previous_stage,
-                        to: repair.target_stage,
-                        direction: SyncDirection::Outbound,
-                    });
+                        .await
+                    {
+                        Ok(true) => {
+                            self.notify(SyncNotification::TicketStageSynced {
+                                org_id: repair.org_id.clone(),
+                                ticket_id: repair.ticket_id.clone(),
+                                linear_issue_id: issue_id.clone(),
+                                from: repair.previous_stage,
+                                to: repair.target_stage,
+                                direction: SyncDirection::Outbound,
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(db_err) if is_retryable_db_error(&db_err) => {
+                            return Err(db_err.into());
+                        }
+                        Err(db_err) => {
+                            tracing::warn!(
+                                ticket_id = %repair.ticket_id,
+                                linear_issue_id = %issue_id,
+                                error = %db_err,
+                                "dropping unrecoverable pending local repair after non-retryable DB write error"
+                            );
+                        }
+                    }
                 }
             }
             self.state
@@ -381,11 +436,11 @@ where
             } else {
                 None
             };
+            self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
+                .await?;
             if reassignment.is_some() {
                 self.update_assignment_expectation_from_snapshot(&remote.id, &remote_snapshot);
             }
-            self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
-                .await?;
             if let Some(ref s) = stop {
                 report.external_stops.push(s.clone());
             }
@@ -416,9 +471,9 @@ where
                     .await?,
                 );
             }
-            self.update_assignment_expectation_from_snapshot(&remote.id, &remote_snapshot);
             self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
                 .await?;
+            self.update_assignment_expectation_from_snapshot(&remote.id, &remote_snapshot);
             if let Some(ref s) = stop {
                 report.external_stops.push(s.clone());
             }
@@ -487,7 +542,21 @@ where
             return Ok(());
         }
 
-        // 5. No conflict: push the buffered outbound mutation with echo suppression.
+        // 5. No conflict: verify the local ticket still targets `mutation.target_stage` (e.g. a
+        //    prior conflict retry whose local state already reverted before outbox deletion failed
+        //    must never push the discarded mutation to Linear), then push with echo suppression.
+        let local_stage = self
+            .store
+            .get_ticket(&mutation.org_id, &mutation.ticket_id)
+            .await?
+            .map(|t| t.workflow.stage());
+        if local_stage != Some(mutation.target_stage) {
+            self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
+                .await?;
+            report.outbound_already_converged = report.outbound_already_converged.saturating_add(1);
+            return Ok(());
+        }
+
         let echo_seq = self
             .state
             .lock()
@@ -633,7 +702,6 @@ where
                         .await?,
                     );
                 }
-                self.update_assignment_expectation_from_snapshot(&event.entity_id, snap);
                 let text = reassign_reason.to_string();
                 (
                     OutageConflictReason::AssignmentReassigned {
@@ -688,6 +756,9 @@ where
 
             self.complete_buffered_ticket(&buffered_mut.org_id, &buffered_mut.ticket_id)
                 .await?;
+            if reassignment.is_some() {
+                self.update_assignment_expectation_from_snapshot(&event.entity_id, snap);
+            }
             if let Some(ref triggered) = stop {
                 report.external_stops.push(triggered.clone());
             }

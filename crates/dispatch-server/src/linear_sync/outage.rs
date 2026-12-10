@@ -52,8 +52,9 @@ struct QueuedMutation {
 pub struct EnqueueOutcome {
     /// `true` if this mutation coalesced onto an already-buffered entry for the same ticket.
     pub coalesced: bool,
-    /// If [`OutageOverflowPolicy::DropOldest`] evicted an older ticket to make room, its key.
-    pub evicted: Option<(OrgId, TicketId)>,
+    /// If [`OutageOverflowPolicy::DropOldest`] evicted an older ticket to make room, the evicted
+    /// mutation (including its `linear_issue_id` so durable outbox cleanup can synchronize per issue).
+    pub evicted: Option<BufferedOutboundMutation>,
     /// The resulting buffered entry stored in the queue (reflecting any coalesced baseline).
     pub stored: BufferedOutboundMutation,
 }
@@ -105,6 +106,12 @@ impl OutageMutationQueue {
     /// committed or cancelled its mutation.
     pub fn has_pending_reservations(&self) -> bool {
         !self.reserved_keys.is_empty()
+    }
+
+    /// Returns `true` if `(org_id, ticket_id)` currently holds an active slot reservation.
+    pub fn is_reserved(&self, org_id: &OrgId, ticket_id: &TicketId) -> bool {
+        self.reserved_keys
+            .contains(&(org_id.clone(), ticket_id.clone()))
     }
 
     /// Reserves a slot for `(org_id, ticket_id)` before committing a local workflow update so
@@ -214,17 +221,17 @@ impl OutageMutationQueue {
             }
             OutageOverflowPolicy::DropOldest => {
                 if self.entries.len() >= self.max_entries {
-                    while let Some((oldest_key, oldest_seq)) = self.order.pop_front() {
-                        if self
-                            .entries
-                            .get(&oldest_key)
-                            .is_some_and(|e| e.seq == oldest_seq)
-                        {
-                            self.entries.remove(&oldest_key);
-                            self.evicted_count = self.evicted_count.saturating_add(1);
-                            evicted = Some(oldest_key);
-                            break;
-                        }
+                    // Evict the oldest live entry that does NOT hold an active reservation so an
+                    // in-flight coalescing writer never loses its expected_prior_stage baseline or
+                    // races with durable outbox deletion.
+                    if let Some(pos) = self.order.iter().position(|(k, seq)| {
+                        !self.reserved_keys.contains(k)
+                            && self.entries.get(k).is_some_and(|e| e.seq == *seq)
+                    }) && let Some((oldest_key, _)) = self.order.remove(pos)
+                        && let Some(removed) = self.entries.remove(&oldest_key)
+                    {
+                        self.evicted_count = self.evicted_count.saturating_add(1);
+                        evicted = Some(removed.mutation);
                     }
                 }
             }
@@ -702,7 +709,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            outcome.evicted.as_ref().map(|(_, t)| t.as_str()),
+            outcome.evicted.as_ref().map(|m| m.ticket_id.as_str()),
             Some("tkt_2")
         );
         let remaining: Vec<String> = drop_q
@@ -839,5 +846,23 @@ mod tests {
         assert_eq!(drop_q.evicted_count(), 0);
         drop_q.cancel_reservation(&org, &t3);
         assert!(!drop_q.has_pending_reservations());
+
+        // 3. DropOldest skips keys holding an active reservation and evicts the oldest unreserved
+        //    entry instead so an in-flight coalescing writer preserves its baseline.
+        drop_q.reserve_slot(&org, &t1).unwrap();
+        let outcome = drop_q
+            .enqueue(sample_mutation(
+                "tkt_3",
+                TicketStage::Ready,
+                "st-r",
+                TicketStage::Backlog,
+            ))
+            .unwrap();
+        assert_eq!(
+            outcome.evicted.as_ref().map(|m| m.ticket_id.as_str()),
+            Some("tkt_2")
+        );
+        assert!(drop_q.get(&org, &t1).is_some());
+        drop_q.cancel_reservation(&org, &t1);
     }
 }

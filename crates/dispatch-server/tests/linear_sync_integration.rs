@@ -2455,6 +2455,7 @@ struct FaultySyncStore {
     fail_apply_steps_retryable_remaining: Arc<Mutex<usize>>,
     fail_apply_steps_conflict: Arc<Mutex<bool>>,
     fail_set_ticket_stop_remaining: Arc<Mutex<usize>>,
+    fail_delete_outbox_remaining: Arc<Mutex<usize>>,
     pause_outbox_commit: Arc<Mutex<Option<OutboxCommitGate>>>,
 }
 
@@ -2465,6 +2466,7 @@ impl FaultySyncStore {
             fail_apply_steps_retryable_remaining: Arc::new(Mutex::new(0)),
             fail_apply_steps_conflict: Arc::new(Mutex::new(false)),
             fail_set_ticket_stop_remaining: Arc::new(Mutex::new(0)),
+            fail_delete_outbox_remaining: Arc::new(Mutex::new(0)),
             pause_outbox_commit: Arc::new(Mutex::new(None)),
         }
     }
@@ -2545,6 +2547,13 @@ impl SyncStore for FaultySyncStore {
         org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<(), DbError> {
+        {
+            let mut rem = self.fail_delete_outbox_remaining.lock().unwrap();
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(DbError::Retryable("simulated delete outbox failure".into()));
+            }
+        }
         self.inner.delete_outage_mutation(org_id, ticket_id).await
     }
 
@@ -3336,4 +3345,370 @@ async fn unmapped_state_stops_subtree_at_any_stage_outage_reassignment_refreshes
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn pending_local_repair_heals_after_echo_ttl_expiry_and_before_catchup_without_false_stop_or_done_rejection()
+ {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::new());
+    let mem_store = Arc::new(InMemorySyncStore::new());
+    let store = Arc::new(FaultySyncStore::new(Arc::clone(&mem_store)));
+    graphql.set_team_states("lin-team-r3", standard_five_states());
+
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig {
+            echo_marker_ttl: Duration::from_millis(15),
+            ..LinearSyncConfig::default()
+        },
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_r3").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-r3", None)
+        .await
+        .expect("enroll");
+
+    let tkt_in_prog = make_ticket(
+        &org,
+        "tkt_r3_ttl",
+        Some("lin-r3-ttl"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    let tkt_done = make_ticket(
+        &org,
+        "tkt_r3_done",
+        Some("lin-r3-done"),
+        TicketStage::InReview,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_in_prog.clone());
+    mem_store.insert_ticket(tkt_done.clone());
+    mem_store.insert_execution(make_running_execution(&org, "exec_r3_ttl", "tkt_r3_ttl"));
+
+    let t0 = Utc::now() - ChronoDuration::seconds(10);
+    for (id, st) in [
+        ("lin-r3-ttl", "st-in-progress"),
+        ("lin-r3-done", "st-in-review"),
+    ] {
+        graphql.upsert_issue(LinearIssueSnapshot {
+            id: id.into(),
+            team_id: Some("lin-team-r3".into()),
+            project_id: None,
+            state_id: Some(st.into()),
+            state_name: None,
+            state_type: None,
+            assignee_id: None,
+            delegate_id: None,
+            title: Some(id.into()),
+            description: None,
+            updated_at: t0,
+        });
+    }
+
+    // 1. Push `InProgress -> InReview`, fail all local retries so PendingLocalRepair is recorded,
+    //    let the echo TTL expire, and deliver a metadata-bumped inbound event with 1 retryable DB
+    //    error on the repair path -> must retry, heal to InReview, and NOT trigger Stop Ticket!
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_stage_transition(&org, &team, &tkt_in_prog.id, TicketStage::InReview)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 1;
+
+    let bumped_ts = Utc::now() + ChronoDuration::seconds(5);
+    let expired_echo_event = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r3-ttl",
+            bumped_ts,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r3-ttl".into(),
+        created_at: None,
+        updated_at: bumped_ts,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into(), "title".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r3".into()),
+            state_id: Some("st-in-review".into()),
+            title: Some("Bumped Title".into()),
+            ..Default::default()
+        }),
+    };
+    let healed_out = engine
+        .handle_inbound_event(&expired_echo_event)
+        .await
+        .expect("expired echo repair retries and heals");
+    assert!(matches!(
+        healed_out,
+        InboundSyncOutcome::SuppressedEcho {
+            stage: TicketStage::InReview,
+            ..
+        }
+    ));
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt_in_prog.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InReview
+    );
+    assert!(
+        mem_store.get_ticket_stop(&org, &tkt_in_prog.id).is_none(),
+        "expired echo repair must NOT trigger a false Stop Ticket"
+    );
+
+    // 2. Push validated Code `Done` completion, fail local retries, let echo TTL expire, then run
+    //    `reconcile_after_reconnect` (whose catch-up includes the `Done` issue): repair must run
+    //    BEFORE catch-up so local ticket completes cleanly without `UseCompleteForDone`!
+    let sha = GitCommitSha::parse("b".repeat(40)).unwrap();
+    let pr = PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").unwrap(), 99).unwrap();
+    let policy = ReviewPolicy::default();
+    let mut gate = ReviewGate::new(pr.clone(), "author", sha.clone(), policy).unwrap();
+    gate.record_review_for_current_generation(
+        ReviewRecord::new(
+            ReviewId::new("rev_r3").unwrap(),
+            pr.clone(),
+            "reviewer",
+            sha.clone(),
+            ReviewVerdict::Approve,
+            1,
+            "approved",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_complete_code_ticket(
+                &org,
+                &team,
+                &tkt_done.id,
+                &pr,
+                &sha,
+                policy,
+                &gate,
+                true,
+                true,
+            )
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+
+    engine.mark_degraded("reconnect for done repair");
+    engine
+        .reconcile_after_reconnect(Some(t0))
+        .await
+        .expect("reconcile repairs Done before catch-up");
+    assert_eq!(engine.health(), SyncHealth::Healthy);
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt_done.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Done
+    );
+
+    // 3. Unrecoverable non-retryable DB error (`DbError::Workflow`) in
+    //    `reconcile_pending_local_repairs` drops the repair cleanly without wedging
+    //    reconciliation in `Degraded`.
+    let tkt_non_code = make_ticket(
+        &org,
+        "tkt_r3_unrec_nc",
+        Some("lin-r3-unrec-nc"),
+        TicketStage::Backlog,
+        TicketKind::NonCode,
+    );
+    mem_store.insert_ticket(tkt_non_code.clone());
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r3-unrec-nc".into(),
+        team_id: Some("lin-team-r3".into()),
+        project_id: None,
+        state_id: Some("st-backlog".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Unrec NonCode".into()),
+        description: None,
+        updated_at: t0,
+    });
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_stage_transition(&org, &team, &tkt_non_code.id, TicketStage::Ready)
+            .await
+            .is_err()
+    );
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+
+    // Move local ticket independently to `Done` so applying the pending `[Ready]` repair fails
+    // with a real non-retryable `DbError::Workflow(CannotLeaveDone)`.
+    let mut w1 = TicketWorkflow::new_with_kind(TicketStage::Backlog, TicketKind::NonCode).unwrap();
+    w1.transition_to(TicketStage::Ready).unwrap();
+    let mut w2 = w1.clone();
+    w2.transition_to(TicketStage::InProgress).unwrap();
+    let mut w3 = w2.clone();
+    w3.complete_non_code(true).unwrap();
+    mem_store
+        .apply_ticket_workflow_steps(&org, &tkt_non_code.id, &[w1, w2, w3])
+        .await
+        .unwrap();
+
+    engine.mark_degraded("reconcile with unrecoverable repair");
+    engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("unrecoverable repair must not wedge reconciliation");
+    assert_eq!(engine.health(), SyncHealth::Healthy);
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt_non_code.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Done
+    );
+}
+
+#[tokio::test]
+async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outage_mutation() {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::new());
+    let mem_store = Arc::new(InMemorySyncStore::new());
+    let store = Arc::new(FaultySyncStore::new(Arc::clone(&mem_store)));
+    graphql.set_team_states("lin-team-r3b", standard_five_states());
+
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig {
+            dispatch_actor_id: Some("actor-dispatch-bot".into()),
+            ..LinearSyncConfig::default()
+        },
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_r3b").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-r3b", None)
+        .await
+        .expect("enroll");
+
+    let tkt = make_ticket(
+        &org,
+        "tkt_r3_del_retry",
+        Some("lin-r3-del-retry"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt.clone());
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r3_del_retry",
+        "tkt_r3_del_retry",
+    ));
+    engine.register_ticket_assignment(
+        "lin-r3-del-retry",
+        TicketAssignmentExpectation {
+            expected_delegate_id: Some("actor-dispatch-bot".into()),
+            expected_assignee_id: None,
+        },
+    );
+
+    let t0 = Utc::now() - ChronoDuration::seconds(10);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r3-del-retry".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("actor-dispatch-bot".into()),
+        title: Some("Del Retry".into()),
+        description: None,
+        updated_at: t0,
+    });
+
+    // Buffer optimistic InProgress -> InReview during outage.
+    engine.mark_degraded("outage for delete-failure retry");
+    engine
+        .push_stage_transition(&org, &team, &tkt.id, TicketStage::InReview)
+        .await
+        .expect("buffer InReview");
+
+    // Human reassigns delegate in Linear without changing Linear's InProgress state.
+    let t1 = t0 + ChronoDuration::seconds(5);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r3-del-retry".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("human-delegate-42".into()),
+        title: Some("Del Retry".into()),
+        description: None,
+        updated_at: t1,
+    });
+
+    // Fail `delete_outage_mutation` once AFTER local revert + stop succeed.
+    *store.fail_delete_outbox_remaining.lock().unwrap() = 1;
+    assert!(engine.reconcile_after_reconnect(None).await.is_err());
+    assert_eq!(engine.health(), SyncHealth::Degraded);
+    assert_eq!(engine.buffered_outbound_count(), 1);
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InProgress
+    );
+    assert!(mem_store.get_ticket_stop(&org, &tkt.id).is_some());
+
+    // Retry reconcile: MUST NOT push the reverted `InReview` mutation to Linear!
+    let retry = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("retry reconcile succeeds");
+    assert_eq!(retry.outbound_flushed, 0);
+    assert_eq!(engine.health(), SyncHealth::Healthy);
+    assert_eq!(engine.buffered_outbound_count(), 0);
+    assert!(mem_store.list_outage_mutations().await.unwrap().is_empty());
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-r3-del-retry")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-in-progress"),
+        "retry after outbox-delete failure must NEVER push the reverted InReview mutation"
+    );
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InProgress
+    );
 }

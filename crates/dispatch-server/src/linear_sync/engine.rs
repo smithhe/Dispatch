@@ -530,7 +530,7 @@ where
             })?;
 
         // Serialize per Linear issue with concurrent inbound/reconcile work before re-reading state.
-        let _issue_guard = match initial_ticket.linear_issue_id.as_deref() {
+        let issue_guard = match initial_ticket.linear_issue_id.as_deref() {
             Some(issue_id) => Some(self.lock_issue(issue_id).await),
             None => None,
         };
@@ -607,6 +607,10 @@ where
                     reservation_guard,
                 )
                 .await?;
+            drop(issue_guard);
+            if let Some(evicted) = outcome.evicted {
+                self.delete_evicted_outbox_if_still_absent(&evicted).await;
+            }
             return Ok(OutboundSyncOutcome::BufferedDuringOutage {
                 stage: target_stage,
                 linear_state_id: mapping.linear_state_id,
@@ -755,6 +759,10 @@ where
                         reservation_guard,
                     )
                     .await?;
+                drop(issue_guard);
+                if let Some(evicted) = outcome.evicted {
+                    self.delete_evicted_outbox_if_still_absent(&evicted).await;
+                }
                 Ok(OutboundSyncOutcome::BufferedAfterTransientFailure {
                     stage: target_stage,
                     linear_state_id: mapping.linear_state_id,
@@ -773,7 +781,7 @@ where
         }
     }
 
-    async fn apply_ticket_workflow_steps_with_retry(
+    pub(crate) async fn apply_ticket_workflow_steps_with_retry(
         &self,
         org_id: &OrgId,
         ticket_id: &TicketId,
@@ -825,15 +833,30 @@ where
             state.outage_queue.enqueue(mutation)
         };
         self.outage_reservation_notify.notify_waiters();
-        let outcome = outcome?;
+        outcome
+    }
 
-        if let Some((evicted_org, evicted_ticket)) = &outcome.evicted {
+    async fn delete_evicted_outbox_if_still_absent(&self, evicted: &BufferedOutboundMutation) {
+        // Synchronize on the evicted issue's lock (after dropping the caller's own issue lock to
+        // preserve strict single-lock ordering) and verify the key is still absent from memory and
+        // reservations before deleting its durable outbox row.
+        let _evicted_guard = self.lock_issue(&evicted.linear_issue_id).await;
+        let still_absent = {
+            let state = self.state.lock().expect("lock sync state");
+            state
+                .outage_queue
+                .get(&evicted.org_id, &evicted.ticket_id)
+                .is_none()
+                && !state
+                    .outage_queue
+                    .is_reserved(&evicted.org_id, &evicted.ticket_id)
+        };
+        if still_absent {
             let _ = self
                 .store
-                .delete_outage_mutation(evicted_org, evicted_ticket)
+                .delete_outage_mutation(&evicted.org_id, &evicted.ticket_id)
                 .await;
         }
-        Ok(outcome)
     }
 
     /// Consumes a single [`NormalizedLinearEvent`] from either live `linear_subscriptions`
@@ -987,40 +1010,87 @@ where
         };
 
         let observed_stage = mapping.stage;
+        let mut current_stage = current_stage;
 
-        if reassignment_reason.is_none() && echo_match == EchoMatchResult::Echo {
-            let pending_repair = self
-                .state
-                .lock()
-                .expect("lock sync state")
-                .pending_local_repairs
-                .get(&event.entity_id)
-                .filter(|r| r.linear_state_id == *linear_state_id)
-                .cloned();
-            if let Some(repair) = pending_repair {
-                if ticket.workflow.stage() != repair.target_stage {
-                    self.store
-                        .apply_ticket_workflow_steps(
-                            &repair.org_id,
-                            &repair.ticket_id,
-                            &repair.steps,
-                        )
-                        .await?;
-                    self.notify(SyncNotification::TicketStageSynced {
-                        org_id: repair.org_id.clone(),
-                        ticket_id: repair.ticket_id.clone(),
-                        linear_issue_id: event.entity_id.clone(),
-                        from: repair.previous_stage,
-                        to: repair.target_stage,
-                        direction: SyncDirection::Outbound,
-                    });
+        // Check for a matching `PendingLocalRepair` BEFORE gating on `EchoMatchResult::Echo` so an
+        // expired/evicted echo marker or metadata edit bumping `updated_at` never misclassifies
+        // Dispatch's own already-pushed transition as an external edit (preventing false
+        // `Stop Ticket`, `UseCompleteForDone` rejections, or lost `BlockerContext`).
+        let pending_repair = self
+            .state
+            .lock()
+            .expect("lock sync state")
+            .pending_local_repairs
+            .get(&event.entity_id)
+            .filter(|r| r.linear_state_id == *linear_state_id)
+            .cloned();
+        let mut matched_local_repair = false;
+        if let Some(repair) = pending_repair {
+            if current_stage != repair.target_stage {
+                match self
+                    .apply_ticket_workflow_steps_with_retry(
+                        &repair.org_id,
+                        &repair.ticket_id,
+                        &repair.steps,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        matched_local_repair = true;
+                        current_stage = repair.target_stage;
+                        self.state
+                            .lock()
+                            .expect("lock sync state")
+                            .pending_local_repairs
+                            .remove(&event.entity_id);
+                        self.notify(SyncNotification::TicketStageSynced {
+                            org_id: repair.org_id.clone(),
+                            ticket_id: repair.ticket_id.clone(),
+                            linear_issue_id: event.entity_id.clone(),
+                            from: repair.previous_stage,
+                            to: repair.target_stage,
+                            direction: SyncDirection::Outbound,
+                        });
+                    }
+                    Ok(false) => {
+                        // Local ticket no longer exists; drop repair without emitting notification.
+                        matched_local_repair = true;
+                        self.state
+                            .lock()
+                            .expect("lock sync state")
+                            .pending_local_repairs
+                            .remove(&event.entity_id);
+                    }
+                    Err(db_err) if is_retryable_db_error(&db_err) => {
+                        return Err(db_err.into());
+                    }
+                    Err(db_err) => {
+                        tracing::warn!(
+                            ticket_id = %repair.ticket_id,
+                            linear_issue_id = %event.entity_id,
+                            error = %db_err,
+                            "dropping unrecoverable pending local repair after non-retryable DB error"
+                        );
+                        self.state
+                            .lock()
+                            .expect("lock sync state")
+                            .pending_local_repairs
+                            .remove(&event.entity_id);
+                    }
                 }
+            } else {
+                matched_local_repair = true;
                 self.state
                     .lock()
                     .expect("lock sync state")
                     .pending_local_repairs
                     .remove(&event.entity_id);
             }
+        }
+
+        if reassignment_reason.is_none()
+            && (echo_match == EchoMatchResult::Echo || matched_local_repair)
+        {
             let _ = self
                 .apply_metadata_updates(&org_id, &ticket.id, &ticket, &snapshot)
                 .await?;
@@ -1314,14 +1384,30 @@ where
     }
 }
 
-fn is_retryable_db_error(err: &DbError) -> bool {
-    matches!(
-        err,
-        DbError::Retryable(_)
-            | DbError::Sqlx(
-                sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed
-            )
-    )
+pub(crate) fn is_transient_pg_sqlstate(code: &str) -> bool {
+    code.starts_with("08")
+        || code.starts_with("53")
+        || matches!(
+            code,
+            "40001" | "40P01" | "55P03" | "57014" | "57P01" | "57P02" | "57P03"
+        )
+}
+
+pub(crate) fn is_retryable_db_error(err: &DbError) -> bool {
+    match err {
+        DbError::Retryable(_) => true,
+        DbError::Sqlx(
+            sqlx::Error::PoolTimedOut
+            | sqlx::Error::Io(_)
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::WorkerCrashed,
+        ) => true,
+        DbError::Sqlx(sqlx::Error::Database(db_err)) => db_err
+            .code()
+            .as_deref()
+            .is_some_and(is_transient_pg_sqlstate),
+        _ => false,
+    }
 }
 
 pub(crate) fn advance_watermark(slot: &mut Option<DateTime<Utc>>, ts: DateTime<Utc>) {
@@ -1347,5 +1433,29 @@ pub(crate) fn record_applied_timestamp(
     let entry = map.entry(linear_issue_id.to_string()).or_insert(ts);
     if ts > *entry {
         *entry = ts;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_pg_sqlstate;
+
+    #[test]
+    fn transient_pg_sqlstate_classifies_connection_resource_lock_and_operator_codes() {
+        for code in [
+            "08000", "08003", "08006", "40001", "40P01", "53300", "55P03", "57014", "57P01",
+            "57P02", "57P03",
+        ] {
+            assert!(
+                is_transient_pg_sqlstate(code),
+                "expected {code} to be classified as transient"
+            );
+        }
+        for code in ["22P02", "23505", "23503", "23514", "42601"] {
+            assert!(
+                !is_transient_pg_sqlstate(code),
+                "expected {code} NOT to be classified as transient"
+            );
+        }
     }
 }
