@@ -3695,4 +3695,76 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
     let parsed_nested: serde_json::Value = serde_json::from_str(nested_xapi_str)
         .expect("nested folded X-Api-Key JSON arrays must remain valid JSON");
     assert_eq!(parsed_nested[1][1][1], "ok_r21");
+
+    // 42. Round 22: one large indexed line followed by many short indexed lines stays O(M + L),
+    //     Python prefixed strings in sibling containers preserve following fields, malformed
+    //     containers (`{\"...}` / `{x'y}`) cannot skip redaction, unquoted JSON-escaped folds
+    //     starting with `}` are redacted, and pretty-printed `},` structural clusters are preserved.
+    let mut big_then_short = String::from("['Cookie: sid=r22_big', ");
+    big_then_short.push_str(&"[".repeat(5_000));
+    big_then_short.push_str("'x'");
+    big_then_short.push_str(&"]".repeat(5_000));
+    big_then_short.push_str("]\n");
+    for _ in 0..5_000 {
+        big_then_short.push_str("['Cookie: sid=r22_short', 'ok']\n");
+    }
+    let big_short_started = std::time::Instant::now();
+    let big_short_out = redactor.redact_str(&big_then_short);
+    let big_short_elapsed = big_short_started.elapsed();
+    assert!(
+        big_short_elapsed < std::time::Duration::from_secs(2),
+        "large line followed by 5,000 short indexed lines took {big_short_elapsed:?} (expected O(n))"
+    );
+    assert!(!big_short_out.redacted_str().unwrap().contains("r22_big"));
+    assert!(!big_short_out.redacted_str().unwrap().contains("r22_short"));
+
+    let round22_cases = [
+        (
+            r#"['Cookie: sid=secret_r22_py_b', {'body': b'{"truncated": 1', 'status': 200}]"#,
+            "secret_r22_py_b",
+            "'status': 200}]",
+        ),
+        (
+            r#"['Cookie: sid=secret_r22_py_r', {'re': r'foo}bar', 'status': 201}]"#,
+            "secret_r22_py_r",
+            "'status': 201}]",
+        ),
+        (
+            r#"['Cookie: sid=secret_r22_py_br', {'raw': br"a}b", 'status': 202}]"#,
+            "secret_r22_py_br",
+            "'status': 202}]",
+        ),
+        (
+            "log: \"unclosed X-Api-Key: \", {\\\"secret_r22_bs}, leaked_r22_bs\nHost: ok_r22_4\n",
+            "leaked_r22_bs",
+            "Host: ok_r22_4",
+        ),
+        (
+            "log: \"unclosed X-Api-Key: \", {x'y}, leaked_r22_mal_q\nHost: ok_r22_5\n",
+            "leaked_r22_mal_q",
+            "Host: ok_r22_5",
+        ),
+        (
+            r#"msg=X-Api-Key: part1\n  }leaked_r22_esc_brace\nHost: ok_r22_6"#,
+            "leaked_r22_esc_brace",
+            r#"\nHost: ok_r22_6"#,
+        ),
+        (
+            "Request {\n    headers: {\n        X-Api-Key: secret_r22_dbg\n    },\n    path: \"/health\",\n}\n",
+            "secret_r22_dbg",
+            "    },\n    path: \"/health\",\n}",
+        ),
+    ];
+    for (raw, secret, keep) in round22_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 22 case leaked `{secret}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 22 case over-redacted `{keep}`: {text}"
+        );
+    }
 }
