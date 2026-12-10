@@ -1607,41 +1607,78 @@ fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Inspects the physical line prefix before `header_start` to determine whether the header sits
-/// inside an unclosed single- or double-quoted wrapper (for example `{"h": "X-Api-Key: ..."}`
-/// or `{'h': 'X-Api-Key: ...'}`). Ignores English apostrophes (`Don't`, `user's`) where `'`
-/// immediately follows an ASCII alphanumeric byte.
-fn detect_enclosing_quote_on_line(bytes: &[u8], header_start: usize) -> Option<u8> {
-    let mut line_start = header_start;
-    while line_start > 0 && !matches!(bytes[line_start - 1], b'\r' | b'\n') {
-        line_start -= 1;
+/// Monotonic $O(n)$ tracker for whether a byte offset inside `bytes` sits within an active
+/// single- or double-quoted container wrapper on the current physical line (for example
+/// `{"h": "X-Api-Key: ..."}` or `{'h': 'X-Api-Key: ...'}`).
+///
+/// Resets on raw `\r`/`\n` (never letting a trailing `\` swallow `\r`/`\n`), skips backslash
+/// escapes (`\\`, `\"`, `\'`) symmetrically both inside and outside quotes, and only opens a
+/// wrapper quote on a plausible container/wrapper boundary (start of line or preceded by
+/// `{`, `[`, `:`, `,`, `=`, `(`, or horizontal whitespace—ignoring English apostrophes like
+/// `Don't` and stray unit quotes like `5"`).
+struct EnclosingQuoteTracker<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    open_quote: Option<u8>,
+}
+
+impl<'a> EnclosingQuoteTracker<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            cursor: 0,
+            open_quote: None,
+        }
     }
-    let mut open_quote: Option<u8> = None;
-    let mut i = line_start;
-    while i < header_start {
-        let b = bytes[i];
-        if let Some(q) = open_quote {
-            if b == b'\\' && i + 1 < header_start {
-                i += 2;
+
+    fn quote_at(&mut self, target: usize) -> Option<u8> {
+        let end = target.min(self.bytes.len());
+        while self.cursor < end {
+            let b = self.bytes[self.cursor];
+            if matches!(b, b'\r' | b'\n') {
+                self.open_quote = None;
+                self.cursor += 1;
                 continue;
             }
-            if b == q {
-                open_quote = None;
+            if b == b'\\' {
+                if self.cursor + 1 < end && !matches!(self.bytes[self.cursor + 1], b'\r' | b'\n') {
+                    self.cursor += 2;
+                } else {
+                    self.cursor += 1;
+                }
+                continue;
             }
-        } else if b == b'"'
-            || (b == b'\'' && (i == line_start || !bytes[i - 1].is_ascii_alphanumeric()))
-        {
-            open_quote = Some(b);
+            if let Some(q) = self.open_quote {
+                if b == q {
+                    self.open_quote = None;
+                }
+            } else if matches!(b, b'"' | b'\'') {
+                let valid_open_boundary = self.cursor == 0
+                    || matches!(
+                        self.bytes[self.cursor - 1],
+                        b'\r' | b'\n' | b' ' | b'\t' | b'{' | b'[' | b':' | b',' | b'=' | b'('
+                    );
+                if valid_open_boundary {
+                    self.open_quote = Some(b);
+                }
+            }
+            self.cursor += 1;
         }
-        i += 1;
+        self.open_quote
     }
-    open_quote
+}
+
+fn is_container_item_end(bytes: &[u8], mut pos: usize) -> bool {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    pos >= bytes.len() || matches!(bytes[pos], b':' | b',' | b'}' | b']' | b')' | b'\r' | b'\n')
 }
 
 /// Returns `true` when `bytes[quote_pos]` closes an active enclosing single- or double-quoted
 /// container string on the same physical line (i.e. `enclosing_quote == Some(bytes[quote_pos])`,
-/// no raw `\r`/`\n` has been crossed since the header began, and only horizontal whitespace
-/// precedes EOF, `,`, `}`, `]`, or EOL).
+/// no raw `\r`/`\n` has been crossed since the header began, and horizontal whitespace leads to
+/// EOF, `}`, `]`, `)`, EOL, or `,` followed by a valid JSON/Python container successor).
 fn is_enclosing_quote_close(
     enclosing_quote: Option<u8>,
     crossed_raw_newline: bool,
@@ -1658,7 +1695,55 @@ fn is_enclosing_quote_close(
     while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
         next += 1;
     }
-    next >= bytes.len() || matches!(bytes[next], b',' | b'}' | b']' | b'\r' | b'\n')
+    if next >= bytes.len() || matches!(bytes[next], b'}' | b']' | b')' | b'\r' | b'\n') {
+        return true;
+    }
+    if bytes[next] != b',' {
+        return false;
+    }
+    let mut val = next + 1;
+    while val < bytes.len() && matches!(bytes[val], b' ' | b'\t') {
+        val += 1;
+    }
+    if val >= bytes.len() || matches!(bytes[val], b'\r' | b'\n') {
+        return true;
+    }
+    match bytes[val] {
+        b'"' | b'\'' => {
+            let item_q = bytes[val];
+            let mut i = val + 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if matches!(bytes[i], b'\r' | b'\n') {
+                    return false;
+                }
+                if bytes[i] == item_q {
+                    return is_container_item_end(bytes, i + 1);
+                }
+                i += 1;
+            }
+            false
+        }
+        b'{' | b'[' | b'(' => true,
+        b'-' | b'0'..=b'9' => {
+            let mut i = val + 1;
+            while i < bytes.len()
+                && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            {
+                i += 1;
+            }
+            is_container_item_end(bytes, i)
+        }
+        _ => ["true", "false", "null", "True", "False", "None"]
+            .iter()
+            .any(|kw| {
+                bytes[val..].starts_with(kw.as_bytes())
+                    && is_container_item_end(bytes, val + kw.len())
+            }),
+    }
 }
 
 /// If `bytes[pos..]` starts with an RFC 7230 `obs-fold` continuation (`\r?\n` or JSON-escaped
@@ -1763,6 +1848,7 @@ fn scan_auth_header_value_len(
             }
         }
         if matches!(b, b'"' | b'\'')
+            && in_param_quote != Some(b)
             && is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos)
         {
             break;
@@ -1788,16 +1874,20 @@ fn scan_auth_header_value_len(
                 after_obs_fold = false;
                 continue;
             }
-            if in_escaped_quote || (enclosing_quote.is_none() && crossed_raw_newline) {
-                // Inside an open escaped-quoted value (`\"...\"`) or on a raw RFC 7230 `obs-fold`
+            if in_escaped_quote
+                || enclosing_quote.is_some_and(|q| q != b)
+                || (enclosing_quote.is_none() && crossed_raw_newline)
+            {
+                // Inside an open escaped-quoted value (`\"...\"`), an opposite-quote byte inside
+                // a quoted container (e.g. `'` inside `"..."`), or a raw RFC 7230 `obs-fold`
                 // continuation line with no enclosing wrapper quote, continue past mid-value bare
-                // quotes until EOL.
+                // quotes until EOL or container close.
                 pos += 1;
                 continue;
             }
             break;
         }
-        if b == b'}' && !in_escaped_quote && !(enclosing_quote.is_none() && crossed_raw_newline) {
+        if b == b'}' && !in_escaped_quote && enclosing_quote.is_none() && !crossed_raw_newline {
             break;
         }
         if !matches!(b, b' ' | b'\t') {
@@ -1889,6 +1979,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
     //    delimiter, supporting RFC 9110 tab OWS and RFC 7230 obs-fold, and guarding against
     //    O(n^2) re-scanning on repeated prefixes via `last_covered_end`).
     let mut last_auth_covered_end = 0usize;
+    let mut auth_quote_tracker = EnclosingQuoteTracker::new(bytes);
     for mat in AUTH_HEADER_PREFIX_RE.find_iter(input) {
         if mat.start() < last_auth_covered_end || !is_valid_token_start(bytes, mat.start()) {
             continue;
@@ -1903,7 +1994,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
         let has_obs_fold = mat.as_str().contains('\n') || mat.as_str().contains("\\n");
         let crossed_raw_nl = mat.as_str().contains(['\r', '\n']);
-        let enclosing_quote = detect_enclosing_quote_on_line(bytes, mat.start());
+        let enclosing_quote = auth_quote_tracker.quote_at(mat.start());
         if matches!(first_byte, b'"' | b'\'') {
             if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, mat.end()) {
                 continue;
@@ -1973,6 +2064,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
     }
     let mut last_sensitive_covered_end = 0usize;
+    let mut sensitive_quote_tracker = EnclosingQuoteTracker::new(bytes);
     for mat in SENSITIVE_HEADER_UNQUOTED_RE.find_iter(input) {
         if mat.start() < last_sensitive_covered_end || !is_valid_token_start(bytes, mat.start()) {
             continue;
@@ -1987,7 +2079,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
         let has_obs_fold = mat.as_str().contains('\n') || mat.as_str().contains("\\n");
         let crossed_raw_nl = mat.as_str().contains(['\r', '\n']);
-        let enclosing_quote = detect_enclosing_quote_on_line(bytes, mat.start());
+        let enclosing_quote = sensitive_quote_tracker.quote_at(mat.start());
         if matches!(first_byte, b'"' | b'\'') {
             if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, mat.end()) {
                 continue;
@@ -2134,6 +2226,7 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
     }
 
     let mut last_cookie_covered_end = 0usize;
+    let mut cookie_quote_tracker = EnclosingQuoteTracker::new(bytes);
     for caps in COOKIE_HEADER_PREFIX_RE.captures_iter(input) {
         let Some(whole) = caps.get(0) else {
             continue;
@@ -2151,7 +2244,7 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
         let has_obs_fold = whole.as_str().contains('\n') || whole.as_str().contains("\\n");
         let crossed_raw_nl = whole.as_str().contains(['\r', '\n']);
-        let enclosing_quote = detect_enclosing_quote_on_line(bytes, whole.start());
+        let enclosing_quote = cookie_quote_tracker.quote_at(whole.start());
         if !has_obs_fold
             && (quoted_value_closes_on_same_line(rest)
                 || escaped_quoted_value_closes_on_same_line(rest))
@@ -2264,6 +2357,7 @@ fn find_cookie_header_end(
             }
         }
         if matches!(b, b'"' | b'\'')
+            && !(in_raw_quote && b == b'"')
             && is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos)
         {
             break;
@@ -2289,7 +2383,10 @@ fn find_cookie_header_end(
                 after_obs_fold = false;
                 continue;
             }
-            if in_escaped_quote || (enclosing_quote.is_none() && crossed_raw_newline) {
+            if in_escaped_quote
+                || enclosing_quote == Some(b'\'')
+                || (enclosing_quote.is_none() && crossed_raw_newline)
+            {
                 pos += 1;
                 continue;
             }
