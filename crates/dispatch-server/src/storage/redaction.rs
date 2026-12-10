@@ -1645,10 +1645,20 @@ fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
 /// wrapper quote on a plausible container/wrapper boundary (start of line or preceded by
 /// `{`, `[`, `:`, `,`, `=`, `(`, or horizontal whitespace—ignoring English apostrophes like
 /// `Don't` and stray unit quotes like `5"`).
+fn has_odd_preceding_backslashes(bytes: &[u8], idx: usize) -> bool {
+    let mut bs = 0usize;
+    let mut i = idx;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        bs += 1;
+        i -= 1;
+    }
+    bs % 2 == 1
+}
+
 /// Counts logical leading indentation `(spaces, tabs)` immediately preceding `abs_pos` back to
-/// the nearest raw (`\r`/`\n`) or JSON-escaped (`\r\n`/`\n`) line boundary (handling both raw
-/// `' '`/`'\t'` and JSON-escaped `\t`). Returns `None` if non-whitespace precedes `abs_pos` on its
-/// logical line.
+/// the nearest raw (`\r`/`\n`) or JSON-escaped (`\r\n`/`\n` with odd backslash parity) line
+/// boundary (handling both raw `' '`/`'\t'` and JSON-escaped `\t`). Returns `None` if
+/// non-whitespace precedes `abs_pos` on its logical line.
 fn logical_line_indent_before(bytes: &[u8], abs_pos: usize) -> Option<(usize, usize)> {
     let mut cur = abs_pos.min(bytes.len());
     let mut spaces = 0usize;
@@ -1660,7 +1670,10 @@ fn logical_line_indent_before(bytes: &[u8], abs_pos: usize) -> Option<(usize, us
         } else if bytes[cur - 1] == b'\t' {
             tabs += 1;
             cur -= 1;
-        } else if cur >= 2 && bytes[cur - 2] == b'\\' && bytes[cur - 1] == b't' {
+        } else if cur >= 2
+            && bytes[cur - 1] == b't'
+            && has_odd_preceding_backslashes(bytes, cur - 1)
+        {
             tabs += 1;
             cur -= 2;
         } else {
@@ -1669,7 +1682,9 @@ fn logical_line_indent_before(bytes: &[u8], abs_pos: usize) -> Option<(usize, us
     }
     let at_logical_line_start = cur == 0
         || matches!(bytes[cur - 1], b'\r' | b'\n')
-        || (cur >= 2 && bytes[cur - 2] == b'\\' && matches!(bytes[cur - 1], b'r' | b'n'));
+        || (cur >= 2
+            && matches!(bytes[cur - 1], b'r' | b'n')
+            && has_odd_preceding_backslashes(bytes, cur - 1));
     at_logical_line_start.then_some((spaces, tabs))
 }
 
@@ -1765,25 +1780,141 @@ fn looks_like_structured_field(bytes: &[u8], start: usize) -> bool {
     bytes.get(i) == Some(&b':')
 }
 
-fn looks_like_sibling_container_opener(bytes: &[u8], start: usize, depth: usize) -> bool {
-    if depth >= 4 || !matches!(bytes.get(start), Some(b'{' | b'[' | b'(')) {
-        return false;
+enum SiblingOpenerMatch {
+    /// Multi-line container opener whose indented body starts with a structured field.
+    OpenStructuredField,
+    /// Single- or multi-line container that closes at `closer_start` on a logical line ending at
+    /// `eol_pos`; callers must keep validating any further folded lines after `eol_pos`.
+    ClosedContainer { closer_start: usize, eol_pos: usize },
+}
+
+/// Validates that an inline container at `start` (`{...}`, `[...]`, `(...)`) is balanced on the
+/// same logical line (bounded to 256 bytes / depth 8), contains empty or structured content, and
+/// ends with optional closing delimiters / `,` / `;` + horizontal whitespace before logical EOL.
+fn match_inline_balanced_container_line(bytes: &[u8], start: usize) -> Option<usize> {
+    const MAX_INLINE_SCAN: usize = 256;
+    const MAX_INLINE_DEPTH: usize = 8;
+    let open = *bytes.get(start)?;
+    let expected_root_close = match open {
+        b'{' => b'}',
+        b'[' => b']',
+        b'(' => b')',
+        _ => return None,
+    };
+    let inner = skip_logical_hws(bytes, start + 1);
+    let valid_inner = bytes.get(inner) == Some(&expected_root_close)
+        || looks_like_structured_field(bytes, inner)
+        || matches!(bytes.get(inner), Some(b'{' | b'[' | b'('));
+    if !valid_inner {
+        return None;
     }
+
+    let limit = start.saturating_add(MAX_INLINE_SCAN).min(bytes.len());
+    let mut stack = [0u8; MAX_INLINE_DEPTH];
+    stack[0] = expected_root_close;
+    let mut depth = 1usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = start + 1;
+    while i < limit {
+        let b = bytes[i];
+        if matches!(b, b'\r' | b'\n') {
+            return None;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                let &next = bytes.get(i + 1)?;
+                if matches!(next, b'\r' | b'\n' | b'r' | b'n') {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if matches!(bytes.get(i + 1), Some(b't')) {
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'{' | b'[' | b'(' => {
+                if depth >= MAX_INLINE_DEPTH {
+                    return None;
+                }
+                stack[depth] = match b {
+                    b'{' => b'}',
+                    b'[' => b']',
+                    _ => b')',
+                };
+                depth += 1;
+            }
+            b'}' | b']' | b')' => {
+                if depth == 0 || stack[depth - 1] != b {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return match_closing_delimiter_line(bytes, i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_sibling_container_opener(
+    bytes: &[u8],
+    start: usize,
+    depth: usize,
+) -> Option<SiblingOpenerMatch> {
+    if depth >= 4 {
+        return None;
+    }
+    let expected_close = match bytes.get(start)? {
+        b'{' => b'}',
+        b'[' => b']',
+        b'(' => b')',
+        _ => return None,
+    };
     let inner = skip_logical_hws(bytes, start + 1);
     if is_logical_eol(bytes, inner) {
         return match obs_fold_continuation_len(bytes, inner) {
             Some(fold_len) => {
                 let next_line = inner + fold_len;
-                looks_like_structured_field(bytes, next_line)
-                    || match_closing_delimiter_line(bytes, next_line).is_some()
-                    || looks_like_sibling_container_opener(bytes, next_line, depth + 1)
+                if looks_like_structured_field(bytes, next_line) {
+                    Some(SiblingOpenerMatch::OpenStructuredField)
+                } else if bytes.get(next_line) == Some(&expected_close)
+                    && let Some(close_eol) = match_closing_delimiter_line(bytes, next_line)
+                {
+                    Some(SiblingOpenerMatch::ClosedContainer {
+                        closer_start: next_line,
+                        eol_pos: close_eol,
+                    })
+                } else {
+                    match_sibling_container_opener(bytes, next_line, depth + 1)
+                }
             }
-            None => true,
+            None => Some(SiblingOpenerMatch::ClosedContainer {
+                closer_start: start,
+                eol_pos: inner,
+            }),
         };
     }
-    match_closing_delimiter_line(bytes, inner).is_some()
-        || looks_like_structured_field(bytes, inner)
-        || looks_like_sibling_container_opener(bytes, inner, depth + 1)
+    match_inline_balanced_container_line(bytes, start).map(|eol_pos| {
+        SiblingOpenerMatch::ClosedContainer {
+            closer_start: start,
+            eol_pos,
+        }
+    })
 }
 
 /// Determines whether a folded continuation line at `after_fold` is a structural closing-delimiter
@@ -1822,8 +1953,26 @@ fn is_structural_closing_continuation(
             eol_pos = next_eol;
             continue;
         }
-        return looks_like_structured_field(rest_bytes, next_start)
-            || looks_like_sibling_container_opener(rest_bytes, next_start, 0);
+        if looks_like_structured_field(rest_bytes, next_start) {
+            return true;
+        }
+        match match_sibling_container_opener(rest_bytes, next_start, 0) {
+            Some(SiblingOpenerMatch::OpenStructuredField) => return true,
+            Some(SiblingOpenerMatch::ClosedContainer {
+                closer_start,
+                eol_pos: next_eol,
+            }) => {
+                let Some(next_indent) =
+                    logical_line_indent_before(full_bytes, base_offset + closer_start)
+                else {
+                    return false;
+                };
+                cur_closer_indent = next_indent;
+                eol_pos = next_eol;
+                continue;
+            }
+            None => return false,
+        }
     }
     true
 }

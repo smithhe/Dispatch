@@ -3882,18 +3882,43 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
         ),
         (
             r#"Authorization: Bearer\nHost: ok_r24_next_header"#,
-            "Authorization: Bearer\n[REDACTED]",
+            r#"Authorization: Bearer\n[REDACTED]"#,
             r#"\nHost: ok_r24_next_header"#,
         ),
         (
             r#"msg=(Authorization: Bearer\n) next=ok_r24_paren"#,
-            "Authorization: Bearer\n[REDACTED]",
+            r#"Authorization: Bearer\n[REDACTED]"#,
             r#"\n) next=ok_r24_paren"#,
         ),
         (
             r#"msg={Authorization: Bearer\n  \n} next=ok_r24_fold_nl"#,
-            "Authorization: Bearer\n  [REDACTED]",
+            r#"Authorization: Bearer\n  [REDACTED]"#,
             r#"\n} next=ok_r24_fold_nl"#,
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {}\r\n  leaked_r25_empty_obj\r\nHost: ok_r25_1\n",
+            "leaked_r25_empty_obj",
+            "Host: ok_r25_1",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {\r\n  }\r\n  leaked_r25_ml_empty\r\nHost: ok_r25_2\n",
+            "leaked_r25_ml_empty",
+            "Host: ok_r25_2",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {foo: leaked_r25_unclosed_inline\r\nHost: ok_r25_3\r\n",
+            "leaked_r25_unclosed_inline",
+            "Host: ok_r25_3",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {status: 200}\r\n  leaked_r25_after_inline\r\nHost: ok_r25_4\n",
+            "leaked_r25_after_inline",
+            "Host: ok_r25_4",
+        ),
+        (
+            r#"foo\\n    X-Api-Key: part1\n  },\n  foo: leaked_r25_bs_parity\nHost: ok_r25_5"#,
+            "leaked_r25_bs_parity",
+            r#"\nHost: ok_r25_5"#,
         ),
     ];
     for (raw, forbidden, keep) in round24_cases {
