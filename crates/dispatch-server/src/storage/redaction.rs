@@ -180,25 +180,26 @@ impl Redactor {
     pub fn redact_json_str(&self, input: &str) -> RedactionResult {
         match serde_json::from_str::<Value>(input) {
             Ok(parsed) => {
-                if self.matches_structural_extra_secret(input, &parsed) {
-                    let mut categories = BTreeSet::new();
-                    self.collect_categories(input, &mut categories);
-                    categories.insert(RedactionCategory::ExtraSecret);
-                    let serialized = serde_json::to_string(REDACTED_PLACEHOLDER)
-                        .expect("serializing placeholder string");
-                    return RedactionResult {
-                        redacted_bytes: serialized.into_bytes(),
-                        redaction_count: 1,
-                        redacted_categories: categories.into_iter().collect(),
-                    };
-                }
-                let (redacted_val, count, categories) = self.redact_json_value(&parsed);
+                let (redacted_val, count, mut categories) = self.redact_json_value(&parsed);
                 match serde_json::to_string(&redacted_val) {
-                    Ok(serialized) => RedactionResult {
-                        redacted_bytes: serialized.into_bytes(),
-                        redaction_count: count,
-                        redacted_categories: categories.into_iter().collect(),
-                    },
+                    Ok(serialized) => {
+                        if self.redacted_json_leaks_structural_extra(input, &serialized, count) {
+                            self.collect_categories(input, &mut categories);
+                            categories.insert(RedactionCategory::ExtraSecret);
+                            let placeholder = serde_json::to_string(REDACTED_PLACEHOLDER)
+                                .expect("serializing placeholder string");
+                            return RedactionResult {
+                                redacted_bytes: placeholder.into_bytes(),
+                                redaction_count: count.max(1),
+                                redacted_categories: categories.into_iter().collect(),
+                            };
+                        }
+                        RedactionResult {
+                            redacted_bytes: serialized.into_bytes(),
+                            redaction_count: count,
+                            redacted_categories: categories.into_iter().collect(),
+                        }
+                    }
                     Err(_) => self.redact_str(input),
                 }
             }
@@ -323,32 +324,28 @@ impl Redactor {
             {
                 if raw_buf_in_foldable_header
                     && line.starts_with([' ', '\t'])
-                    && let Value::String(ref inner) = parsed
+                    && matches!(parsed, Value::String(_))
                 {
                     let raw_line_start = raw_buf.len();
                     raw_buf.push_str(segment);
                     raw_buf_in_foldable_header =
                         update_foldable_header_state(raw_buf_in_foldable_header, line);
-                    // If an indented JSON string routed to `raw_buf` carries embedded JSON with
-                    // structured credentials, fail closed by redacting the entire line alongside
-                    // any header-level spans.
-                    if inner.trim_start().starts_with(['{', '['])
-                        && serde_json::from_str::<Value>(inner).is_ok()
-                    {
-                        let (_, embedded_count, embedded_cats) = self.redact_json_value(&parsed);
-                        if embedded_count > 0 {
-                            let cat = embedded_cats
-                                .iter()
-                                .copied()
-                                .next()
-                                .unwrap_or(RedactionCategory::CloudCredential);
-                            categories.extend(embedded_cats);
-                            raw_extra_spans.push(RedactionSpan {
-                                start: raw_line_start,
-                                end: raw_line_start + line.len(),
-                                category: cat,
-                            });
-                        }
+                    // Run structured JSON redaction on every indented JSON string routed to
+                    // `raw_buf` so `\uXXXX`-escaped scalars and embedded JSON blobs cannot bypass
+                    // JSON decoding when header scanners stop at the leading quote.
+                    let (_, decoded_count, decoded_cats) = self.redact_json_value(&parsed);
+                    if decoded_count > 0 {
+                        let cat = decoded_cats
+                            .iter()
+                            .copied()
+                            .next()
+                            .unwrap_or(RedactionCategory::CloudCredential);
+                        categories.extend(decoded_cats);
+                        raw_extra_spans.push(RedactionSpan {
+                            start: raw_line_start,
+                            end: raw_line_start + line.len(),
+                            category: cat,
+                        });
                     }
                     continue;
                 }
@@ -360,30 +357,31 @@ impl Redactor {
                     &mut categories,
                 );
                 raw_buf_in_foldable_header = false;
-                if self.matches_structural_extra_secret(line, &parsed) {
-                    total_count += 1;
-                    self.collect_categories(line, &mut categories);
-                    categories.insert(RedactionCategory::ExtraSecret);
-                    out.push_str(
-                        &serde_json::to_string(REDACTED_PLACEHOLDER)
-                            .expect("serializing placeholder string"),
-                    );
-                } else {
-                    let (redacted_val, count, line_cats) = self.redact_json_value(&parsed);
-                    match serde_json::to_string(&redacted_val) {
-                        Ok(serialized) => {
+                let (redacted_val, count, mut line_cats) = self.redact_json_value(&parsed);
+                match serde_json::to_string(&redacted_val) {
+                    Ok(serialized) => {
+                        if self.redacted_json_leaks_structural_extra(line, &serialized, count) {
+                            self.collect_categories(line, &mut line_cats);
+                            line_cats.insert(RedactionCategory::ExtraSecret);
+                            total_count += count.max(1);
+                            categories.extend(line_cats);
+                            out.push_str(
+                                &serde_json::to_string(REDACTED_PLACEHOLDER)
+                                    .expect("serializing placeholder string"),
+                            );
+                        } else {
                             total_count += count;
                             categories.extend(line_cats);
                             out.push_str(&serialized);
                         }
-                        Err(_) => {
-                            let res = self.redact_str(line);
-                            total_count += res.redaction_count;
-                            categories.extend(res.redacted_categories);
-                            let scrubbed = String::from_utf8(res.redacted_bytes)
-                                .expect("redacting valid UTF-8 always yields valid UTF-8");
-                            out.push_str(&scrubbed);
-                        }
+                    }
+                    Err(_) => {
+                        let res = self.redact_str(line);
+                        total_count += res.redaction_count;
+                        categories.extend(res.redacted_categories);
+                        let scrubbed = String::from_utf8(res.redacted_bytes)
+                            .expect("redacting valid UTF-8 always yields valid UTF-8");
+                        out.push_str(&scrubbed);
                     }
                 }
                 out.push_str(trailing);
@@ -416,42 +414,47 @@ impl Redactor {
     pub fn redact_json_value(&self, value: &Value) -> (Value, usize, BTreeSet<RedactionCategory>) {
         let mut total_count = 0;
         let mut categories = BTreeSet::new();
-        if matches!(value, Value::Object(_) | Value::Array(_))
-            && self.matches_structural_extra_secret("", value)
+        let redacted = self.redact_json_inner(value, None, 0, &mut total_count, &mut categories);
+        if matches!(redacted, Value::Object(_) | Value::Array(_))
+            && let Ok(serialized) = serde_json::to_string(&redacted)
+            && self.redacted_json_leaks_structural_extra("", &serialized, total_count)
         {
             categories.insert(RedactionCategory::ExtraSecret);
             return (
                 Value::String(REDACTED_PLACEHOLDER.to_string()),
-                1,
+                total_count.max(1),
                 categories,
             );
         }
-        let redacted = self.redact_json_inner(value, None, 0, &mut total_count, &mut categories);
         (redacted, total_count, categories)
     }
 
-    /// Returns `true` if any caller-supplied `extra_secret` containing JSON syntax matches `raw`
-    /// directly OR (when the extra secret itself parses as JSON) matches the canonical
-    /// `serde_json::to_string` representation of `parsed`.
-    fn matches_structural_extra_secret(&self, raw: &str, parsed: &Value) -> bool {
-        let mut canonical_parsed: Option<String> = None;
+    /// Returns `true` if a caller-supplied `extra_secret` containing JSON punctuation still
+    /// matches `serialized` after leaf/key redaction (either directly or after canonicalizing a
+    /// JSON-structured extra secret), or matched `raw` directly without triggering any redaction.
+    fn redacted_json_leaks_structural_extra(
+        &self,
+        raw: &str,
+        serialized: &str,
+        count: usize,
+    ) -> bool {
         for secret in &self.extra_secrets {
             let s = secret.as_str();
             if s.is_empty() || !s.contains(['{', '}', '[', ']', '"', ':', ',']) {
                 continue;
             }
-            if !raw.is_empty() && raw.contains(s) {
+            if serialized.contains(s) {
                 return true;
             }
             if s.trim_start().starts_with(['{', '['])
                 && let Ok(secret_val) = serde_json::from_str::<Value>(s)
                 && let Ok(canonical_secret) = serde_json::to_string(&secret_val)
+                && serialized.contains(&canonical_secret)
             {
-                let hay = canonical_parsed
-                    .get_or_insert_with(|| serde_json::to_string(parsed).unwrap_or_default());
-                if hay.contains(&canonical_secret) {
-                    return true;
-                }
+                return true;
+            }
+            if count == 0 && !raw.is_empty() && raw.contains(s) {
+                return true;
             }
         }
         false
@@ -631,12 +634,6 @@ impl Redactor {
                 if text.trim_start().starts_with(['{', '['])
                     && let Ok(embedded) = serde_json::from_str::<Value>(text)
                 {
-                    if self.matches_structural_extra_secret(text, &embedded) {
-                        *total_count += 1;
-                        self.collect_categories(text, categories);
-                        categories.insert(RedactionCategory::ExtraSecret);
-                        return REDACTED_PLACEHOLDER.to_string();
-                    }
                     if depth >= MAX_EMBEDDED_JSON_DEPTH {
                         // Fail closed on deeply nested embedded JSON blobs so `\uXXXX` keys,
                         // cookie maps, or HAR arrays cannot bypass structured redaction past
@@ -646,9 +643,26 @@ impl Redactor {
                         categories.insert(RedactionCategory::CloudCredential);
                         return REDACTED_PLACEHOLDER.to_string();
                     }
-                    let scrubbed_embedded =
-                        self.redact_json_inner(&embedded, None, depth + 1, total_count, categories);
+                    let mut embedded_count = 0usize;
+                    let scrubbed_embedded = self.redact_json_inner(
+                        &embedded,
+                        None,
+                        depth + 1,
+                        &mut embedded_count,
+                        categories,
+                    );
                     if let Ok(serialized) = serde_json::to_string(&scrubbed_embedded) {
+                        if self.redacted_json_leaks_structural_extra(
+                            text,
+                            &serialized,
+                            embedded_count,
+                        ) {
+                            *total_count += embedded_count.max(1);
+                            self.collect_categories(text, categories);
+                            categories.insert(RedactionCategory::ExtraSecret);
+                            return REDACTED_PLACEHOLDER.to_string();
+                        }
+                        *total_count += embedded_count;
                         return serialized;
                     }
                 }
@@ -1145,7 +1159,43 @@ fn quoted_value_closes_on_same_line(rest: &str) -> bool {
             continue;
         }
         if b == quote {
-            return i > 1;
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when `rest` starts with `\"` (JSON-escaped double quote) and closes that
+/// escaped quote on the same physical line before any literal `\r`/`\n`.
+fn escaped_quoted_value_closes_on_same_line(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    if !bytes.starts_with(br#"\""#) {
+        return false;
+    }
+    let mut i = 2;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\r' | b'\n') {
+            return false;
+        }
+        if bytes[i..].starts_with(br"\\\\") {
+            i += 4;
+            continue;
+        }
+        if bytes[i..].starts_with(br#"\\\""#) {
+            i += 4;
+            continue;
+        }
+        if bytes[i..].starts_with(br"\\") {
+            i += 2;
+            continue;
+        }
+        if bytes[i..].starts_with(br#"\""#) {
+            return true;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
         }
         i += 1;
     }
@@ -1570,7 +1620,10 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             continue;
         }
         let has_obs_fold = whole.as_str().contains('\n') || whole.as_str().contains("\\n");
-        if !has_obs_fold && (quoted_value_closes_on_same_line(rest) || rest.starts_with("\\\"")) {
+        if !has_obs_fold
+            && (quoted_value_closes_on_same_line(rest)
+                || escaped_quoted_value_closes_on_same_line(rest))
+        {
             // Let `COOKIE_QUOTED_RE` handle single-line `"cookie": "sid=..."` / `cookie: \"sid=...\"` wrappers.
             continue;
         }
@@ -1582,20 +1635,17 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             continue;
         }
         let slice = &rest[..line_end];
-        let (walk_slice, walk_offset) = if has_obs_fold {
-            if let Some(inner) = slice.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                (inner, whole.end() + 1)
-            } else if let Some(inner) = slice.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-            {
-                (inner, whole.end() + 1)
-            } else if let Some(inner) = slice
-                .strip_prefix("\\\"")
-                .and_then(|s| s.strip_suffix("\\\""))
-            {
-                (inner, whole.end() + 2)
-            } else {
-                (slice, whole.end())
-            }
+        let (walk_slice, walk_offset) = if let Some(inner) =
+            slice.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
+            (inner, whole.end() + 1)
+        } else if let Some(inner) = slice.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            (inner, whole.end() + 1)
+        } else if let Some(inner) = slice
+            .strip_prefix("\\\"")
+            .and_then(|s| s.strip_suffix("\\\""))
+        {
+            (inner, whole.end() + 2)
         } else {
             (slice, whole.end())
         };
