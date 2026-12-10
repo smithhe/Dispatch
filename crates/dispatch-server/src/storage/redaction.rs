@@ -1827,7 +1827,19 @@ fn parse_inline_field_value(
             while i < limit
                 && !matches!(
                     bytes[i],
-                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']' | b')' | b'\\' | b'"' | b'\''
+                    b' ' | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b','
+                        | b'{'
+                        | b'['
+                        | b'('
+                        | b'}'
+                        | b']'
+                        | b')'
+                        | b'\\'
+                        | b'"'
+                        | b'\''
                 )
             {
                 i += 1;
@@ -1907,7 +1919,8 @@ fn match_sibling_container_opener(
     if depth >= 4 {
         return None;
     }
-    let expected_close = match bytes.get(start)? {
+    let open = *bytes.get(start)?;
+    let expected_close = match open {
         b'{' => b'}',
         b'[' => b']',
         b'(' => b')',
@@ -1918,7 +1931,7 @@ fn match_sibling_container_opener(
         let mut eol = inner;
         while let Some(fold_len) = obs_fold_continuation_len(bytes, eol) {
             let next_line = eol + fold_len;
-            if looks_like_structured_field(bytes, next_line) {
+            if open == b'{' && looks_like_structured_field(bytes, next_line) {
                 return Some(SiblingOpenerMatch::OpenStructuredField);
             }
             if bytes.get(next_line) == Some(&expected_close)
@@ -1928,6 +1941,9 @@ fn match_sibling_container_opener(
                     closer_start: next_line,
                     eol_pos: close_eol,
                 });
+            }
+            if open == b'{' {
+                return None;
             }
             match match_sibling_container_opener(bytes, next_line, depth + 1)? {
                 SiblingOpenerMatch::OpenStructuredField => {

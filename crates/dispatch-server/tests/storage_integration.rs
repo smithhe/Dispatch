@@ -3945,6 +3945,41 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "secret_r26_nested",
             "    },\n    [\n        {status: 200}\n    ]\n]",
         ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {status: leaked_r27_brace{}\r\nHost: ok_r27_1\n",
+            "leaked_r27_brace",
+            "Host: ok_r27_1",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {status: leaked_r27_bracket[}\r\nHost: ok_r27_2\n",
+            "leaked_r27_bracket",
+            "Host: ok_r27_2",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {status: leaked_r27_paren(}\r\nHost: ok_r27_3\n",
+            "leaked_r27_paren",
+            "Host: ok_r27_3",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  [\r\n    tok:leaked_r27_arr_field\r\nHost: ok_r27_4\n",
+            "leaked_r27_arr_field",
+            "Host: ok_r27_4",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  (\r\n    tok:leaked_r27_tuple_field\r\nHost: ok_r27_5\n",
+            "leaked_r27_tuple_field",
+            "Host: ok_r27_5",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  [\r\n    {},\r\n    tok:leaked_r27_arr_after_obj\r\nHost: ok_r27_6\n",
+            "leaked_r27_arr_after_obj",
+            "Host: ok_r27_6",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {\r\n    []\r\n    tok:leaked_r27_obj_bare_arr\r\nHost: ok_r27_7\n",
+            "leaked_r27_obj_bare_arr",
+            "Host: ok_r27_7",
+        ),
     ];
     for (raw, forbidden, keep) in round24_cases {
         let out = redactor.redact_str(raw);
