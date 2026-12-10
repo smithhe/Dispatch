@@ -2643,3 +2643,319 @@ async fn shrinking_check_runs_pagination_on_304_no_next_recomputes_ci_summary() 
                 && summary.failing_checks == 0
     )));
 }
+
+#[tokio::test]
+async fn deferred_unknown_sha_still_applies_lock_inducing_updates_when_rate_limited() {
+    let sha_a = sha('a');
+    let sha_unknown = sha('e');
+    let phase = Arc::new(AtomicUsize::new(0));
+    let reset = (Utc::now() + chrono::Duration::seconds(60)).timestamp();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let sha_a_pr = sha_a.clone();
+    let sha_a_rev = sha_a.clone();
+    let sha_u_rev = sha_unknown.clone();
+    let phase_rev = Arc::clone(&phase);
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/dispatch/pulls/44",
+            get(move |headers: HeaderMap| {
+                let sha_str = sha_a_pr.as_str().to_string();
+                async move {
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(r#""pr-44""#)
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut resp = Json(json!({
+                        "number": 44,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "user": { "login": "author-agent" },
+                        "head": { "ref": "feat/lock-only", "sha": sha_str },
+                        "base": { "ref": "main", "sha": sha('9').as_str() }
+                    }))
+                    .into_response();
+                    resp.headers_mut()
+                        .insert(header::ETAG, HeaderValue::from_static(r#""pr-44""#));
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/dispatch/commits/{sha}/check-runs",
+            get(|| async { Json(json!({ "total_count": 0, "check_runs": [] })) }),
+        )
+        .route(
+            "/repos/acme/dispatch/pulls/44/reviews",
+            get(move || {
+                let sha_a = sha_a_rev.clone();
+                let sha_u = sha_u_rev.clone();
+                let phase = Arc::clone(&phase_rev);
+                async move {
+                    if phase.load(Ordering::SeqCst) == 0 {
+                        let mut resp = Json(json!([{
+                            "id": 4401,
+                            "user": { "login": "reviewer-a" },
+                            "state": "APPROVED",
+                            "commit_id": sha_a.as_str(),
+                            "body": "approved A",
+                            "submitted_at": "2026-01-01T00:01:00Z"
+                        }]))
+                        .into_response();
+                        resp.headers_mut()
+                            .insert(header::ETAG, HeaderValue::from_static(r#""rev-44-v1""#));
+                        return resp;
+                    }
+
+                    // Phase 1: reviewer-a approval dismissed, reviewer-b requests changes on known A,
+                    // AND an unknown-SHA review arrives while rate limit hits 0.
+                    let mut resp = Json(json!([
+                        {
+                            "id": 4401,
+                            "user": { "login": "reviewer-a" },
+                            "state": "DISMISSED",
+                            "commit_id": sha_a.as_str(),
+                            "body": "dismissed",
+                            "submitted_at": "2026-01-01T00:01:00Z"
+                        },
+                        {
+                            "id": 4402,
+                            "user": { "login": "reviewer-b" },
+                            "state": "CHANGES_REQUESTED",
+                            "commit_id": sha_a.as_str(),
+                            "body": "blocking issue on A",
+                            "submitted_at": "2026-01-01T00:02:00Z"
+                        },
+                        {
+                            "id": 4403,
+                            "user": { "login": "reviewer-c" },
+                            "state": "APPROVED",
+                            "commit_id": sha_u.as_str(),
+                            "body": "approval on unknown sha",
+                            "submitted_at": "2026-01-01T00:03:00Z"
+                        }
+                    ]))
+                    .into_response();
+                    resp.headers_mut()
+                        .insert(header::ETAG, HeaderValue::from_static(r#""rev-44-v2""#));
+                    resp.headers_mut()
+                        .insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                    resp.headers_mut().insert(
+                        "x-ratelimit-reset",
+                        HeaderValue::from_str(&reset.to_string()).unwrap(),
+                    );
+                    resp
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = Arc::new(InMemoryReviewGateStore::new());
+    let (poller, handle, _rx) =
+        GitHubPoller::new(mock_config(base_url), Arc::clone(&store)).expect("poller");
+    handle.track_pr(tracked(44)).await;
+
+    // Poll 1: gate unlocks via reviewer-a.
+    let p1 = poller.poll_once().await;
+    assert!(p1.events.iter().any(|ev| matches!(
+        ev,
+        PullRequestEvent::ReviewGateUpdated {
+            decision: ReviewGateDecision::Unlocked {
+                valid_approvals: 1,
+                ..
+            },
+            ..
+        }
+    )));
+
+    // Poll 2: lock-inducing dismissal & known-SHA RC MUST lock the gate immediately even though
+    // unknown-SHA review 4403 is deferred and rate-limit backoff skips Pass 2!
+    phase.store(1, Ordering::SeqCst);
+    let p2 = poller.poll_once().await;
+    assert!(p2.deferred_until.is_some());
+    assert!(p2.events.iter().any(|ev| matches!(
+        ev,
+        PullRequestEvent::ReviewGateUpdated {
+            decision: ReviewGateDecision::Locked { reasons, .. },
+            ..
+        } if reasons.contains(&ReviewGateBlockReason::ChangesRequested {
+            reviewers: vec!["reviewer-b".to_string()]
+        }) && reasons.contains(&ReviewGateBlockReason::InsufficientApprovals {
+            current: 0,
+            required: 1,
+        })
+    )));
+
+    let gate = store
+        .get_gate(&OrgId::new("org_acme").unwrap(), &pr_ref(44))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(gate.evaluate(), ReviewGateDecision::Locked { .. }));
+    // Reviews ETag must NOT have advanced to "rev-44-v2" while unknown-SHA review is deferred.
+    assert_eq!(
+        handle
+            .cached_etag_snapshot(&pr_ref(44))
+            .await
+            .unwrap()
+            .reviews_pages()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn widening_reviewer_filter_invalidates_reviews_etag_even_across_inflight_304() {
+    let head = sha('6');
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let review_calls = Arc::new(AtomicUsize::new(0));
+
+    let entered_h = Arc::clone(&entered);
+    let release_h = Arc::clone(&release);
+    let calls_h = Arc::clone(&review_calls);
+    let head_pr = head.clone();
+    let head_rev = head.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/dispatch/pulls/45",
+            get(move || {
+                let sha_str = head_pr.as_str().to_string();
+                async move {
+                    Json(json!({
+                        "number": 45,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "user": { "login": "author-agent" },
+                        "head": { "ref": "feat/widen-filter", "sha": sha_str },
+                        "base": { "ref": "main", "sha": sha('9').as_str() }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/dispatch/commits/{sha}/check-runs",
+            get(|| async { Json(json!({ "total_count": 0, "check_runs": [] })) }),
+        )
+        .route(
+            "/repos/acme/dispatch/pulls/45/reviews",
+            get(move |headers: HeaderMap| {
+                let entered = Arc::clone(&entered_h);
+                let release = Arc::clone(&release_h);
+                let calls = Arc::clone(&calls_h);
+                let sha_str = head_rev.as_str().to_string();
+                async move {
+                    let call_idx = calls.fetch_add(1, Ordering::SeqCst);
+                    if call_idx == 1 {
+                        // Second call pauses mid-flight before returning 304 Not Modified.
+                        assert_eq!(
+                            headers
+                                .get(header::IF_NONE_MATCH)
+                                .and_then(|v| v.to_str().ok()),
+                            Some(r#""rev-45-v1""#)
+                        );
+                        entered.notify_one();
+                        release.notified().await;
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    if call_idx == 2 {
+                        // Third call MUST NOT send stale If-None-Match after reviewer_filter widened.
+                        assert!(
+                            headers.get(header::IF_NONE_MATCH).is_none(),
+                            "widening reviewer_filter must invalidate cached review ETag"
+                        );
+                    }
+                    let mut resp = Json(json!([{
+                        "id": 4501,
+                        "user": { "login": "reviewer-b" },
+                        "state": "CHANGES_REQUESTED",
+                        "commit_id": sha_str,
+                        "body": "must be ingested once filter widens",
+                        "submitted_at": "2026-01-01T00:01:00Z"
+                    }]))
+                    .into_response();
+                    resp.headers_mut()
+                        .insert(header::ETAG, HeaderValue::from_static(r#""rev-45-v1""#));
+                    resp
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = Arc::new(InMemoryReviewGateStore::new());
+    let (poller, handle, _rx) =
+        GitHubPoller::new(mock_config(base_url), Arc::clone(&store)).expect("poller");
+    let poller = Arc::new(poller);
+
+    // Poll 1: narrow filter skips reviewer-b and caches ETag "rev-45-v1".
+    handle
+        .track_pr(
+            tracked(45)
+                .with_reviewer_filter(ReviewerActorFilter::allowlist(["reviewer-a"]).unwrap()),
+        )
+        .await;
+    let p1 = poller.poll_once().await;
+    assert!(p1.errors.is_empty());
+    assert!(
+        !handle
+            .cached_etag_snapshot(&pr_ref(45))
+            .await
+            .unwrap()
+            .reviews_pages()
+            .is_empty()
+    );
+
+    // Poll 2: in-flight poll sends old ETag and will receive 304; widen filter mid-flight!
+    let poller_bg = Arc::clone(&poller);
+    let inflight = tokio::spawn(async move { poller_bg.poll_pr(&pr_ref(45)).await });
+    entered.notified().await;
+
+    handle
+        .track_pr(tracked(45).with_reviewer_filter(ReviewerActorFilter::AllNonAuthor))
+        .await;
+    release.notify_one();
+    let _ = inflight.await.expect("join").expect("ok");
+
+    // In-flight 304 MUST NOT restore the cleared reviews ETag.
+    assert!(
+        handle
+            .cached_etag_snapshot(&pr_ref(45))
+            .await
+            .unwrap()
+            .reviews_pages()
+            .is_empty()
+    );
+
+    // Poll 3: fetches 200 OK without If-None-Match and ingests reviewer-b's CHANGES_REQUESTED!
+    let p3 = poller.poll_once().await;
+    assert!(p3.errors.is_empty());
+    assert!(p3.events.iter().any(|ev| matches!(
+        ev,
+        PullRequestEvent::ReviewGateUpdated {
+            decision: ReviewGateDecision::Locked { reasons, .. },
+            ..
+        } if reasons.contains(&ReviewGateBlockReason::ChangesRequested {
+            reviewers: vec!["reviewer-b".to_string()]
+        })
+    )));
+}

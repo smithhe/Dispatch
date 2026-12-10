@@ -595,6 +595,14 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
 
         // Stage 3: Conditional GET for PR reviews and idempotent ReviewGate ingestion.
         if state.last_head_sha.is_some() {
+            // Sync any `reviewer_filter` invalidation that occurred during Stage 1/2 before
+            // selecting cached `If-None-Match` review ETags.
+            if !self
+                .sync_reviews_cache_before_fetch(pr, reg_id, &mut state)
+                .await
+            {
+                return (emitted, None);
+            }
             let cached_pages = state.etags.reviews_pages().to_vec();
             let reviews_fetch = match self.client.fetch_reviews(pr, &cached_pages).await {
                 Ok(fetch) => fetch,
@@ -756,6 +764,16 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         if !self.sync_active_registration(pr, reg_id, state).await {
             return Ok(None);
         }
+        // Refresh `reviews_filter_version` before reconciling the full `items` list under the
+        // latest synced `state.tracked.reviewer_filter`, so committing `pages` reflects this pass.
+        {
+            let guard = self.shared.lock().await;
+            if let Some(slot) = guard.tracked.get(pr)
+                && slot.registration_id == reg_id
+            {
+                state.reviews_filter_version = slot.reviews_filter_version;
+            }
+        }
         let gate = match known_gate {
             Some(g) => g,
             None => match self
@@ -823,6 +841,28 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         guard.active_backoff(Utc::now()).is_some()
     }
 
+    async fn sync_reviews_cache_before_fetch(
+        &self,
+        pr: &PullRequestRef,
+        expected_reg_id: u64,
+        state: &mut PullRequestTrackerState,
+    ) -> bool {
+        let guard = self.shared.lock().await;
+        let Some(slot) = guard.tracked.get(pr) else {
+            return false;
+        };
+        if slot.registration_id != expected_reg_id {
+            return false;
+        }
+        if slot.reviews_filter_version != state.reviews_filter_version {
+            state.reviews_filter_version = slot.reviews_filter_version;
+            state
+                .etags
+                .set_reviews_pages(slot.etags.reviews_pages().to_vec());
+        }
+        true
+    }
+
     async fn sync_active_registration(
         &self,
         pr: &PullRequestRef,
@@ -854,8 +894,18 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
             return false;
         }
         let latest_registration = slot.tracked.clone();
+        let latest_filter_version = slot.reviews_filter_version;
+        let preserved_reviews_pages = if latest_filter_version != updated.reviews_filter_version {
+            Some(slot.etags.reviews_pages().to_vec())
+        } else {
+            None
+        };
         *slot = updated.clone();
         slot.tracked = latest_registration;
+        slot.reviews_filter_version = latest_filter_version;
+        if let Some(pages) = preserved_reviews_pages {
+            slot.etags.set_reviews_pages(pages);
+        }
         true
     }
 

@@ -28,6 +28,7 @@ const MAX_SUBMITTED_AT_MILLIS: i64 = i64::MAX >> SUBMITTED_SEQ_TIEBREAKER_BITS;
 #[derive(Debug, Clone)]
 pub struct PullRequestTrackerState {
     pub registration_id: u64,
+    pub reviews_filter_version: u64,
     pub tracked: TrackedPullRequest,
     pub etags: PullRequestEtagCache,
     pub last_head_sha: Option<GitCommitSha>,
@@ -43,6 +44,7 @@ impl PullRequestTrackerState {
     pub fn new(registration_id: u64, tracked: TrackedPullRequest) -> Self {
         Self {
             registration_id,
+            reviews_filter_version: 0,
             tracked,
             etags: PullRequestEtagCache::default(),
             last_head_sha: None,
@@ -54,8 +56,16 @@ impl PullRequestTrackerState {
         }
     }
 
-    /// Updates registration metadata while preserving observed poll state and ETags.
+    /// Updates registration metadata while preserving observed poll state and unrelated ETags.
+    ///
+    /// When `reviewer_filter` changes, clears cached review page ETags and increments
+    /// `reviews_filter_version` so subsequent polls re-fetch reviews without `304 Not Modified`
+    /// and in-flight polls cannot restore stale review ETags.
     pub fn update_registration(&mut self, tracked: TrackedPullRequest) {
+        if self.tracked.reviewer_filter != tracked.reviewer_filter {
+            self.etags.set_reviews_pages(Vec::new());
+            self.reviews_filter_version = self.reviews_filter_version.saturating_add(1);
+        }
         self.tracked = tracked;
     }
 }
@@ -506,11 +516,14 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // When `!allow_pretracking_fallback`, pre-scan for any unrecorded decisive review targeting a
-    // commit SHA absent from `gate.head_history()`. Returning early before mutating the store
-    // ensures a current-head `Approve` in the same batch cannot unlock the gate while a blocking
-    // `CHANGES_REQUESTED` on an unknown SHA is still deferred.
-    if !allow_pretracking_fallback
+    // When `!allow_pretracking_fallback` and an unrecorded decisive review targets a commit SHA
+    // absent from `gate.head_history()`, switch Pass 1 to a strictly lock-inducing mode:
+    // - Apply lock-inducing updates immediately (dismissals of already-recorded non-`RequestChanges`
+    //   reviews, new known-SHA `RequestChanges`, and new known-SHA already-`DISMISSED` reviews) so
+    //   an already-`Unlocked` gate locks right away even if rate-limit backoff prevents Pass 2.
+    // - Withhold unlock-capable mutations (new `Approve` records and dismissals of `RequestChanges`)
+    //   and keep the reviews ETag uncommitted until metadata re-check and Pass 2 complete.
+    let lock_only_pass = !allow_pretracking_fallback
         && has_deferred_unknown_sha_decisive_review(
             &pr,
             &sorted_reviews,
@@ -518,20 +531,14 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             &filter,
             state,
             &gate,
-        )
-    {
-        return Ok(ReconcileReviewsOutcome {
-            event: None,
-            gate,
-            deferred_unknown_sha: true,
-        });
-    }
+        );
 
     for raw_review in sorted_reviews {
         let is_dismissed_now = matches!(raw_review.parsed_state(), GitHubReviewState::Dismissed);
 
         // Unconditionally revoke already-recorded reviews that transitioned to DISMISSED even if
         // `user`/`commit_id`/`submitted_at` became null or `reviewer_filter` was later tightened.
+        // During `lock_only_pass`, withhold dismissals of `RequestChanges` (unlock-capable).
         if is_dismissed_now
             && raw_review.id > 0
             && let Ok(review_id) = ReviewId::new(format!("gh-review-{}", raw_review.id))
@@ -540,7 +547,9 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
                 .iter()
                 .find(|recorded| recorded.review().id() == &review_id)
         {
-            if !existing.is_dismissed() {
+            if !existing.is_dismissed()
+                && (!lock_only_pass || existing.review().verdict() != ReviewVerdict::RequestChanges)
+            {
                 let (updated_gate, _changed) =
                     store.dismiss_review(&org_id, &pr, &review_id).await?;
                 gate = updated_gate;
@@ -576,8 +585,21 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             continue;
         }
 
-        let target_generation =
-            resolve_submission_generation(&gate, record.commit_sha()).unwrap_or(0);
+        let target_generation = match resolve_submission_generation(&gate, record.commit_sha()) {
+            Some(gen_idx) => gen_idx,
+            None => {
+                if lock_only_pass {
+                    continue;
+                }
+                0
+            }
+        };
+
+        if lock_only_pass
+            && !(record.verdict() == ReviewVerdict::RequestChanges || is_dismissed_now)
+        {
+            continue;
+        }
 
         match store
             .record_review(&org_id, &pr, record, Some(target_generation))
@@ -593,9 +615,22 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             }
             Err(ReviewGateStoreError::ReviewGate(ReviewGateError::DuplicateReviewId(_))) => {
                 if is_dismissed_now {
-                    let (dismissed_gate, _) =
-                        store.dismiss_review(&org_id, &pr, &review_id).await?;
-                    gate = dismissed_gate;
+                    let should_dismiss = !lock_only_pass
+                        || store
+                            .get_gate(&org_id, &pr)
+                            .await?
+                            .and_then(|g| {
+                                g.reviews()
+                                    .iter()
+                                    .find(|r| r.review().id() == &review_id)
+                                    .map(|r| r.review().verdict() != ReviewVerdict::RequestChanges)
+                            })
+                            .unwrap_or(false);
+                    if should_dismiss {
+                        let (dismissed_gate, _) =
+                            store.dismiss_review(&org_id, &pr, &review_id).await?;
+                        gate = dismissed_gate;
+                    }
                 } else if let Some(refreshed) = store.get_gate(&org_id, &pr).await? {
                     gate = refreshed;
                 }
@@ -648,7 +683,7 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
     Ok(ReconcileReviewsOutcome {
         event,
         gate,
-        deferred_unknown_sha: false,
+        deferred_unknown_sha: lock_only_pass,
     })
 }
 
