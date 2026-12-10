@@ -2054,4 +2054,120 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
     for line in escaped_ndjson_str.lines() {
         assert_eq!(line, r#""[REDACTED]""#);
     }
+
+    // 23. Container-shape + metadata value-type checks on HAR cookie entries: direct `"cookies"`
+    //     objects and array entries with non-boolean `"session"` or nested `"url"` objects never
+    //     drop cookie redaction, while valid HAR/CDP cookie objects preserve typed metadata.
+    let typed_cookie_cases = json!({
+        "direct_map": {
+            "cookies": {
+                "name": "alice_direct",
+                "value": "one_direct",
+                "session": "opaque_session_secret"
+            }
+        },
+        "bad_type_array": {
+            "cookies": [
+                {
+                    "name": "alice_arr",
+                    "value": "one_arr",
+                    "session": "array_session_secret"
+                },
+                {
+                    "name": "bob_arr",
+                    "value": "two_arr",
+                    "url": { "auth_cookie": "nested_url_secret" }
+                },
+                {
+                    "name": "real_har",
+                    "value": "real_har_secret",
+                    "session": true,
+                    "httpOnly": true,
+                    "partitionKey": {
+                        "topLevelSite": "https://example.com",
+                        "hasCrossSiteAncestor": false
+                    }
+                }
+            ]
+        }
+    });
+    let (typed_redacted, _, _) = redactor.redact_json_value(&typed_cookie_cases);
+    assert_eq!(
+        typed_redacted["direct_map"]["cookies"]["name"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        typed_redacted["direct_map"]["cookies"]["value"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        typed_redacted["direct_map"]["cookies"]["session"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        typed_redacted["bad_type_array"]["cookies"][0]["session"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        typed_redacted["bad_type_array"]["cookies"][1]["url"]["auth_cookie"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        typed_redacted["bad_type_array"]["cookies"][2]["name"],
+        "real_har"
+    );
+    assert_eq!(
+        typed_redacted["bad_type_array"]["cookies"][2]["value"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        typed_redacted["bad_type_array"]["cookies"][2]["session"],
+        true
+    );
+    assert_eq!(
+        typed_redacted["bad_type_array"]["cookies"][2]["partitionKey"]["topLevelSite"],
+        "https://example.com"
+    );
+
+    // 24. Single- and double-encoded JSON RFC 6265 quoted cookie values with escaped inner quotes
+    //     must redact the full cookie value through the closing quote without leaking trailing text.
+    let single_enc_inner_quote =
+        serde_json::to_string(&json!({ "cookie": r#"sid="tok\"inner_rest""# })).unwrap();
+    let single_enc_out = redactor.redact_str(&single_enc_inner_quote);
+    let single_enc_str = single_enc_out.redacted_str().unwrap();
+    assert!(
+        !single_enc_str.contains("tok") && !single_enc_str.contains("inner_rest"),
+        "single-encoded escaped inner quote cookie leaked: {single_enc_str}"
+    );
+    let _: serde_json::Value = serde_json::from_str(single_enc_str)
+        .expect("redacted single-encoded inner-quote cookie JSON must be valid");
+
+    let double_enc_inner_quote = serde_json::to_string(&json!({
+        "log": serde_json::to_string(&json!({ "cookie": r#"sid="dbl_tok\"dbl_rest""# })).unwrap()
+    }))
+    .unwrap();
+    let double_enc_out = redactor.redact_str(&double_enc_inner_quote);
+    let double_enc_str = double_enc_out.redacted_str().unwrap();
+    assert!(
+        !double_enc_str.contains("dbl_tok") && !double_enc_str.contains("dbl_rest"),
+        "double-encoded escaped inner quote cookie leaked: {double_enc_str}"
+    );
+    let _: serde_json::Value = serde_json::from_str(double_enc_str)
+        .expect("redacted double-encoded inner-quote cookie JSON must be valid");
+
+    // 25. Multiline extra secrets containing a standalone double-quoted JSON string line inside
+    //     NDJSON stay contiguous in the raw path and are completely redacted.
+    let quoted_mid_secret = "PART_ONE_SECRET\n\"opaque_middle_secret\"\nPART_TWO_SECRET";
+    let quoted_mid_redactor = Redactor::with_extra_secrets([quoted_mid_secret]);
+    let quoted_mid_ndjson = format!("{{\"ok\":true}}\n{quoted_mid_secret}\n{{\"done\":true}}\n");
+    let quoted_mid_out = quoted_mid_redactor.redact_ndjson_str(&quoted_mid_ndjson);
+    let quoted_mid_str = quoted_mid_out.redacted_str().unwrap();
+    for needle in ["PART_ONE_SECRET", "opaque_middle_secret", "PART_TWO_SECRET"] {
+        assert!(
+            !quoted_mid_str.contains(needle),
+            "multiline extra secret with quoted middle line leaked `{needle}`: {quoted_mid_str}"
+        );
+    }
+    assert!(quoted_mid_str.contains(r#"{"ok":true}"#));
+    assert!(quoted_mid_str.contains(r#"{"done":true}"#));
 }
