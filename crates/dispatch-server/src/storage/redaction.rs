@@ -1012,6 +1012,11 @@ fn compact_json_structural_candidates(s: &str) -> Vec<String> {
                     i += 1;
                     continue;
                 }
+                if let Some(prev) = prev_non_ws
+                    && !matches!(prev, b'[' | b':' | b',')
+                {
+                    return None;
+                }
                 let tok_start = i;
                 while i < bytes.len()
                     && !matches!(
@@ -1032,7 +1037,11 @@ fn compact_json_structural_candidates(s: &str) -> Vec<String> {
                 }
                 let tok = &s[tok_start..i];
                 let at_start = prev_non_ws.is_none();
-                let at_end = skip_ascii_ws(bytes, i) >= bytes.len();
+                let next = skip_ascii_ws(bytes, i);
+                let at_end = next >= bytes.len();
+                if !at_end && !matches!(bytes[next], b',' | b'}' | b']') {
+                    return None;
+                }
                 if !is_valid_json_non_string_token(tok, at_start, at_end) {
                     return None;
                 }
@@ -1433,9 +1442,14 @@ fn scan_token_len(rest: &[u8]) -> usize {
 /// Scans an unquoted sensitive header value token while consuming RFC 7230 `obs-fold`
 /// continuations (`\r?\n` or JSON-escaped `\r\n`/`\n` followed by horizontal whitespace, even
 /// after trailing horizontal spaces), delegating quoted or escaped-quoted folded continuations
-/// to `scan_auth_header_value_len`, never consuming a trailing fold that ends at a delimiter or
-/// EOF, and stopping on single-line whitespace delimiters so trailing same-line text is preserved.
-fn scan_token_with_obs_fold_len(rest: &str) -> usize {
+/// to `scan_auth_header_value_len`, never consuming a trailing fold that ends at an enclosing
+/// container quote, delimiter, or EOF, and stopping on single-line whitespace delimiters so
+/// trailing same-line text is preserved.
+fn scan_token_with_obs_fold_len(
+    rest: &str,
+    enclosing_quote: Option<u8>,
+    mut crossed_raw_newline: bool,
+) -> usize {
     let bytes = rest.as_bytes();
     let mut pos = 0;
     let mut last_token_end = 0;
@@ -1451,17 +1465,24 @@ fn scan_token_with_obs_fold_len(rest: &str) -> usize {
             }
         }
         if let Some(fold_len) = obs_fold_continuation_len(bytes, ws_end) {
+            if matches!(bytes[ws_end], b'\r' | b'\n') {
+                crossed_raw_newline = true;
+            }
             let after_fold = ws_end + fold_len;
             if after_fold >= bytes.len() {
                 break;
             }
-            if bytes[after_fold] == b'"' && looks_like_closing_json_quote(bytes, after_fold) {
+            if is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, after_fold) {
                 break;
             }
             if matches!(bytes[after_fold], b'"' | b'\'')
                 || bytes[after_fold..].starts_with(br#"\""#)
             {
-                let sub_len = scan_auth_header_value_len(&rest[after_fold..]);
+                let sub_len = scan_auth_header_value_len(
+                    &rest[after_fold..],
+                    enclosing_quote,
+                    crossed_raw_newline,
+                );
                 if sub_len > 0 {
                     return after_fold + sub_len;
                 }
@@ -1586,87 +1607,58 @@ fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn is_json_value_terminator(bytes: &[u8], pos: usize) -> bool {
-    let next = skip_ascii_ws(bytes, pos);
-    next >= bytes.len() || matches!(bytes[next], b',' | b'}' | b']')
+/// Inspects the physical line prefix before `header_start` to determine whether the header sits
+/// inside an unclosed single- or double-quoted wrapper (for example `{"h": "X-Api-Key: ..."}`
+/// or `{'h': 'X-Api-Key: ...'}`). Ignores English apostrophes (`Don't`, `user's`) where `'`
+/// immediately follows an ASCII alphanumeric byte.
+fn detect_enclosing_quote_on_line(bytes: &[u8], header_start: usize) -> Option<u8> {
+    let mut line_start = header_start;
+    while line_start > 0 && !matches!(bytes[line_start - 1], b'\r' | b'\n') {
+        line_start -= 1;
+    }
+    let mut open_quote: Option<u8> = None;
+    let mut i = line_start;
+    while i < header_start {
+        let b = bytes[i];
+        if let Some(q) = open_quote {
+            if b == b'\\' && i + 1 < header_start {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                open_quote = None;
+            }
+        } else if b == b'"'
+            || (b == b'\'' && (i == line_start || !bytes[i - 1].is_ascii_alphanumeric()))
+        {
+            open_quote = Some(b);
+        }
+        i += 1;
+    }
+    open_quote
 }
 
-fn looks_like_closing_json_quote(bytes: &[u8], quote_pos: usize) -> bool {
-    let next = skip_ascii_ws(bytes, quote_pos + 1);
-    if next >= bytes.len() {
-        return true;
+/// Returns `true` when `bytes[quote_pos]` closes an active enclosing single- or double-quoted
+/// container string on the same physical line (i.e. `enclosing_quote == Some(bytes[quote_pos])`,
+/// no raw `\r`/`\n` has been crossed since the header began, and only horizontal whitespace
+/// precedes EOF, `,`, `}`, `]`, or EOL).
+fn is_enclosing_quote_close(
+    enclosing_quote: Option<u8>,
+    crossed_raw_newline: bool,
+    bytes: &[u8],
+    quote_pos: usize,
+) -> bool {
+    let Some(q) = enclosing_quote else {
+        return false;
+    };
+    if crossed_raw_newline || bytes.get(quote_pos) != Some(&q) {
+        return false;
     }
-    match bytes[next] {
-        b'}' | b']' => {
-            let mut after = next + 1;
-            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
-                after += 1;
-            }
-            after >= bytes.len() || matches!(bytes[after], b',' | b'}' | b']' | b'\r' | b'\n')
-        }
-        b',' => {
-            let val = skip_ascii_ws(bytes, next + 1);
-            if val >= bytes.len() {
-                return true;
-            }
-            match bytes[val] {
-                b'"' => {
-                    let mut i = val + 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                            i += 2;
-                            continue;
-                        }
-                        if matches!(bytes[i], b'\r' | b'\n') {
-                            return false;
-                        }
-                        if bytes[i] == b'"' {
-                            let after = skip_ascii_ws(bytes, i + 1);
-                            return after >= bytes.len()
-                                || matches!(bytes[after], b':' | b',' | b'}' | b']');
-                        }
-                        i += 1;
-                    }
-                    false
-                }
-                b'{' => {
-                    let inner = skip_ascii_ws(bytes, val + 1);
-                    inner < bytes.len()
-                        && (bytes[inner] == b'"'
-                            || (bytes[inner] == b'}' && is_json_value_terminator(bytes, inner + 1)))
-                }
-                b'[' => {
-                    let inner = skip_ascii_ws(bytes, val + 1);
-                    inner < bytes.len()
-                        && ((bytes[inner] == b']' && is_json_value_terminator(bytes, inner + 1))
-                            || matches!(
-                                bytes[inner],
-                                b'"' | b'{' | b'[' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
-                            ))
-                }
-                b'-' | b'0'..=b'9' => {
-                    let mut i = val + 1;
-                    while i < bytes.len()
-                        && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-                    {
-                        i += 1;
-                    }
-                    is_json_value_terminator(bytes, i)
-                }
-                b't' => {
-                    bytes[val..].starts_with(b"true") && is_json_value_terminator(bytes, val + 4)
-                }
-                b'f' => {
-                    bytes[val..].starts_with(b"false") && is_json_value_terminator(bytes, val + 5)
-                }
-                b'n' => {
-                    bytes[val..].starts_with(b"null") && is_json_value_terminator(bytes, val + 4)
-                }
-                _ => false,
-            }
-        }
-        _ => false,
+    let mut next = quote_pos + 1;
+    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+        next += 1;
     }
+    next >= bytes.len() || matches!(bytes[next], b',' | b'}' | b']' | b'\r' | b'\n')
 }
 
 /// If `bytes[pos..]` starts with an RFC 7230 `obs-fold` continuation (`\r?\n` or JSON-escaped
@@ -1702,7 +1694,11 @@ fn obs_fold_continuation_len(bytes: &[u8], pos: usize) -> Option<usize> {
 /// `Bearer "secret"`, multi-parameter schemes like `Digest`/`AWS4-HMAC-SHA256`/`Token token="..."`,
 /// RFC 7230 `obs-fold` continuation lines, and non-standard schemes like `SSWS`/`Hawk`/`AWS`) to
 /// a non-folded EOL or an unescaped enclosing JSON string quote/brace.
-fn scan_auth_header_value_len(rest: &str) -> usize {
+fn scan_auth_header_value_len(
+    rest: &str,
+    enclosing_quote: Option<u8>,
+    mut crossed_raw_newline: bool,
+) -> usize {
     let bytes = rest.as_bytes();
     let mut pos = 0;
     let mut in_param_quote: Option<u8> = None;
@@ -1711,6 +1707,9 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
 
     while pos < bytes.len() {
         if let Some(fold_len) = obs_fold_continuation_len(bytes, pos) {
+            if matches!(bytes[pos], b'\r' | b'\n') {
+                crossed_raw_newline = true;
+            }
             pos += fold_len;
             after_obs_fold = true;
             continue;
@@ -1725,6 +1724,7 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
             }
             if matches!(bytes.get(pos + 1), Some(b'\r' | b'\n')) {
                 if let Some(fold_len) = obs_fold_continuation_len(bytes, pos + 1) {
+                    crossed_raw_newline = true;
                     pos += 1 + fold_len;
                     after_obs_fold = true;
                     continue;
@@ -1762,6 +1762,11 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
                 continue;
             }
         }
+        if matches!(b, b'"' | b'\'')
+            && is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos)
+        {
+            break;
+        }
         if let Some(q) = in_param_quote {
             if b == q {
                 in_param_quote = None;
@@ -1771,9 +1776,6 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
             continue;
         }
         if matches!(b, b'"' | b'\'') {
-            if b == b'"' && looks_like_closing_json_quote(bytes, pos) {
-                break;
-            }
             let mut back = pos;
             while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
                 back -= 1;
@@ -1786,15 +1788,16 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
                 after_obs_fold = false;
                 continue;
             }
-            if in_escaped_quote {
-                // Inside an open escaped-quoted value (`\"...\"`), continue past mid-value bare
-                // quotes that are not an enclosing JSON string close.
+            if in_escaped_quote || (enclosing_quote.is_none() && crossed_raw_newline) {
+                // Inside an open escaped-quoted value (`\"...\"`) or on a raw RFC 7230 `obs-fold`
+                // continuation line with no enclosing wrapper quote, continue past mid-value bare
+                // quotes until EOL.
                 pos += 1;
                 continue;
             }
             break;
         }
-        if b == b'}' && !in_escaped_quote {
+        if b == b'}' && !in_escaped_quote && !(enclosing_quote.is_none() && crossed_raw_newline) {
             break;
         }
         if !matches!(b, b' ' | b'\t') {
@@ -1899,8 +1902,10 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             continue;
         }
         let has_obs_fold = mat.as_str().contains('\n') || mat.as_str().contains("\\n");
+        let crossed_raw_nl = mat.as_str().contains(['\r', '\n']);
+        let enclosing_quote = detect_enclosing_quote_on_line(bytes, mat.start());
         if matches!(first_byte, b'"' | b'\'') {
-            if first_byte == b'"' && looks_like_closing_json_quote(bytes, mat.end()) {
+            if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, mat.end()) {
                 continue;
             }
             if !has_obs_fold && quoted_value_closes_on_same_line(rest) {
@@ -1913,7 +1918,10 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         if let Some(scheme_match) = AUTH_SCHEME_IN_VALUE_RE.find(rest) {
             let after_scheme = &rest[scheme_match.end()..];
             let cred_start = mat.end() + scheme_match.end();
-            let len = scan_auth_header_value_len(after_scheme);
+            let scheme_crossed_raw_nl =
+                crossed_raw_nl || scheme_match.as_str().contains(['\r', '\n']);
+            let len =
+                scan_auth_header_value_len(after_scheme, enclosing_quote, scheme_crossed_raw_nl);
             if len > 0 {
                 let span_end = cred_start + len;
                 spans.push(RedactionSpan {
@@ -1924,7 +1932,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
                 last_auth_covered_end = last_auth_covered_end.max(span_end);
             }
         } else {
-            let len = scan_auth_header_value_len(rest);
+            let len = scan_auth_header_value_len(rest, enclosing_quote, crossed_raw_nl);
             if len > 0 {
                 let span_end = mat.end() + len;
                 spans.push(RedactionSpan {
@@ -1978,8 +1986,10 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             continue;
         }
         let has_obs_fold = mat.as_str().contains('\n') || mat.as_str().contains("\\n");
+        let crossed_raw_nl = mat.as_str().contains(['\r', '\n']);
+        let enclosing_quote = detect_enclosing_quote_on_line(bytes, mat.start());
         if matches!(first_byte, b'"' | b'\'') {
-            if first_byte == b'"' && looks_like_closing_json_quote(bytes, mat.end()) {
+            if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, mat.end()) {
                 continue;
             }
             if !has_obs_fold && quoted_value_closes_on_same_line(rest) {
@@ -1990,9 +2000,9 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
         let token_len =
             if has_obs_fold || matches!(first_byte, b'"' | b'\'') || rest.starts_with(r#"\""#) {
-                scan_auth_header_value_len(rest)
+                scan_auth_header_value_len(rest, enclosing_quote, crossed_raw_nl)
             } else {
-                scan_token_with_obs_fold_len(rest)
+                scan_token_with_obs_fold_len(rest, enclosing_quote, crossed_raw_nl)
             };
         if token_len > 0 {
             let span_end = mat.end() + token_len;
@@ -2140,6 +2150,8 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             continue;
         }
         let has_obs_fold = whole.as_str().contains('\n') || whole.as_str().contains("\\n");
+        let crossed_raw_nl = whole.as_str().contains(['\r', '\n']);
+        let enclosing_quote = detect_enclosing_quote_on_line(bytes, whole.start());
         if !has_obs_fold
             && (quoted_value_closes_on_same_line(rest)
                 || escaped_quoted_value_closes_on_same_line(rest))
@@ -2147,10 +2159,10 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             // Let `COOKIE_QUOTED_RE` handle single-line `"cookie": "sid=..."` / `cookie: \"sid=...\"` wrappers.
             continue;
         }
-        if first_byte == b'"' && looks_like_closing_json_quote(bytes, whole.end()) {
+        if is_enclosing_quote_close(enclosing_quote, crossed_raw_nl, bytes, whole.end()) {
             continue;
         }
-        let line_end = find_cookie_header_end(rest);
+        let line_end = find_cookie_header_end(rest, enclosing_quote, crossed_raw_nl);
         if line_end == 0 {
             continue;
         }
@@ -2183,7 +2195,11 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 /// §4.1.1 quoted cookie values (`name="val"`), RFC 7230 `obs-fold` continuations, and valid
 /// unquoted cookie-octets (including `,`, `)`, `'`, `<`, `>`, `}`), stopping cleanly at a
 /// non-folded raw or JSON-escaped `\r`/`\n` or an unescaped enclosing JSON string quote.
-fn find_cookie_header_end(raw_val: &str) -> usize {
+fn find_cookie_header_end(
+    raw_val: &str,
+    enclosing_quote: Option<u8>,
+    mut crossed_raw_newline: bool,
+) -> usize {
     let bytes = raw_val.as_bytes();
     let mut pos = 0;
     let mut in_raw_quote = false;
@@ -2192,6 +2208,9 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
 
     while pos < bytes.len() {
         if let Some(fold_len) = obs_fold_continuation_len(bytes, pos) {
+            if matches!(bytes[pos], b'\r' | b'\n') {
+                crossed_raw_newline = true;
+            }
             pos += fold_len;
             after_obs_fold = true;
             continue;
@@ -2206,6 +2225,7 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
             }
             if matches!(bytes.get(pos + 1), Some(b'\r' | b'\n')) {
                 if let Some(fold_len) = obs_fold_continuation_len(bytes, pos + 1) {
+                    crossed_raw_newline = true;
                     pos += 1 + fold_len;
                     after_obs_fold = true;
                     continue;
@@ -2243,6 +2263,11 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
                 continue;
             }
         }
+        if matches!(b, b'"' | b'\'')
+            && is_enclosing_quote_close(enclosing_quote, crossed_raw_newline, bytes, pos)
+        {
+            break;
+        }
         if in_raw_quote {
             if b == b'"' {
                 in_raw_quote = false;
@@ -2252,9 +2277,6 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
             continue;
         }
         if b == b'"' {
-            if looks_like_closing_json_quote(bytes, pos) {
-                break;
-            }
             let mut back = pos;
             while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
                 back -= 1;
@@ -2267,7 +2289,7 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
                 after_obs_fold = false;
                 continue;
             }
-            if in_escaped_quote {
+            if in_escaped_quote || (enclosing_quote.is_none() && crossed_raw_newline) {
                 pos += 1;
                 continue;
             }

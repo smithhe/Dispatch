@@ -3299,4 +3299,115 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "Round 16 header case over-redacted `{keep}`: {text}"
         );
     }
+
+    // 36. Round 17: container-aware closing-quote handling eliminates raw-header bypasses (full-
+    //     header skips and folded continuations with `},`, `}\r\n`, `, {`, `, [`, `, 123,`),
+    //     preserves embedded JSON in log lines with trailing fields, and guards single-quoted
+    //     containers after `obs-fold`.
+    let round17_header_cases = [
+        (
+            "X-Api-Key: \"},part1\r\n  leaked_r17_full_skip\"\nHost: ok_r17_1\n",
+            "leaked_r17_full_skip",
+            "Host: ok_r17_1",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \"},leaked_r17_brace_comma\"\nHost: ok_r17_2\n",
+            "leaked_r17_brace_comma",
+            "Host: ok_r17_2",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \"}\r\n  leaked_r17_brace_fold\"\nHost: ok_r17_3\n",
+            "leaked_r17_brace_fold",
+            "Host: ok_r17_3",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \", {\"leaked_r17_obj\"\nHost: ok_r17_4\n",
+            "leaked_r17_obj",
+            "Host: ok_r17_4",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \", {\"k\": \"leaked_r17_obj_val\"\nHost: ok_r17_4b\n",
+            "leaked_r17_obj_val",
+            "Host: ok_r17_4b",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \", [\"leaked_r17_arr\"\nHost: ok_r17_5\n",
+            "leaked_r17_arr",
+            "Host: ok_r17_5",
+        ),
+        (
+            "X-Api-Key: \"a\"\r\n  \", 123, leaked_r17_num\"\nHost: ok_r17_6\n",
+            "leaked_r17_num",
+            "Host: ok_r17_6",
+        ),
+        (
+            "X-Api-Key: part1\r\n  \", {\"leaked_r17_unq_obj\"\nHost: ok_r17_7\n",
+            "leaked_r17_unq_obj",
+            "Host: ok_r17_7",
+        ),
+        (
+            "Cookie: \"sid=a\"\r\n  \", {\"leaked_r17_ck_obj\"\nHost: ok_r17_8\n",
+            "leaked_r17_ck_obj",
+            "Host: ok_r17_8",
+        ),
+        (
+            r#"INFO {"h":"X-Api-Key: secret_r17_log\n  "} status=200"#,
+            "secret_r17_log",
+            r#""} status=200"#,
+        ),
+        (
+            r#"INFO {"h":"Authorization: \"unclosed_r17_auth"} status=200"#,
+            "unclosed_r17_auth",
+            r#""} status=200"#,
+        ),
+        (
+            r#"INFO {"h":"Cookie: \"sid=unclosed_r17_ck"} status=200"#,
+            "unclosed_r17_ck",
+            r#""} status=200"#,
+        ),
+        (
+            r#"INFO {"h":"Authorization: 'unclosed_r17_sq"} status=200"#,
+            "unclosed_r17_sq",
+            r#""} status=200"#,
+        ),
+        (
+            r#"{'h': 'X-Api-Key: secret_r17_sq1\n  ', 'ok': true}"#,
+            "secret_r17_sq1",
+            r#"', 'ok': true}"#,
+        ),
+        (
+            r#"{'h': 'X-Api-Key: \"r17_sq_a\"\r\n  ', 'ok': true}"#,
+            "r17_sq_a",
+            r#"', 'ok': true}"#,
+        ),
+        (
+            "Don't log X-Api-Key: 'r17_apos_secret'\nHost: ok_r17_apos\n",
+            "r17_apos_secret",
+            "Host: ok_r17_apos",
+        ),
+    ];
+    for (raw, secret, keep) in round17_header_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 17 header case leaked `{secret}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 17 header case over-redacted `{keep}`: {text}"
+        );
+    }
+
+    // 37. Round 17: adjacent non-string tokens separated by whitespace in `extra_secrets` must
+    //     not concatenate and falsely match unrelated numeric values in `redact_json_value`.
+    let non_concat_1 = Redactor::with_extra_secrets([r#""k": 1 2"#]);
+    let (nc1_val, nc1_cnt, _) = non_concat_1.redact_json_value(&json!({ "k": 12 }));
+    assert_eq!(nc1_val, json!({ "k": 12 }));
+    assert_eq!(nc1_cnt, 0);
+
+    let non_concat_2 = Redactor::with_extra_secrets([r#""k": 1 .5"#]);
+    let (nc2_val, nc2_cnt, _) = non_concat_2.redact_json_value(&json!({ "k": 1.5 }));
+    assert_eq!(nc2_val, json!({ "k": 1.5 }));
+    assert_eq!(nc2_cnt, 0);
 }
