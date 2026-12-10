@@ -3381,7 +3381,7 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             r#"', 'ok': true}"#,
         ),
         (
-            "Don't log X-Api-Key: 'r17_apos_secret'\nHost: ok_r17_apos\n",
+            "Don't log X-Api-Key: '},part1\r\n  r17_apos_secret'\nHost: ok_r17_apos\n",
             "r17_apos_secret",
             "Host: ok_r17_apos",
         ),
@@ -3410,4 +3410,88 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
     let (nc2_val, nc2_cnt, _) = non_concat_2.redact_json_value(&json!({ "k": 1.5 }));
     assert_eq!(nc2_val, json!({ "k": 1.5 }));
     assert_eq!(nc2_cnt, 0);
+
+    // 38. Round 18: monotonic O(n) enclosing-quote tracking on repeated single-line headers,
+    //     symmetric backslash escapes + wrapper-boundary checks + comma successor validation,
+    //     same-kind inner quoted parameter/cookie closing without premature stop, and bare `}` /
+    //     opposite-quote characters inside active quoted containers.
+    let repeated_single_line = "X-Api-Key: a ".repeat(20_000);
+    let started = std::time::Instant::now();
+    let repeated_out = redactor.redact_str(&repeated_single_line);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "repeated single-line X-Api-Key took {elapsed:?} (expected O(n))"
+    );
+    assert_eq!(repeated_out.redaction_count, 20_000);
+
+    let round18_header_cases = [
+        (
+            "{\\\"ok\\\":true} X-Api-Key: \"},part1\r\n  leaked_r18_esc_prefix\"\nHost: ok_r18_1\n",
+            "leaked_r18_esc_prefix",
+            "Host: ok_r18_1",
+        ),
+        (
+            "\\'tag\\' X-Api-Key: '},part1\r\n  leaked_r18_sq_prefix'\nHost: ok_r18_2\n",
+            "leaked_r18_sq_prefix",
+            "Host: ok_r18_2",
+        ),
+        (
+            "note: 5\" X-Api-Key: \"},part1\r\n  leaked_r18_stray_num\"\nHost: ok_r18_3\n",
+            "leaked_r18_stray_num",
+            "Host: ok_r18_3",
+        ),
+        (
+            "note: 5\" X-Api-Key: \", leaked_r18_stray_comma\nHost: ok_r18_4\n",
+            "leaked_r18_stray_comma",
+            "Host: ok_r18_4",
+        ),
+        (
+            "log: \"unclosed X-Api-Key: \", leaked_r18_comma_succ\nHost: ok_r18_5\n",
+            "leaked_r18_comma_succ",
+            "Host: ok_r18_5",
+        ),
+        (
+            "msg=\"Authorization: Digest realm=\"r\", response=\"secret_r18_hash\"\"",
+            "secret_r18_hash",
+            "msg=\"Authorization: Digest ",
+        ),
+        (
+            "msg=\"Cookie: a=\"1\", sid=secret_r18_cookie\"",
+            "secret_r18_cookie",
+            "sid=[REDACTED]\"",
+        ),
+        (
+            r#"{"h": "Authorization: Bearer tok}secret_r18_brace", "ok": true}"#,
+            "secret_r18_brace",
+            r#""ok": true}"#,
+        ),
+        (
+            r#"{"h": "X-Api-Key: \"a\"\r\n  \"b\"}\r\n  leaked_r18_json_brace", "ok": true}"#,
+            "leaked_r18_json_brace",
+            r#""ok": true}"#,
+        ),
+        (
+            r#"{"h": "Authorization: Bearer tok'secret_r18_sq", "ok": true}"#,
+            "secret_r18_sq",
+            r#""ok": true}"#,
+        ),
+        (
+            r#"{'h': 'Cookie: sid=a"b; sid2=secret_r18_ck_dq', 'ok': true}"#,
+            "secret_r18_ck_dq",
+            r#"'ok': true}"#,
+        ),
+    ];
+    for (raw, secret, keep) in round18_header_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 18 header case leaked `{secret}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 18 header case over-redacted `{keep}`: {text}"
+        );
+    }
 }
