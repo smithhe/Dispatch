@@ -14,6 +14,8 @@ const DEFAULT_WEB_ORIGINS: &str = "http://localhost:5173,http://tauri.localhost,
 const DEFAULT_OBJECT_STORE_PREFIX: &str = "artifacts";
 const DEFAULT_OBJECT_STORE_LOCAL_DIR: &str = "./.data/artifacts";
 const MAX_OBJECT_STORE_PREFIX_LEN: usize = 256;
+/// Maximum allowed verbose-log retention window in days (100 years).
+pub const MAX_OBJECT_STORE_LOG_RETENTION_DAYS: u32 = 36_500;
 /// Maximum allowed length for any individual `/`-separated object-store key or prefix segment.
 pub const MAX_OBJECT_STORE_KEY_SEGMENT_LEN: usize = 128;
 
@@ -118,10 +120,10 @@ impl ObjectStoreConfig {
         let backend = ObjectStoreBackend::parse(&backend_raw)?;
 
         let log_retention_days = reader.parse_u32("OBJECT_STORE_LOG_RETENTION_DAYS", 90)?;
-        if log_retention_days == 0 {
+        if log_retention_days == 0 || log_retention_days > MAX_OBJECT_STORE_LOG_RETENTION_DAYS {
             return Err(ConfigError::InvalidValue {
                 key: "OBJECT_STORE_LOG_RETENTION_DAYS",
-                value: "0".to_string(),
+                value: log_retention_days.to_string(),
             });
         }
 
@@ -207,10 +209,12 @@ impl ObjectStoreConfig {
     /// Validates all backend-specific invariants so callers cannot bypass config checks by
     /// constructing or mutating [`ObjectStoreConfig`] directly.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.log_retention_days == 0 {
+        if self.log_retention_days == 0
+            || self.log_retention_days > MAX_OBJECT_STORE_LOG_RETENTION_DAYS
+        {
             return Err(ConfigError::InvalidValue {
                 key: "OBJECT_STORE_LOG_RETENTION_DAYS",
-                value: "0".to_string(),
+                value: self.log_retention_days.to_string(),
             });
         }
 
@@ -1159,6 +1163,39 @@ mod tests {
         }
 
         // Local backend defaults local_dir when omitted and rejects blank / control-char paths.
+        let mut max_retention = HashMap::new();
+        max_retention.insert(
+            "OBJECT_STORE_LOG_RETENTION_DAYS".into(),
+            MAX_OBJECT_STORE_LOG_RETENTION_DAYS.to_string(),
+        );
+        let max_cfg = ServerConfig::from_map(&max_retention).expect("max retention valid");
+        assert_eq!(
+            max_cfg.object_store.log_retention_days,
+            MAX_OBJECT_STORE_LOG_RETENTION_DAYS
+        );
+
+        let mut over_retention = HashMap::new();
+        over_retention.insert(
+            "OBJECT_STORE_LOG_RETENTION_DAYS".into(),
+            (MAX_OBJECT_STORE_LOG_RETENTION_DAYS + 1).to_string(),
+        );
+        assert_eq!(
+            ServerConfig::from_map(&over_retention),
+            Err(ConfigError::InvalidValue {
+                key: "OBJECT_STORE_LOG_RETENTION_DAYS",
+                value: (MAX_OBJECT_STORE_LOG_RETENTION_DAYS + 1).to_string(),
+            })
+        );
+        let mut mutated = max_cfg.object_store;
+        mutated.log_retention_days = MAX_OBJECT_STORE_LOG_RETENTION_DAYS + 1;
+        assert_eq!(
+            mutated.validate(),
+            Err(ConfigError::InvalidValue {
+                key: "OBJECT_STORE_LOG_RETENTION_DAYS",
+                value: (MAX_OBJECT_STORE_LOG_RETENTION_DAYS + 1).to_string(),
+            })
+        );
+
         let mut local_default = HashMap::new();
         local_default.insert("OBJECT_STORE_BACKEND".into(), "local".into());
         let cfg = ServerConfig::from_map(&local_default).expect("local default dir");

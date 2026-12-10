@@ -57,6 +57,7 @@ const PROTECTED_TRANSPORT_CRATES: &[&str] = &[
     "hyper_util",
     "reqwest",
     "h2",
+    "object_store",
 ];
 
 /// Secret wrapper that never prints its underlying value in `Debug` output.

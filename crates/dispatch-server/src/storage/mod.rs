@@ -41,6 +41,13 @@ pub const DEFAULT_MAX_BINARY_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum concurrent blocking binary image sanitization jobs per [`ArtifactStore`].
 pub const DEFAULT_MAX_CONCURRENT_BINARY_SANITIZATIONS: usize = 4;
 
+/// Text payloads at or above this threshold are redacted on `tokio::task::spawn_blocking` so
+/// large artifact uploads (up to 16 MiB) never starve the async executor.
+const LARGE_TEXT_REDACTION_OFFLOAD_BYTES: usize = 64 * 1024;
+
+/// Upper bound for pre-allocating download buffers from remote `Content-Length` metadata.
+const MAX_INITIAL_DOWNLOAD_CAPACITY_BYTES: usize = 256 * 1024;
+
 const ALLOWED_TEXT_MEDIA_TYPES: &[&str] = &[
     "text/plain",
     "text/markdown",
@@ -548,14 +555,32 @@ impl ArtifactStore {
                         max_bytes: self.max_artifact_bytes,
                     });
                 }
-                let text = std::str::from_utf8(&bytes).map_err(|_| RedactionError::InvalidUtf8)?;
-                let media_type = normalized_ct.split(';').next().unwrap_or("").trim();
-                let redacted = match media_type {
-                    "application/json" => effective_redactor.redact_json_str(text),
-                    "application/x-ndjson" | "application/ndjson" => {
-                        effective_redactor.redact_ndjson_str(text)
+                let text = String::from_utf8(bytes).map_err(|_| RedactionError::InvalidUtf8)?;
+                let media_type = normalized_ct
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let redacted = if text.len() >= LARGE_TEXT_REDACTION_OFFLOAD_BYTES {
+                    let redactor_for_task = effective_redactor.clone();
+                    tokio::task::spawn_blocking(move || match media_type.as_str() {
+                        "application/json" => redactor_for_task.redact_json_str(&text),
+                        "application/x-ndjson" | "application/ndjson" => {
+                            redactor_for_task.redact_ndjson_str(&text)
+                        }
+                        _ => redactor_for_task.redact_str(&text),
+                    })
+                    .await
+                    .map_err(|_| StorageError::Backend("text redaction task failed".to_string()))?
+                } else {
+                    match media_type.as_str() {
+                        "application/json" => effective_redactor.redact_json_str(&text),
+                        "application/x-ndjson" | "application/ndjson" => {
+                            effective_redactor.redact_ndjson_str(&text)
+                        }
+                        _ => effective_redactor.redact_str(&text),
                     }
-                    _ => effective_redactor.redact_str(text),
                 };
                 if redacted.redacted_bytes.len() > self.max_artifact_bytes {
                     return Err(StorageError::PayloadTooLarge {
@@ -701,7 +726,8 @@ impl ArtifactStore {
 
         let capacity = usize::try_from(meta.size)
             .unwrap_or(0)
-            .min(self.max_artifact_bytes);
+            .min(self.max_artifact_bytes)
+            .min(MAX_INITIAL_DOWNLOAD_CAPACITY_BYTES);
         let mut collected = Vec::with_capacity(capacity);
         let mut stream = result.into_stream();
         while let Some(chunk) = stream.next().await {
