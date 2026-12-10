@@ -259,6 +259,7 @@ impl Redactor {
 
         let mut seg_start = 0usize;
         let mut range_idx = 0usize;
+        let mut raw_buf_in_foldable_header = false;
         for segment in input.split_inclusive('\n') {
             let seg_end = seg_start + segment.len();
             while range_idx < merged_ranges.len() && merged_ranges[range_idx].1 <= seg_start {
@@ -280,14 +281,13 @@ impl Redactor {
             let line_end = seg_start + line.len();
             seg_start = seg_end;
 
-            let is_obs_fold_continuation = !raw_buf.is_empty() && line.starts_with([' ', '\t']);
-
             if let Some((range_start, range_end)) = overlapping_range {
                 let raw_line_start = raw_buf.len();
                 raw_buf.push_str(segment);
+                raw_buf_in_foldable_header =
+                    update_foldable_header_state(raw_buf_in_foldable_header, line);
                 let fully_covered = line_start >= range_start && line_end <= range_end;
                 if !fully_covered
-                    && !is_obs_fold_continuation
                     && !line.trim().is_empty()
                     && matches!(
                         serde_json::from_str::<Value>(line),
@@ -305,10 +305,12 @@ impl Redactor {
                         category: RedactionCategory::ExtraSecret,
                     });
                 }
-            } else if !is_obs_fold_continuation
-                && !line.trim().is_empty()
+            } else if !line.trim().is_empty()
                 && let Ok(parsed @ (Value::Object(_) | Value::Array(_) | Value::String(_))) =
                     serde_json::from_str::<Value>(line)
+                && !(raw_buf_in_foldable_header
+                    && line.starts_with([' ', '\t'])
+                    && matches!(parsed, Value::String(_)))
             {
                 flush_raw(
                     &mut raw_buf,
@@ -317,6 +319,7 @@ impl Redactor {
                     &mut total_count,
                     &mut categories,
                 );
+                raw_buf_in_foldable_header = false;
                 let (redacted_val, count, line_cats) = self.redact_json_value(&parsed);
                 match serde_json::to_string(&redacted_val) {
                     Ok(serialized) => {
@@ -336,6 +339,8 @@ impl Redactor {
                 out.push_str(trailing);
             } else {
                 raw_buf.push_str(segment);
+                raw_buf_in_foldable_header =
+                    update_foldable_header_state(raw_buf_in_foldable_header, line);
             }
         }
 
@@ -536,10 +541,33 @@ impl Redactor {
     ) -> String {
         match field_context {
             None => {
-                if depth < MAX_EMBEDDED_JSON_DEPTH
-                    && text.trim_start().starts_with(['{', '['])
+                if text.trim_start().starts_with(['{', '['])
                     && let Ok(embedded) = serde_json::from_str::<Value>(text)
                 {
+                    // If a caller-supplied `extra_secret` spanning JSON syntax matches the raw
+                    // embedded JSON string, fail closed so key/value recursion or whitespace
+                    // canonicalization cannot drop the match.
+                    let matched_structural_extra = self.extra_secrets.iter().any(|secret| {
+                        let s = secret.as_str();
+                        !s.is_empty()
+                            && s.contains(['{', '}', '[', ']', '"', ':', ','])
+                            && text.contains(s)
+                    });
+                    if matched_structural_extra {
+                        *total_count += 1;
+                        self.collect_categories(text, categories);
+                        categories.insert(RedactionCategory::ExtraSecret);
+                        return REDACTED_PLACEHOLDER.to_string();
+                    }
+                    if depth >= MAX_EMBEDDED_JSON_DEPTH {
+                        // Fail closed on deeply nested embedded JSON blobs so `\uXXXX` keys,
+                        // cookie maps, or HAR arrays cannot bypass structured redaction past
+                        // the depth cap.
+                        *total_count += 1;
+                        self.collect_categories(text, categories);
+                        categories.insert(RedactionCategory::CloudCredential);
+                        return REDACTED_PLACEHOLDER.to_string();
+                    }
                     let scrubbed_embedded =
                         self.redact_json_inner(&embedded, None, depth + 1, total_count, categories);
                     if let Ok(serialized) = serde_json::to_string(&scrubbed_embedded) {
@@ -623,6 +651,36 @@ impl Redactor {
                 REDACTED_PLACEHOLDER.to_string()
             }
         }
+    }
+}
+
+fn update_foldable_header_state(currently_in_header: bool, line: &str) -> bool {
+    if line.trim().is_empty() {
+        return false;
+    }
+    if currently_in_header && line.starts_with([' ', '\t']) {
+        return true;
+    }
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "bearer" || lower.ends_with(" bearer") || lower.ends_with("\tbearer") {
+        return true;
+    }
+    if let Some((header_name, _)) = lower.split_once(':') {
+        matches!(
+            header_name.trim(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "x-auth-token"
+                | "x-amz-security-token"
+                | "x-csrf-token"
+                | "x-dispatch-csrf"
+        )
+    } else {
+        false
     }
 }
 
@@ -967,6 +1025,31 @@ fn scan_token_len(rest: &[u8]) -> usize {
     len
 }
 
+/// Scans an unquoted sensitive header value token while consuming RFC 7230 `obs-fold`
+/// continuations (`\r?\n` or JSON-escaped `\r\n`/`\n` followed by horizontal whitespace), while
+/// still stopping on single-line whitespace delimiters so trailing same-line text is preserved.
+fn scan_token_with_obs_fold_len(rest: &[u8]) -> usize {
+    let mut len = 0;
+    while len < rest.len() {
+        if let Some(fold_len) = obs_fold_continuation_len(rest, len) {
+            len += fold_len;
+            continue;
+        }
+        let b = rest[len];
+        if is_token_delimiter(b) {
+            break;
+        }
+        if b == b'\\' && matches!(rest.get(len + 1), Some(b'n' | b'r' | b't' | b'"' | b'\'')) {
+            break;
+        }
+        len += 1;
+    }
+    while len > 0 && matches!(rest[len - 1], b' ' | b'\t') {
+        len -= 1;
+    }
+    len
+}
+
 fn looks_like_closing_json_quote(bytes: &[u8], quote_pos: usize) -> bool {
     let mut next = quote_pos + 1;
     while next < bytes.len() && bytes[next].is_ascii_whitespace() {
@@ -1237,7 +1320,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         let token_len = if has_obs_fold {
             scan_auth_header_value_len(rest)
         } else {
-            scan_token_len(rest.as_bytes())
+            scan_token_with_obs_fold_len(rest.as_bytes())
         };
         if token_len > 0 {
             let span_end = mat.end() + token_len;
@@ -1500,13 +1583,26 @@ fn is_http_weekday_before_comma(bytes: &[u8], comma_pos: usize) -> bool {
     )
 }
 
-/// Checks whether bytes starting immediately after a `,` look like the start of a combined
-/// `Set-Cookie` pair (`<cookie-name>=...`), allowing optional leading spaces/tabs.
-fn looks_like_combined_set_cookie_start(bytes: &[u8], after_comma: usize) -> bool {
-    let mut i = after_comma;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
+fn skip_cookie_ows(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        if let Some(fold_len) = obs_fold_continuation_len(bytes, pos) {
+            pos += fold_len;
+        } else if matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        } else if bytes[pos..].starts_with(br"\t") {
+            pos += 2;
+        } else {
+            break;
+        }
     }
+    pos
+}
+
+/// Checks whether bytes starting immediately after a `,` look like the start of a combined
+/// `Set-Cookie` pair (`<cookie-name>=...`), allowing optional leading horizontal whitespace and
+/// RFC 7230 `obs-fold` continuations.
+fn looks_like_combined_set_cookie_start(bytes: &[u8], after_comma: usize) -> bool {
+    let mut i = skip_cookie_ows(bytes, after_comma);
     let name_start = i;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1556,16 +1652,8 @@ fn collect_cookie_value_spans(
     let mut pair_idx = 0usize;
 
     while pos < bytes.len() {
-        // Skip leading whitespace / JSON `\t` before cookie name or attribute.
-        while pos < bytes.len() {
-            if bytes[pos] == b' ' || bytes[pos] == b'\t' {
-                pos += 1;
-            } else if bytes[pos] == b'\\' && bytes.get(pos + 1) == Some(&b't') {
-                pos += 2;
-            } else {
-                break;
-            }
-        }
+        // Skip leading whitespace / JSON `\t` / `obs-fold` before cookie name or attribute.
+        pos = skip_cookie_ows(bytes, pos);
         if pos >= bytes.len() {
             break;
         }
@@ -1627,16 +1715,7 @@ fn collect_cookie_value_spans(
         }
 
         if let Some(eq) = eq_pos {
-            let mut val_start = eq + 1;
-            while val_start < bytes.len() {
-                if matches!(bytes[val_start], b' ' | b'\t') {
-                    val_start += 1;
-                } else if bytes[val_start] == b'\\' && bytes.get(val_start + 1) == Some(&b't') {
-                    val_start += 2;
-                } else {
-                    break;
-                }
-            }
+            let val_start = skip_cookie_ows(bytes, eq + 1);
             if val_start < bytes.len() {
                 if bytes[val_start..].starts_with(br#"\\\""#) {
                     // Double-encoded JSON RFC 6265 quoted cookie value (`name=\\\"secret\\\"`).
@@ -2000,12 +2079,12 @@ fn collect_jwt_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 }
 
 static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,32}://([^/\s@"'<>\\]*:[^/\s@"'<>\\]+)@"#)
+    Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,32}://([^/?#\s@"'<>\\]*:[^/?#\s@"'<>\\]+)@"#)
         .expect("valid url userinfo regex")
 });
 
 static URL_HTTP_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bhttps?://([^/\s@"'<>\\]+)@"#).expect("valid http url userinfo regex")
+    Regex::new(r#"(?i)\bhttps?://([^/?#\s@"'<>\\]+)@"#).expect("valid http url userinfo regex")
 });
 
 fn collect_url_userinfo_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
