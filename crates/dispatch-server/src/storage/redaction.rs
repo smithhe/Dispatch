@@ -496,6 +496,21 @@ impl Redactor {
         }
     }
 
+    fn collect_categories(&self, text: &str, categories: &mut BTreeSet<RedactionCategory>) {
+        let mut spans = Vec::new();
+        self.collect_all_spans(text, &mut spans);
+        for span in spans {
+            if span.start < span.end
+                && span.end <= text.len()
+                && text.is_char_boundary(span.start)
+                && text.is_char_boundary(span.end)
+                && &text[span.start..span.end] != REDACTED_PLACEHOLDER
+            {
+                categories.insert(span.category);
+            }
+        }
+    }
+
     fn redact_json_string(
         &self,
         text: &str,
@@ -516,7 +531,6 @@ impl Redactor {
                 if trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER {
                     return text.to_string();
                 }
-                let general = self.redact_str(text);
                 if let Some(scheme_match) = AUTH_SCHEME_IN_VALUE_RE.find(text) {
                     let prefix = &text[..scheme_match.end()];
                     let remainder = &text[scheme_match.end()..];
@@ -525,12 +539,12 @@ impl Redactor {
                     }
                     *total_count += 1;
                     categories.insert(RedactionCategory::AuthorizationHeader);
-                    categories.extend(general.redacted_categories.iter().copied());
+                    self.collect_categories(text, categories);
                     format!("{prefix}{REDACTED_PLACEHOLDER}")
                 } else {
                     *total_count += 1;
                     categories.insert(RedactionCategory::AuthorizationHeader);
-                    categories.extend(general.redacted_categories.iter().copied());
+                    self.collect_categories(text, categories);
                     REDACTED_PLACEHOLDER.to_string()
                 }
             }
@@ -545,7 +559,7 @@ impl Redactor {
                 );
                 let mut spans = Vec::new();
                 self.collect_all_spans(text, &mut spans);
-                collect_cookie_value_spans(text, 0, is_set_cookie, true, &mut spans);
+                collect_cookie_value_spans(text, 0, is_set_cookie, &mut spans);
                 let res = apply_spans(text, spans);
                 *total_count += res.redaction_count;
                 categories.extend(res.redacted_categories.iter().copied());
@@ -557,10 +571,9 @@ impl Redactor {
                 if trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER {
                     return text.to_string();
                 }
-                let general = self.redact_str(text);
                 *total_count += 1;
                 categories.insert(RedactionCategory::CookieHeader);
-                categories.extend(general.redacted_categories.iter().copied());
+                self.collect_categories(text, categories);
                 REDACTED_PLACEHOLDER.to_string()
             }
             Some(SensitiveJsonField::SensitiveHeader) => {
@@ -568,10 +581,9 @@ impl Redactor {
                 if trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER {
                     return text.to_string();
                 }
-                let general = self.redact_str(text);
                 *total_count += 1;
                 categories.insert(RedactionCategory::AuthorizationHeader);
-                categories.extend(general.redacted_categories.iter().copied());
+                self.collect_categories(text, categories);
                 REDACTED_PLACEHOLDER.to_string()
             }
             Some(SensitiveJsonField::CloudCredential) => {
@@ -579,10 +591,9 @@ impl Redactor {
                 if trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER {
                     return text.to_string();
                 }
-                let general = self.redact_str(text);
                 *total_count += 1;
                 categories.insert(RedactionCategory::CloudCredential);
-                categories.extend(general.redacted_categories.iter().copied());
+                self.collect_categories(text, categories);
                 REDACTED_PLACEHOLDER.to_string()
             }
         }
@@ -646,6 +657,7 @@ const CRED_SUFFIXES: &[&str] = &[
     "session_token",
     "application_key_id",
     "application_key",
+    "authorization_token",
     "client_secret",
     "api_key",
     "api_secret",
@@ -661,13 +673,54 @@ const CRED_SUFFIXES: &[&str] = &[
     "signing_secret",
 ];
 
+/// Normalizes camelCase, PascalCase, kebab-case, and snake_case identifiers into lowercase
+/// `snake_case` (for example `applicationKeyId` -> `application_key_id`, `dbPassword` ->
+/// `db_password`, `APIKey` -> `api_key`, `x-api-key` -> `x_api_key`).
+fn normalize_identifier_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    let mut prev: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-' {
+            out.push('_');
+        } else if ch.is_ascii_uppercase() {
+            if let Some(p) = prev
+                && (p.is_ascii_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_ascii_uppercase()
+                        && chars.peek().is_some_and(char::is_ascii_lowercase)))
+            {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
 fn cred_key_regex_fragment() -> String {
-    let suffixes = CRED_SUFFIXES
+    let ci_suffixes = CRED_SUFFIXES
         .iter()
-        .map(|s| s.replace('_', "[_-]"))
+        .map(|s| s.replace('_', "[_-]?"))
         .collect::<Vec<_>>()
         .join("|");
-    format!(r"(?:[A-Za-z0-9_-]*[_-])?(?:{suffixes})")
+    let camel_suffixes = CRED_SUFFIXES
+        .iter()
+        .map(|s| {
+            let mut chars = s.chars();
+            let first = chars.next().expect("non-empty suffix").to_ascii_uppercase();
+            let rest = chars.as_str().replace('_', "[_-]?");
+            format!("(?-i:{first})(?i:{rest})")
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    format!(
+        r"(?:(?:[A-Za-z0-9_-]*[_-])?(?:{ci_suffixes})|(?-i:[A-Za-z0-9_-]*[a-z0-9])(?:{camel_suffixes}))"
+    )
 }
 
 fn is_har_cookie_metadata_field(raw_key: &str, value: &Value) -> bool {
@@ -714,8 +767,7 @@ fn is_unix_pwd_path(key: &str, value: &str) -> bool {
 }
 
 fn classify_sensitive_json_key(raw_key: &str) -> Option<SensitiveJsonField> {
-    let lower = raw_key.trim().to_ascii_lowercase();
-    let normalized = lower.replace('-', "_");
+    let normalized = normalize_identifier_key(raw_key);
     match normalized.as_str() {
         "authorization" | "proxy_authorization" => Some(SensitiveJsonField::Authorization),
         "cookie" => Some(SensitiveJsonField::Cookie {
@@ -817,8 +869,10 @@ static AUTH_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static AUTH_HEADER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:proxy-)?authorization(?:[ \t]|\\t)*:(?:[ \t]|\\t)*")
-        .expect("valid authorization header prefix regex")
+    Regex::new(
+        r"(?i)(?:proxy-)?authorization(?:[ \t]|\\t)*:(?:[ \t]|\\t|\r?\n[ \t]+|(?:\\r\\n|\\n)(?:[ \t]|\\t)+)*",
+    )
+    .expect("valid authorization header prefix regex")
 });
 
 static SENSITIVE_HEADER_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -837,14 +891,14 @@ static SENSITIVE_HEADER_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static SENSITIVE_HEADER_UNQUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)(?:[ \t]|\\t)*:(?:[ \t]|\\t)*",
+        r"(?i)(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)(?:[ \t]|\\t)*:(?:[ \t]|\\t|\r?\n[ \t]+|(?:\\r\\n|\\n)(?:[ \t]|\\t)+)*",
     )
     .expect("valid unquoted sensitive header regex")
 });
 
 static AUTH_SCHEME_IN_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(bearer|basic|token|digest|negotiate|apikey|api-key|aws4-hmac-sha256|hoba|mutual|scram-sha-256)(?:[ \t]+|\\[tnr]+|(?:\r?\n[ \t]+)+)+",
+        r"(?i)^(bearer|basic|token|digest|negotiate|apikey|api-key|aws4-hmac-sha256|aws|hoba|mutual|scram-sha-256|ssws|oauth|bot|hawk|dpop)(?:[ \t]+|\\[tnr]+|(?:\r?\n[ \t]+)+)+",
     )
     .expect("valid auth scheme regex")
 });
@@ -872,14 +926,6 @@ fn is_valid_token_start(bytes: &[u8], start: usize) -> bool {
     start >= 2 && bytes[start - 2] == b'\\' && matches!(prev, b'n' | b'r' | b't')
 }
 
-fn is_multi_param_auth_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case("aws4-hmac-sha256")
-        || scheme.eq_ignore_ascii_case("digest")
-        || scheme.eq_ignore_ascii_case("hoba")
-        || scheme.eq_ignore_ascii_case("mutual")
-        || scheme.eq_ignore_ascii_case("scram-sha-256")
-}
-
 fn scan_token_len(rest: &[u8]) -> usize {
     let mut len = 0;
     while len < rest.len() {
@@ -903,14 +949,14 @@ fn looks_like_closing_json_quote(bytes: &[u8], quote_pos: usize) -> bool {
     next >= bytes.len() || matches!(bytes[next], b',' | b'}' | b']')
 }
 
-/// Scans the remainder of a multi-parameter `Authorization` header (such as `Digest` or
-/// `AWS4-HMAC-SHA256`), preserving quoted parameter values like `username="Mufasa", response="..."`
-/// while stopping cleanly at raw or JSON-escaped newlines (`\r`, `\n`) or an unescaped enclosing
-/// JSON string quote.
-fn scan_multi_param_auth_len(rest: &str) -> usize {
+/// Scans an unquoted `Authorization` header value (including single-token, quoted-token like
+/// `Bearer "secret"`, multi-parameter schemes like `Digest`/`AWS4-HMAC-SHA256`/`Token token="..."`,
+/// and non-standard schemes like `SSWS`/`Hawk`/`AWS`) to EOL or an unescaped enclosing JSON
+/// string quote/brace.
+fn scan_auth_header_value_len(rest: &str) -> usize {
     let bytes = rest.as_bytes();
     let mut pos = 0;
-    let mut in_param_quote = false;
+    let mut in_param_quote: Option<u8> = None;
 
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -926,20 +972,30 @@ fn scan_multi_param_auth_len(rest: &str) -> usize {
                 continue;
             }
         }
-        if b == b'"' {
-            if in_param_quote {
-                in_param_quote = false;
-                pos += 1;
-                continue;
+        if let Some(q) = in_param_quote {
+            if b == q {
+                in_param_quote = None;
             }
-            if pos > 0 && bytes[pos - 1] == b'=' && !looks_like_closing_json_quote(bytes, pos) {
-                in_param_quote = true;
+            pos += 1;
+            continue;
+        }
+        if matches!(b, b'"' | b'\'') {
+            let starts_quoted_value = pos == 0 || bytes[pos - 1] == b'=';
+            if starts_quoted_value && !(b == b'"' && looks_like_closing_json_quote(bytes, pos)) {
+                in_param_quote = Some(b);
                 pos += 1;
                 continue;
             }
             break;
         }
+        if b == b'}' {
+            break;
+        }
         pos += 1;
+    }
+
+    while pos > 0 && matches!(bytes[pos - 1], b' ' | b'\t') {
+        pos -= 1;
     }
     pos
 }
@@ -1016,11 +1072,13 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
     }
 
-    // 2. Unquoted HTTP `Authorization:` / `Proxy-Authorization:` headers (including opaque tokens
-    //    without a `Bearer`/`Basic` prefix, multi-parameter `Digest`/`AWS4-HMAC-SHA256`, and
-    //    RFC 9110 tab OWS).
+    // 2. Unquoted HTTP `Authorization:` / `Proxy-Authorization:` headers (preserving recognized
+    //    scheme prefixes when present, redacting the full remainder to EOL/enclosing JSON
+    //    delimiter, supporting RFC 9110 tab OWS and RFC 7230 obs-fold, and guarding against
+    //    O(n^2) re-scanning on repeated prefixes via `last_covered_end`).
+    let mut last_auth_covered_end = 0usize;
     for mat in AUTH_HEADER_PREFIX_RE.find_iter(input) {
-        if !is_valid_token_start(bytes, mat.start()) {
+        if mat.start() < last_auth_covered_end || !is_valid_token_start(bytes, mat.start()) {
             continue;
         }
         let rest = &input[mat.end()..];
@@ -1028,47 +1086,42 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             Some(b) => *b,
             None => continue,
         };
-        if matches!(first_byte, b'"' | b'\'' | b'\r' | b'\n') {
+        if matches!(first_byte, b'\r' | b'\n') {
             continue;
         }
-        if let Some(scheme_caps) = AUTH_SCHEME_IN_VALUE_RE.captures(rest) {
-            let scheme = scheme_caps.get(1).map_or("", |m| m.as_str());
-            let scheme_end = scheme_caps.get(0).map_or(0, |m| m.end());
-            let after_scheme = &rest[scheme_end..];
-            let cred_start = mat.end() + scheme_end;
-            if is_multi_param_auth_scheme(scheme) {
-                let len = scan_multi_param_auth_len(after_scheme);
-                if len > 0 {
-                    spans.push(RedactionSpan {
-                        start: cred_start,
-                        end: cred_start + len,
-                        category: RedactionCategory::AuthorizationHeader,
-                    });
-                }
-            } else {
-                let token_len = scan_token_len(after_scheme.as_bytes());
-                if token_len > 0 {
-                    let candidate = &after_scheme[..token_len];
-                    let trailing_ows = consume_ows_len(after_scheme.as_bytes(), token_len);
-                    // Guard against `Authorization: Bearer \nBearer <real_token>`.
-                    if !(candidate.eq_ignore_ascii_case("bearer") && trailing_ows > 0) {
-                        spans.push(RedactionSpan {
-                            start: cred_start,
-                            end: cred_start + token_len,
-                            category: RedactionCategory::AuthorizationHeader,
-                        });
-                    }
-                }
+        let has_obs_fold = mat.as_str().contains('\n');
+        if matches!(first_byte, b'"' | b'\'') {
+            if first_byte == b'"' && looks_like_closing_json_quote(bytes, mat.end()) {
+                continue;
             }
-        } else {
-            // Opaque non-prefixed credential (e.g., `Authorization: opaque_secret_123`).
-            let token_len = scan_token_len(rest.as_bytes());
-            if token_len > 0 {
+            if !has_obs_fold {
+                // Let `AUTH_QUOTED_RE` handle `"Authorization": "val"` / `Authorization: "val"`.
+                continue;
+            }
+        }
+        if let Some(scheme_match) = AUTH_SCHEME_IN_VALUE_RE.find(rest) {
+            let after_scheme = &rest[scheme_match.end()..];
+            let cred_start = mat.end() + scheme_match.end();
+            let len = scan_auth_header_value_len(after_scheme);
+            if len > 0 {
+                let span_end = cred_start + len;
                 spans.push(RedactionSpan {
-                    start: mat.end(),
-                    end: mat.end() + token_len,
+                    start: cred_start,
+                    end: span_end,
                     category: RedactionCategory::AuthorizationHeader,
                 });
+                last_auth_covered_end = last_auth_covered_end.max(span_end);
+            }
+        } else {
+            let len = scan_auth_header_value_len(rest);
+            if len > 0 {
+                let span_end = mat.end() + len;
+                spans.push(RedactionSpan {
+                    start: mat.end(),
+                    end: span_end,
+                    category: RedactionCategory::AuthorizationHeader,
+                });
+                last_auth_covered_end = last_auth_covered_end.max(span_end);
             }
         }
     }
@@ -1100,8 +1153,9 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             });
         }
     }
+    let mut last_sensitive_covered_end = 0usize;
     for mat in SENSITIVE_HEADER_UNQUOTED_RE.find_iter(input) {
-        if !is_valid_token_start(bytes, mat.start()) {
+        if mat.start() < last_sensitive_covered_end || !is_valid_token_start(bytes, mat.start()) {
             continue;
         }
         let rest = &input[mat.end()..];
@@ -1109,16 +1163,27 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             Some(b) => *b,
             None => continue,
         };
-        if matches!(first_byte, b'"' | b'\'' | b'\r' | b'\n') {
+        if matches!(first_byte, b'\r' | b'\n') {
             continue;
+        }
+        let has_obs_fold = mat.as_str().contains('\n');
+        if matches!(first_byte, b'"' | b'\'') {
+            if first_byte == b'"' && looks_like_closing_json_quote(bytes, mat.end()) {
+                continue;
+            }
+            if !has_obs_fold {
+                continue;
+            }
         }
         let token_len = scan_token_len(rest.as_bytes());
         if token_len > 0 {
+            let span_end = mat.end() + token_len;
             spans.push(RedactionSpan {
                 start: mat.end(),
-                end: mat.end() + token_len,
+                end: span_end,
                 category: RedactionCategory::AuthorizationHeader,
             });
+            last_sensitive_covered_end = last_sensitive_covered_end.max(span_end);
         }
     }
 
@@ -1221,7 +1286,6 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             val.as_str(),
             val.start(),
             name.eq_ignore_ascii_case("set-cookie"),
-            true,
             spans,
         );
     }
@@ -1235,7 +1299,6 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             val.as_str(),
             val.start(),
             name.eq_ignore_ascii_case("set-cookie"),
-            true,
             spans,
         );
     }
@@ -1261,19 +1324,19 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             &raw_val[..line_end],
             val.start(),
             name.eq_ignore_ascii_case("set-cookie"),
-            false,
             spans,
         );
     }
 }
 
 /// Finds the end of an unquoted `Cookie:` / `Set-Cookie:` header line while preserving RFC 6265
-/// §4.1.1 quoted cookie values (`name="val"`) and stopping cleanly at JSON-escaped `\r`/`\n` or
-/// an unescaped enclosing JSON string quote/brace.
+/// §4.1.1 quoted cookie values (`name="val"`) and valid unquoted cookie-octets (including `,`,
+/// `)`, `'`, `<`, `>`, `}`), stopping cleanly at raw or JSON-escaped `\r`/`\n` or an unescaped
+/// enclosing JSON string quote.
 fn find_cookie_header_end(raw_val: &str) -> usize {
     let bytes = raw_val.as_bytes();
     let mut pos = 0;
-    let mut in_raw_quote: Option<u8> = None;
+    let mut in_raw_quote = false;
 
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -1289,25 +1352,23 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
                 continue;
             }
         }
-        if let Some(q) = in_raw_quote {
-            if b == q {
-                in_raw_quote = None;
+        if in_raw_quote {
+            if b == b'"' {
+                in_raw_quote = false;
             }
             pos += 1;
             continue;
         }
-        if matches!(b, b'"' | b'\'') {
-            if pos > 0
-                && bytes[pos - 1] == b'='
-                && !(b == b'"' && looks_like_closing_json_quote(bytes, pos))
-            {
-                in_raw_quote = Some(b);
+        if b == b'"' {
+            let mut back = pos;
+            while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
+                back -= 1;
+            }
+            if back > 0 && bytes[back - 1] == b'=' && !looks_like_closing_json_quote(bytes, pos) {
+                in_raw_quote = true;
                 pos += 1;
                 continue;
             }
-            break;
-        }
-        if b == b'}' {
             break;
         }
         pos += 1;
@@ -1315,7 +1376,7 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
     pos
 }
 
-fn scan_quoted_cookie_segment_len(rest: &[u8]) -> usize {
+fn scan_cookie_segment_len(rest: &[u8]) -> usize {
     let mut len = 0;
     while len < rest.len() && rest[len] != b';' {
         len += 1;
@@ -1326,14 +1387,66 @@ fn scan_quoted_cookie_segment_len(rest: &[u8]) -> usize {
     len
 }
 
-/// Walks a `Cookie` or `Set-Cookie` header value, redacting both unquoted values and RFC 6265
-/// §4.1.1 quoted values (including `\"...\"` inside single-encoded JSON and `\\\"...\\\"` inside
-/// double-encoded JSON) while keeping cookie names and `Set-Cookie` attributes intact.
+fn is_http_weekday_before_comma(bytes: &[u8], comma_pos: usize) -> bool {
+    if comma_pos < 3 {
+        return false;
+    }
+    let slice = &bytes[comma_pos - 3..comma_pos];
+    matches!(
+        slice.to_ascii_lowercase().as_slice(),
+        b"mon" | b"tue" | b"wed" | b"thu" | b"fri" | b"sat" | b"sun"
+    )
+}
+
+/// Checks whether bytes starting immediately after a `,` look like the start of a combined
+/// `Set-Cookie` pair (`<cookie-name>=...`), allowing optional leading spaces/tabs.
+fn looks_like_combined_set_cookie_start(bytes: &[u8], after_comma: usize) -> bool {
+    let mut i = after_comma;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let name_start = i;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'=' {
+            return i > name_start;
+        }
+        if b == b';' || b == b',' || b.is_ascii_whitespace() {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scans an unquoted `Set-Cookie` value up to `;` or a `, <name>=` boundary that starts a
+/// comma-combined second `Set-Cookie` header.
+fn scan_set_cookie_value_len(rest: &[u8]) -> usize {
+    let mut len = 0;
+    while len < rest.len() {
+        if rest[len] == b';' {
+            break;
+        }
+        if rest[len] == b',' && looks_like_combined_set_cookie_start(rest, len + 1) {
+            break;
+        }
+        len += 1;
+    }
+    while len > 0 && matches!(rest[len - 1], b' ' | b'\t') {
+        len -= 1;
+    }
+    len
+}
+
+/// Walks a `Cookie` or `Set-Cookie` header value, redacting both unquoted values (to `;`,
+/// skipping optional spaces after `=`) and RFC 6265 §4.1.1 quoted values (including `\"...\"`
+/// inside single-encoded JSON and `\\\"...\\\"` inside double-encoded JSON), nameless cookie
+/// segments, and comma-combined `Set-Cookie` entries while keeping cookie names and `Set-Cookie`
+/// attributes (`Expires=<day>, <date>`, `Path`, `HttpOnly`, etc.) intact.
 fn collect_cookie_value_spans(
     header_val: &str,
     base_offset: usize,
     is_set_cookie: bool,
-    is_quoted: bool,
     spans: &mut Vec<RedactionSpan>,
 ) {
     let bytes = header_val.as_bytes();
@@ -1341,11 +1454,7 @@ fn collect_cookie_value_spans(
     let mut pair_idx = 0usize;
 
     while pos < bytes.len() {
-        if is_set_cookie && pair_idx > 0 {
-            break;
-        }
-
-        // Skip leading whitespace / JSON `\t` before cookie name.
+        // Skip leading whitespace / JSON `\t` before cookie name or attribute.
         while pos < bytes.len() {
             if bytes[pos] == b' ' || bytes[pos] == b'\t' {
                 pos += 1;
@@ -1359,10 +1468,55 @@ fn collect_cookie_value_spans(
             break;
         }
 
-        // Scan until `=` or `;`.
+        // In `Set-Cookie`, attributes follow the first `;` until either EOF or a `, <name>=`
+        // separator introducing a comma-combined second `Set-Cookie` entry (distinguishing
+        // `Expires=Wed, 21 Oct ...` weekday commas from combined headers).
+        if is_set_cookie && pair_idx > 0 {
+            let attr_start = pos;
+            let is_expires = bytes[attr_start..]
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"expires="));
+            let mut skipped_expires_comma = false;
+            let mut found_next_cookie = false;
+            while pos < bytes.len() {
+                if bytes[pos] == b';' {
+                    pos += 1;
+                    break;
+                }
+                if bytes[pos] == b',' {
+                    if is_expires
+                        && !skipped_expires_comma
+                        && is_http_weekday_before_comma(bytes, pos)
+                    {
+                        skipped_expires_comma = true;
+                        pos += 1;
+                        continue;
+                    }
+                    if looks_like_combined_set_cookie_start(bytes, pos + 1) {
+                        pos += 1;
+                        pair_idx = 0;
+                        found_next_cookie = true;
+                        break;
+                    }
+                }
+                pos += 1;
+            }
+            if !found_next_cookie {
+                pair_idx += 1;
+            }
+            continue;
+        }
+
+        // Scan until `=` or `;` (or `, <name>=` when `is_set_cookie`).
         let name_start = pos;
         let mut eq_pos = None;
         while pos < bytes.len() && bytes[pos] != b';' {
+            if is_set_cookie
+                && bytes[pos] == b','
+                && looks_like_combined_set_cookie_start(bytes, pos + 1)
+            {
+                break;
+            }
             if bytes[pos] == b'=' {
                 eq_pos = Some(pos);
                 break;
@@ -1371,7 +1525,16 @@ fn collect_cookie_value_spans(
         }
 
         if let Some(eq) = eq_pos {
-            let val_start = eq + 1;
+            let mut val_start = eq + 1;
+            while val_start < bytes.len() {
+                if matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                } else if bytes[val_start] == b'\\' && bytes.get(val_start + 1) == Some(&b't') {
+                    val_start += 2;
+                } else {
+                    break;
+                }
+            }
             if val_start < bytes.len() {
                 if bytes[val_start..].starts_with(br#"\\\""#) {
                     // Double-encoded JSON RFC 6265 quoted cookie value (`name=\\\"secret\\\"`).
@@ -1477,13 +1640,13 @@ fn collect_cookie_value_spans(
                         cur
                     };
                 } else {
-                    // Standard unquoted cookie value. Inside a quoted header wrapper (`"..."` /
-                    // `\"...\"` / JSON string), consume through `;` so embedded escapes like `\n`
-                    // cannot truncate redaction.
-                    let val_len = if is_quoted {
-                        scan_quoted_cookie_segment_len(&bytes[val_start..])
+                    // Standard unquoted cookie value: consume to `;` (or `, <name>=` for
+                    // comma-combined `Set-Cookie`), preserving valid cookie-octets such as
+                    // `,`, `)`, `'`, `<`, `>`, and `}`.
+                    let val_len = if is_set_cookie {
+                        scan_set_cookie_value_len(&bytes[val_start..])
                     } else {
-                        scan_token_len(&bytes[val_start..])
+                        scan_cookie_segment_len(&bytes[val_start..])
                     };
                     if val_len > 0 {
                         spans.push(RedactionSpan {
@@ -1497,11 +1660,11 @@ fn collect_cookie_value_spans(
             } else {
                 pos = val_start;
             }
-        } else if pair_idx == 0 {
-            let token_len = if is_quoted {
-                scan_quoted_cookie_segment_len(&bytes[name_start..])
+        } else if !is_set_cookie || pair_idx == 0 {
+            let token_len = if is_set_cookie {
+                scan_set_cookie_value_len(&bytes[name_start..])
             } else {
-                scan_token_len(&bytes[name_start..])
+                scan_cookie_segment_len(&bytes[name_start..])
             };
             if token_len > 0 {
                 spans.push(RedactionSpan {
@@ -1513,14 +1676,26 @@ fn collect_cookie_value_spans(
             pos = name_start + token_len;
         }
 
-        // Advance to next `;` delimiter.
+        // Advance to next `;` or comma-combined `Set-Cookie` delimiter.
+        let mut reset_for_combined = false;
         while pos < bytes.len() && bytes[pos] != b';' {
+            if is_set_cookie
+                && bytes[pos] == b','
+                && looks_like_combined_set_cookie_start(bytes, pos + 1)
+            {
+                pos += 1;
+                pair_idx = 0;
+                reset_for_combined = true;
+                break;
+            }
             pos += 1;
         }
-        if pos < bytes.len() && bytes[pos] == b';' {
-            pos += 1;
+        if !reset_for_combined {
+            if pos < bytes.len() && bytes[pos] == b';' {
+                pos += 1;
+            }
+            pair_idx += 1;
         }
-        pair_idx += 1;
     }
 }
 
@@ -1723,7 +1898,7 @@ fn collect_jwt_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 }
 
 static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,15}://([^/\s@"'<>\\]*:[^/\s@"'<>\\]+)@"#)
+    Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]{1,32}://([^/\s@"'<>\\]*:[^/\s@"'<>\\]+)@"#)
         .expect("valid url userinfo regex")
 });
 
@@ -1741,7 +1916,7 @@ fn collect_url_userinfo_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 
 static SENSITIVE_QUERY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)[?&](?:access_token|refresh_token|id_token|token|auth_token|api_key|apikey|secret|client_secret|code|code_verifier|session_token|password|passwd|pwd|signature|sig|x-amz-signature|x-amz-security-token|x-amz-credential|awsaccesskeyid|x-goog-signature|x-goog-credential|authorization)=([^&#\s"'<>}\)\\]+)"#,
+        r#"(?i)(?:[?&#]|&amp;|\\u0026)(?:access_token|refresh_token|id_token|token|auth_token|api_key|apikey|secret|client_secret|code|code_verifier|session_token|password|passwd|pwd|signature|sig|x-amz-signature|x-amz-security-token|x-amz-credential|awsaccesskeyid|x-goog-signature|x-goog-credential|authorization)=([^&#\s"'<>}\)\\]+)"#,
     )
     .expect("valid sensitive query param regex")
 });

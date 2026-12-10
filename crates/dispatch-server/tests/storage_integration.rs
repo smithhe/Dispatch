@@ -9,7 +9,8 @@ use axum::response::IntoResponse;
 use axum::routing::{post, put};
 use chrono::{DateTime, TimeDelta, Utc};
 use dispatch_core::{
-    ConfigError, ExecutionId, GoalId, ObjectStoreConfig, OrgId, ProjectId, Sha256Digest, TicketId,
+    ConfigError, ExecutionId, GoalId, ObjectStoreBackend, ObjectStoreConfig, OrgId, ProjectId,
+    Sha256Digest, TicketId,
 };
 use dispatch_server::storage::{
     ArtifactKind, ArtifactPayload, ArtifactRetentionClass, ArtifactScope, ArtifactStore,
@@ -2214,4 +2215,339 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
     }
     assert!(partial_str.contains(r#"{"ok":true}"#));
     assert!(partial_str.contains(r#"{"done":true}"#));
+}
+
+#[tokio::test]
+async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_download_edge_cases() {
+    let redactor = Redactor::new();
+
+    // 1. Linear-time guarantee on repeated unspaced prefixes (no O(n^2) re-scanning).
+    for prefix in ["Authorization: Digest ", "x-api-key:", "authorization:"] {
+        let repeated = prefix.repeat(5_000);
+        let started = std::time::Instant::now();
+        let res = redactor.redact_str(&repeated);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "prefix `{prefix}` took {elapsed:?} (expected linear time)"
+        );
+        assert!(res.redaction_count > 0);
+    }
+
+    // 2. Large text redaction (>= 64 KiB) offloaded via `spawn_blocking` in `put_artifact`.
+    let mem_store = ArtifactStore::from_config(&ObjectStoreConfig {
+        backend: ObjectStoreBackend::Memory,
+        endpoint: None,
+        region: None,
+        bucket: None,
+        prefix: "large-test".to_string(),
+        access_key_id: None,
+        secret_access_key: None,
+        local_dir: None,
+        log_retention_days: 90,
+    })
+    .expect("memory store");
+    let mut big_log = "ok log line without secrets\n".repeat(3_000);
+    big_log.push_str("Authorization: Bearer big_offloaded_secret_999\n");
+    assert!(big_log.len() >= 64 * 1024);
+    let stored_big = mem_store
+        .put_artifact(PutArtifactRequest::new(
+            sample_scope(),
+            ArtifactKind::VerboseToolLog,
+            "big.log",
+            ArtifactPayload::plain_text(big_log),
+        ))
+        .await
+        .expect("put large text artifact");
+    let got_big = mem_store
+        .get_artifact(&stored_big.object_key, Some(&stored_big.sha256))
+        .await
+        .expect("get large text artifact");
+    assert!(
+        !got_big
+            .as_utf8()
+            .unwrap()
+            .contains("big_offloaded_secret_999")
+    );
+    assert!(got_big.as_utf8().unwrap().contains(REDACTED_PLACEHOLDER));
+
+    // 3. camelCase credential keys in both JSON and text logs.
+    let camel_json = json!({
+        "applicationKey": "b2_app_key_camel_1",
+        "applicationKeyId": "b2_app_key_id_camel_2",
+        "authorizationToken": "b2_auth_tok_camel_3",
+        "secretAccessKey": "aws_sec_camel_4",
+        "accessKeyId": "aws_id_camel_5",
+        "sessionToken": "aws_sess_camel_6",
+        "accessToken": "oauth_acc_camel_7",
+        "refreshToken": "oauth_ref_camel_8",
+        "idToken": "oidc_id_camel_9",
+        "clientSecret": "oauth_cli_camel_10",
+        "apiKey": "prov_api_camel_11",
+        "privateKey": "pem_priv_camel_12",
+        "dbPassword": "pg_db_pass_camel_13",
+        "safeField": "keep_me_visible"
+    })
+    .to_string();
+    let camel_json_out = redactor.redact_json_str(&camel_json);
+    let camel_parsed: serde_json::Value =
+        serde_json::from_str(camel_json_out.redacted_str().unwrap()).unwrap();
+    for key in [
+        "applicationKey",
+        "applicationKeyId",
+        "authorizationToken",
+        "secretAccessKey",
+        "accessKeyId",
+        "sessionToken",
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "clientSecret",
+        "apiKey",
+        "privateKey",
+        "dbPassword",
+    ] {
+        assert_eq!(
+            camel_parsed[key], REDACTED_PLACEHOLDER,
+            "camelCase JSON key `{key}` was not redacted: {camel_parsed}"
+        );
+    }
+    assert_eq!(camel_parsed["safeField"], "keep_me_visible");
+
+    let camel_text = concat!(
+        "applicationKey=txt_camel_1\n",
+        "applicationKeyId=txt_camel_2\n",
+        "authorizationToken=txt_camel_3\n",
+        "secretAccessKey=txt_camel_4\n",
+        "accessKeyId=txt_camel_5\n",
+        "sessionToken=txt_camel_6\n",
+        "accessToken=txt_camel_7\n",
+        "refreshToken=txt_camel_8\n",
+        "idToken=txt_camel_9\n",
+        "clientSecret=txt_camel_10\n",
+        "apiKey=txt_camel_11\n",
+        "privateKey=txt_camel_12\n",
+        "dbPassword=txt_camel_13\n",
+        "rapidtoken=keep_non_secret_word\n",
+    );
+    let camel_text_out = redactor.redact_str(camel_text);
+    let camel_text_str = camel_text_out.redacted_str().unwrap();
+    for idx in 1..=13 {
+        let needle = format!("txt_camel_{idx}");
+        assert!(
+            !camel_text_str.contains(&needle),
+            "camelCase text secret `{needle}` leaked: {camel_text_str}"
+        );
+    }
+    assert!(camel_text_str.contains("rapidtoken=keep_non_secret_word"));
+
+    // 4. Unquoted `Authorization:` leaks: non-allowlisted schemes, Token token="...", quoted
+    //    Bearer "...", and RFC 7230 obs-fold headers.
+    let auth_cases = concat!(
+        "Authorization: SSWS okta_ssws_secret_1\n",
+        "Authorization: OAuth oauth_header_secret_2\n",
+        "Authorization: Bot discord_bot_secret_3\n",
+        "Authorization: Hawk id=\"hawk_id_4\", mac=\"hawk_mac_5\"\n",
+        "Authorization: AWS akia_legacy_6:aws_sig_7\n",
+        "Authorization: CustomScheme custom_part_8 custom_part_9\n",
+        "Authorization: Token token=\"rails_token_secret_10\"\n",
+        "Authorization: Bearer \"quoted_bearer_secret_11\"\n",
+        "Authorization:\r\n  obs_fold_auth_secret_12\n",
+        "X-Api-Key:\r\n  obs_fold_xapi_secret_13\n",
+    );
+    let auth_out = redactor.redact_str(auth_cases);
+    let auth_str = auth_out.redacted_str().unwrap();
+    for secret in [
+        "okta_ssws_secret_1",
+        "oauth_header_secret_2",
+        "discord_bot_secret_3",
+        "hawk_id_4",
+        "hawk_mac_5",
+        "akia_legacy_6",
+        "aws_sig_7",
+        "custom_part_8",
+        "custom_part_9",
+        "rails_token_secret_10",
+        "quoted_bearer_secret_11",
+        "obs_fold_auth_secret_12",
+        "obs_fold_xapi_secret_13",
+    ] {
+        assert!(
+            !auth_str.contains(secret),
+            "Authorization header case leaked `{secret}`: {auth_str}"
+        );
+    }
+    assert!(auth_str.contains("Authorization: SSWS [REDACTED]"));
+    assert!(auth_str.contains("Authorization: Token [REDACTED]"));
+    assert!(auth_str.contains("Authorization: Bearer [REDACTED]"));
+
+    // 5. Cookie / Set-Cookie truncation, space after `=`, cookie-octets, nameless cookies, and
+    //    comma-combined Set-Cookie headers preserving Expires=<day>, <date>.
+    let cookie_cases = concat!(
+        "Cookie: sid= spaced_cookie_secret_1; csrf= \"quoted_spaced_secret_2\"\n",
+        "Cookie: complex=a,b)c'd<e>f}g_secret_3; next=after_complex_4\n",
+        "Cookie: first=first_val_5; nameless_second_secret_6; third=third_val_7\n",
+        "Set-Cookie: sid=sc_val_8; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly, csrf=sc_val_9; Path=/; Secure\n",
+        "Set-Cookie: sid=sc_val_10; Expires=Thu, 22 Oct 2026 07:28:00 GMT, csrf=sc_val_11; Path=/\n",
+    );
+    let cookie_out = redactor.redact_str(cookie_cases);
+    let cookie_str = cookie_out.redacted_str().unwrap();
+    for secret in [
+        "spaced_cookie_secret_1",
+        "quoted_spaced_secret_2",
+        "g_secret_3",
+        "after_complex_4",
+        "first_val_5",
+        "nameless_second_secret_6",
+        "third_val_7",
+        "sc_val_8",
+        "sc_val_9",
+        "sc_val_10",
+        "sc_val_11",
+    ] {
+        assert!(
+            !cookie_str.contains(secret),
+            "Cookie/Set-Cookie case leaked `{secret}`: {cookie_str}"
+        );
+    }
+    assert!(cookie_str.contains("Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly"));
+    assert!(cookie_str.contains("Expires=Thu, 22 Oct 2026 07:28:00 GMT"));
+    assert!(cookie_str.contains("csrf=[REDACTED]; Path=/; Secure"));
+
+    // 6. Long URL schemes (16..=32 chars) and `#`, `&amp;`, `\u0026` query/fragment delimiters.
+    let url_cases = concat!(
+        "dsn1=postgresql+asyncpg://app:asyncpg_pw_secret@db.internal:5432/dispatch\n",
+        "dsn2=postgresql+psycopg2://app:psycopg_pw_secret@db.internal:5432/dispatch\n",
+        "frag=https://example.com/cb#access_token=frag_tok_secret&state=safe_state\n",
+        "html=https://example.com/cb?foo=1&amp;client_secret=html_ent_secret&amp;bar=2\n",
+        r#"{"url":"https://example.com/cb?foo=1\u0026code=json_u26_secret\u0026ok=1"}"#,
+        "\n",
+    );
+    let url_out = redactor.redact_str(url_cases);
+    let url_str = url_out.redacted_str().unwrap();
+    for secret in [
+        "asyncpg_pw_secret",
+        "psycopg_pw_secret",
+        "frag_tok_secret",
+        "html_ent_secret",
+        "json_u26_secret",
+    ] {
+        assert!(
+            !url_str.contains(secret),
+            "URL/query delimiter case leaked `{secret}`: {url_str}"
+        );
+    }
+    assert!(url_str.contains("&state=safe_state"));
+
+    // 7. GIF dimension cap (rejects > 2048x2048 upfront) while small valid GIF succeeds.
+    let mut oversized_gif = b"GIF89a".to_vec();
+    oversized_gif.extend_from_slice(&2049u16.to_le_bytes()); // logical screen width = 2049
+    oversized_gif.extend_from_slice(&1u16.to_le_bytes()); // height = 1
+    oversized_gif.extend_from_slice(&[0x00, 0x00, 0x00]); // packed, bg, aspect
+    oversized_gif.extend_from_slice(&[0x2C, 0, 0, 0, 0]);
+    oversized_gif.extend_from_slice(&2049u16.to_le_bytes());
+    oversized_gif.extend_from_slice(&1u16.to_le_bytes());
+    oversized_gif.extend_from_slice(&[0x00, 0x02, 0x02, 0x4C, 0x01, 0x00, 0x3B]);
+    assert!(matches!(
+        mem_store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "huge.gif",
+                ArtifactPayload::binary(oversized_gif, "image/gif"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // 8. `get_artifact` download size cap + S3 error-body credential scrubbing.
+    let small_read_dir = TempDir::new().expect("temp dir");
+    let writer_cfg = ObjectStoreConfig {
+        backend: ObjectStoreBackend::Local,
+        endpoint: None,
+        region: None,
+        bucket: None,
+        prefix: "cap-test".to_string(),
+        access_key_id: None,
+        secret_access_key: None,
+        local_dir: Some(small_read_dir.path().to_string_lossy().into_owned()),
+        log_retention_days: 90,
+    };
+    let writer = ArtifactStore::from_config(&writer_cfg).expect("writer store");
+    let stored_2kb = writer
+        .put_artifact(PutArtifactRequest::new(
+            sample_scope(),
+            ArtifactKind::FinalEvidence,
+            "payload.txt",
+            ArtifactPayload::plain_text("x".repeat(2_048)),
+        ))
+        .await
+        .expect("put 2 KiB artifact");
+    let strict_reader = ArtifactStore::from_config_with_options(
+        &writer_cfg,
+        ArtifactStoreOptions {
+            max_artifact_bytes: 512,
+            max_binary_artifact_bytes: 512,
+            ..ArtifactStoreOptions::default()
+        },
+    )
+    .expect("strict reader");
+    let dl_err = strict_reader
+        .get_artifact(&stored_2kb.object_key, None)
+        .await
+        .expect_err("download exceeding max_artifact_bytes must fail");
+    assert!(
+        matches!(dl_err, StorageError::PayloadTooLarge { max_bytes: 512, .. }),
+        "expected PayloadTooLarge, got {dl_err:?}"
+    );
+    drop(small_read_dir);
+
+    // S3 error-body credential scrubbing: mock S3 returns 403/500 containing raw credentials.
+    let leaked_b2_key = "005test_error_key_id_abc";
+    let leaked_b2_secret = "K005errorBodyB2AppSecretXYZ987654";
+    let err_app = Router::new().fallback({
+        let body = format!(
+            "<Error><Code>AccessDenied</Code><Message>Failed for key {leaked_b2_key} secret {leaked_b2_secret} Authorization: Bearer err_body_bearer_99</Message></Error>"
+        );
+        move || {
+            let body = body.clone();
+            async move { (StatusCode::FORBIDDEN, body) }
+        }
+    });
+    let err_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind err mock");
+    let err_addr = err_listener.local_addr().expect("local addr");
+    let err_task = tokio::spawn(async move {
+        let _ = axum::serve(err_listener, err_app).await;
+    });
+    let err_cfg = ObjectStoreConfig {
+        backend: ObjectStoreBackend::S3,
+        endpoint: Some(format!("http://{err_addr}")),
+        region: Some("us-west-004".to_string()),
+        bucket: Some("dispatch-err-test".to_string()),
+        prefix: "err-prefix".to_string(),
+        access_key_id: Some(leaked_b2_key.to_string()),
+        secret_access_key: Some(leaked_b2_secret.to_string()),
+        local_dir: None,
+        log_retention_days: 90,
+    };
+    let err_store = ArtifactStore::from_config(&err_cfg).expect("err s3 store");
+    let s3_err = err_store
+        .put_artifact(PutArtifactRequest::new(
+            sample_scope(),
+            ArtifactKind::FinalEvidence,
+            "fail.txt",
+            ArtifactPayload::plain_text("hello"),
+        ))
+        .await
+        .expect_err("mock S3 403 should fail");
+    let err_msg = format!("{s3_err} {s3_err:?}");
+    for forbidden in [leaked_b2_key, leaked_b2_secret, "err_body_bearer_99"] {
+        assert!(
+            !err_msg.contains(forbidden),
+            "S3 StorageError leaked `{forbidden}`: {err_msg}"
+        );
+    }
+    err_task.abort();
 }

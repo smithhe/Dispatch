@@ -18,13 +18,34 @@
 
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::codecs::gif::GifEncoder;
+use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits};
 
 use super::StorageError;
 
 const MAX_IMAGE_WIDTH: u32 = 8_192;
 const MAX_IMAGE_HEIGHT: u32 = 8_192;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GIF_WIDTH: u32 = 2_048;
+const MAX_GIF_HEIGHT: u32 = 2_048;
+const MAX_GIF_PIXELS: u64 = 2_048 * 2_048;
+const GIF_ENCODE_SPEED: i32 = 10;
+
+fn dimensions_within_limits(
+    width: u32,
+    height: u32,
+    max_w: u32,
+    max_h: u32,
+    max_rgba: u64,
+) -> bool {
+    if width == 0 || height == 0 || width > max_w || height > max_h {
+        return false;
+    }
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .is_some_and(|bytes| bytes <= max_rgba)
+}
 
 /// Bounded in-memory `Write + Seek` buffer that aborts image encoding immediately once output
 /// would exceed `max_bytes`, avoiding unbounded memory growth during re-encoding.
@@ -133,10 +154,15 @@ pub(crate) fn sanitize_binary_image(
 
     // 2. Check target worst-case RGBA pixel buffer size BEFORE decoding so Luma8/indexed images
     //    cannot decode under 64 MiB and then balloon to >250 MiB during conversion.
+    let (max_w, max_h, max_rgba) = if format == ImageFormat::Gif {
+        (MAX_GIF_WIDTH, MAX_GIF_HEIGHT, MAX_GIF_PIXELS * 4)
+    } else {
+        (MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT, MAX_DECODE_ALLOC_BYTES)
+    };
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_WIDTH);
-    limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits.max_image_width = Some(max_w);
+    limits.max_image_height = Some(max_h);
+    limits.max_alloc = Some(max_rgba);
 
     let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
     dim_reader.limits(limits.clone());
@@ -146,15 +172,7 @@ pub(crate) fn sanitize_binary_image(
             .map_err(|_| StorageError::BinarySignatureMismatch {
                 content_type: media_type.to_string(),
             })?;
-    let target_rgba_bytes = u64::from(width)
-        .checked_mul(u64::from(height))
-        .and_then(|pixels| pixels.checked_mul(4));
-    if width == 0
-        || height == 0
-        || width > MAX_IMAGE_WIDTH
-        || height > MAX_IMAGE_HEIGHT
-        || target_rgba_bytes.is_none_or(|b| b > MAX_DECODE_ALLOC_BYTES)
-    {
+    if !dimensions_within_limits(width, height, max_w, max_h, max_rgba) {
         return Err(StorageError::BinarySignatureMismatch {
             content_type: media_type.to_string(),
         });
@@ -192,9 +210,11 @@ pub(crate) fn sanitize_binary_image(
         ImageFormat::Jpeg => decoded
             .into_rgb8()
             .write_to(&mut bounded, ImageFormat::Jpeg),
-        ImageFormat::Gif => decoded
-            .into_rgba8()
-            .write_to(&mut bounded, ImageFormat::Gif),
+        ImageFormat::Gif => {
+            let rgba = decoded.into_rgba8();
+            let mut encoder = GifEncoder::new_with_speed(&mut bounded, GIF_ENCODE_SPEED);
+            encoder.encode_frame(Frame::new(rgba))
+        }
         ImageFormat::WebP => {
             if !decoded.color().has_alpha() {
                 decoded
@@ -435,6 +455,17 @@ fn check_gif_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     if bytes.len() < 14 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
         return false;
     }
+    let screen_w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let screen_h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if !dimensions_within_limits(
+        screen_w,
+        screen_h,
+        MAX_GIF_WIDTH,
+        MAX_GIF_HEIGHT,
+        MAX_GIF_PIXELS * 4,
+    ) {
+        return false;
+    }
     let packed = bytes[10];
     let mut pos: usize = 13;
     if packed & 0x80 != 0 {
@@ -463,9 +494,15 @@ fn check_gif_no_metadata_or_trailing(bytes: &[u8]) -> bool {
                 if desc_end > bytes.len() {
                     return false;
                 }
-                let frame_w = u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]);
-                let frame_h = u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]);
-                if frame_w == 0 || frame_h == 0 {
+                let frame_w = u32::from(u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]));
+                let frame_h = u32::from(u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]));
+                if !dimensions_within_limits(
+                    frame_w,
+                    frame_h,
+                    MAX_GIF_WIDTH,
+                    MAX_GIF_HEIGHT,
+                    MAX_GIF_PIXELS * 4,
+                ) {
                     return false;
                 }
                 let local_packed = bytes[pos + 9];
@@ -526,8 +563,10 @@ fn skip_gif_subblocks(bytes: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-/// Checks static single-frame RIFF/WebP chunk structure, exact RIFF length == EOF, and absence
-/// of animated (`ANIM`/`ANMF`), metadata (`EXIF`/`XMP `/`ICCP`), and unknown chunks.
+/// Checks static single-frame RIFF/WebP chunk structure, exact RIFF length == EOF, direct
+/// `VP8X`/`VP8 `/`VP8L` bitstream dimension consistency against memory limits, `ALPH` flag
+/// consistency, and absence of animated (`ANIM`/`ANMF`), metadata (`EXIF`/`XMP `/`ICCP`), and
+/// unknown chunks.
 fn check_webp_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return false;
@@ -540,6 +579,9 @@ fn check_webp_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     let slice = &bytes[12..];
     let mut pos = 0usize;
     let mut saw_image_chunk = false;
+    let mut saw_alph = false;
+    let mut vp8x_dims: Option<(u32, u32)> = None;
+    let mut vp8x_has_alpha = false;
 
     while pos < slice.len() {
         let Some(header_end) = pos.checked_add(8) else {
@@ -564,28 +606,105 @@ fn check_webp_no_metadata_or_trailing(bytes: &[u8]) -> bool {
         if chunk_end > slice.len() {
             return false;
         }
+        let payload = &slice[header_end..header_end + chunk_size];
 
         match fourcc {
-            b"VP8 " | b"VP8L" => {
-                if chunk_size == 0 || saw_image_chunk {
-                    return false;
-                }
-                saw_image_chunk = true;
-            }
-            b"ALPH" => {
-                if chunk_size == 0 {
-                    return false;
-                }
-            }
             b"VP8X" => {
-                if chunk_size != 10 {
+                // `VP8X` must be the very first chunk in the WebP container and appear at most once.
+                if pos != 0 || vp8x_dims.is_some() || chunk_size != 10 {
                     return false;
                 }
-                let flags = slice[header_end];
+                let flags = payload[0];
                 // Reject ICCP (0x20), EXIF (0x08), XMP (0x04), and Animation (0x02) flags.
                 if flags & 0x2E != 0 {
                     return false;
                 }
+                vp8x_has_alpha = flags & 0x10 != 0;
+                let canvas_w = (u32::from(payload[4])
+                    | (u32::from(payload[5]) << 8)
+                    | (u32::from(payload[6]) << 16))
+                    + 1;
+                let canvas_h = (u32::from(payload[7])
+                    | (u32::from(payload[8]) << 8)
+                    | (u32::from(payload[9]) << 16))
+                    + 1;
+                if !dimensions_within_limits(
+                    canvas_w,
+                    canvas_h,
+                    MAX_IMAGE_WIDTH,
+                    MAX_IMAGE_HEIGHT,
+                    MAX_DECODE_ALLOC_BYTES,
+                ) {
+                    return false;
+                }
+                vp8x_dims = Some((canvas_w, canvas_h));
+            }
+            b"ALPH" => {
+                // `ALPH` requires a preceding `VP8X` with the alpha flag (0x10), must appear at
+                // most once, and must precede the lossy `VP8 ` image chunk.
+                if chunk_size == 0 || saw_alph || saw_image_chunk || !vp8x_has_alpha {
+                    return false;
+                }
+                saw_alph = true;
+            }
+            b"VP8 " => {
+                if saw_image_chunk || chunk_size < 10 {
+                    return false;
+                }
+                if vp8x_has_alpha && !saw_alph {
+                    return false;
+                }
+                // RFC 6386 §9.1: bit 0 of frame tag must be 0 (keyframe) and start code 9D 01 2A.
+                if payload[0] & 0x01 != 0 || payload[3..6] != [0x9D, 0x01, 0x2A] {
+                    return false;
+                }
+                let frame_w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+                let frame_h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+                if !dimensions_within_limits(
+                    frame_w,
+                    frame_h,
+                    MAX_IMAGE_WIDTH,
+                    MAX_IMAGE_HEIGHT,
+                    MAX_DECODE_ALLOC_BYTES,
+                ) {
+                    return false;
+                }
+                if let Some((vx_w, vx_h)) = vp8x_dims
+                    && (frame_w != vx_w || frame_h != vx_h)
+                {
+                    return false;
+                }
+                saw_image_chunk = true;
+            }
+            b"VP8L" => {
+                if saw_image_chunk || saw_alph || chunk_size < 5 {
+                    return false;
+                }
+                // RFC 9649 lossless signature byte 0x2F + 14-bit width/height + version 0.
+                if payload[0] != 0x2F {
+                    return false;
+                }
+                let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                if (bits >> 29) != 0 {
+                    return false;
+                }
+                let frame_w = (bits & 0x3FFF) + 1;
+                let frame_h = ((bits >> 14) & 0x3FFF) + 1;
+                if !dimensions_within_limits(
+                    frame_w,
+                    frame_h,
+                    MAX_IMAGE_WIDTH,
+                    MAX_IMAGE_HEIGHT,
+                    MAX_DECODE_ALLOC_BYTES,
+                ) {
+                    return false;
+                }
+                if let Some((vx_w, vx_h)) = vp8x_dims
+                    && (frame_w != vx_w || frame_h != vx_h)
+                {
+                    return false;
+                }
+                saw_image_chunk = true;
             }
             // Reject `ANIM`, `ANMF`, `EXIF`, `XMP `, `ICCP`, and unknown chunks.
             _ => return false,
@@ -595,4 +714,69 @@ fn check_webp_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     }
 
     saw_image_chunk && pos == slice.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_48_byte_webp_vp8x_vp8_dimension_mismatch_oom_bomb() {
+        // 48-byte WebP: VP8X advertises 1x1 canvas, while VP8 bitstream claims 16383x16383.
+        let mut webp = Vec::with_capacity(48);
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&40u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        // VP8X chunk (10 bytes): flags = 0, reserved = 0, width-1 = 0 (1), height-1 = 0 (1).
+        webp.extend_from_slice(b"VP8X");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0u8; 10]);
+        // VP8 chunk (10 bytes): keyframe tag = 0, start code 9D 01 2A, width = 16383, height = 16383.
+        webp.extend_from_slice(b"VP8 ");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A]);
+        webp.extend_from_slice(&16_383u16.to_le_bytes());
+        webp.extend_from_slice(&16_383u16.to_le_bytes());
+        assert_eq!(webp.len(), 48);
+
+        let err = sanitize_binary_image(&webp, "image/webp", 1024 * 1024)
+            .expect_err("VP8X/VP8 dimension mismatch must fail closed immediately");
+        assert!(matches!(err, StorageError::BinarySignatureMismatch { .. }));
+    }
+
+    #[test]
+    fn rejects_duplicate_alph_and_alph_without_vp8x_alpha_flag() {
+        let mut no_flag = Vec::new();
+        no_flag.extend_from_slice(b"RIFF");
+        no_flag.extend_from_slice(&50u32.to_le_bytes());
+        no_flag.extend_from_slice(b"WEBP");
+        no_flag.extend_from_slice(b"VP8X");
+        no_flag.extend_from_slice(&10u32.to_le_bytes());
+        no_flag.extend_from_slice(&[0u8; 10]); // alpha flag 0x10 NOT set
+        no_flag.extend_from_slice(b"ALPH");
+        no_flag.extend_from_slice(&2u32.to_le_bytes());
+        no_flag.extend_from_slice(&[0x00, 0x00]);
+        no_flag.extend_from_slice(b"VP8 ");
+        no_flag.extend_from_slice(&10u32.to_le_bytes());
+        no_flag.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0]);
+        assert!(!check_webp_no_metadata_or_trailing(&no_flag));
+
+        let mut dup_alph = Vec::new();
+        dup_alph.extend_from_slice(b"RIFF");
+        dup_alph.extend_from_slice(&60u32.to_le_bytes());
+        dup_alph.extend_from_slice(b"WEBP");
+        dup_alph.extend_from_slice(b"VP8X");
+        dup_alph.extend_from_slice(&10u32.to_le_bytes());
+        dup_alph.extend_from_slice(&[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        dup_alph.extend_from_slice(b"ALPH");
+        dup_alph.extend_from_slice(&2u32.to_le_bytes());
+        dup_alph.extend_from_slice(&[0x00, 0x00]);
+        dup_alph.extend_from_slice(b"ALPH");
+        dup_alph.extend_from_slice(&2u32.to_le_bytes());
+        dup_alph.extend_from_slice(&[0x00, 0x00]);
+        dup_alph.extend_from_slice(b"VP8 ");
+        dup_alph.extend_from_slice(&10u32.to_le_bytes());
+        dup_alph.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0]);
+        assert!(!check_webp_no_metadata_or_trailing(&dup_alph));
+    }
 }
