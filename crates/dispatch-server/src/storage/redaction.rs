@@ -1636,15 +1636,8 @@ fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Monotonic $O(n)$ tracker for whether a byte offset inside `bytes` sits within an active
-/// single- or double-quoted container wrapper on the current physical line (for example
-/// `{"h": "X-Api-Key: ..."}` or `{'h': 'X-Api-Key: ...'}`).
-///
-/// Resets on raw `\r`/`\n` (never letting a trailing `\` swallow `\r`/`\n`), skips backslash
-/// escapes (`\\`, `\"`, `\'`) symmetrically both inside and outside quotes, and only opens a
-/// wrapper quote on a plausible container/wrapper boundary (start of line or preceded by
-/// `{`, `[`, `:`, `,`, `=`, `(`, or horizontal whitespace—ignoring English apostrophes like
-/// `Don't` and stray unit quotes like `5"`).
+/// Returns `true` if `bytes[..idx]` ends with an odd number of consecutive backslashes (meaning
+/// `bytes[idx]` is escaped rather than preceded by an escaped literal backslash).
 fn has_odd_preceding_backslashes(bytes: &[u8], idx: usize) -> bool {
     let mut bs = 0usize;
     let mut i = idx;
@@ -1732,26 +1725,29 @@ fn match_closing_delimiter_line(bytes: &[u8], start: usize) -> Option<usize> {
     is_logical_eol(bytes, cur).then_some(cur)
 }
 
-fn looks_like_structured_field(bytes: &[u8], start: usize) -> bool {
-    let Some(&first) = bytes.get(start) else {
-        return false;
-    };
+/// Parses a structured field key (`"..."`, `'...'`, or `[A-Za-z0-9_-]+`) followed by optional
+/// horizontal whitespace and `:`, returning the byte offset immediately after `:`.
+fn parse_structured_field_colon(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+    if start >= limit {
+        return None;
+    }
+    let first = bytes[start];
     let mut i = start;
     if matches!(first, b'"' | b'\'') {
         let q = first;
         i += 1;
         let mut closed = false;
-        while i < bytes.len() {
+        while i < limit {
             let b = bytes[i];
             if matches!(b, b'\r' | b'\n') {
-                return false;
+                return None;
             }
             if b == b'\\' {
-                let Some(&next) = bytes.get(i + 1) else {
-                    return false;
-                };
-                if matches!(next, b'\r' | b'\n' | b'r' | b'n') {
-                    return false;
+                if i + 1 >= limit {
+                    return None;
+                }
+                if matches!(bytes[i + 1], b'\r' | b'\n' | b'r' | b'n') {
+                    return None;
                 }
                 i += 2;
                 continue;
@@ -1764,20 +1760,22 @@ fn looks_like_structured_field(bytes: &[u8], start: usize) -> bool {
             i += 1;
         }
         if !closed {
-            return false;
+            return None;
         }
     } else {
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
-        {
+        while i < limit && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
             i += 1;
         }
         if i == start {
-            return false;
+            return None;
         }
     }
-    i = skip_logical_hws(bytes, i);
-    bytes.get(i) == Some(&b':')
+    i = skip_logical_hws(bytes, i).min(limit);
+    (i < limit && bytes[i] == b':').then_some(i + 1)
+}
+
+fn looks_like_structured_field(bytes: &[u8], start: usize) -> bool {
+    parse_structured_field_colon(bytes, start, bytes.len()).is_some()
 }
 
 enum SiblingOpenerMatch {
@@ -1788,87 +1786,117 @@ enum SiblingOpenerMatch {
     ClosedContainer { closer_start: usize, eol_pos: usize },
 }
 
-/// Validates that an inline container at `start` (`{...}`, `[...]`, `(...)`) is balanced on the
-/// same logical line (bounded to 256 bytes / depth 8), contains empty or structured content, and
-/// ends with optional closing delimiters / `,` / `;` + horizontal whitespace before logical EOL.
-fn match_inline_balanced_container_line(bytes: &[u8], start: usize) -> Option<usize> {
-    const MAX_INLINE_SCAN: usize = 256;
+/// Parses an inline value after `:` inside `{key: val}`: a nested structured container, a
+/// single-line quoted string, or a single whitespace-free scalar token.
+fn parse_inline_field_value(
+    bytes: &[u8],
+    start: usize,
+    limit: usize,
+    depth: usize,
+) -> Option<usize> {
+    let cur = skip_logical_hws(bytes, start).min(limit);
+    if cur >= limit {
+        return None;
+    }
+    match bytes[cur] {
+        b'{' | b'[' | b'(' => parse_inline_container(bytes, cur, limit, depth + 1),
+        b'"' | b'\'' => {
+            let q = bytes[cur];
+            let mut i = cur + 1;
+            while i < limit {
+                let b = bytes[i];
+                if matches!(b, b'\r' | b'\n') {
+                    return None;
+                }
+                if b == b'\\' {
+                    if i + 1 >= limit || matches!(bytes[i + 1], b'\r' | b'\n' | b'r' | b'n') {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    return Some(i + 1);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut i = cur;
+            while i < limit
+                && !matches!(
+                    bytes[i],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']' | b')' | b'\\' | b'"' | b'\''
+                )
+            {
+                i += 1;
+            }
+            (i > cur).then_some(i)
+        }
+    }
+}
+
+/// Recursively validates an inline structured container (`{...}`, `[...]`, `(...)`) on the same
+/// logical line, returning the byte offset immediately after its matching closer.
+///
+/// - Empty containers (`{}`, `[]`, `()`) are accepted.
+/// - Non-empty `{...}` must contain comma-separated `field: value` entries.
+/// - Non-empty `[...]` / `(...)` must contain comma-separated nested inline containers.
+fn parse_inline_container(bytes: &[u8], start: usize, limit: usize, depth: usize) -> Option<usize> {
     const MAX_INLINE_DEPTH: usize = 8;
-    let open = *bytes.get(start)?;
-    let expected_root_close = match open {
+    if depth >= MAX_INLINE_DEPTH || start >= limit {
+        return None;
+    }
+    let open = bytes[start];
+    let expected_close = match open {
         b'{' => b'}',
         b'[' => b']',
         b'(' => b')',
         _ => return None,
     };
-    let inner = skip_logical_hws(bytes, start + 1);
-    let valid_inner = bytes.get(inner) == Some(&expected_root_close)
-        || looks_like_structured_field(bytes, inner)
-        || matches!(bytes.get(inner), Some(b'{' | b'[' | b'('));
-    if !valid_inner {
+    let mut cur = skip_logical_hws(bytes, start + 1).min(limit);
+    if cur >= limit {
         return None;
     }
-
-    let limit = start.saturating_add(MAX_INLINE_SCAN).min(bytes.len());
-    let mut stack = [0u8; MAX_INLINE_DEPTH];
-    stack[0] = expected_root_close;
-    let mut depth = 1usize;
-    let mut in_quote: Option<u8> = None;
-    let mut i = start + 1;
-    while i < limit {
-        let b = bytes[i];
-        if matches!(b, b'\r' | b'\n') {
-            return None;
-        }
-        if let Some(q) = in_quote {
-            if b == b'\\' {
-                let &next = bytes.get(i + 1)?;
-                if matches!(next, b'\r' | b'\n' | b'r' | b'n') {
-                    return None;
-                }
-                i += 2;
-                continue;
-            }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            if matches!(bytes.get(i + 1), Some(b't')) {
-                i += 2;
-                continue;
-            }
-            return None;
-        }
-        match b {
-            b'"' | b'\'' => in_quote = Some(b),
-            b'{' | b'[' | b'(' => {
-                if depth >= MAX_INLINE_DEPTH {
-                    return None;
-                }
-                stack[depth] = match b {
-                    b'{' => b'}',
-                    b'[' => b']',
-                    _ => b')',
-                };
-                depth += 1;
-            }
-            b'}' | b']' | b')' => {
-                if depth == 0 || stack[depth - 1] != b {
-                    return None;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    return match_closing_delimiter_line(bytes, i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+    if bytes[cur] == expected_close {
+        return Some(cur + 1);
     }
-    None
+    loop {
+        if open == b'{' {
+            let after_colon = parse_structured_field_colon(bytes, cur, limit)?;
+            cur = parse_inline_field_value(bytes, after_colon, limit, depth)?;
+        } else {
+            cur = parse_inline_container(bytes, cur, limit, depth + 1)?;
+        }
+        cur = skip_logical_hws(bytes, cur).min(limit);
+        if cur >= limit {
+            return None;
+        }
+        if bytes[cur] == expected_close {
+            return Some(cur + 1);
+        }
+        if bytes[cur] != b',' {
+            return None;
+        }
+        cur = skip_logical_hws(bytes, cur + 1).min(limit);
+        if cur >= limit {
+            return None;
+        }
+        if bytes[cur] == expected_close {
+            return Some(cur + 1);
+        }
+    }
+}
+
+/// Validates that an inline container at `start` (`{...}`, `[...]`, `(...)`) is structurally
+/// valid and balanced on the same logical line (bounded to 256 bytes / depth 8) and ends with
+/// optional closing delimiters / `,` / `;` + horizontal whitespace before logical EOL.
+fn match_inline_balanced_container_line(bytes: &[u8], start: usize) -> Option<usize> {
+    const MAX_INLINE_SCAN: usize = 256;
+    let limit = start.saturating_add(MAX_INLINE_SCAN).min(bytes.len());
+    let after_close = parse_inline_container(bytes, start, limit, 0)?;
+    match_closing_delimiter_line(bytes, after_close - 1)
 }
 
 fn match_sibling_container_opener(
@@ -1887,27 +1915,30 @@ fn match_sibling_container_opener(
     };
     let inner = skip_logical_hws(bytes, start + 1);
     if is_logical_eol(bytes, inner) {
-        return match obs_fold_continuation_len(bytes, inner) {
-            Some(fold_len) => {
-                let next_line = inner + fold_len;
-                if looks_like_structured_field(bytes, next_line) {
-                    Some(SiblingOpenerMatch::OpenStructuredField)
-                } else if bytes.get(next_line) == Some(&expected_close)
-                    && let Some(close_eol) = match_closing_delimiter_line(bytes, next_line)
-                {
-                    Some(SiblingOpenerMatch::ClosedContainer {
-                        closer_start: next_line,
-                        eol_pos: close_eol,
-                    })
-                } else {
-                    match_sibling_container_opener(bytes, next_line, depth + 1)
+        let mut eol = inner;
+        while let Some(fold_len) = obs_fold_continuation_len(bytes, eol) {
+            let next_line = eol + fold_len;
+            if looks_like_structured_field(bytes, next_line) {
+                return Some(SiblingOpenerMatch::OpenStructuredField);
+            }
+            if bytes.get(next_line) == Some(&expected_close)
+                && let Some(close_eol) = match_closing_delimiter_line(bytes, next_line)
+            {
+                return Some(SiblingOpenerMatch::ClosedContainer {
+                    closer_start: next_line,
+                    eol_pos: close_eol,
+                });
+            }
+            match match_sibling_container_opener(bytes, next_line, depth + 1)? {
+                SiblingOpenerMatch::OpenStructuredField => {
+                    return Some(SiblingOpenerMatch::OpenStructuredField);
+                }
+                SiblingOpenerMatch::ClosedContainer { eol_pos, .. } => {
+                    eol = eol_pos;
                 }
             }
-            None => Some(SiblingOpenerMatch::ClosedContainer {
-                closer_start: start,
-                eol_pos: inner,
-            }),
-        };
+        }
+        return None;
     }
     match_inline_balanced_container_line(bytes, start).map(|eol_pos| {
         SiblingOpenerMatch::ClosedContainer {
@@ -2036,6 +2067,15 @@ fn is_valid_quote_open_boundary(bytes: &[u8], pos: usize, line_start: usize) -> 
     false
 }
 
+/// Monotonic $O(n)$ tracker for whether a byte offset inside `bytes` sits within an active
+/// single- or double-quoted container wrapper on the current physical line (for example
+/// `{"h": "X-Api-Key: ..."}` or `{'h': 'X-Api-Key: ...'}`).
+///
+/// Resets on raw `\r`/`\n` (never letting a trailing `\` swallow `\r`/`\n`), skips backslash
+/// escapes (`\\`, `\"`, `\'`) symmetrically both inside and outside quotes, and only opens a
+/// wrapper quote on a plausible container/wrapper boundary (via `is_valid_quote_open_boundary`,
+/// supporting Python string prefixes while ignoring English apostrophes like `Don't` and stray
+/// unit quotes like `5"`).
 struct EnclosingQuoteTracker<'a> {
     bytes: &'a [u8],
     cursor: usize,

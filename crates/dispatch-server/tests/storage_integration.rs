@@ -3920,6 +3920,31 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "leaked_r25_bs_parity",
             r#"\nHost: ok_r25_5"#,
         ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  {[leaked_r26_obj_arr]}\r\nHost: ok_r26_1\n",
+            "leaked_r26_obj_arr",
+            "Host: ok_r26_1",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  [[leaked_r26_arr_arr]]\r\nHost: ok_r26_2\n",
+            "leaked_r26_arr_arr",
+            "Host: ok_r26_2",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  [{} leaked_r26_trailing]\r\nHost: ok_r26_3\n",
+            "leaked_r26_trailing",
+            "Host: ok_r26_3",
+        ),
+        (
+            "    X-Api-Key: part1\r\n  },\r\n  [\r\n    {}\r\n    leaked_r26_ml_inner\r\nHost: ok_r26_4\n",
+            "leaked_r26_ml_inner",
+            "Host: ok_r26_4",
+        ),
+        (
+            "[\n    {\n        X-Api-Key: secret_r26_nested\n    },\n    [\n        {status: 200}\n    ]\n]\n",
+            "secret_r26_nested",
+            "    },\n    [\n        {status: 200}\n    ]\n]",
+        ),
     ];
     for (raw, forbidden, keep) in round24_cases {
         let out = redactor.redact_str(raw);
