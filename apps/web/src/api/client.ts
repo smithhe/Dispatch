@@ -200,7 +200,7 @@ export function createApiClient(
     try {
       parsed = await response.json();
     } catch (err) {
-      if (isAbortError(err, init.signal)) {
+      if (isAbortError(err, init.signal) || !(err instanceof SyntaxError)) {
         throw err;
       }
       throw new ApiError(
@@ -278,7 +278,7 @@ export function createApiClient(
         signal: opts?.signal,
       });
     },
-    revokeWorkerToken(tokenId, opts) {
+    async revokeWorkerToken(tokenId, opts) {
       assertValidCredentialId(tokenId);
       return requestJson(
         `/api/v1/auth/worker-tokens/${encodeURIComponent(tokenId)}/revoke`,
