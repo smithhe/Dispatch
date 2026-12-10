@@ -1396,7 +1396,7 @@ static SENSITIVE_HEADER_UNQUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static AUTH_SCHEME_IN_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(bearer|basic|token|digest|negotiate|apikey|api-key|aws4-hmac-sha256|aws|hoba|mutual|scram-sha-256|ssws|oauth|bot|hawk|dpop)(?:[ \t]+|\\[tnr]+|(?:\r?\n[ \t]+)+)+",
+        r"(?i)^(bearer|basic|token|digest|negotiate|apikey|api-key|aws4-hmac-sha256|aws|hoba|mutual|scram-sha-256|ssws|oauth|bot|hawk|dpop)(?:[ \t]|\\t|\r?\n[ \t]+|(?:\\r\\n|\\n)(?:[ \t]|\\t)+)+",
     )
     .expect("valid auth scheme regex")
 });
@@ -1447,6 +1447,7 @@ fn scan_token_len(rest: &[u8]) -> usize {
 /// whitespace delimiters so trailing same-line text is preserved.
 fn scan_token_with_obs_fold_len(
     rest: &str,
+    header_start: usize,
     base_offset: usize,
     enclosing_quote: Option<u8>,
     mut crossed_raw_newline: bool,
@@ -1490,38 +1491,15 @@ fn scan_token_with_obs_fold_len(
                 break;
             }
             let in_active_container = enclosing_quote.is_some() && !crossed_raw_newline;
-            let is_lone_closing_delimiter =
-                !in_active_container && matches!(bytes[after_fold], b'}' | b')' | b']') && {
-                    let mut cur = after_fold + 1;
-                    while cur < bytes.len() && matches!(bytes[cur], b'}' | b')' | b']') {
-                        cur += 1;
-                    }
-                    if cur < bytes.len() && matches!(bytes[cur], b',' | b';') {
-                        cur += 1;
-                    }
-                    while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
-                        cur += 1;
-                    }
-                    let ends_at_eol = cur >= bytes.len()
-                        || matches!(bytes[cur], b'\r' | b'\n')
-                        || (bytes[cur] == b'\\' && matches!(bytes.get(cur + 1), Some(b'r' | b'n')));
-                    if !ends_at_eol {
-                        false
-                    } else if let Some(next_fold_len) = obs_fold_continuation_len(bytes, cur) {
-                        // When another indented line follows `},`, only treat the closer as
-                        // structural when it is dedented relative to the header line and the
-                        // following line starts a closing delimiter or structured `field:` entry.
-                        let header_indent =
-                            leading_hws_len(quote_tracker.bytes, quote_tracker.cursor_line_start);
-                        let closer_indent =
-                            trailing_hws_len(quote_tracker.bytes, base_offset + after_fold);
-                        closer_indent < header_indent
-                            && looks_like_structured_field_or_closer(bytes, cur + next_fold_len)
-                    } else {
-                        true
-                    }
-                };
-            if is_lone_closing_delimiter {
+            if !in_active_container
+                && is_structural_closing_continuation(
+                    quote_tracker.bytes,
+                    bytes,
+                    header_start,
+                    base_offset,
+                    after_fold,
+                )
+            {
                 break;
             }
             let sub_len = scan_auth_header_value_len(
@@ -1667,44 +1645,111 @@ fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
 /// wrapper quote on a plausible container/wrapper boundary (start of line or preceded by
 /// `{`, `[`, `:`, `,`, `=`, `(`, or horizontal whitespace—ignoring English apostrophes like
 /// `Don't` and stray unit quotes like `5"`).
-fn leading_hws_len(bytes: &[u8], line_start: usize) -> usize {
-    let mut cur = line_start.min(bytes.len());
-    while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+/// Counts logical leading indentation `(spaces, tabs)` immediately preceding `abs_pos` back to
+/// the nearest raw (`\r`/`\n`) or JSON-escaped (`\r\n`/`\n`) line boundary (handling both raw
+/// `' '`/`'\t'` and JSON-escaped `\t`). Returns `None` if non-whitespace precedes `abs_pos` on its
+/// logical line.
+fn logical_line_indent_before(bytes: &[u8], abs_pos: usize) -> Option<(usize, usize)> {
+    let mut cur = abs_pos.min(bytes.len());
+    let mut spaces = 0usize;
+    let mut tabs = 0usize;
+    while cur > 0 {
+        if bytes[cur - 1] == b' ' {
+            spaces += 1;
+            cur -= 1;
+        } else if bytes[cur - 1] == b'\t' {
+            tabs += 1;
+            cur -= 1;
+        } else if cur >= 2 && bytes[cur - 2] == b'\\' && bytes[cur - 1] == b't' {
+            tabs += 1;
+            cur -= 2;
+        } else {
+            break;
+        }
+    }
+    let at_logical_line_start = cur == 0
+        || matches!(bytes[cur - 1], b'\r' | b'\n')
+        || (cur >= 2 && bytes[cur - 2] == b'\\' && matches!(bytes[cur - 1], b'r' | b'n'));
+    at_logical_line_start.then_some((spaces, tabs))
+}
+
+fn is_strictly_dedented(closer: (usize, usize), header: (usize, usize)) -> bool {
+    match (closer, header) {
+        ((cs, 0), (hs, 0)) => cs < hs,
+        ((0, ct), (0, ht)) => ct < ht,
+        ((cs, ct), (hs, ht)) => cs.saturating_add(ct.saturating_mul(8)) < hs.saturating_add(ht),
+    }
+}
+
+fn skip_logical_hws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        if matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        } else if bytes[pos..].starts_with(br"\t") {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn is_logical_eol(bytes: &[u8], pos: usize) -> bool {
+    pos >= bytes.len()
+        || matches!(bytes[pos], b'\r' | b'\n')
+        || (bytes[pos] == b'\\' && matches!(bytes.get(pos + 1), Some(b'r' | b'n')))
+}
+
+/// Matches a lone closing-delimiter cluster (`}` / `)` / `]` repeated 1+ times, optional `,` or
+/// `;`, and horizontal whitespace) up to raw/JSON-escaped EOL or EOF, returning the EOL offset.
+fn match_closing_delimiter_line(bytes: &[u8], start: usize) -> Option<usize> {
+    if !matches!(bytes.get(start), Some(b'}' | b')' | b']')) {
+        return None;
+    }
+    let mut cur = start + 1;
+    while cur < bytes.len() && matches!(bytes[cur], b'}' | b')' | b']') {
         cur += 1;
     }
-    cur - line_start.min(bytes.len())
-}
-
-fn trailing_hws_len(bytes: &[u8], pos: usize) -> usize {
-    let end = pos.min(bytes.len());
-    let mut cur = end;
-    while cur > 0 && matches!(bytes[cur - 1], b' ' | b'\t') {
-        cur -= 1;
+    if cur < bytes.len() && matches!(bytes[cur], b',' | b';') {
+        cur += 1;
     }
-    end - cur
+    cur = skip_logical_hws(bytes, cur);
+    is_logical_eol(bytes, cur).then_some(cur)
 }
 
-fn looks_like_structured_field_or_closer(bytes: &[u8], start: usize) -> bool {
+fn looks_like_structured_field(bytes: &[u8], start: usize) -> bool {
     let Some(&first) = bytes.get(start) else {
-        return true;
+        return false;
     };
-    if matches!(first, b'}' | b')' | b']') {
-        return true;
-    }
     let mut i = start;
     if matches!(first, b'"' | b'\'') {
         let q = first;
         i += 1;
-        while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, b'\r' | b'\n') {
+                return false;
+            }
+            if b == b'\\' {
+                let Some(&next) = bytes.get(i + 1) else {
+                    return false;
+                };
+                if matches!(next, b'\r' | b'\n' | b'r' | b'n') {
+                    return false;
+                }
                 i += 2;
                 continue;
             }
-            if bytes[i] == q {
+            if b == q {
                 i += 1;
+                closed = true;
                 break;
             }
             i += 1;
+        }
+        if !closed {
+            return false;
         }
     } else {
         while i < bytes.len()
@@ -1712,14 +1757,75 @@ fn looks_like_structured_field_or_closer(bytes: &[u8], start: usize) -> bool {
         {
             i += 1;
         }
+        if i == start {
+            return false;
+        }
     }
-    if i == start {
+    i = skip_logical_hws(bytes, i);
+    bytes.get(i) == Some(&b':')
+}
+
+fn looks_like_sibling_container_opener(bytes: &[u8], start: usize, depth: usize) -> bool {
+    if depth >= 4 || !matches!(bytes.get(start), Some(b'{' | b'[' | b'(')) {
         return false;
     }
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
+    let inner = skip_logical_hws(bytes, start + 1);
+    if is_logical_eol(bytes, inner) {
+        return match obs_fold_continuation_len(bytes, inner) {
+            Some(fold_len) => {
+                let next_line = inner + fold_len;
+                looks_like_structured_field(bytes, next_line)
+                    || match_closing_delimiter_line(bytes, next_line).is_some()
+                    || looks_like_sibling_container_opener(bytes, next_line, depth + 1)
+            }
+            None => true,
+        };
     }
-    bytes.get(i) == Some(&b':')
+    match_closing_delimiter_line(bytes, inner).is_some()
+        || looks_like_structured_field(bytes, inner)
+        || looks_like_sibling_container_opener(bytes, inner, depth + 1)
+}
+
+/// Determines whether a folded continuation line at `after_fold` is a structural closing-delimiter
+/// cluster (e.g. pretty-printed Rust `{:#?}` or list-of-containers `},`) rather than an RFC 7230
+/// `obs-fold` continuation carrying secret payload bytes.
+fn is_structural_closing_continuation(
+    full_bytes: &[u8],
+    rest_bytes: &[u8],
+    header_start: usize,
+    base_offset: usize,
+    after_fold: usize,
+) -> bool {
+    let Some(mut eol_pos) = match_closing_delimiter_line(rest_bytes, after_fold) else {
+        return false;
+    };
+    let Some(header_indent) = logical_line_indent_before(full_bytes, header_start) else {
+        return obs_fold_continuation_len(rest_bytes, eol_pos).is_none();
+    };
+    let Some(mut cur_closer_indent) =
+        logical_line_indent_before(full_bytes, base_offset + after_fold)
+    else {
+        return false;
+    };
+    while let Some(next_fold_len) = obs_fold_continuation_len(rest_bytes, eol_pos) {
+        if !is_strictly_dedented(cur_closer_indent, header_indent) {
+            return false;
+        }
+        let next_start = eol_pos + next_fold_len;
+        if let Some(next_eol) = match_closing_delimiter_line(rest_bytes, next_start) {
+            let Some(next_indent) =
+                logical_line_indent_before(full_bytes, base_offset + next_start)
+            else {
+                return false;
+            };
+            cur_closer_indent = next_indent;
+            eol_pos = next_eol;
+            continue;
+        }
+        return looks_like_structured_field(rest_bytes, next_start)
+            || looks_like_sibling_container_opener(rest_bytes, next_start, 0);
+    }
+    true
 }
 
 fn contains_obs_fold(s: &str) -> bool {
@@ -2259,9 +2365,11 @@ fn scan_auth_header_value_len(
 fn consume_ows_len(bytes: &[u8], start: usize) -> usize {
     let mut pos = start;
     while pos < bytes.len() {
-        if bytes[pos].is_ascii_whitespace() {
+        if let Some(fold_len) = obs_fold_continuation_len(bytes, pos) {
+            pos += fold_len;
+        } else if matches!(bytes[pos], b' ' | b'\t') {
             pos += 1;
-        } else if bytes[pos] == b'\\' && matches!(bytes.get(pos + 1), Some(b't' | b'n' | b'r')) {
+        } else if bytes[pos..].starts_with(br"\t") {
             pos += 2;
         } else {
             break;
@@ -2479,6 +2587,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             } else {
                 scan_token_with_obs_fold_len(
                     rest,
+                    mat.start(),
                     mat.end(),
                     enclosing_quote,
                     crossed_raw_nl,
