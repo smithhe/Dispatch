@@ -2718,8 +2718,8 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
         .unwrap();
     assert_eq!(sync_store.list_team_bindings().await.unwrap().len(), 1);
 
-    let wm1 = now;
-    let wm2 = now + chrono::Duration::seconds(15);
+    let wm1 = chrono::DateTime::from_timestamp(now.timestamp(), 0).expect("valid timestamp");
+    let wm2 = wm1 + chrono::Duration::seconds(15);
     sync_store.save_issue_watermark(wm2).await.unwrap();
     sync_store.save_issue_watermark(wm1).await.unwrap();
     assert_eq!(sync_store.load_issue_watermark().await.unwrap(), Some(wm2));
