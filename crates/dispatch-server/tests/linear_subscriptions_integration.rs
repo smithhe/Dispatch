@@ -5607,6 +5607,7 @@ async fn early_closed_observer_counts_all_subsequent_distinct_suppressed_creatio
     cfg.keepalive_timeout = Duration::from_millis(200);
 
     let (observer_tx, observer_rx) = mpsc::channel(4);
+    let observer_weak = observer_tx.downgrade();
     let ws_client = LinearSubscriptionClient::new(cfg)
         .expect("ws")
         .with_suppressed_live_creation_observer(observer_tx);
@@ -5637,11 +5638,19 @@ async fn early_closed_observer_counts_all_subsequent_distinct_suppressed_creatio
         assert_eq!(evt.source, EventSource::CatchUpQuery);
     }
 
-    // Close the observer receiver early and give the forwarder a moment to exit via
-    // `observer.closed()` so the first post-close catch-up-first event deterministically hits
-    // `TrySendError::Closed` and subsequent ones hit the `None` arm.
+    // Close the observer receiver early and wait deterministically for the forwarder task to exit
+    // via `observer.closed()` (dropping its cloned sender so `strong_count() == 1`), ensuring the
+    // first post-close catch-up-first event hits `TrySendError::Closed` and subsequent ones hit
+    // the `None` arm.
     drop(observer_rx);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while observer_weak.strong_count() != 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("forwarder task must exit promptly after observer_rx is dropped");
+    assert_eq!(observer_weak.strong_count(), 1);
     release_live.notify_one();
 
     let live_after_close = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())

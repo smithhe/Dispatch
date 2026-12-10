@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::{
     DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE, DEFAULT_MAX_HTTP_RESPONSE_BYTES, EventSource,
     LinearAuth, LinearSyncError, NormalizedLinearEvent, RedactedEventSummary, ResourceKind,
-    ResourceWatermarks, json_field_shape, redact_secret_occurrences, validate_endpoint_url,
-    validate_positive_duration,
+    ResourceWatermarks, extract_issue_event_snapshot, json_field_shape, redact_secret_occurrences,
+    validate_endpoint_url, validate_positive_duration,
 };
 
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -1347,6 +1347,10 @@ fn collect_resource_nodes(
             "update"
         };
 
+        let issue = (resource == ResourceKind::Issue)
+            .then(|| extract_issue_event_snapshot(node))
+            .flatten();
+
         out.push(NormalizedLinearEvent {
             dedupe_key: NormalizedLinearEvent::build_dedupe_key(resource, entity_id, updated_at),
             resource,
@@ -1355,9 +1359,11 @@ fn collect_resource_nodes(
             created_at,
             updated_at,
             has_server_timestamp: true,
+            has_updated_at: true,
             observed_at,
             source: EventSource::CatchUpQuery,
             field_shape: json_field_shape(node),
+            issue,
         });
     }
 

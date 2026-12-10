@@ -460,6 +460,64 @@ impl WorkRepository {
         row.as_ref().map(map_ticket_row).transpose()
     }
 
+    pub async fn get_ticket_by_linear_issue_id(
+        &self,
+        org_id: &OrgId,
+        linear_issue_id: &str,
+    ) -> Result<Option<TicketRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1 AND linear_issue_id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(linear_issue_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(map_ticket_row).transpose()
+    }
+
+    pub async fn update_ticket_metadata(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<bool, DbError> {
+        if let Some(title) = title
+            && title.trim().is_empty()
+        {
+            return Err(DbError::Conflict(
+                "ticket title must not be empty".to_string(),
+            ));
+        }
+        let res = sqlx::query(
+            r#"
+            UPDATE tickets
+            SET
+                title = COALESCE($3, title),
+                description = COALESCE($4, description),
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .bind(title)
+        .bind(description)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn list_tickets_for_goal(
         &self,
         org_id: &OrgId,

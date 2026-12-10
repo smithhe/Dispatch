@@ -1,0 +1,1546 @@
+//! End-to-end unit and mock-HTTP/WebSocket integration tests for production Linear bidirectional
+//! synchronization and subscription client edge-case hardening.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::routing::post;
+use axum::{Json, Router};
+use chrono::{Duration as ChronoDuration, Utc};
+use dispatch_core::{
+    AgentId, ExecutionId, ExecutionOutcome, ExecutionRecord, GoalId, OrgId, ProjectId, StopScope,
+    TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
+};
+use dispatch_server::db::{LinearTeamStatusMapping, TicketRecord};
+use dispatch_server::linear_subscriptions::{
+    EventSource, GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearAuth, LinearHttpClient,
+    LinearIssueEventSnapshot, LinearSubscriptionClient, LinearSubscriptionConfig,
+    NormalizedLinearEvent, ResourceKind, ServerMessage, SessionCommand, SubscriptionOperation,
+};
+use dispatch_server::linear_sync::{
+    BlockerContext, ExternalStopReason, InMemoryLinearGraphqlClient, InMemorySyncStore,
+    InboundSyncOutcome, LinearBidirectionalError, LinearIssueSnapshot, LinearSyncConfig,
+    LinearSyncEngine, LinearWorkflowState, OutageOverflowPolicy, OutboundSyncOutcome,
+    ReqwestLinearGraphqlClient, SyncHealth, SyncNotification, SyncStore,
+    TicketAssignmentExpectation, upsert_stage_mapping,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, mpsc};
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse, Request as WsRequest, Response as WsResponse,
+};
+
+const TEST_API_KEY: &str = "lin_api_test_bidirectional_sync_key";
+
+async fn spawn_http_mock(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock http");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve mock http");
+    });
+    format!("http://{addr}")
+}
+
+fn accept_graphql_ws_callback(
+    expected_auth: &'static str,
+) -> impl FnOnce(&WsRequest, WsResponse) -> Result<WsResponse, ErrorResponse> {
+    move |req: &WsRequest, mut resp: WsResponse| {
+        let auth = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(auth, Some(expected_auth));
+        resp.headers_mut().insert(
+            "sec-websocket-protocol",
+            GRAPHQL_TRANSPORT_WS_PROTOCOL.parse().expect("subprotocol"),
+        );
+        Ok(resp)
+    }
+}
+
+fn standard_five_states() -> Vec<LinearWorkflowState> {
+    vec![
+        LinearWorkflowState {
+            id: "st-backlog".into(),
+            name: "Backlog".into(),
+            state_type: "backlog".into(),
+            position: 0.0,
+        },
+        LinearWorkflowState {
+            id: "st-ready".into(),
+            name: "Todo".into(),
+            state_type: "unstarted".into(),
+            position: 1.0,
+        },
+        LinearWorkflowState {
+            id: "st-in-progress".into(),
+            name: "In Progress".into(),
+            state_type: "started".into(),
+            position: 2.0,
+        },
+        LinearWorkflowState {
+            id: "st-in-review".into(),
+            name: "In Review".into(),
+            state_type: "started".into(),
+            position: 3.0,
+        },
+        LinearWorkflowState {
+            id: "st-done".into(),
+            name: "Done".into(),
+            state_type: "completed".into(),
+            position: 4.0,
+        },
+    ]
+}
+
+fn make_ticket(
+    org_id: &OrgId,
+    ticket_id: &str,
+    linear_issue_id: Option<&str>,
+    stage: TicketStage,
+    kind: TicketKind,
+) -> TicketRecord {
+    let now = Utc::now();
+    TicketRecord {
+        id: TicketId::new(ticket_id).unwrap(),
+        org_id: org_id.clone(),
+        project_id: ProjectId::new("proj_1").unwrap(),
+        goal_id: GoalId::new("goal_1").unwrap(),
+        parent_ticket_id: None,
+        assigned_agent_id: Some(AgentId::new("agt_1").unwrap()),
+        linear_issue_id: linear_issue_id.map(str::to_string),
+        title: format!("Ticket {ticket_id}"),
+        description: "Initial description".to_string(),
+        workflow: TicketWorkflow::new_with_kind(stage, kind).unwrap(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn make_running_execution(org_id: &OrgId, exec_id: &str, ticket_id: &str) -> ExecutionRecord {
+    ExecutionRecord::from_persisted(
+        ExecutionId::new(exec_id).unwrap(),
+        org_id.clone(),
+        GoalId::new("goal_1").unwrap(),
+        TicketId::new(ticket_id).unwrap(),
+        vec![],
+        AgentId::new("agt_1").unwrap(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn team_enrollment_provisions_blocked_state_over_mock_graphql_http_and_reuses_existing() {
+    #[derive(Default)]
+    struct MockServerState {
+        created_blocked_calls: usize,
+        team_states: HashMap<String, Vec<Value>>,
+    }
+
+    let server_state = Arc::new(Mutex::new(MockServerState::default()));
+    {
+        let mut st = server_state.lock().unwrap();
+        st.team_states.insert(
+            "lin-team-no-blocked".into(),
+            vec![
+                json!({ "id": "s-b", "name": "Backlog", "type": "backlog", "position": 0.0 }),
+                json!({ "id": "s-r", "name": "Todo", "type": "unstarted", "position": 1.0 }),
+                json!({ "id": "s-p", "name": "In Progress", "type": "started", "position": 2.0 }),
+                json!({ "id": "s-v", "name": "In Review", "type": "started", "position": 3.0 }),
+                json!({ "id": "s-d", "name": "Done", "type": "completed", "position": 4.0 }),
+            ],
+        );
+        st.team_states.insert(
+            "lin-team-has-blocked".into(),
+            vec![
+                json!({ "id": "b-b", "name": "Backlog", "type": "backlog", "position": 0.0 }),
+                json!({ "id": "b-r", "name": "Ready", "type": "unstarted", "position": 1.0 }),
+                json!({ "id": "b-p", "name": "In Progress", "type": "started", "position": 2.0 }),
+                json!({ "id": "b-blk", "name": "BLOCKED", "type": "started", "position": 2.5 }),
+                json!({ "id": "b-v", "name": "Code Review", "type": "started", "position": 3.0 }),
+                json!({ "id": "b-d", "name": "Done", "type": "completed", "position": 4.0 }),
+            ],
+        );
+    }
+
+    let state_clone = Arc::clone(&server_state);
+    let app = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| {
+            let state = Arc::clone(&state_clone);
+            async move {
+                let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+                if query.contains("DispatchTeamWorkflowStates") {
+                    let team_id = body
+                        .pointer("/variables/teamId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let nodes = state
+                        .lock()
+                        .unwrap()
+                        .team_states
+                        .get(team_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    Json(json!({
+                        "data": {
+                            "team": {
+                                "id": team_id,
+                                "states": { "nodes": nodes }
+                            }
+                        }
+                    }))
+                } else if query.contains("DispatchWorkflowStateCreate") {
+                    let mut st = state.lock().unwrap();
+                    st.created_blocked_calls += 1;
+                    let name = body
+                        .pointer("/variables/input/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Blocked")
+                        .to_string();
+                    let state_type = body
+                        .pointer("/variables/input/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("started")
+                        .to_string();
+                    let created = json!({
+                        "id": "s-created-blocked",
+                        "name": name,
+                        "type": state_type,
+                        "position": 5.0
+                    });
+                    if let Some(team_id) = body
+                        .pointer("/variables/input/teamId")
+                        .and_then(Value::as_str)
+                    {
+                        st.team_states
+                            .entry(team_id.to_string())
+                            .or_default()
+                            .push(created.clone());
+                    }
+                    Json(json!({
+                        "data": {
+                            "workflowStateCreate": {
+                                "success": true,
+                                "workflowState": created
+                            }
+                        }
+                    }))
+                } else {
+                    Json(json!({ "errors": [{ "message": "unexpected query" }] }))
+                }
+            }
+        }),
+    );
+    let http_base = spawn_http_mock(app).await;
+
+    let graphql = Arc::new(
+        ReqwestLinearGraphqlClient::new(
+            format!("{http_base}/graphql"),
+            LinearAuth::personal_api_key(TEST_API_KEY),
+            Duration::from_secs(5),
+        )
+        .expect("graphql client"),
+    );
+    let store = Arc::new(InMemorySyncStore::new());
+    let engine = LinearSyncEngine::new(LinearSyncConfig::default(), graphql, Arc::clone(&store))
+        .expect("engine");
+
+    let org = OrgId::new("org_1").unwrap();
+    let team_a = TeamId::new("team_a").unwrap();
+    let team_b = TeamId::new("team_b").unwrap();
+
+    // Team A lacks Blocked -> engine provisions it via workflowStateCreate and persists all 6 stages.
+    let summary_a = engine
+        .enroll_team(org.clone(), team_a.clone(), "lin-team-no-blocked", None)
+        .await
+        .expect("enroll team A");
+    assert!(summary_a.created_blocked_state);
+    assert_eq!(summary_a.mappings.len(), 6);
+    assert_eq!(server_state.lock().unwrap().created_blocked_calls, 1);
+
+    let blocked_a = store
+        .find_mapping_by_stage(&org, &team_a, TicketStage::Blocked)
+        .await
+        .unwrap()
+        .expect("blocked mapping A");
+    assert_eq!(blocked_a.linear_state_id, "s-created-blocked");
+    assert_eq!(blocked_a.linear_state_name, "Blocked");
+
+    // Team B already has uppercase "BLOCKED" -> case-insensitive reuse, no workflowStateCreate.
+    let summary_b = engine
+        .enroll_team(org.clone(), team_b.clone(), "lin-team-has-blocked", None)
+        .await
+        .expect("enroll team B");
+    assert!(!summary_b.created_blocked_state);
+    assert_eq!(server_state.lock().unwrap().created_blocked_calls, 1);
+    let blocked_b = store
+        .find_mapping_by_stage(&org, &team_b, TicketStage::Blocked)
+        .await
+        .unwrap()
+        .expect("blocked mapping B");
+    assert_eq!(blocked_b.linear_state_id, "b-blk");
+
+    // Single-stage upsert updates one mapping cleanly without disturbing sibling stages.
+    upsert_stage_mapping(
+        store.as_ref(),
+        &LinearTeamStatusMapping {
+            org_id: org.clone(),
+            team_id: team_b.clone(),
+            stage: TicketStage::Ready,
+            linear_state_id: "b-ready-custom".into(),
+            linear_state_name: "Ready Custom".into(),
+            linear_state_type: "unstarted".into(),
+        },
+    )
+    .await
+    .expect("upsert single mapping");
+    assert_eq!(
+        store
+            .find_mapping_by_stage(&org, &team_b, TicketStage::Ready)
+            .await
+            .unwrap()
+            .unwrap()
+            .linear_state_id,
+        "b-ready-custom"
+    );
+}
+
+#[tokio::test]
+async fn outbound_and_inbound_block_unblock_preserves_and_restores_prior_stage() {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::new());
+    let store = Arc::new(InMemorySyncStore::new());
+    graphql.set_team_states("lin-team-1", standard_five_states());
+
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig::default(),
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_1").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-1", None)
+        .await
+        .expect("enroll");
+
+    let blocked_state_id = store
+        .find_mapping_by_stage(&org, &team, TicketStage::Blocked)
+        .await
+        .unwrap()
+        .unwrap()
+        .linear_state_id;
+
+    let tkt = make_ticket(
+        &org,
+        "tkt_block",
+        Some("lin-iss-block"),
+        TicketStage::InReview,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt.clone());
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-iss-block".into(),
+        team_id: Some("lin-team-1".into()),
+        project_id: None,
+        state_id: Some("st-in-review".into()),
+        state_name: Some("In Review".into()),
+        state_type: Some("started".into()),
+        assignee_id: None,
+        delegate_id: Some("app-dispatch".into()),
+        title: Some(tkt.title.clone()),
+        description: Some(tkt.description.clone()),
+        updated_at: Utc::now(),
+    });
+
+    // Outbound block from InReview -> Blocked records prior_stage = InReview and pushes Blocked.
+    let block_out = engine
+        .push_block_ticket(
+            &org,
+            &team,
+            &tkt.id,
+            BlockerContext::new("Waiting on approval", "owner", "Approve change"),
+        )
+        .await
+        .expect("push block");
+    assert!(matches!(
+        block_out,
+        OutboundSyncOutcome::Pushed {
+            stage: TicketStage::Blocked,
+            ..
+        }
+    ));
+    let persisted = store.get_ticket_sync(&org, &tkt.id).unwrap();
+    assert_eq!(persisted.workflow.stage(), TicketStage::Blocked);
+    assert_eq!(
+        persisted.workflow.blocker().unwrap().prior_stage,
+        TicketStage::InReview
+    );
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-iss-block")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some(blocked_state_id.as_str())
+    );
+
+    // Outbound unblock restores InReview and pushes InReview back to Linear.
+    let unblock_out = engine
+        .push_unblock_ticket(&org, &team, &tkt.id)
+        .await
+        .expect("push unblock");
+    assert!(matches!(
+        unblock_out,
+        OutboundSyncOutcome::Pushed {
+            stage: TicketStage::InReview,
+            ..
+        }
+    ));
+    let restored = store.get_ticket_sync(&org, &tkt.id).unwrap();
+    assert_eq!(restored.workflow.stage(), TicketStage::InReview);
+    assert!(restored.workflow.blocker().is_none());
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-iss-block")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-in-review")
+    );
+
+    // Inbound external move InReview -> Blocked -> Ready preserves prior_stage then unblocks + steps.
+    let t_block = Utc::now() + ChronoDuration::seconds(2);
+    let inbound_block = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-iss-block",
+            t_block,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-iss-block".into(),
+        created_at: None,
+        updated_at: t_block,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: t_block,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-1".into()),
+            state_id: Some(blocked_state_id),
+            ..Default::default()
+        }),
+    };
+    engine
+        .handle_inbound_event(&inbound_block)
+        .await
+        .expect("inbound block");
+    let blocked_in = store.get_ticket_sync(&org, &tkt.id).unwrap();
+    assert_eq!(blocked_in.workflow.stage(), TicketStage::Blocked);
+    assert_eq!(
+        blocked_in.workflow.blocker().unwrap().prior_stage,
+        TicketStage::InReview
+    );
+
+    let t_unblock = t_block + ChronoDuration::seconds(2);
+    let inbound_unblock_to_ready = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-iss-block",
+            t_unblock,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-iss-block".into(),
+        created_at: None,
+        updated_at: t_unblock,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: t_unblock,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-1".into()),
+            state_id: Some("st-ready".into()),
+            ..Default::default()
+        }),
+    };
+    engine
+        .handle_inbound_event(&inbound_unblock_to_ready)
+        .await
+        .expect("inbound unblock to ready");
+    let after_unblock = store.get_ticket_sync(&org, &tkt.id).unwrap();
+    assert_eq!(after_unblock.workflow.stage(), TicketStage::Ready);
+    assert!(after_unblock.workflow.blocker().is_none());
+}
+
+#[tokio::test]
+async fn live_websocket_bridge_suppresses_echoes_and_triggers_stop_ticket_on_external_edits() {
+    let echo_ts = Utc::now();
+    let echo_ts_str = echo_ts.to_rfc3339();
+    let ext_move_ts = (echo_ts + ChronoDuration::seconds(2)).to_rfc3339();
+    let ext_delegate_ts = (echo_ts + ChronoDuration::seconds(3)).to_rfc3339();
+    let ext_assignee_ts = (echo_ts + ChronoDuration::seconds(4)).to_rfc3339();
+
+    let echo_ts_http = echo_ts_str.clone();
+    let http_app = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| {
+            let echo_ts_val = echo_ts_http.clone();
+            async move {
+                let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+                if query.contains("DispatchTeamWorkflowStates") {
+                    Json(json!({
+                        "data": {
+                            "team": {
+                                "id": "lin-team-ws",
+                                "states": {
+                                    "nodes": [
+                                        { "id": "st-b", "name": "Backlog", "type": "backlog", "position": 0.0 },
+                                        { "id": "st-r", "name": "Todo", "type": "unstarted", "position": 1.0 },
+                                        { "id": "st-p", "name": "In Progress", "type": "started", "position": 2.0 },
+                                        { "id": "st-blk", "name": "Blocked", "type": "started", "position": 2.5 },
+                                        { "id": "st-v", "name": "In Review", "type": "started", "position": 3.0 },
+                                        { "id": "st-d", "name": "Done", "type": "completed", "position": 4.0 }
+                                    ]
+                                }
+                            }
+                        }
+                    }))
+                } else if query.contains("DispatchIssueUpdate") {
+                    let id = body
+                        .pointer("/variables/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("lin-1");
+                    let state_id = body
+                        .pointer("/variables/input/stateId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("st-p");
+                    Json(json!({
+                        "data": {
+                            "issueUpdate": {
+                                "success": true,
+                                "issue": {
+                                    "id": id,
+                                    "updatedAt": echo_ts_val,
+                                    "state": { "id": state_id, "name": "In Progress", "type": "started" }
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    Json(json!({ "errors": [{ "message": "unexpected graphql request" }] }))
+                }
+            }
+        }),
+    );
+    let http_base = spawn_http_mock(http_app).await;
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("ws addr");
+    let release_ws_frames = Arc::new(Notify::new());
+    let release_ws_srv = Arc::clone(&release_ws_frames);
+    let ws_ready = Arc::new(Notify::new());
+    let ws_ready_srv = Arc::clone(&ws_ready);
+
+    let ws_server = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_API_KEY))
+            .await
+            .expect("upgrade");
+        let _ = ws.next().await; // connection_init
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await; // subscribe
+        ws_ready_srv.notify_one();
+
+        release_ws_srv.notified().await;
+
+        let frames = vec![
+            // 1. Echo of Dispatch's own outbound push (`lin-echo` -> `st-p` at echo_ts).
+            json!({
+                "data": {
+                    "issueUpdated": {
+                        "id": "lin-echo",
+                        "updatedAt": echo_ts_str,
+                        "team": { "id": "lin-team-ws" },
+                        "state": { "id": "st-p", "name": "In Progress", "type": "started" },
+                        "delegate": { "id": "app-dispatch" },
+                        "title": "Echoed title update"
+                    }
+                }
+            }),
+            // 2. External stage move out of InProgress -> Ready on `lin-ext-move`.
+            json!({
+                "data": {
+                    "issueUpdated": {
+                        "id": "lin-ext-move",
+                        "updatedAt": ext_move_ts,
+                        "team": { "id": "lin-team-ws" },
+                        "state": { "id": "st-r", "name": "Todo", "type": "unstarted" },
+                        "delegate": { "id": "app-dispatch" }
+                    }
+                }
+            }),
+            // 3. External delegate reassignment while still InProgress on `lin-ext-delegate`.
+            json!({
+                "data": {
+                    "issueUpdated": {
+                        "id": "lin-ext-delegate",
+                        "updatedAt": ext_delegate_ts,
+                        "team": { "id": "lin-team-ws" },
+                        "state": { "id": "st-p", "name": "In Progress", "type": "started" },
+                        "delegate": { "id": "other-agent-or-human" }
+                    }
+                }
+            }),
+            // 4. External assignee reassignment while still InProgress on `lin-ext-assignee`.
+            json!({
+                "data": {
+                    "issueUpdated": {
+                        "id": "lin-ext-assignee",
+                        "updatedAt": ext_assignee_ts,
+                        "team": { "id": "lin-team-ws" },
+                        "state": { "id": "st-p", "name": "In Progress", "type": "started" },
+                        "delegate": { "id": "app-dispatch" },
+                        "assignee": { "id": "human-override" }
+                    }
+                }
+            }),
+        ];
+
+        for payload in frames {
+            ws.send(Message::Text(
+                serde_json::to_string(&ServerMessage::Next {
+                    id: "issue-updated".into(),
+                    payload,
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        }
+
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let graphql = Arc::new(
+        ReqwestLinearGraphqlClient::new(
+            format!("{http_base}/graphql"),
+            LinearAuth::personal_api_key(TEST_API_KEY),
+            Duration::from_secs(5),
+        )
+        .expect("graphql"),
+    );
+    let store = Arc::new(InMemorySyncStore::new());
+    let (notif_tx, mut notif_rx) = mpsc::channel(32);
+    let sync_cfg = LinearSyncConfig {
+        dispatch_actor_id: Some("app-dispatch".into()),
+        ..Default::default()
+    };
+    let engine = LinearSyncEngine::new(sync_cfg, graphql, Arc::clone(&store))
+        .expect("engine")
+        .with_notifications(notif_tx);
+
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_ws").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-ws", None)
+        .await
+        .expect("enroll");
+
+    // Seed 4 tickets + active running executions.
+    let tkt_echo = make_ticket(
+        &org,
+        "tkt_echo",
+        Some("lin-echo"),
+        TicketStage::Ready,
+        TicketKind::Code,
+    );
+    let tkt_move = make_ticket(
+        &org,
+        "tkt_move",
+        Some("lin-ext-move"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    let tkt_delegate = make_ticket(
+        &org,
+        "tkt_delegate",
+        Some("lin-ext-delegate"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    let tkt_assignee = make_ticket(
+        &org,
+        "tkt_assignee",
+        Some("lin-ext-assignee"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    for t in [&tkt_echo, &tkt_move, &tkt_delegate, &tkt_assignee] {
+        store.insert_ticket(t.clone());
+    }
+    store.insert_execution(make_running_execution(&org, "exec_echo", "tkt_echo"));
+    store.insert_execution(make_running_execution(&org, "exec_move", "tkt_move"));
+    store.insert_execution(make_running_execution(
+        &org,
+        "exec_delegate",
+        "tkt_delegate",
+    ));
+    store.insert_execution(make_running_execution(
+        &org,
+        "exec_assignee",
+        "tkt_assignee",
+    ));
+    engine.register_ticket_assignment(
+        "lin-ext-assignee",
+        TicketAssignmentExpectation {
+            expected_delegate_id: Some("app-dispatch".into()),
+            expected_assignee_id: Some("user-original".into()),
+        },
+    );
+
+    // Start live WebSocket subscription client bridged into LinearSyncEngine.
+    let mut sub_cfg =
+        LinearSubscriptionConfig::new(LinearAuth::personal_api_key(TEST_API_KEY)).expect("sub cfg");
+    sub_cfg.http_url = format!("{http_base}/graphql");
+    sub_cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    let sub_client = LinearSubscriptionClient::new(sub_cfg).expect("sub client");
+
+    let (event_tx, event_rx) = mpsc::channel(32);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let sub_task = tokio::spawn(async move {
+        sub_client
+            .run_with_reconnect(
+                vec![SubscriptionOperation::new(
+                    "issue-updated",
+                    "subscription { issueUpdated { id updatedAt state { id name type } assignee { id } delegate { id } team { id } title } }",
+                )],
+                event_tx,
+                cmd_rx,
+                None,
+                None,
+                Some(0),
+            )
+            .await
+            .expect("sub runner")
+    });
+    let bridge_engine = engine.clone();
+    let bridge_task =
+        tokio::spawn(async move { bridge_engine.run_event_stream(event_rx).await.unwrap() });
+
+    tokio::time::timeout(Duration::from_secs(5), ws_ready.notified())
+        .await
+        .expect("ws subscribed");
+
+    // Push Dispatch's own outbound stage transition (`Ready -> InProgress`), then release WS frames.
+    let pushed = engine
+        .push_stage_transition(&org, &team, &tkt_echo.id, TicketStage::InProgress)
+        .await
+        .expect("outbound push");
+    assert!(matches!(
+        pushed,
+        OutboundSyncOutcome::Pushed {
+            stage: TicketStage::InProgress,
+            ..
+        }
+    ));
+    release_ws_frames.notify_one();
+
+    // Wait for all 3 ExternalStopTriggered notifications (move, delegate, assignee).
+    let mut external_stops = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while external_stops.len() < 3 {
+            if let Some(SyncNotification::ExternalStopTriggered(stop)) = notif_rx.recv().await {
+                external_stops.push(stop);
+            }
+        }
+    })
+    .await
+    .expect("receive 3 external stop notifications");
+
+    cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    let _ = sub_task.await.expect("join sub");
+    let processed = bridge_task.await.expect("join bridge");
+    ws_server.await.expect("join ws server");
+    assert_eq!(processed, 4);
+
+    // 1. Echoed outbound transition did NOT trigger Stop Ticket, and title metadata still synced.
+    assert!(store.get_ticket_stop(&org, &tkt_echo.id).is_none());
+    assert_eq!(
+        store.list_executions_for_ticket(&org, &tkt_echo.id)[0].outcome(),
+        ExecutionOutcome::Running
+    );
+    assert_eq!(
+        store.get_ticket_sync(&org, &tkt_echo.id).unwrap().title,
+        "Echoed title update"
+    );
+
+    // 2. External stage move out of InProgress triggered Stop Ticket + local stage update to Ready.
+    assert!(store.get_ticket_stop(&org, &tkt_move.id).is_some());
+    let move_exec = &store.list_executions_for_ticket(&org, &tkt_move.id)[0];
+    assert_eq!(move_exec.outcome(), ExecutionOutcome::Cancelling);
+    assert_eq!(move_exec.stop_requested(), Some(StopScope::Ticket));
+    assert_eq!(
+        store
+            .get_ticket_sync(&org, &tkt_move.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Ready
+    );
+    assert!(external_stops.iter().any(|s| {
+        s.ticket_id == tkt_move.id
+            && matches!(
+                s.reason,
+                ExternalStopReason::StageMovedOutOfInProgress {
+                    previous: TicketStage::InProgress,
+                    observed: TicketStage::Ready,
+                    ..
+                }
+            )
+    }));
+
+    // 3. External delegate reassignment mid-run triggered Stop Ticket.
+    assert!(store.get_ticket_stop(&org, &tkt_delegate.id).is_some());
+    assert_eq!(
+        store.list_executions_for_ticket(&org, &tkt_delegate.id)[0].outcome(),
+        ExecutionOutcome::Cancelling
+    );
+    assert!(external_stops.iter().any(|s| {
+        s.ticket_id == tkt_delegate.id
+            && matches!(s.reason, ExternalStopReason::DelegateReassigned { .. })
+    }));
+
+    // 4. External assignee reassignment mid-run triggered Stop Ticket.
+    assert!(store.get_ticket_stop(&org, &tkt_assignee.id).is_some());
+    assert_eq!(
+        store.list_executions_for_ticket(&org, &tkt_assignee.id)[0].outcome(),
+        ExecutionOutcome::Cancelling
+    );
+    assert!(external_stops.iter().any(|s| {
+        s.ticket_id == tkt_assignee.id
+            && matches!(s.reason, ExternalStopReason::AssigneeReassigned { .. })
+    }));
+}
+
+#[tokio::test]
+async fn outage_pauses_dispatch_buffers_coalesced_mutations_and_reconciles_conflicts_on_reconnect()
+{
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::new());
+    let store = Arc::new(InMemorySyncStore::new());
+    graphql.set_team_states("lin-team-outage", standard_five_states());
+
+    let (notif_tx, mut notif_rx) = mpsc::channel(32);
+    let cfg = LinearSyncConfig {
+        outage_queue_capacity: 2,
+        outage_overflow_policy: OutageOverflowPolicy::RejectNew,
+        catchup_overlap: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let engine = LinearSyncEngine::new(cfg, Arc::clone(&graphql), Arc::clone(&store))
+        .expect("engine")
+        .with_notifications(notif_tx);
+
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_outage").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-outage", None)
+        .await
+        .expect("enroll");
+
+    assert_eq!(engine.health(), SyncHealth::Healthy);
+    assert!(engine.can_dispatch_new_work());
+
+    let pre_outage_ts = Utc::now() - ChronoDuration::seconds(2);
+    let tkt_inflight = make_ticket(
+        &org,
+        "tkt_inflight",
+        Some("lin-inflight"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    let tkt_buffered = make_ticket(
+        &org,
+        "tkt_buffered",
+        Some("lin-buffered"),
+        TicketStage::Backlog,
+        TicketKind::Code,
+    );
+    let tkt_conflict = make_ticket(
+        &org,
+        "tkt_conflict",
+        Some("lin-conflict"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    let tkt_overflow = make_ticket(
+        &org,
+        "tkt_overflow",
+        Some("lin-overflow"),
+        TicketStage::Backlog,
+        TicketKind::Code,
+    );
+    for t in [&tkt_inflight, &tkt_buffered, &tkt_conflict, &tkt_overflow] {
+        store.insert_ticket(t.clone());
+    }
+    store.insert_execution(make_running_execution(
+        &org,
+        "exec_inflight",
+        "tkt_inflight",
+    ));
+    store.insert_execution(make_running_execution(
+        &org,
+        "exec_conflict",
+        "tkt_conflict",
+    ));
+
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-inflight".into(),
+        team_id: Some("lin-team-outage".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: Some("In Progress".into()),
+        state_type: Some("started".into()),
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Inflight".into()),
+        description: Some("Initial description".into()),
+        updated_at: pre_outage_ts,
+    });
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-buffered".into(),
+        team_id: Some("lin-team-outage".into()),
+        project_id: None,
+        state_id: Some("st-backlog".into()),
+        state_name: Some("Backlog".into()),
+        state_type: Some("backlog".into()),
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Buffered".into()),
+        description: Some("Initial description".into()),
+        updated_at: pre_outage_ts,
+    });
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-conflict".into(),
+        team_id: Some("lin-team-outage".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: Some("In Progress".into()),
+        state_type: Some("started".into()),
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Conflict".into()),
+        description: Some("Initial description".into()),
+        updated_at: pre_outage_ts,
+    });
+
+    // Simulate Linear outage: transient transport error automatically marks sync Degraded
+    // and buffers the first mutation, pausing new dispatch admission without stopping in-flight runs.
+    graphql.set_outage(Some("connection reset by peer"));
+    let first_out = engine
+        .push_stage_transition(&org, &team, &tkt_buffered.id, TicketStage::Ready)
+        .await
+        .expect("buffer after transient outage");
+    assert!(matches!(
+        first_out,
+        OutboundSyncOutcome::BufferedAfterTransientFailure {
+            stage: TicketStage::Ready,
+            coalesced: false,
+            ..
+        }
+    ));
+    assert_eq!(engine.health(), SyncHealth::Degraded);
+    assert!(!engine.can_dispatch_new_work());
+    assert_eq!(engine.buffered_outbound_count(), 1);
+
+    // Already-authorized in-flight execution must NOT be stopped by a transport outage.
+    assert!(store.get_ticket_stop(&org, &tkt_inflight.id).is_none());
+    assert_eq!(
+        store.list_executions_for_ticket(&org, &tkt_inflight.id)[0].outcome(),
+        ExecutionOutcome::Running
+    );
+
+    // Second local transition on the same ticket coalesces in-place (still 1 queue slot!).
+    let coalesced_out = engine
+        .push_stage_transition(&org, &team, &tkt_buffered.id, TicketStage::InProgress)
+        .await
+        .expect("coalesce buffered mutation");
+    assert!(matches!(
+        coalesced_out,
+        OutboundSyncOutcome::BufferedDuringOutage {
+            stage: TicketStage::InProgress,
+            coalesced: true,
+            ..
+        }
+    ));
+    assert_eq!(engine.buffered_outbound_count(), 1);
+
+    // Local transition on `tkt_conflict` fills slot 2 of 2 (`InProgress -> InReview`).
+    let conflict_buf = engine
+        .push_stage_transition(&org, &team, &tkt_conflict.id, TicketStage::InReview)
+        .await
+        .expect("buffer conflict ticket");
+    assert!(matches!(
+        conflict_buf,
+        OutboundSyncOutcome::BufferedDuringOutage {
+            stage: TicketStage::InReview,
+            coalesced: false,
+            ..
+        }
+    ));
+    assert_eq!(engine.buffered_outbound_count(), 2);
+
+    // Third distinct ticket hits bounded capacity (2) under RejectNew backpressure policy.
+    let overflow_err = engine
+        .push_stage_transition(&org, &team, &tkt_overflow.id, TicketStage::Ready)
+        .await
+        .expect_err("bounded outage queue must reject overflow");
+    assert!(matches!(
+        overflow_err,
+        LinearBidirectionalError::OutageQueueFull { capacity: 2 }
+    ));
+
+    // Meanwhile during the outage, a human externally moves `lin-conflict` to Backlog in Linear!
+    let outage_external_ts = Utc::now();
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-conflict".into(),
+        team_id: Some("lin-team-outage".into()),
+        project_id: None,
+        state_id: Some("st-backlog".into()),
+        state_name: Some("Backlog".into()),
+        state_type: Some("backlog".into()),
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Conflict".into()),
+        description: Some("Initial description".into()),
+        updated_at: outage_external_ts,
+    });
+
+    // Restore Linear connectivity and run reconnect reconciliation.
+    graphql.set_outage(None::<String>);
+    let report = engine
+        .reconcile_after_reconnect(Some(pre_outage_ts))
+        .await
+        .expect("reconcile after reconnect");
+
+    assert_eq!(engine.health(), SyncHealth::Healthy);
+    assert!(engine.can_dispatch_new_work());
+    assert_eq!(engine.buffered_outbound_count(), 0);
+
+    // 1. `tkt_buffered` flushed cleanly (coalesced Backlog -> InProgress pushed once!).
+    assert_eq!(report.outbound_flushed, 1);
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-buffered")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-in-progress")
+    );
+
+    // 2. `tkt_conflict` detected the external edit during the outage, preserved Linear's Backlog
+    //    state instead of overwriting it, reconciled local state to Backlog, and triggered Stop Ticket!
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].ticket_id, tkt_conflict.id);
+    assert_eq!(report.conflicts[0].buffered_target, TicketStage::InReview);
+    assert_eq!(report.conflicts[0].external_stage, TicketStage::Backlog);
+    assert!(report.conflicts[0].external_stop.is_some());
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-conflict")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-backlog")
+    );
+    assert_eq!(
+        store
+            .get_ticket_sync(&org, &tkt_conflict.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Backlog
+    );
+    assert!(store.get_ticket_stop(&org, &tkt_conflict.id).is_some());
+    assert_eq!(
+        store.list_executions_for_ticket(&org, &tkt_conflict.id)[0].outcome(),
+        ExecutionOutcome::Cancelling
+    );
+
+    // 3. `tkt_inflight` remained running undisturbed throughout outage and recovery.
+    assert!(store.get_ticket_stop(&org, &tkt_inflight.id).is_none());
+    assert_eq!(
+        store.list_executions_for_ticket(&org, &tkt_inflight.id)[0].outcome(),
+        ExecutionOutcome::Running
+    );
+
+    // Verify health transition notifications observed Healthy -> Degraded -> Reconciling -> Healthy.
+    let mut health_transitions = Vec::new();
+    let mut saw_conflict_notif = false;
+    while let Ok(notif) = notif_rx.try_recv() {
+        match notif {
+            SyncNotification::HealthChanged {
+                previous, current, ..
+            } => health_transitions.push((previous, current)),
+            SyncNotification::OutageConflictDetected { ticket_id, .. }
+                if ticket_id == tkt_conflict.id =>
+            {
+                saw_conflict_notif = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_conflict_notif);
+    assert_eq!(
+        health_transitions,
+        vec![
+            (SyncHealth::Healthy, SyncHealth::Degraded),
+            (SyncHealth::Degraded, SyncHealth::Reconciling),
+            (SyncHealth::Reconciling, SyncHealth::Healthy),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn code_ticket_external_jump_to_done_still_triggers_stop_ticket_without_bypassing_review_gate()
+ {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::new());
+    let store = Arc::new(InMemorySyncStore::new());
+    graphql.set_team_states("lin-team-gate", standard_five_states());
+
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig::default(),
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_gate").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-gate", None)
+        .await
+        .expect("enroll");
+
+    let tkt = make_ticket(
+        &org,
+        "tkt_code_gate",
+        Some("lin-code-gate"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt.clone());
+    store.insert_execution(make_running_execution(&org, "exec_gate", "tkt_code_gate"));
+
+    let now = Utc::now();
+    let external_done = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-code-gate",
+            now,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-code-gate".into(),
+        created_at: None,
+        updated_at: now,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: now,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-gate".into()),
+            state_id: Some("st-done".into()),
+            ..Default::default()
+        }),
+    };
+
+    let outcome = engine
+        .handle_inbound_event(&external_done)
+        .await
+        .expect("handle external done");
+    match outcome {
+        InboundSyncOutcome::Applied {
+            current_stage,
+            external_stop,
+            stage_update_rejected,
+            ..
+        } => {
+            assert_eq!(current_stage, TicketStage::InProgress);
+            assert!(external_stop.is_some());
+            assert!(stage_update_rejected.is_some());
+        }
+        other => panic!("expected Applied with stop + rejection, got {other:?}"),
+    }
+
+    assert!(store.get_ticket_stop(&org, &tkt.id).is_some());
+    assert_eq!(
+        store.list_executions_for_ticket(&org, &tkt.id)[0].outcome(),
+        ExecutionOutcome::Cancelling
+    );
+}
+
+#[tokio::test]
+async fn mismatched_name_single_root_envelope_resubscribe_recovers_live_observed_resource() {
+    let t1 = "2026-06-01T10:00:00Z";
+    let t2 = "2026-06-01T10:01:00Z";
+
+    let http_router = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| async move {
+            let query = body
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if query.contains("DispatchCatchUpComments") {
+                Json(json!({
+                    "data": {
+                        "comments": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                { "id": "cmt-recovered-from-mismatched-op", "createdAt": t2, "updatedAt": t2 }
+                            ]
+                        }
+                    }
+                }))
+            } else if query.contains("DispatchCatchUpIssues") {
+                Json(json!({
+                    "data": {
+                        "issues": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        }
+                    }
+                }))
+            } else {
+                Json(json!({
+                    "data": {
+                        "projects": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        }
+                    }
+                }))
+            }
+        }),
+    );
+    let http_base = spawn_http_mock(http_router).await;
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("addr");
+    let ws_server = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(stream, accept_graphql_ws_callback(TEST_API_KEY))
+            .await
+            .expect("upgrade");
+        let _ = ws.next().await; // connection_init
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::ConnectionAck { payload: None })
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await; // subscribe
+
+        // Deliver a live `Comment` envelope on a subscription whose root field name looks like
+        // `issueEnvelope` (`ResourceKind::Issue`), then terminate with `Complete` to trigger an
+        // in-session resubscribe.
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Next {
+                id: "custom-envelope".into(),
+                payload: json!({
+                    "data": {
+                        "issueEnvelope": {
+                            "action": "create",
+                            "type": "Comment",
+                            "data": {
+                                "id": "cmt-live-1",
+                                "createdAt": t1,
+                                "updatedAt": t1
+                            }
+                        }
+                    }
+                }),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&ServerMessage::Complete {
+                id: "custom-envelope".into(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let resub = ws.next().await.expect("resub").expect("frame");
+        let resub_val: Value = serde_json::from_str(resub.to_text().unwrap()).unwrap();
+        assert_eq!(resub_val["type"], "subscribe");
+
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let mut cfg =
+        LinearSubscriptionConfig::new(LinearAuth::personal_api_key(TEST_API_KEY)).expect("cfg");
+    cfg.http_url = format!("{http_base}/graphql");
+    cfg.ws_url = format!("ws://{ws_addr}/graphql");
+    cfg.catchup_overlap = Duration::ZERO;
+
+    let http_client = LinearHttpClient::new(
+        cfg.http_url.clone(),
+        cfg.auth.clone(),
+        Duration::from_secs(5),
+    )
+    .expect("http");
+    let ws_client = LinearSubscriptionClient::new(cfg).expect("ws");
+    let (event_tx, mut event_rx) = mpsc::channel(8);
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+
+    let runner = tokio::spawn(async move {
+        ws_client
+            .run_with_reconnect(
+                vec![SubscriptionOperation::new(
+                    "custom-envelope",
+                    "subscription { issueEnvelope { action type data { id createdAt updatedAt } } }",
+                )],
+                event_tx,
+                cmd_rx,
+                None,
+                Some(http_client),
+                Some(0),
+            )
+            .await
+            .expect("runner")
+    });
+
+    let live = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.resource, ResourceKind::Comment);
+    assert_eq!(live.entity_id, "cmt-live-1");
+
+    // Because live-observed `ResourceKind::Comment` was unioned into `inferred_resubscribe_resources`,
+    // the in-session resubscribe triggers HTTP catch-up for `comments` too!
+    let recovered = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("catchup comment recovered")
+        .expect("event");
+    assert_eq!(recovered.resource, ResourceKind::Comment);
+    assert_eq!(recovered.entity_id, "cmt-recovered-from-mismatched-op");
+    assert_eq!(recovered.source, EventSource::CatchUpQuery);
+
+    cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    let metrics = runner.await.expect("join runner");
+    ws_server.await.expect("join server");
+    assert_eq!(metrics.connections_established, 1);
+    assert_eq!(metrics.catchup_events_delivered, 1);
+}
+
+#[tokio::test]
+async fn reqwest_graphql_client_hydrates_slim_inbound_events_and_reconciles_catchup_over_http() {
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let now_http = now_str.clone();
+
+    let app = Router::new().route(
+        "/graphql",
+        post(move |Json(body): Json<Value>| {
+            let ts = now_http.clone();
+            async move {
+                let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+                if query.contains("DispatchTeamWorkflowStates") {
+                    Json(json!({
+                        "data": {
+                            "team": {
+                                "id": "lin-team-http",
+                                "states": {
+                                    "nodes": [
+                                        { "id": "st-b", "name": "Backlog", "type": "backlog", "position": 0.0 },
+                                        { "id": "st-r", "name": "Ready", "type": "unstarted", "position": 1.0 },
+                                        { "id": "st-p", "name": "In Progress", "type": "started", "position": 2.0 },
+                                        { "id": "st-blk", "name": "Blocked", "type": "started", "position": 2.5 },
+                                        { "id": "st-v", "name": "In Review", "type": "started", "position": 3.0 },
+                                        { "id": "st-d", "name": "Done", "type": "completed", "position": 4.0 }
+                                    ]
+                                }
+                            }
+                        }
+                    }))
+                } else if query.contains("DispatchGetIssue") {
+                    let id = body
+                        .pointer("/variables/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("lin-slim");
+                    Json(json!({
+                        "data": {
+                            "issue": {
+                                "id": id,
+                                "title": "Hydrated Title",
+                                "description": "Hydrated Description",
+                                "updatedAt": ts,
+                                "team": { "id": "lin-team-http" },
+                                "state": { "id": "st-r", "name": "Ready", "type": "unstarted" },
+                                "assignee": null,
+                                "delegate": null,
+                                "project": null
+                            }
+                        }
+                    }))
+                } else if query.contains("DispatchCatchUpIssues") {
+                    Json(json!({
+                        "data": {
+                            "issues": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [
+                                    {
+                                        "id": "lin-catchup-http",
+                                        "createdAt": ts,
+                                        "updatedAt": ts,
+                                        "team": { "id": "lin-team-http" },
+                                        "state": { "id": "st-blk", "name": "Blocked", "type": "started" },
+                                        "assignee": null,
+                                        "delegate": null,
+                                        "project": null
+                                    }
+                                ]
+                            }
+                        }
+                    }))
+                } else {
+                    Json(json!({ "errors": [{ "message": "unexpected query" }] }))
+                }
+            }
+        }),
+    );
+    let http_base = spawn_http_mock(app).await;
+
+    let graphql = Arc::new(
+        ReqwestLinearGraphqlClient::new(
+            format!("{http_base}/graphql"),
+            LinearAuth::personal_api_key(TEST_API_KEY),
+            Duration::from_secs(5),
+        )
+        .expect("graphql client"),
+    );
+    let store = Arc::new(InMemorySyncStore::new());
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig::default(),
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_http").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-http", None)
+        .await
+        .expect("enroll");
+
+    let tkt_slim = make_ticket(
+        &org,
+        "tkt_slim",
+        Some("lin-slim"),
+        TicketStage::Backlog,
+        TicketKind::Code,
+    );
+    let tkt_catchup = make_ticket(
+        &org,
+        "tkt_catchup",
+        Some("lin-catchup-http"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt_slim.clone());
+    store.insert_ticket(tkt_catchup.clone());
+    store.insert_execution(make_running_execution(
+        &org,
+        "exec_catchup_http",
+        "tkt_catchup",
+    ));
+
+    // Slim subscription event omits `issue` fields -> engine hydrates via GraphQL `issue(id)`.
+    let slim_event = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(ResourceKind::Issue, "lin-slim", now),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-slim".into(),
+        created_at: None,
+        updated_at: now,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: now,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "updatedAt".into()],
+        issue: None,
+    };
+    let outcome = engine
+        .handle_inbound_event(&slim_event)
+        .await
+        .expect("hydrate slim event");
+    assert!(matches!(
+        outcome,
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::Ready,
+            metadata_updated: true,
+            ..
+        }
+    ));
+    let updated_slim = store.get_ticket_sync(&org, &tkt_slim.id).unwrap();
+    assert_eq!(updated_slim.title, "Hydrated Title");
+    assert_eq!(updated_slim.workflow.stage(), TicketStage::Ready);
+
+    // Reconnect catch-up over HTTP GraphQL recovers external Blocked transition and triggers Stop Ticket.
+    engine.mark_degraded("simulated reconnect");
+    let report = engine
+        .reconcile_after_reconnect(Some(now - ChronoDuration::seconds(1)))
+        .await
+        .expect("http catchup reconcile");
+    assert_eq!(report.catchup_events_fetched, 1);
+    assert_eq!(report.external_stops.len(), 1);
+    assert_eq!(engine.health(), SyncHealth::Healthy);
+    let blocked_ticket = store.get_ticket_sync(&org, &tkt_catchup.id).unwrap();
+    assert_eq!(blocked_ticket.workflow.stage(), TicketStage::Blocked);
+    assert_eq!(
+        blocked_ticket.workflow.blocker().unwrap().prior_stage,
+        TicketStage::InProgress
+    );
+    assert!(store.get_ticket_stop(&org, &tkt_catchup.id).is_some());
+}

@@ -24,8 +24,8 @@ use super::{
     AgentSessionSchemaReport, BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache,
     EventSource, GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig,
     LinearSyncError, NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage,
-    SubscribePayload, is_create_action, is_prompted_action, json_field_shape,
-    redact_secret_occurrences,
+    SubscribePayload, extract_issue_event_snapshot, is_create_action, is_prompted_action,
+    json_field_shape, redact_secret_occurrences,
 };
 
 const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
@@ -907,6 +907,7 @@ impl LinearSubscriptionClient {
             .cloned()
             .map(|op| (op.id.clone(), op))
             .collect();
+        let mut observed_op_resources: HashMap<String, HashSet<ResourceKind>> = HashMap::new();
         let io_timeout = self.control_io_timeout();
         let raw_secret = self.config.auth.raw_secret();
         // Tracks `AgentSession` entity IDs whose live creation was already delivered on `event_tx`,
@@ -1528,6 +1529,16 @@ impl LinearSubscriptionClient {
                                             &payload,
                                             observed_at,
                                         );
+                                        if op_map.contains_key(&id) {
+                                            let observed = observed_op_resources
+                                                .entry(id.clone())
+                                                .or_default();
+                                            for item in &extracted {
+                                                if item.event.resource != ResourceKind::Unknown {
+                                                    observed.insert(item.event.resource);
+                                                }
+                                            }
+                                        }
                                         if live_pending_count.saturating_add(extracted.len())
                                             > MAX_PENDING_LIVE_DELIVERY
                                         {
@@ -1585,6 +1596,7 @@ impl LinearSubscriptionClient {
                                                 if catchup_enabled {
                                                     let affected = inferred_resubscribe_resources(
                                                         op_map.get(&id),
+                                                        observed_op_resources.get(&id),
                                                         tracked_resources,
                                                     );
                                                     if !affected.is_empty() {
@@ -1630,6 +1642,7 @@ impl LinearSubscriptionClient {
                                                 if catchup_enabled {
                                                     let affected = inferred_resubscribe_resources(
                                                         op_map.get(&id),
+                                                        observed_op_resources.get(&id),
                                                         tracked_resources,
                                                     );
                                                     if !affected.is_empty() {
@@ -2529,13 +2542,15 @@ fn extract_subscription_events_detailed(
             .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
             .map(|dt| dt.with_timezone(&Utc));
 
-        let server_timestamp = entity
+        let parsed_updated_at = entity
             .get("updatedAt")
             .and_then(Value::as_str)
             .or_else(|| obj.get("updatedAt").and_then(Value::as_str))
             .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-            .or(created_at);
+            .map(|dt| dt.with_timezone(&Utc));
+
+        let has_updated_at = parsed_updated_at.is_some();
+        let server_timestamp = parsed_updated_at.or(created_at);
 
         let has_server_timestamp = server_timestamp.is_some();
         let updated_at = server_timestamp.unwrap_or(observed_at);
@@ -2571,6 +2586,9 @@ fn extract_subscription_events_detailed(
         if shape_value.as_object().is_none_or(|m| m.is_empty()) {
             shape_value = value.clone();
         }
+        let issue = (resource == ResourceKind::Issue)
+            .then(|| extract_issue_event_snapshot(&Value::Object(entity.clone())))
+            .flatten();
 
         events.push(ExtractedEvent {
             event: NormalizedLinearEvent {
@@ -2581,9 +2599,11 @@ fn extract_subscription_events_detailed(
                 created_at,
                 updated_at,
                 has_server_timestamp,
+                has_updated_at,
                 observed_at,
                 source: EventSource::Subscription,
                 field_shape: json_field_shape(&shape_value),
+                issue,
             },
             has_server_timestamp,
             secondary_dedupe_key,
@@ -2595,6 +2615,7 @@ fn extract_subscription_events_detailed(
 
 fn inferred_resubscribe_resources(
     op: Option<&SubscriptionOperation>,
+    observed_resources: Option<&HashSet<ResourceKind>>,
     tracked_resources: &[ResourceKind],
 ) -> Vec<ResourceKind> {
     let Some(op) = op else {
@@ -2608,11 +2629,18 @@ fn inferred_resubscribe_resources(
         // query: fall back conservatively to all tracked resources.
         return tracked_resources.to_vec();
     };
-    match classify_resource_name(root_field) {
-        ResourceKind::Unknown => tracked_resources.to_vec(),
-        specific if tracked_resources.contains(&specific) => vec![specific],
-        _ => Vec::new(),
+    let static_kind = classify_resource_name(root_field);
+    if static_kind == ResourceKind::Unknown {
+        return tracked_resources.to_vec();
     }
+    tracked_resources
+        .iter()
+        .copied()
+        .filter(|&kind| {
+            kind == static_kind
+                || observed_resources.is_some_and(|observed| observed.contains(&kind))
+        })
+        .collect()
 }
 
 /// Extracts the single top-level root field name from the target GraphQL subscription operation,
@@ -2646,8 +2674,8 @@ fn extract_single_root_selection_field<'a>(
         if *idx + 2 < len && &bytes[*idx..*idx + 3] == b"\"\"\"" {
             *idx += 3;
             while *idx + 2 < len {
-                if bytes[*idx] == b'\\' && *idx + 3 < len {
-                    *idx += 2;
+                if *idx + 3 < len && &bytes[*idx..*idx + 4] == b"\\\"\"\"" {
+                    *idx += 4;
                     continue;
                 }
                 if &bytes[*idx..*idx + 3] == b"\"\"\"" {
@@ -3919,15 +3947,23 @@ mod tests {
             "subscription { agentActivityCreated { id createdAt } }",
         );
         assert!(
-            inferred_resubscribe_resources(Some(&activity_op), AGENT_SESSION_CATCHUP_RESOURCES)
-                .is_empty()
+            inferred_resubscribe_resources(
+                Some(&activity_op),
+                None,
+                AGENT_SESSION_CATCHUP_RESOURCES
+            )
+            .is_empty()
         );
         let session_op = SubscriptionOperation::new(
             "agent-session-created",
             "subscription { agentSessionCreated { id activities { id } } }",
         );
         assert_eq!(
-            inferred_resubscribe_resources(Some(&session_op), AGENT_SESSION_CATCHUP_RESOURCES),
+            inferred_resubscribe_resources(
+                Some(&session_op),
+                None,
+                AGENT_SESSION_CATCHUP_RESOURCES
+            ),
             vec![ResourceKind::AgentSession]
         );
         let issue_with_nested_project = SubscriptionOperation::new(
@@ -3937,6 +3973,7 @@ mod tests {
         assert_eq!(
             inferred_resubscribe_resources(
                 Some(&issue_with_nested_project),
+                None,
                 CORE_CATCHUP_RESOURCES,
             ),
             vec![ResourceKind::Issue]
@@ -3946,7 +3983,7 @@ mod tests {
             "subscription { issueUpdated { id } commentCreated { id } }",
         );
         assert_eq!(
-            inferred_resubscribe_resources(Some(&multi_root), CORE_CATCHUP_RESOURCES),
+            inferred_resubscribe_resources(Some(&multi_root), None, CORE_CATCHUP_RESOURCES),
             CORE_CATCHUP_RESOURCES.to_vec()
         );
 
@@ -3957,7 +3994,11 @@ mod tests {
             "subscription { issueUpdated { id updatedAt } }",
         );
         assert_eq!(
-            inferred_resubscribe_resources(Some(&misleading_id), AGENT_SESSION_CATCHUP_RESOURCES),
+            inferred_resubscribe_resources(
+                Some(&misleading_id),
+                None,
+                AGENT_SESSION_CATCHUP_RESOURCES
+            ),
             vec![ResourceKind::Issue]
         );
         let leading_fragment = SubscriptionOperation::new(
@@ -3965,7 +4006,7 @@ mod tests {
             "fragment IssueRef on Comment { issue { id } } subscription { commentCreated { ...IssueRef } }",
         );
         assert_eq!(
-            inferred_resubscribe_resources(Some(&leading_fragment), CORE_CATCHUP_RESOURCES),
+            inferred_resubscribe_resources(Some(&leading_fragment), None, CORE_CATCHUP_RESOURCES),
             vec![ResourceKind::Comment]
         );
         let mut multi_op_named = SubscriptionOperation::new(
@@ -3974,7 +4015,7 @@ mod tests {
         );
         multi_op_named.payload.operation_name = Some("WatchComments".into());
         assert_eq!(
-            inferred_resubscribe_resources(Some(&multi_op_named), CORE_CATCHUP_RESOURCES),
+            inferred_resubscribe_resources(Some(&multi_op_named), None, CORE_CATCHUP_RESOURCES),
             vec![ResourceKind::Comment]
         );
         let multi_op_unnamed = SubscriptionOperation::new(
@@ -3982,7 +4023,7 @@ mod tests {
             "query Warmup { issues { id } } subscription WatchComments { commentCreated { id } }",
         );
         assert_eq!(
-            inferred_resubscribe_resources(Some(&multi_op_unnamed), CORE_CATCHUP_RESOURCES),
+            inferred_resubscribe_resources(Some(&multi_op_unnamed), None, CORE_CATCHUP_RESOURCES),
             CORE_CATCHUP_RESOURCES.to_vec()
         );
 
@@ -4114,5 +4155,140 @@ mod tests {
         assert_eq!(typed_events.len(), 1);
         assert_eq!(typed_events[0].resource, ResourceKind::AgentSession);
         assert_eq!(typed_events[0].action, "create");
+    }
+
+    #[test]
+    fn update_payload_with_only_created_at_fails_closed_for_latency_authority() {
+        use crate::linear_subscriptions::AgentSessionLatencyMeasurement;
+
+        let created = DateTime::parse_from_rfc3339("2026-06-01T10:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let observed = created + ChronoDuration::milliseconds(150);
+
+        // Update payload omitting `updatedAt` while supplying `createdAt`:
+        // dedupe/watermarks still use `createdAt` (`has_server_timestamp == true`),
+        // but `has_updated_at == false` so non-creation latency measurements fail closed.
+        let update_only_created = json!({
+            "data": {
+                "agentSessionUpdated": {
+                    "id": "as-upd-only-created",
+                    "createdAt": "2026-06-01T10:00:00.000Z",
+                    "status": "active"
+                }
+            }
+        });
+        let extracted = extract_subscription_events_detailed(
+            "agent-session-updated",
+            &update_only_created,
+            observed,
+        );
+        assert_eq!(extracted.len(), 1);
+        assert!(extracted[0].has_server_timestamp);
+        assert!(extracted[0].event.has_server_timestamp);
+        assert!(!extracted[0].event.has_updated_at);
+        assert_eq!(extracted[0].event.updated_at, created);
+        assert_eq!(extracted[0].event.created_at, Some(created));
+
+        let measurement = AgentSessionLatencyMeasurement::from_event(&extracted[0].event);
+        assert!(!measurement.has_authoritative_timestamp);
+        assert!(!measurement.within_10s_sla);
+
+        // Creation payload with only `createdAt` still has authoritative `createdAt`.
+        let create_only_created = json!({
+            "data": {
+                "agentSessionCreated": {
+                    "id": "as-crt-only-created",
+                    "createdAt": "2026-06-01T10:00:00.000Z",
+                    "status": "pending"
+                }
+            }
+        });
+        let created_extracted = extract_subscription_events_detailed(
+            "agent-session-created",
+            &create_only_created,
+            observed,
+        );
+        assert_eq!(created_extracted.len(), 1);
+        assert!(created_extracted[0].event.has_server_timestamp);
+        assert!(!created_extracted[0].event.has_updated_at);
+        let create_measurement =
+            AgentSessionLatencyMeasurement::from_event(&created_extracted[0].event);
+        assert!(create_measurement.has_authoritative_timestamp);
+        assert!(create_measurement.within_10s_sla);
+    }
+
+    #[test]
+    fn graphql_block_string_escape_matches_spec_section_2_9_4() {
+        // `"""\""""""` contains a single escaped triple-quote followed by closing `"""`.
+        let escaped_close =
+            r#"subscription Watch($note: String = """\"""""" ) { issueUpdated { id } }"#;
+        assert_eq!(
+            extract_single_root_selection_field(escaped_close, None),
+            Some("issueUpdated")
+        );
+
+        // Decoy root field after `\"""` inside a block string must NOT prematurely end the string.
+        let decoy_inside_block = r#"subscription Watch($note: String = """prefix \""" } commentCreated { id } """) { issueUpdated { id } }"#;
+        assert_eq!(
+            extract_single_root_selection_field(decoy_inside_block, None),
+            Some("issueUpdated")
+        );
+
+        // Regular backslashes inside block strings are literal characters, not 2-byte escapes.
+        let literal_backslashes =
+            r#"subscription Watch($p: String = """c:\foo\bar\""") { projectUpdated { id } }"#;
+        // Note: trailing `\"""` is an escaped triple-quote, so the block string is unclosed -> None.
+        assert_eq!(
+            extract_single_root_selection_field(literal_backslashes, None),
+            None
+        );
+
+        let closed_backslashes =
+            r#"subscription Watch($p: String = """c:\foo\bar""") { projectUpdated { id } }"#;
+        assert_eq!(
+            extract_single_root_selection_field(closed_backslashes, None),
+            Some("projectUpdated")
+        );
+    }
+
+    #[test]
+    fn inferred_resubscribe_resources_unions_live_observed_resources_for_mismatched_envelopes() {
+        // Custom single-root envelope whose GraphQL field name suggests `Issue`, but at runtime
+        // delivered `Comment` and `Project` envelope events.
+        let mismatched_op = SubscriptionOperation::new(
+            "custom-envelope",
+            "subscription { issueEnvelope { action type data { id updatedAt } } }",
+        );
+        let observed: HashSet<ResourceKind> =
+            HashSet::from([ResourceKind::Comment, ResourceKind::Project]);
+        assert_eq!(
+            inferred_resubscribe_resources(
+                Some(&mismatched_op),
+                Some(&observed),
+                CORE_CATCHUP_RESOURCES,
+            ),
+            vec![
+                ResourceKind::Issue,
+                ResourceKind::Comment,
+                ResourceKind::Project,
+            ]
+        );
+
+        // Even when static root-field inference maps to an untracked kind (`AgentActivity`),
+        // unioning live-observed `AgentSession` keeps catch-up safe on single-op resubscribe.
+        let activity_named_op = SubscriptionOperation::new(
+            "activity-envelope",
+            "subscription { agentActivityEnvelope { action type data { id updatedAt } } }",
+        );
+        let observed_session: HashSet<ResourceKind> = HashSet::from([ResourceKind::AgentSession]);
+        assert_eq!(
+            inferred_resubscribe_resources(
+                Some(&activity_named_op),
+                Some(&observed_session),
+                AGENT_SESSION_CATCHUP_RESOURCES,
+            ),
+            vec![ResourceKind::AgentSession]
+        );
     }
 }

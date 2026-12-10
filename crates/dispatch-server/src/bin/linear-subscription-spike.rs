@@ -1144,9 +1144,11 @@ mod tests {
             created_at: Some(now),
             updated_at: now,
             has_server_timestamp: true,
+            has_updated_at: true,
             observed_at: now,
             source,
             field_shape: vec!["id".to_string()],
+            issue: None,
         }
     }
 
