@@ -229,13 +229,13 @@ pub(crate) fn sanitize_binary_image(
         _ => unreachable!("handled above"),
     };
 
+    if bounded.overflowed {
+        return Err(StorageError::PayloadTooLarge {
+            actual_bytes: max_binary_bytes.saturating_add(1),
+            max_bytes: max_binary_bytes,
+        });
+    }
     if encode_res.is_err() {
-        if bounded.overflowed {
-            return Err(StorageError::PayloadTooLarge {
-                actual_bytes: max_binary_bytes.saturating_add(1),
-                max_bytes: max_binary_bytes,
-            });
-        }
         return Err(StorageError::BinarySignatureMismatch {
             content_type: media_type.to_string(),
         });
@@ -778,5 +778,23 @@ mod tests {
         dup_alph.extend_from_slice(&10u32.to_le_bytes());
         dup_alph.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0]);
         assert!(!check_webp_no_metadata_or_trailing(&dup_alph));
+    }
+
+    #[test]
+    fn gif_trailer_overflow_at_exact_max_binary_bytes_returns_payload_too_large() {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]));
+        let mut valid_gif = Vec::new();
+        {
+            let mut enc = GifEncoder::new_with_speed(&mut valid_gif, GIF_ENCODE_SPEED);
+            enc.encode_frame(Frame::new(img)).expect("encode 1x1 gif");
+        }
+        // Full re-encoded 1x1 GIF ends with the 1-byte `0x3B` trailer written in `Drop`.
+        let full = sanitize_binary_image(&valid_gif, "image/gif", 4096).expect("sanitize gif");
+        assert_eq!(full.last().copied(), Some(0x3B));
+        // Capping at `full.len() - 1` makes `encode_frame` succeed while `Drop`'s `0x3B` write
+        // sets `bounded.overflowed = true`, which must return `PayloadTooLarge` (never truncated Ok).
+        let err = sanitize_binary_image(&valid_gif, "image/gif", full.len() - 1)
+            .expect_err("GIF trailer overflow must fail with PayloadTooLarge");
+        assert!(matches!(err, StorageError::PayloadTooLarge { .. }));
     }
 }
