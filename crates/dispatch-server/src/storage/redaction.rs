@@ -86,6 +86,8 @@ enum SensitiveJsonField {
     Authorization,
     SensitiveHeader,
     Cookie { is_set_cookie: bool },
+    CookieEntryList,
+    CookieEntryValue,
     CloudCredential,
 }
 
@@ -167,6 +169,70 @@ impl Redactor {
         Ok(self.redact_str(text))
     }
 
+    /// Parses and redacts a JSON document using key-aware structured redaction
+    /// ([`Self::redact_json_value`]), preserving valid JSON formatting and falling back to
+    /// [`Self::redact_str`] if the payload is not valid JSON.
+    pub fn redact_json_str(&self, input: &str) -> RedactionResult {
+        match serde_json::from_str::<Value>(input) {
+            Ok(parsed) => {
+                let (redacted_val, count, categories) = self.redact_json_value(&parsed);
+                if count == 0 {
+                    // Preserve original formatting when nothing needed redaction.
+                    return RedactionResult {
+                        redacted_bytes: input.as_bytes().to_vec(),
+                        redaction_count: 0,
+                        redacted_categories: Vec::new(),
+                    };
+                }
+                match serde_json::to_string(&redacted_val) {
+                    Ok(serialized) => RedactionResult {
+                        redacted_bytes: serialized.into_bytes(),
+                        redaction_count: count,
+                        redacted_categories: categories.into_iter().collect(),
+                    },
+                    Err(_) => self.redact_str(input),
+                }
+            }
+            Err(_) => self.redact_str(input),
+        }
+    }
+
+    /// Redacts newline-delimited JSON (`application/x-ndjson` / `application/ndjson`) line by
+    /// line using structured JSON redaction per valid JSON line, falling back to
+    /// [`Self::redact_str`] for non-JSON lines.
+    pub fn redact_ndjson_str(&self, input: &str) -> RedactionResult {
+        let mut out = String::with_capacity(input.len());
+        let mut total_count = 0usize;
+        let mut categories = BTreeSet::new();
+
+        for segment in input.split_inclusive('\n') {
+            let (line, trailing) = match segment.strip_suffix("\r\n") {
+                Some(stripped) => (stripped, "\r\n"),
+                None => match segment.strip_suffix('\n') {
+                    Some(stripped) => (stripped, "\n"),
+                    None => (segment, ""),
+                },
+            };
+            if line.trim().is_empty() {
+                out.push_str(line);
+            } else {
+                let res = self.redact_json_str(line);
+                total_count += res.redaction_count;
+                categories.extend(res.redacted_categories);
+                let scrubbed = String::from_utf8(res.redacted_bytes)
+                    .expect("redacting valid UTF-8 always yields valid UTF-8");
+                out.push_str(&scrubbed);
+            }
+            out.push_str(trailing);
+        }
+
+        RedactionResult {
+            redacted_bytes: out.into_bytes(),
+            redaction_count: total_count,
+            redacted_categories: categories.into_iter().collect(),
+        }
+    }
+
     /// Recursively redacts all keys and string leaves inside a JSON value while preserving object
     /// field-name context so structured headers and credential fields (for example
     /// `{"Authorization": "opaque_tok"}`, `{"Cookie": "sid=..."}`, `{"client_secret": "..."}`)
@@ -200,17 +266,18 @@ impl Redactor {
                     .collect(),
             ),
             Value::Object(map) => {
-                // Detect HAR-style header/kv objects such as `{"name": "Authorization", "value": "..."}`.
-                let har_ctx = map
-                    .iter()
-                    .find(|(k, _)| {
-                        matches!(
-                            k.trim().to_ascii_lowercase().as_str(),
-                            "name" | "key" | "header"
-                        )
-                    })
-                    .and_then(|(_, v)| v.as_str())
-                    .and_then(classify_sensitive_json_key);
+                // Detect HAR-style header/kv objects such as `{"name": "Authorization", "value": "..."}`,
+                // checking all `name`/`key`/`header` fields rather than stopping at the first key.
+                let har_ctx = map.iter().find_map(|(k, v)| {
+                    if matches!(
+                        k.trim().to_ascii_lowercase().as_str(),
+                        "name" | "key" | "header"
+                    ) {
+                        v.as_str().and_then(classify_sensitive_json_key)
+                    } else {
+                        None
+                    }
+                });
 
                 Value::Object(
                     map.iter()
@@ -220,13 +287,24 @@ impl Redactor {
                             categories.extend(key_res.redacted_categories.iter().copied());
                             let scrubbed_key = String::from_utf8(key_res.redacted_bytes)
                                 .expect("redacting valid UTF-8 always yields valid UTF-8");
-                            let is_har_value = matches!(
-                                k.trim().to_ascii_lowercase().as_str(),
-                                "value" | "values"
-                            );
-                            let child_ctx = classify_sensitive_json_key(k)
-                                .or(if is_har_value { har_ctx } else { None })
-                                .or(field_context);
+                            let lower_k = k.trim().to_ascii_lowercase();
+                            let is_har_value = matches!(lower_k.as_str(), "value" | "values");
+                            let direct_ctx = classify_sensitive_json_key(k).filter(|ctx| {
+                                !(*ctx == SensitiveJsonField::CloudCredential
+                                    && v.as_str().is_some_and(|s| is_unix_pwd_path(k, s)))
+                            });
+                            let child_ctx =
+                                if field_context == Some(SensitiveJsonField::CookieEntryList) {
+                                    if is_har_value {
+                                        Some(SensitiveJsonField::CookieEntryValue)
+                                    } else {
+                                        direct_ctx
+                                    }
+                                } else {
+                                    direct_ctx
+                                        .or(if is_har_value { har_ctx } else { None })
+                                        .or(field_context)
+                                };
                             let scrubbed_val =
                                 self.redact_json_inner(v, child_ctx, total_count, categories);
                             (scrubbed_key, scrubbed_val)
@@ -276,7 +354,14 @@ impl Redactor {
                     REDACTED_PLACEHOLDER.to_string()
                 }
             }
-            Some(SensitiveJsonField::Cookie { is_set_cookie }) => {
+            Some(SensitiveJsonField::Cookie { is_set_cookie: _ })
+            | Some(SensitiveJsonField::CookieEntryList) => {
+                let is_set_cookie = matches!(
+                    field_context,
+                    Some(SensitiveJsonField::Cookie {
+                        is_set_cookie: true
+                    })
+                );
                 let mut spans = Vec::new();
                 self.collect_all_spans(text, &mut spans);
                 collect_cookie_value_spans(text, 0, is_set_cookie, &mut spans);
@@ -285,6 +370,17 @@ impl Redactor {
                 categories.extend(res.redacted_categories.iter().copied());
                 String::from_utf8(res.redacted_bytes)
                     .expect("redacting valid UTF-8 always yields valid UTF-8")
+            }
+            Some(SensitiveJsonField::CookieEntryValue) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER {
+                    return text.to_string();
+                }
+                let general = self.redact_str(text);
+                *total_count += 1;
+                categories.insert(RedactionCategory::CookieHeader);
+                categories.extend(general.redacted_categories.iter().copied());
+                REDACTED_PLACEHOLDER.to_string()
             }
             Some(SensitiveJsonField::SensitiveHeader) => {
                 let trimmed = text.trim();
@@ -393,6 +489,13 @@ fn cred_key_regex_fragment() -> String {
     format!(r"(?:[A-Za-z0-9_-]*[_-])?(?:{suffixes})")
 }
 
+fn is_unix_pwd_path(key: &str, value: &str) -> bool {
+    let trimmed_key = key.trim().trim_matches(|c| c == '"' || c == '\'');
+    let trimmed_val = value.trim();
+    trimmed_key == "PWD"
+        || (trimmed_key.eq_ignore_ascii_case("pwd") && trimmed_val.starts_with('/'))
+}
+
 fn classify_sensitive_json_key(raw_key: &str) -> Option<SensitiveJsonField> {
     let lower = raw_key.trim().to_ascii_lowercase();
     let normalized = lower.replace('-', "_");
@@ -404,6 +507,7 @@ fn classify_sensitive_json_key(raw_key: &str) -> Option<SensitiveJsonField> {
         "set_cookie" => Some(SensitiveJsonField::Cookie {
             is_set_cookie: true,
         }),
+        "cookies" => Some(SensitiveJsonField::CookieEntryList),
         "x_api_key"
         | "x_auth_token"
         | "x_amz_security_token"
@@ -476,14 +580,14 @@ fn collect_pem_private_key_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 
 static AUTH_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(?:proxy-)?authorization"|'(?:proxy-)?authorization'|(?:proxy-)?authorization)(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
+        r#"(?i)(?:"(?:proxy-)?authorization"|'(?:proxy-)?authorization'|(?:proxy-)?authorization)(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted authorization regex")
 });
 
 static AUTH_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(?:proxy-)?authorization\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(?:proxy-)?authorization\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded authorization regex")
 });
@@ -495,14 +599,14 @@ static AUTH_HEADER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static SENSITIVE_HEADER_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)"|'(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)'|(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
+        r#"(?i)(?:"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)"|'(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)'|(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted sensitive header regex")
 });
 
 static SENSITIVE_HEADER_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded sensitive header regex")
 });
@@ -569,7 +673,7 @@ fn scan_token_len(rest: &[u8]) -> usize {
 
 fn looks_like_closing_json_quote(bytes: &[u8], quote_pos: usize) -> bool {
     let mut next = quote_pos + 1;
-    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
         next += 1;
     }
     next >= bytes.len() || matches!(bytes[next], b',' | b'}' | b']')
@@ -853,14 +957,14 @@ fn collect_standalone_bearer_spans(input: &str, spans: &mut Vec<RedactionSpan>) 
 
 static COOKIE_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(set-cookie|cookie)"|'(set-cookie|cookie)'|(set-cookie|cookie))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
+        r#"(?i)(?:"(set-cookie|cookie)"|'(set-cookie|cookie)'|(set-cookie|cookie))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted cookie regex")
 });
 
 static COOKIE_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(set-cookie|cookie)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(set-cookie|cookie)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded cookie regex")
 });
@@ -1234,7 +1338,7 @@ static AWS_SIGV4_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CLOUD_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     let key = cred_key_regex_fragment();
     let pattern = format!(
-        r#"(?i)(?:"{key}"|'{key}'|{key})(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\"|([^\s"',;}}\)>&#\\]+))"#
+        r#"(?i)(?:"{key}"|'{key}'|{key})(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\"|([^\s"',;}}\)>&#\\\{{\[]+))"#
     );
     Regex::new(&pattern).expect("valid cloud assignment regex")
 });
@@ -1242,7 +1346,7 @@ static CLOUD_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CLOUD_ASSIGNMENT_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     let key = cred_key_regex_fragment();
     let pattern = format!(
-        r#"(?i)\\"{key}\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#
+        r#"(?i)\\"{key}\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\nnr]|[^"\\\r\n])+)\\""#
     );
     Regex::new(&pattern).expect("valid double-encoded cloud assignment regex")
 });
@@ -1291,18 +1395,23 @@ fn collect_cloud_credential_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         {
             continue;
         }
+        let raw_key = whole.as_str().split([':', '=']).next().unwrap_or("");
         if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
-            spans.push(RedactionSpan {
-                start: val.start(),
-                end: val.end(),
-                category: RedactionCategory::CloudCredential,
-            });
+            if !is_unix_pwd_path(raw_key, val.as_str()) {
+                spans.push(RedactionSpan {
+                    start: val.start(),
+                    end: val.end(),
+                    category: RedactionCategory::CloudCredential,
+                });
+            }
         } else if let Some(val) = caps.get(4) {
             let text = val.as_str();
-            if !matches!(
-                text.to_ascii_lowercase().as_str(),
-                "true" | "false" | "null"
-            ) {
+            if !is_unix_pwd_path(raw_key, text)
+                && !matches!(
+                    text.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "null"
+                )
+            {
                 spans.push(RedactionSpan {
                     start: val.start(),
                     end: val.end(),
@@ -1312,12 +1421,23 @@ fn collect_cloud_credential_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         }
     }
     for caps in CLOUD_ASSIGNMENT_ESCAPED_JSON_RE.captures_iter(input) {
-        if let Some(val) = caps.get(1) {
-            spans.push(RedactionSpan {
-                start: val.start(),
-                end: val.end(),
-                category: RedactionCategory::CloudCredential,
-            });
+        if let Some(whole) = caps.get(0)
+            && let Some(val) = caps.get(1)
+        {
+            let raw_key = whole
+                .as_str()
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('\\');
+            if !is_unix_pwd_path(raw_key, val.as_str()) {
+                spans.push(RedactionSpan {
+                    start: val.start(),
+                    end: val.end(),
+                    category: RedactionCategory::CloudCredential,
+                });
+            }
         }
     }
 }

@@ -765,7 +765,7 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
         ArtifactStoreOptions {
             max_artifact_bytes: 2048,
             max_binary_artifact_bytes: 1024,
-            extra_secrets: Vec::new(),
+            ..ArtifactStoreOptions::default()
         },
     )
     .expect("store with strict bounds");
@@ -1042,6 +1042,50 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
                 ArtifactKind::FinalEvidence,
                 "anmf-exif.webp",
                 ArtifactPayload::binary(webp_anmf_exif, "image/webp"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // Multi-frame GIF (two 0x2C descriptors) and animated WebP (ANIM/ANMF) must be rejected.
+    let mut multiframe_gif = minimal_valid_gif();
+    // Insert a second 0x2C descriptor right before the 0x3B trailer.
+    let trailer = multiframe_gif.pop().unwrap();
+    let frame_copy = multiframe_gif[13..].to_vec();
+    multiframe_gif.extend_from_slice(&frame_copy);
+    multiframe_gif.push(trailer);
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "anim.gif",
+                ArtifactPayload::binary(multiframe_gif, "image/gif"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // Huge 8192x8000 Luma8 PNG header (>64 MiB when expanded to RGBA8) must fail pre-decode dimension check.
+    let mut bomb_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut bomb_ihdr = [0u8; 13];
+    bomb_ihdr[0..4].copy_from_slice(&8192u32.to_be_bytes());
+    bomb_ihdr[4..8].copy_from_slice(&8000u32.to_be_bytes());
+    bomb_ihdr[8] = 8; // bit depth
+    bomb_ihdr[9] = 0; // Luma8
+    bomb_png.extend_from_slice(&png_chunk(b"IHDR", &bomb_ihdr));
+    bomb_png.extend_from_slice(&png_chunk(
+        b"IDAT",
+        &[0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01],
+    ));
+    bomb_png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "bomb.png",
+                ArtifactPayload::binary(bomb_png, "image/png"),
             ))
             .await,
         Err(StorageError::BinarySignatureMismatch { .. })
@@ -1643,4 +1687,126 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
     assert!(!google_str.contains("AIza"));
     assert!(google_str.contains("-us-east1"));
     assert!(google_str.contains("-end"));
+
+    // 12. Structured JSON/NDJSON artifact payloads run key-aware redaction (HAR headers, HAR 1.2
+    //     cookies, nested sensitive objects) and stay valid JSON.
+    let json_har_payload = json!({
+        "headers": [
+            { "key": "h1", "name": "Authorization", "value": "opaque_har_body_secret" },
+            { "name": "X-Api-Key", "value": "opaque_har_xapi" }
+        ],
+        "cookies": [
+            { "name": "session_id", "value": "opaque_har_cookie_val", "path": "/" }
+        ],
+        "client_secret": { "value": "nested_body_secret" }
+    })
+    .to_string();
+    let stored_har = store
+        .put_artifact(PutArtifactRequest::new(
+            sample_scope(),
+            ArtifactKind::FinalEvidence,
+            "har.json",
+            ArtifactPayload::json(json_har_payload),
+        ))
+        .await
+        .expect("put structured JSON artifact");
+    let got_har = store
+        .get_artifact(&stored_har.object_key, Some(&stored_har.sha256))
+        .await
+        .expect("get structured JSON artifact");
+    let got_har_str = got_har.as_utf8().unwrap();
+    for secret in [
+        "opaque_har_body_secret",
+        "opaque_har_xapi",
+        "opaque_har_cookie_val",
+        "nested_body_secret",
+    ] {
+        assert!(
+            !got_har_str.contains(secret),
+            "JSON body leaked `{secret}`: {got_har_str}"
+        );
+    }
+    let parsed_har: serde_json::Value =
+        serde_json::from_str(got_har_str).expect("redacted JSON artifact must remain valid JSON");
+    assert_eq!(parsed_har["headers"][0]["value"], "[REDACTED]");
+    assert_eq!(parsed_har["cookies"][0]["name"], "session_id");
+    assert_eq!(parsed_har["cookies"][0]["value"], "[REDACTED]");
+    assert_eq!(parsed_har["cookies"][0]["path"], "/");
+    assert_eq!(parsed_har["client_secret"]["value"], "[REDACTED]");
+
+    let ndjson_payload = format!(
+        "{}\n{}\n",
+        json!({"headers": [{"name": "Authorization", "value": "ndjson_har_secret"}]}),
+        json!({"client_secret": {"value": "ndjson_nested_secret"}})
+    );
+    let stored_ndjson = store
+        .put_artifact(PutArtifactRequest::new(
+            sample_scope(),
+            ArtifactKind::VerboseToolLog,
+            "events.ndjson",
+            ArtifactPayload::ndjson(ndjson_payload),
+        ))
+        .await
+        .expect("put ndjson artifact");
+    let got_ndjson = store
+        .get_artifact(&stored_ndjson.object_key, Some(&stored_ndjson.sha256))
+        .await
+        .expect("get ndjson artifact");
+    let got_ndjson_str = got_ndjson.as_utf8().unwrap();
+    assert!(!got_ndjson_str.contains("ndjson_har_secret"));
+    assert!(!got_ndjson_str.contains("ndjson_nested_secret"));
+    for line in got_ndjson_str.lines() {
+        let _: serde_json::Value =
+            serde_json::from_str(line).expect("each redacted NDJSON line must be valid JSON");
+    }
+
+    // 13. Single-backslash JSON escapes (`\t`, `\u0041`, `\/`) inside `\"...\"` values.
+    let single_esc_cases = [
+        (r#"{"stderr":"export API_KEY=\"tok\t123\""}"#, "tok"),
+        (
+            r#"{"stderr":"Authorization: \"opaque\tsecret\""}"#,
+            "opaque",
+        ),
+        (
+            r#"{"stderr":"X-Api-Key: \"key\u0041secret\""}"#,
+            "u0041secret",
+        ),
+        (
+            r#"{"stderr":"Cookie: \"sid=ck_secret;\ttheme=dark\""}"#,
+            "ck_secret",
+        ),
+    ];
+    for (raw, needle) in single_esc_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(needle),
+            "single-backslash escape case leaked `{needle}`: {text}"
+        );
+        let _: serde_json::Value =
+            serde_json::from_str(text).expect("redacted JSON must remain valid");
+    }
+
+    // 14. Pretty-printed JSON with empty `Authorization: Digest username=` before newline + `}`.
+    let pretty_empty_digest = "{\n  \"log\": \"Authorization: Digest username=\"\n}";
+    let pretty_out = redactor.redact_str(pretty_empty_digest);
+    let pretty_parsed: serde_json::Value = serde_json::from_str(pretty_out.redacted_str().unwrap())
+        .expect("pretty-printed empty Digest JSON must remain valid JSON");
+    assert!(pretty_parsed["log"].is_string());
+
+    // 15. Unix working-directory `PWD=/workspace` and `pwd: /app` are preserved while actual
+    //     password assignments (`pwd=secret123`, `DB_PWD=secret456`) are still scrubbed.
+    let pwd_log = "PWD=/workspace\npwd: /app\npwd=my_plain_pwd_1\nDB_PWD=my_db_pwd_2\n";
+    let pwd_out = redactor.redact_str(pwd_log);
+    let pwd_str = pwd_out.redacted_str().unwrap();
+    assert!(
+        pwd_str.contains("PWD=/workspace"),
+        "unexpectedly scrubbed PWD: {pwd_str}"
+    );
+    assert!(
+        pwd_str.contains("pwd: /app"),
+        "unexpectedly scrubbed pwd path: {pwd_str}"
+    );
+    assert!(!pwd_str.contains("my_plain_pwd_1"));
+    assert!(!pwd_str.contains("my_db_pwd_2"));
 }
