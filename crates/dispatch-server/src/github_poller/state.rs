@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::Utc;
 use dispatch_core::{
     GitCommitSha, PullRequestRef, ReviewGate, ReviewGateDecision, ReviewGateError, ReviewId,
     ReviewPolicy, ReviewRecord, ReviewVerdict,
@@ -383,34 +384,52 @@ pub(crate) fn reconcile_check_runs(
     })
 }
 
-/// Computes a positive, submission-time-ordered `submitted_seq` for a GitHub review.
+/// Computes a positive, submission-time-ordered `submitted_seq` on a single comparable
+/// timestamp-packed scale (`(millis << 20) | (review.id & 0xF_FFFF)`).
 ///
-/// GitHub allocates `review.id` when a review draft is created rather than when it is submitted,
-/// so deriving `submitted_seq` from `submitted_at` (with a deterministic low-bit tie-breaker from
-/// `review.id`) preserves true chronological submission order even when an older pending draft is
-/// submitted after a newer review. Falls back to `review.id` when `submitted_at` is absent.
-pub(crate) fn derive_submitted_seq(review: &GitHubReview) -> Option<i64> {
+/// - When `submitted_at` is present, its millisecond timestamp is used directly so pending drafts
+///   with lower creation-time IDs cannot sort older than earlier submitted reviews.
+/// - When `submitted_at` is absent:
+///   - `APPROVED` reviews are rejected (`None`) to fail closed rather than risk unlocking with an
+///     undated approval.
+///   - Non-approval reviews (`CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`) use `fallback_millis`
+///     on the exact same scale so an undated change request can never sort older than an existing
+///     timestamped approval.
+pub(crate) fn derive_submitted_seq_with_fallback(
+    review: &GitHubReview,
+    fallback_millis: i64,
+) -> Option<i64> {
     if review.id == 0 {
         return None;
     }
-    if let Some(submitted_at) = review.submitted_at {
-        let millis = submitted_at.timestamp_millis();
-        if millis > 0 && millis <= MAX_SUBMITTED_AT_MILLIS {
-            let seq = ((millis as u64) << SUBMITTED_SEQ_TIEBREAKER_BITS)
-                | (review.id & SUBMITTED_SEQ_TIEBREAKER_MASK);
-            if let Ok(seq_i64) = i64::try_from(seq)
-                && seq_i64 > 0
-            {
-                return Some(seq_i64);
+    let millis = match review.submitted_at {
+        Some(submitted_at) => submitted_at.timestamp_millis(),
+        None => {
+            if matches!(review.parsed_state(), GitHubReviewState::Approved) {
+                return None;
             }
+            fallback_millis
         }
+    };
+    if millis <= 0 || millis > MAX_SUBMITTED_AT_MILLIS {
+        return None;
     }
-    i64::try_from(review.id).ok().filter(|&seq| seq > 0)
+    let seq = ((millis as u64) << SUBMITTED_SEQ_TIEBREAKER_BITS)
+        | (review.id & SUBMITTED_SEQ_TIEBREAKER_MASK);
+    i64::try_from(seq).ok().filter(|&v| v > 0)
 }
 
 /// Maps a single GitHub review DTO to a [`dispatch_core::ReviewRecord`] with deterministic
 /// [`ReviewId`] (`gh-review-{id}`) and positive submission-ordered `submitted_seq`.
 pub fn map_github_review(pr: &PullRequestRef, review: &GitHubReview) -> Option<ReviewRecord> {
+    map_github_review_with_fallback(pr, review, Utc::now().timestamp_millis().max(1))
+}
+
+pub(crate) fn map_github_review_with_fallback(
+    pr: &PullRequestRef,
+    review: &GitHubReview,
+    fallback_millis: i64,
+) -> Option<ReviewRecord> {
     let verdict = match review.parsed_state() {
         GitHubReviewState::Approved => ReviewVerdict::Approve,
         GitHubReviewState::ChangesRequested => ReviewVerdict::RequestChanges,
@@ -418,7 +437,7 @@ pub fn map_github_review(pr: &PullRequestRef, review: &GitHubReview) -> Option<R
         GitHubReviewState::Pending | GitHubReviewState::Other(_) => return None,
     };
 
-    let submitted_seq = derive_submitted_seq(review)?;
+    let submitted_seq = derive_submitted_seq_with_fallback(review, fallback_millis)?;
     let review_id = ReviewId::new(format!("gh-review-{}", review.id)).ok()?;
     let reviewer = review.user.as_ref()?.login.trim();
     if reviewer.is_empty() {
@@ -443,6 +462,17 @@ pub fn map_github_review(pr: &PullRequestRef, review: &GitHubReview) -> Option<R
     .ok()
 }
 
+/// Outcome of reconciling fetched GitHub reviews against the [`ReviewGateStore`].
+#[derive(Debug)]
+pub(crate) struct ReconcileReviewsOutcome {
+    pub event: Option<PullRequestEvent>,
+    pub gate: ReviewGate,
+    /// True when one or more decisive reviews targeted a commit SHA not present in
+    /// `gate.head_history()` while `allow_pretracking_fallback == false`, signaling the poller
+    /// to re-check PR metadata before committing the reviews ETag.
+    pub deferred_unknown_sha: bool,
+}
+
 /// Reconciles freshly fetched GitHub reviews idempotently against `store`, recording new reviews,
 /// revoking previously recorded reviews that transitioned to `DISMISSED`, and skipping filtered
 /// actors, self-reviews, and malformed entries cleanly without crashing the poll cycle.
@@ -452,7 +482,8 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
     default_filter: &ReviewerActorFilter,
     store: &S,
     mut gate: ReviewGate,
-) -> Result<Option<PullRequestEvent>, GitHubPollerError> {
+    allow_pretracking_fallback: bool,
+) -> Result<ReconcileReviewsOutcome, GitHubPollerError> {
     let org_id = state.tracked.org_id.clone();
     let ticket_id = state.tracked.ticket_id.clone();
     let pr = state.tracked.pr.clone();
@@ -466,6 +497,8 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
         state.last_review_decision = Some(gate.evaluate());
     }
 
+    let fallback_millis = compute_fail_closed_fallback_millis(&gate, reviews);
+
     let mut sorted_reviews: Vec<&GitHubReview> = reviews.iter().collect();
     sorted_reviews.sort_by(|a, b| {
         a.submitted_at
@@ -473,8 +506,30 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let mut deferred_unknown_sha = false;
+
     for raw_review in sorted_reviews {
-        let Some(record) = map_github_review(&pr, raw_review) else {
+        let is_dismissed_now = matches!(raw_review.parsed_state(), GitHubReviewState::Dismissed);
+
+        // Unconditionally revoke already-recorded reviews that transitioned to DISMISSED even if
+        // `user`/`commit_id`/`submitted_at` became null or `reviewer_filter` was later tightened.
+        if is_dismissed_now
+            && raw_review.id > 0
+            && let Ok(review_id) = ReviewId::new(format!("gh-review-{}", raw_review.id))
+            && let Some(existing) = gate
+                .reviews()
+                .iter()
+                .find(|recorded| recorded.review().id() == &review_id)
+        {
+            if !existing.is_dismissed() {
+                let (updated_gate, _changed) =
+                    store.dismiss_review(&org_id, &pr, &review_id).await?;
+                gate = updated_gate;
+            }
+            continue;
+        }
+
+        let Some(record) = map_github_review_with_fallback(&pr, raw_review, fallback_millis) else {
             debug!(
                 pr_repo = %pr.repository(),
                 pr_number = pr.number(),
@@ -494,22 +549,24 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             continue;
         }
 
-        let is_dismissed_now = matches!(raw_review.parsed_state(), GitHubReviewState::Dismissed);
-        let existing_recorded = gate
+        if gate
             .reviews()
             .iter()
-            .find(|recorded| recorded.review().id() == &review_id);
-
-        if let Some(existing) = existing_recorded {
-            if is_dismissed_now && !existing.is_dismissed() {
-                let (updated_gate, _changed) =
-                    store.dismiss_review(&org_id, &pr, &review_id).await?;
-                gate = updated_gate;
-            }
+            .any(|recorded| recorded.review().id() == &review_id)
+        {
             continue;
         }
 
-        let target_generation = resolve_submission_generation(&gate, record.commit_sha());
+        let target_generation = match resolve_submission_generation(&gate, record.commit_sha()) {
+            Some(gen_idx) => gen_idx,
+            None => {
+                if !allow_pretracking_fallback && record.verdict() != ReviewVerdict::Comment {
+                    deferred_unknown_sha = true;
+                    continue;
+                }
+                0
+            }
+        };
 
         match store
             .record_review(&org_id, &pr, record, Some(target_generation))
@@ -528,6 +585,8 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
                     let (dismissed_gate, _) =
                         store.dismiss_review(&org_id, &pr, &review_id).await?;
                     gate = dismissed_gate;
+                } else if let Some(refreshed) = store.get_gate(&org_id, &pr).await? {
+                    gate = refreshed;
                 }
             }
             Err(ReviewGateStoreError::ReviewGate(ReviewGateError::AuthorCannotReviewOwnPr {
@@ -563,33 +622,52 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
         .is_none_or(|prev| review_decision_status_changed(prev, &new_decision));
     state.last_review_decision = Some(new_decision.clone());
 
-    if status_changed {
-        Ok(Some(PullRequestEvent::ReviewGateUpdated {
+    let event = if status_changed {
+        Some(PullRequestEvent::ReviewGateUpdated {
             org_id,
             ticket_id,
             pr,
             head_generation: gate.head_generation(),
             decision: new_decision,
-        }))
+        })
     } else {
-        Ok(None)
-    }
+        None
+    };
+
+    Ok(ReconcileReviewsOutcome {
+        event,
+        gate,
+        deferred_unknown_sha,
+    })
 }
 
-fn resolve_submission_generation(gate: &ReviewGate, commit_sha: &GitCommitSha) -> i64 {
-    if commit_sha == gate.head_sha() {
-        return gate.head_generation();
+fn compute_fail_closed_fallback_millis(gate: &ReviewGate, reviews: &[GitHubReview]) -> i64 {
+    let mut max_millis = Utc::now().timestamp_millis().max(1);
+    for recorded in gate.reviews() {
+        let recorded_millis = recorded.review().submitted_seq() >> SUBMITTED_SEQ_TIEBREAKER_BITS;
+        if recorded_millis >= max_millis && recorded_millis < MAX_SUBMITTED_AT_MILLIS {
+            max_millis = recorded_millis.saturating_add(1);
+        }
     }
-    if let Some(index) = gate
-        .head_history()
+    for raw in reviews {
+        if let Some(ts) = raw.submitted_at {
+            let ts_millis = ts.timestamp_millis();
+            if ts_millis >= max_millis && ts_millis < MAX_SUBMITTED_AT_MILLIS {
+                max_millis = ts_millis.saturating_add(1);
+            }
+        }
+    }
+    max_millis.clamp(1, MAX_SUBMITTED_AT_MILLIS)
+}
+
+fn resolve_submission_generation(gate: &ReviewGate, commit_sha: &GitCommitSha) -> Option<i64> {
+    if commit_sha == gate.head_sha() {
+        return Some(gate.head_generation());
+    }
+    gate.head_history()
         .iter()
         .rposition(|historic_sha| historic_sha == commit_sha)
-    {
-        return i64::try_from(index).unwrap_or(0);
-    }
-    // Commit predates tracking: bind to generation 0 so `targeted_active_head` evaluates false
-    // (stale approvals never unlock the current head, while unaddressed RequestChanges stay sticky).
-    0
+        .and_then(|index| i64::try_from(index).ok())
 }
 
 /// Returns `true` when the gate's approval status or blocking reasons changed meaningfully,
@@ -727,7 +805,17 @@ mod tests {
         let mapped_dismissed = map_github_review(&pr_ref, &dismissed).expect("mapped dismissed");
         assert_eq!(mapped_dismissed.verdict(), ReviewVerdict::Comment);
         assert_eq!(mapped_dismissed.summary(), "[dismissed]");
-        assert_eq!(mapped_dismissed.submitted_seq(), 43);
+        assert!(
+            mapped_dismissed.submitted_seq() > mapped_approve.submitted_seq(),
+            "undated dismissed/rc fallback must stay on the same timestamp-packed scale"
+        );
+
+        let undated_approve = GitHubReview {
+            id: 45,
+            submitted_at: None,
+            ..earlier_approve.clone()
+        };
+        assert!(map_github_review(&pr_ref, &undated_approve).is_none());
 
         let pending = GitHubReview {
             id: 44,

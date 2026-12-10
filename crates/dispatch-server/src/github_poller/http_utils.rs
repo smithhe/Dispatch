@@ -13,6 +13,20 @@ use super::types::{RateLimitBackoff, RateLimitInfo};
 const X_RATELIMIT_LIMIT: &str = "x-ratelimit-limit";
 const X_RATELIMIT_REMAINING: &str = "x-ratelimit-remaining";
 const X_RATELIMIT_RESET: &str = "x-ratelimit-reset";
+/// Upper bound applied to parsed `Retry-After` headers to prevent `DateTime` overflow panics
+/// or indefinite polling stalls on malformed/hostile values.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Result of inspecting HTTP `Link` headers for a `rel="next"` pagination target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkHeaderNext {
+    /// Response carried no `Link` header at all.
+    HeaderAbsent,
+    /// Response carried at least one `Link` header, none containing `rel="next"`.
+    NoNextRel,
+    /// Response carried a `Link` header with a `rel="next"` target URL.
+    NextUrl(String),
+}
 
 /// Parses GitHub rate-limit headers (`X-RateLimit-*` and `Retry-After`).
 pub(crate) fn parse_rate_limit_headers(headers: &HeaderMap, now: DateTime<Utc>) -> RateLimitInfo {
@@ -48,12 +62,12 @@ pub(crate) fn parse_rate_limit_headers(headers: &HeaderMap, now: DateTime<Utc>) 
 fn parse_retry_after_value(raw: &str, now: DateTime<Utc>) -> Option<Duration> {
     let trimmed = raw.trim();
     if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER.as_secs())));
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
         let delta = dt.with_timezone(&Utc) - now;
         if let Ok(std_dur) = delta.to_std() {
-            return Some(std_dur);
+            return Some(std_dur.min(MAX_RETRY_AFTER));
         }
         return Some(Duration::ZERO);
     }
@@ -100,9 +114,11 @@ pub(crate) fn compute_rate_limit_backoff(
     let next_allowed_at = if let Some(retry_after) = rate_limit.retry_after
         && !retry_after.is_zero()
     {
+        let clamped = retry_after.min(MAX_RETRY_AFTER);
         let delta =
-            ChronoDuration::from_std(retry_after).unwrap_or_else(|_| ChronoDuration::seconds(60));
-        now + delta
+            ChronoDuration::from_std(clamped).unwrap_or_else(|_| ChronoDuration::seconds(60));
+        now.checked_add_signed(delta)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
     } else if rate_limit.remaining == Some(0)
         && let Some(reset_at) = rate_limit.reset_at
         && reset_at > now
@@ -112,10 +128,12 @@ pub(crate) fn compute_rate_limit_backoff(
         let fallback = active_poll_interval
             .saturating_mul(2)
             .min(idle_backoff_max_interval)
+            .min(MAX_RETRY_AFTER)
             .max(Duration::from_secs(1));
         let delta =
             ChronoDuration::from_std(fallback).unwrap_or_else(|_| ChronoDuration::seconds(60));
-        now + delta
+        now.checked_add_signed(delta)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
     };
 
     let reason = if detail.trim().is_empty() {
@@ -137,16 +155,23 @@ pub(crate) fn compute_rate_limit_backoff(
     }
 }
 
-/// Extracts the first `rel="next"` target URL across all `Link` headers in `headers`.
-pub(crate) fn parse_link_next_url_from_headers(headers: &HeaderMap) -> Option<String> {
+/// Inspects all `Link` headers in `headers`, distinguishing absence of `Link` headers from
+/// a `Link` header carrying no `rel="next"` entry.
+pub(crate) fn parse_link_next_url_from_headers(headers: &HeaderMap) -> LinkHeaderNext {
+    let mut saw_any_header = false;
     for value in headers.get_all(LINK) {
+        saw_any_header = true;
         if let Ok(raw) = value.to_str()
             && let Some(url) = parse_link_next_url(raw)
         {
-            return Some(url);
+            return LinkHeaderNext::NextUrl(url);
         }
     }
-    None
+    if saw_any_header {
+        LinkHeaderNext::NoNextRel
+    } else {
+        LinkHeaderNext::HeaderAbsent
+    }
 }
 
 /// Extracts the `rel="next"` target URL from an RFC 8288 HTTP `Link` header value.
@@ -373,17 +398,25 @@ mod tests {
 
         // Multiple Link header lines.
         let mut headers = HeaderMap::new();
+        assert_eq!(
+            parse_link_next_url_from_headers(&headers),
+            LinkHeaderNext::HeaderAbsent
+        );
         headers.append(
             LINK,
             HeaderValue::from_static(r#"<https://api.github.com/p1>; rel="prev""#),
+        );
+        assert_eq!(
+            parse_link_next_url_from_headers(&headers),
+            LinkHeaderNext::NoNextRel
         );
         headers.append(
             LINK,
             HeaderValue::from_static(r#"<https://api.github.com/p2>; rel="next""#),
         );
         assert_eq!(
-            parse_link_next_url_from_headers(&headers).as_deref(),
-            Some("https://api.github.com/p2")
+            parse_link_next_url_from_headers(&headers),
+            LinkHeaderNext::NextUrl("https://api.github.com/p2".to_string())
         );
     }
 
@@ -453,6 +486,27 @@ mod tests {
         assert_eq!(
             zero_backoff.next_allowed_at,
             DateTime::from_timestamp(1_700_000_040, 0).expect("ts")
+        );
+
+        // Unbounded Retry-After values (including u64::MAX) clamp safely without panicking.
+        let mut huge_headers = HeaderMap::new();
+        huge_headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("18446744073709551615"),
+        );
+        let huge_parsed = parse_rate_limit_headers(&huge_headers, now);
+        assert_eq!(huge_parsed.retry_after, Some(MAX_RETRY_AFTER));
+        let huge_backoff = compute_rate_limit_backoff(
+            Some(429),
+            &huge_parsed,
+            now,
+            Duration::from_secs(20),
+            Duration::from_secs(120),
+            "huge retry-after".to_string(),
+        );
+        assert_eq!(
+            huge_backoff.next_allowed_at,
+            DateTime::from_timestamp(1_700_000_000 + 24 * 3600, 0).expect("ts")
         );
     }
 }

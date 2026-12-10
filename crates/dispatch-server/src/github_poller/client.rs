@@ -11,9 +11,9 @@ use url::Url;
 use super::GitHubPollerError;
 use super::config::{GitHubPollerConfig, redact_secret};
 use super::http_utils::{
-    compute_rate_limit_backoff, is_rate_limited_response, parse_link_next_url_from_headers,
-    parse_rate_limit_headers, read_bounded_body_strict, read_bounded_body_truncating,
-    requires_proactive_backoff, truncate_snippet,
+    LinkHeaderNext, compute_rate_limit_backoff, is_rate_limited_response,
+    parse_link_next_url_from_headers, parse_rate_limit_headers, read_bounded_body_strict,
+    read_bounded_body_truncating, requires_proactive_backoff, truncate_snippet,
 };
 use super::types::{
     GitHubCheckRun, GitHubCheckRunsPage, GitHubPullRequest, GitHubReview, RateLimitInfo,
@@ -324,20 +324,22 @@ impl GitHubConditionalClient {
                     rate_limit,
                 } => {
                     last_rate_limit = rate_limit;
-                    let validated_header_next = match next_link {
-                        Some(raw_next) => Some(self.validate_same_origin_link(&raw_next)?),
-                        None => None,
+                    let follow = match next_link {
+                        LinkHeaderNext::NextUrl(raw_next) => {
+                            Some(self.validate_same_origin_link(&raw_next)?)
+                        }
+                        LinkHeaderNext::NoNextRel => None,
+                        LinkHeaderNext::HeaderAbsent => {
+                            prior_page.and_then(|prev| prev.next_url.clone())
+                        }
                     };
 
                     if let Some(prev) = prior_page {
-                        let follow = validated_header_next.or_else(|| prev.next_url.clone());
                         let mut updated_prev = prev.clone();
                         updated_prev.next_url = follow.clone();
                         new_pages.push(updated_prev);
-                        next_url = follow;
-                    } else {
-                        next_url = validated_header_next;
                     }
+                    next_url = follow;
                 }
                 SinglePageResponse::Modified {
                     data,
@@ -348,8 +350,10 @@ impl GitHubConditionalClient {
                     any_modified = true;
                     last_rate_limit = rate_limit;
                     let validated_next = match next_link {
-                        Some(raw_next) => Some(self.validate_same_origin_link(&raw_next)?),
-                        None => None,
+                        LinkHeaderNext::NextUrl(raw_next) => {
+                            Some(self.validate_same_origin_link(&raw_next)?)
+                        }
+                        LinkHeaderNext::NoNextRel | LinkHeaderNext::HeaderAbsent => None,
                     };
                     let items = extract_items(data);
                     new_pages.push(CachedPage {
@@ -559,13 +563,13 @@ impl GitHubConditionalClient {
 
 enum SinglePageResponse<T> {
     NotModified {
-        next_link: Option<String>,
+        next_link: LinkHeaderNext,
         rate_limit: RateLimitInfo,
     },
     Modified {
         data: T,
         etag: Option<String>,
-        next_link: Option<String>,
+        next_link: LinkHeaderNext,
         rate_limit: RateLimitInfo,
     },
 }
