@@ -2293,3 +2293,353 @@ async fn not_modified_with_link_header_omitting_next_clears_stale_next_page() {
         "stale cached next_url must be cleared when 304 Link header omits rel=next"
     );
 }
+
+#[tokio::test]
+async fn deferred_unknown_sha_never_commits_partial_approval_when_rate_limited() {
+    let sha_a = sha('a');
+    let sha_unknown = sha('f');
+    let reset = (Utc::now() + chrono::Duration::seconds(60)).timestamp();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let sha_a_pr = sha_a.clone();
+    let sha_a_rev = sha_a.clone();
+    let sha_u_rev = sha_unknown.clone();
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/dispatch/pulls/41",
+            get(move || {
+                let sha_str = sha_a_pr.as_str().to_string();
+                async move {
+                    let mut resp = Json(json!({
+                        "number": 41,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "user": { "login": "author-agent" },
+                        "head": { "ref": "feat/partial", "sha": sha_str },
+                        "base": { "ref": "main", "sha": sha('9').as_str() }
+                    }))
+                    .into_response();
+                    resp.headers_mut()
+                        .insert(header::ETAG, HeaderValue::from_static(r#""pr-41""#));
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/dispatch/commits/{sha}/check-runs",
+            get(|| async { Json(json!({ "total_count": 0, "check_runs": [] })) }),
+        )
+        .route(
+            "/repos/acme/dispatch/pulls/41/reviews",
+            get(move || {
+                let sha_a = sha_a_rev.clone();
+                let sha_u = sha_u_rev.clone();
+                async move {
+                    let mut resp = Json(json!([
+                        {
+                            "id": 4101,
+                            "user": { "login": "reviewer-a" },
+                            "state": "APPROVED",
+                            "commit_id": sha_a.as_str(),
+                            "body": "approve on A",
+                            "submitted_at": "2026-01-01T00:01:00Z"
+                        },
+                        {
+                            "id": 4102,
+                            "user": { "login": "reviewer-b" },
+                            "state": "CHANGES_REQUESTED",
+                            "commit_id": sha_u.as_str(),
+                            "body": "blocking on unknown sha",
+                            "submitted_at": "2026-01-01T00:02:00Z"
+                        }
+                    ]))
+                    .into_response();
+                    resp.headers_mut()
+                        .insert(header::ETAG, HeaderValue::from_static(r#""rev-41""#));
+                    // Exhaust quota on the reviews response so metadata re-check cannot run now.
+                    resp.headers_mut()
+                        .insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+                    resp.headers_mut().insert(
+                        "x-ratelimit-reset",
+                        HeaderValue::from_str(&reset.to_string()).unwrap(),
+                    );
+                    resp
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = Arc::new(InMemoryReviewGateStore::new());
+    let (poller, handle, _rx) =
+        GitHubPoller::new(mock_config(base_url), Arc::clone(&store)).expect("poller");
+    handle.track_pr(tracked(41)).await;
+
+    let outcome = poller.poll_once().await;
+    assert!(outcome.deferred_until.is_some());
+    assert!(
+        !outcome.events.iter().any(|ev| matches!(
+            ev,
+            PullRequestEvent::ReviewGateUpdated {
+                decision: ReviewGateDecision::Unlocked { .. },
+                ..
+            }
+        )),
+        "must not emit Unlocked when unknown-SHA CHANGES_REQUESTED in same batch is deferred"
+    );
+
+    let gate = store
+        .get_gate(&OrgId::new("org_acme").unwrap(), &pr_ref(41))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(gate.evaluate(), ReviewGateDecision::Locked { .. }),
+        "store must remain Locked and not partially persist approval before unknown-SHA review is resolved"
+    );
+    assert!(
+        handle
+            .cached_etag_snapshot(&pr_ref(41))
+            .await
+            .unwrap()
+            .reviews_pages()
+            .is_empty(),
+        "reviews ETag must not advance while unknown-SHA reviews remain deferred"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_track_pr_narrowing_reviewer_filter_applies_to_inflight_reconcile() {
+    let head = sha('8');
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let entered_h = Arc::clone(&entered);
+    let release_h = Arc::clone(&release);
+    let head_pr = head.clone();
+    let head_rev = head.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/dispatch/pulls/42",
+            get(move || {
+                let sha_str = head_pr.as_str().to_string();
+                async move {
+                    Json(json!({
+                        "number": 42,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "user": { "login": "author-agent" },
+                        "head": { "ref": "feat/filter-sync", "sha": sha_str },
+                        "base": { "ref": "main", "sha": sha('9').as_str() }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/dispatch/commits/{sha}/check-runs",
+            get(|| async { Json(json!({ "total_count": 0, "check_runs": [] })) }),
+        )
+        .route(
+            "/repos/acme/dispatch/pulls/42/reviews",
+            get(move || {
+                let entered = Arc::clone(&entered_h);
+                let release = Arc::clone(&release_h);
+                let sha_str = head_rev.as_str().to_string();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Json(json!([{
+                        "id": 4201,
+                        "user": { "login": "excluded-reviewer" },
+                        "state": "APPROVED",
+                        "commit_id": sha_str,
+                        "body": "should be ignored by updated filter",
+                        "submitted_at": "2026-01-01T00:01:00Z"
+                    }]))
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = Arc::new(InMemoryReviewGateStore::new());
+    let (poller, handle, _rx) =
+        GitHubPoller::new(mock_config(base_url), Arc::clone(&store)).expect("poller");
+    let poller = Arc::new(poller);
+    handle.track_pr(tracked(42)).await;
+
+    let poller_bg = Arc::clone(&poller);
+    let inflight = tokio::spawn(async move { poller_bg.poll_pr(&pr_ref(42)).await });
+
+    entered.notified().await;
+
+    // Narrow reviewer_filter in place while Stage 3 HTTP request is in flight.
+    handle
+        .track_pr(
+            tracked(42).with_reviewer_filter(
+                ReviewerActorFilter::allowlist(["allowed-reviewer"]).unwrap(),
+            ),
+        )
+        .await;
+    release.notify_one();
+
+    let events = inflight.await.expect("join").expect("ok");
+    assert!(!events.iter().any(|ev| matches!(
+        ev,
+        PullRequestEvent::ReviewGateUpdated {
+            decision: ReviewGateDecision::Unlocked { .. },
+            ..
+        }
+    )));
+
+    let gate = store
+        .get_gate(&OrgId::new("org_acme").unwrap(), &pr_ref(42))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gate.reviews().is_empty());
+    assert!(matches!(gate.evaluate(), ReviewGateDecision::Locked { .. }));
+}
+
+#[tokio::test]
+async fn shrinking_check_runs_pagination_on_304_no_next_recomputes_ci_summary() {
+    let head = sha('5');
+    let shrink = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let next_url = format!(
+        "{base_url}/repos/acme/dispatch/commits/{}/check-runs?per_page=100&page=2",
+        head.as_str()
+    );
+
+    let head_pr = head.clone();
+    let head_chk = head.clone();
+    let shrink_h = Arc::clone(&shrink);
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/dispatch/pulls/43",
+            get(move || {
+                let sha_str = head_pr.as_str().to_string();
+                async move {
+                    Json(json!({
+                        "number": 43,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "user": { "login": "author-agent" },
+                        "head": { "ref": "feat/ci-shrink", "sha": sha_str },
+                        "base": { "ref": "main", "sha": sha('9').as_str() }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/dispatch/commits/{sha}/check-runs",
+            get(
+                move |Query(params): Query<HashMap<String, String>>, headers: HeaderMap| {
+                    let sha_str = head_chk.as_str().to_string();
+                    let next_url = next_url.clone();
+                    let shrink = Arc::clone(&shrink_h);
+                    async move {
+                        if params.get("page").map(String::as_str) == Some("2") {
+                            return Json(json!({
+                                "total_count": 2,
+                                "check_runs": [{
+                                    "id": 2,
+                                    "name": "trailing-fail",
+                                    "head_sha": sha_str,
+                                    "status": "completed",
+                                    "conclusion": "failure"
+                                }]
+                            }))
+                            .into_response();
+                        }
+                        if shrink.load(Ordering::SeqCst) > 0
+                            && headers
+                                .get(header::IF_NONE_MATCH)
+                                .and_then(|v| v.to_str().ok())
+                                == Some(r#""chk-p1""#)
+                        {
+                            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                            resp.headers_mut().insert(
+                                header::LINK,
+                                HeaderValue::from_static(
+                                    r#"<http://127.0.0.1/first>; rel="first""#,
+                                ),
+                            );
+                            return resp;
+                        }
+                        let mut resp = Json(json!({
+                            "total_count": 2,
+                            "check_runs": [{
+                                "id": 1,
+                                "name": "core-pass",
+                                "head_sha": sha_str,
+                                "status": "completed",
+                                "conclusion": "success"
+                            }]
+                        }))
+                        .into_response();
+                        resp.headers_mut()
+                            .insert(header::ETAG, HeaderValue::from_static(r#""chk-p1""#));
+                        resp.headers_mut().insert(
+                            header::LINK,
+                            HeaderValue::from_str(&format!(r#"<{next_url}>; rel="next""#)).unwrap(),
+                        );
+                        resp
+                    }
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/dispatch/pulls/43/reviews",
+            get(|| async { Json(json!([])) }),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = Arc::new(InMemoryReviewGateStore::new());
+    let (poller, handle, _rx) = GitHubPoller::new(mock_config(base_url), store).expect("poller");
+    handle.track_pr(tracked(43)).await;
+
+    // Poll 1: page 1 passing + page 2 failing -> Failing.
+    let p1 = poller.poll_once().await;
+    assert!(p1.events.iter().any(|ev| matches!(
+        ev,
+        PullRequestEvent::CiStatusChanged { summary, .. }
+            if summary.status == CiStatus::Failing
+                && summary.failing_check_names == vec!["trailing-fail".to_string()]
+    )));
+
+    // Poll 2: page 1 returns 304 with Link omitting rel="next" -> drops page 2 and emits Passing!
+    shrink.store(1, Ordering::SeqCst);
+    let p2 = poller.poll_once().await;
+    assert!(p2.errors.is_empty());
+    assert!(p2.events.iter().any(|ev| matches!(
+        ev,
+        PullRequestEvent::CiStatusChanged { summary, .. }
+            if summary.status == CiStatus::Passing
+                && summary.total_checks == 1
+                && summary.failing_checks == 0
+    )));
+}

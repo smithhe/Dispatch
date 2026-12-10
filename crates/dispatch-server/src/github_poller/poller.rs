@@ -135,15 +135,31 @@ impl GitHubPollerHandle {
         let inserted = {
             let _reg_guard = self.registration_lock.lock().await;
             let mut guard = self.shared.lock().await;
-            let is_new = if let Some(existing) = guard.tracked.get_mut(&pr) {
-                existing.update_registration(tracked);
-                false
-            } else {
-                let reg_id = guard.alloc_registration_id();
-                guard
-                    .tracked
-                    .insert(pr.clone(), PullRequestTrackerState::new(reg_id, tracked));
-                true
+            let is_new = match guard
+                .tracked
+                .get(&pr)
+                .map(|e| e.tracked.org_id == tracked.org_id)
+            {
+                Some(true) => {
+                    if let Some(existing) = guard.tracked.get_mut(&pr) {
+                        existing.update_registration(tracked);
+                    }
+                    false
+                }
+                Some(false) => {
+                    let reg_id = guard.alloc_registration_id();
+                    guard
+                        .tracked
+                        .insert(pr.clone(), PullRequestTrackerState::new(reg_id, tracked));
+                    false
+                }
+                None => {
+                    let reg_id = guard.alloc_registration_id();
+                    guard
+                        .tracked
+                        .insert(pr.clone(), PullRequestTrackerState::new(reg_id, tracked));
+                    true
+                }
             };
             guard.consecutive_idle_cycles = 0;
             guard.enqueue_priority(pr);
@@ -556,7 +572,7 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
                 PaginatedConditionalFetch::Modified { items, pages, .. } => {
                     let ci_event = {
                         let _reg_guard = self.registration_lock.lock().await;
-                        if !self.is_registration_active(pr, reg_id).await {
+                        if !self.sync_active_registration(pr, reg_id, &mut state).await {
                             return (emitted, None);
                         }
                         let ev = reconcile_check_runs(&mut state, &current_head_sha, &items);
@@ -686,7 +702,7 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
             ConditionalFetch::Modified { data, etag, .. } => {
                 let (result, stage_events) = {
                     let _reg_guard = self.registration_lock.lock().await;
-                    if !self.is_registration_active(pr, reg_id).await {
+                    if !self.sync_active_registration(pr, reg_id, state).await {
                         return Ok(MetadataStageResult::Stop);
                     }
                     match reconcile_pull_request_metadata(
@@ -737,7 +753,7 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         allow_pretracking_fallback: bool,
     ) -> Result<Option<super::state::ReconcileReviewsOutcome>, GitHubPollerError> {
         let _reg_guard = self.registration_lock.lock().await;
-        if !self.is_registration_active(pr, reg_id).await {
+        if !self.sync_active_registration(pr, reg_id, state).await {
             return Ok(None);
         }
         let gate = match known_gate {
@@ -807,12 +823,21 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         guard.active_backoff(Utc::now()).is_some()
     }
 
-    async fn is_registration_active(&self, pr: &PullRequestRef, expected_reg_id: u64) -> bool {
+    async fn sync_active_registration(
+        &self,
+        pr: &PullRequestRef,
+        expected_reg_id: u64,
+        state: &mut PullRequestTrackerState,
+    ) -> bool {
         let guard = self.shared.lock().await;
-        guard
-            .tracked
-            .get(pr)
-            .is_some_and(|slot| slot.registration_id == expected_reg_id)
+        let Some(slot) = guard.tracked.get(pr) else {
+            return false;
+        };
+        if slot.registration_id != expected_reg_id {
+            return false;
+        }
+        state.tracked = slot.tracked.clone();
+        true
     }
 
     async fn commit_state_if_matching(

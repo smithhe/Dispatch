@@ -506,7 +506,26 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut deferred_unknown_sha = false;
+    // When `!allow_pretracking_fallback`, pre-scan for any unrecorded decisive review targeting a
+    // commit SHA absent from `gate.head_history()`. Returning early before mutating the store
+    // ensures a current-head `Approve` in the same batch cannot unlock the gate while a blocking
+    // `CHANGES_REQUESTED` on an unknown SHA is still deferred.
+    if !allow_pretracking_fallback
+        && has_deferred_unknown_sha_decisive_review(
+            &pr,
+            &sorted_reviews,
+            fallback_millis,
+            &filter,
+            state,
+            &gate,
+        )
+    {
+        return Ok(ReconcileReviewsOutcome {
+            event: None,
+            gate,
+            deferred_unknown_sha: true,
+        });
+    }
 
     for raw_review in sorted_reviews {
         let is_dismissed_now = matches!(raw_review.parsed_state(), GitHubReviewState::Dismissed);
@@ -557,16 +576,8 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             continue;
         }
 
-        let target_generation = match resolve_submission_generation(&gate, record.commit_sha()) {
-            Some(gen_idx) => gen_idx,
-            None => {
-                if !allow_pretracking_fallback && record.verdict() != ReviewVerdict::Comment {
-                    deferred_unknown_sha = true;
-                    continue;
-                }
-                0
-            }
-        };
+        let target_generation =
+            resolve_submission_generation(&gate, record.commit_sha()).unwrap_or(0);
 
         match store
             .record_review(&org_id, &pr, record, Some(target_generation))
@@ -637,8 +648,37 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
     Ok(ReconcileReviewsOutcome {
         event,
         gate,
-        deferred_unknown_sha,
+        deferred_unknown_sha: false,
     })
+}
+
+fn has_deferred_unknown_sha_decisive_review(
+    pr: &PullRequestRef,
+    sorted_reviews: &[&GitHubReview],
+    fallback_millis: i64,
+    filter: &ReviewerActorFilter,
+    state: &PullRequestTrackerState,
+    gate: &ReviewGate,
+) -> bool {
+    for raw_review in sorted_reviews {
+        let Some(record) = map_github_review_with_fallback(pr, raw_review, fallback_millis) else {
+            continue;
+        };
+        if record.verdict() == ReviewVerdict::Comment
+            || !filter.allows(record.reviewer())
+            || state.ignored_review_ids.contains(record.id())
+            || gate
+                .reviews()
+                .iter()
+                .any(|recorded| recorded.review().id() == record.id())
+        {
+            continue;
+        }
+        if resolve_submission_generation(gate, record.commit_sha()).is_none() {
+            return true;
+        }
+    }
+    false
 }
 
 fn compute_fail_closed_fallback_millis(gate: &ReviewGate, reviews: &[GitHubReview]) -> i64 {

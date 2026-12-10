@@ -111,6 +111,12 @@ pub(crate) fn compute_rate_limit_backoff(
     idle_backoff_max_interval: Duration,
     detail: String,
 ) -> RateLimitBackoff {
+    let max_deadline = now
+        .checked_add_signed(
+            ChronoDuration::from_std(MAX_RETRY_AFTER).unwrap_or_else(|_| ChronoDuration::hours(24)),
+        )
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+
     let next_allowed_at = if let Some(retry_after) = rate_limit.retry_after
         && !retry_after.is_zero()
     {
@@ -118,12 +124,13 @@ pub(crate) fn compute_rate_limit_backoff(
         let delta =
             ChronoDuration::from_std(clamped).unwrap_or_else(|_| ChronoDuration::seconds(60));
         now.checked_add_signed(delta)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .unwrap_or(max_deadline)
+            .min(max_deadline)
     } else if rate_limit.remaining == Some(0)
         && let Some(reset_at) = rate_limit.reset_at
         && reset_at > now
     {
-        reset_at
+        reset_at.min(max_deadline)
     } else {
         let fallback = active_poll_interval
             .saturating_mul(2)
@@ -133,7 +140,8 @@ pub(crate) fn compute_rate_limit_backoff(
         let delta =
             ChronoDuration::from_std(fallback).unwrap_or_else(|_| ChronoDuration::seconds(60));
         now.checked_add_signed(delta)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .unwrap_or(max_deadline)
+            .min(max_deadline)
     };
 
     let reason = if detail.trim().is_empty() {
@@ -506,6 +514,26 @@ mod tests {
         );
         assert_eq!(
             huge_backoff.next_allowed_at,
+            DateTime::from_timestamp(1_700_000_000 + 24 * 3600, 0).expect("ts")
+        );
+
+        // Far-future X-RateLimit-Reset (e.g., millisecond epoch) paired with remaining=0 clamps to 24h.
+        let far_future_reset = RateLimitInfo {
+            limit: Some(5000),
+            remaining: Some(0),
+            reset_at: DateTime::from_timestamp(1_700_000_000_000, 0),
+            retry_after: None,
+        };
+        let reset_backoff = compute_rate_limit_backoff(
+            Some(403),
+            &far_future_reset,
+            now,
+            Duration::from_secs(20),
+            Duration::from_secs(120),
+            "malformed reset epoch".to_string(),
+        );
+        assert_eq!(
+            reset_backoff.next_allowed_at,
             DateTime::from_timestamp(1_700_000_000 + 24 * 3600, 0).expect("ts")
         );
     }

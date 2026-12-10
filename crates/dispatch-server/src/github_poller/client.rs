@@ -383,7 +383,7 @@ impl GitHubConditionalClient {
             page_index += 1;
         }
 
-        if !any_modified {
+        if !any_modified && new_pages.len() == previous_pages.len() {
             return Ok(PaginatedConditionalFetch::NotModified {
                 pages: new_pages,
                 rate_limit: last_rate_limit,
