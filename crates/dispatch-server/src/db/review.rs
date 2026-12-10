@@ -68,8 +68,13 @@ impl ReviewGateRepository {
         .map_err(map_write_error)?;
 
         for recorded in gate.reviews() {
-            insert_review_record_in_tx(&mut tx, recorded.review(), recorded.head_generation())
-                .await?;
+            insert_review_record_in_tx(
+                &mut tx,
+                recorded.review(),
+                recorded.head_generation(),
+                recorded.is_dismissed(),
+            )
+            .await?;
         }
 
         tx.commit().await?;
@@ -168,10 +173,48 @@ impl ReviewGateRepository {
 
         let target_generation = submitted_head_generation.unwrap_or_else(|| gate.head_generation());
         gate.record_review_at_generation(review.clone(), target_generation)?;
-        insert_review_record_in_tx(&mut tx, &review, target_generation).await?;
+        insert_review_record_in_tx(&mut tx, &review, target_generation, false).await?;
 
         tx.commit().await?;
         Ok(gate)
+    }
+
+    /// Atomically marks an existing [`ReviewRecord`] as dismissed under a `FOR UPDATE` lock on
+    /// `review_gates`, returning the updated [`ReviewGate`] and whether the dismissal flag changed.
+    pub async fn dismiss_review(
+        &self,
+        org_id: &OrgId,
+        pr: &PullRequestRef,
+        review_id: &ReviewId,
+    ) -> Result<(ReviewGate, bool), DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        let mut gate = load_gate_in_tx(&mut tx, org_id, pr, true)
+            .await?
+            .ok_or_else(|| DbError::NotFound {
+                entity: "review_gate",
+                id: format!("{}#{}", pr.repository(), pr.number()),
+            })?;
+
+        let changed = gate.dismiss_review(review_id)?;
+        if changed {
+            sqlx::query(
+                r#"
+                UPDATE review_records
+                SET dismissed = TRUE
+                WHERE repository = $1 AND pr_number = $2 AND id = $3
+                "#,
+            )
+            .bind(pr.repository().as_str())
+            .bind(pr.number())
+            .bind(review_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_write_error)?;
+        }
+
+        tx.commit().await?;
+        Ok((gate, changed))
     }
 }
 
@@ -179,6 +222,7 @@ async fn insert_review_record_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     review: &ReviewRecord,
     head_generation: i64,
+    dismissed: bool,
 ) -> Result<(), DbError> {
     sqlx::query(
         r#"
@@ -191,9 +235,10 @@ async fn insert_review_record_in_tx(
             verdict,
             submitted_seq,
             head_generation,
-            summary
+            summary,
+            dismissed
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         "#,
     )
     .bind(review.id().as_str())
@@ -205,6 +250,7 @@ async fn insert_review_record_in_tx(
     .bind(review.submitted_seq())
     .bind(head_generation)
     .bind(review.summary())
+    .bind(dismissed)
     .execute(&mut **tx)
     .await
     .map_err(map_write_error)?;
@@ -292,7 +338,7 @@ async fn load_gate_in_tx(
 
     let review_rows = sqlx::query(
         r#"
-        SELECT id, reviewer, commit_sha, verdict, submitted_seq, head_generation, summary
+        SELECT id, reviewer, commit_sha, verdict, submitted_seq, head_generation, summary, dismissed
         FROM review_records
         WHERE repository = $1 AND pr_number = $2
         ORDER BY head_generation ASC, submitted_seq ASC, id ASC
@@ -304,8 +350,9 @@ async fn load_gate_in_tx(
     .await?;
 
     for r_row in review_rows {
+        let review_id = ReviewId::new(r_row.try_get::<String, _>("id")?)?;
         let review = ReviewRecord::new(
-            ReviewId::new(r_row.try_get::<String, _>("id")?)?,
+            review_id.clone(),
             parsed_pr.clone(),
             r_row.try_get::<String, _>("reviewer")?,
             GitCommitSha::parse(r_row.try_get::<String, _>("commit_sha")?)?,
@@ -314,7 +361,11 @@ async fn load_gate_in_tx(
             r_row.try_get::<String, _>("summary")?,
         )?;
         let recorded_gen: i64 = r_row.try_get("head_generation")?;
+        let dismissed: bool = r_row.try_get("dismissed")?;
         gate.record_review_at_generation(review, recorded_gen)?;
+        if dismissed {
+            gate.dismiss_review(&review_id)?;
+        }
     }
 
     Ok(Some(gate))

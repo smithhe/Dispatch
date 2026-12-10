@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use reqwest::header::{HeaderMap, RETRY_AFTER};
+use reqwest::header::{HeaderMap, LINK, RETRY_AFTER};
 
 use super::GitHubPollerError;
 use super::config::redact_secret;
@@ -60,6 +60,10 @@ fn parse_retry_after_value(raw: &str, now: DateTime<Utc>) -> Option<Duration> {
     None
 }
 
+pub(crate) fn requires_proactive_backoff(rate_limit: &RateLimitInfo) -> bool {
+    rate_limit.remaining == Some(0) || rate_limit.retry_after.is_some_and(|d| !d.is_zero())
+}
+
 pub(crate) fn is_rate_limited_response(
     status: u16,
     rate_limit: &RateLimitInfo,
@@ -79,6 +83,12 @@ pub(crate) fn is_rate_limited_response(
 }
 
 /// Computes a structured [`RateLimitBackoff`] directive from GitHub rate-limit headers.
+///
+/// - Uses `Retry-After` only when strictly positive (`!retry_after.is_zero()`).
+/// - Uses `X-RateLimit-Reset` only for exhausted primary quotas (`remaining == Some(0)`) with a
+///   future reset timestamp, preventing transient secondary rate limits without `Retry-After`
+///   from stalling until the hourly primary reset.
+/// - Otherwise falls back to a bounded backoff (`min(2 * active_poll_interval, idle_backoff_max_interval)`).
 pub(crate) fn compute_rate_limit_backoff(
     status: Option<u16>,
     rate_limit: &RateLimitInfo,
@@ -87,18 +97,22 @@ pub(crate) fn compute_rate_limit_backoff(
     idle_backoff_max_interval: Duration,
     detail: String,
 ) -> RateLimitBackoff {
-    let next_allowed_at = if let Some(retry_after) = rate_limit.retry_after {
+    let next_allowed_at = if let Some(retry_after) = rate_limit.retry_after
+        && !retry_after.is_zero()
+    {
         let delta =
             ChronoDuration::from_std(retry_after).unwrap_or_else(|_| ChronoDuration::seconds(60));
         now + delta
-    } else if let Some(reset_at) = rate_limit.reset_at
+    } else if rate_limit.remaining == Some(0)
+        && let Some(reset_at) = rate_limit.reset_at
         && reset_at > now
     {
         reset_at
     } else {
         let fallback = active_poll_interval
             .saturating_mul(2)
-            .min(idle_backoff_max_interval);
+            .min(idle_backoff_max_interval)
+            .max(Duration::from_secs(1));
         let delta =
             ChronoDuration::from_std(fallback).unwrap_or_else(|_| ChronoDuration::seconds(60));
         now + delta
@@ -123,31 +137,156 @@ pub(crate) fn compute_rate_limit_backoff(
     }
 }
 
-/// Extracts the `rel="next"` target URL from an RFC 8288 HTTP `Link` header.
+/// Extracts the first `rel="next"` target URL across all `Link` headers in `headers`.
+pub(crate) fn parse_link_next_url_from_headers(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(LINK) {
+        if let Ok(raw) = value.to_str()
+            && let Some(url) = parse_link_next_url(raw)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Extracts the `rel="next"` target URL from an RFC 8288 HTTP `Link` header value.
+///
+/// Properly scans `<...>` target URIs and quoted parameter values so commas inside URLs or
+/// quoted strings do not split entries, and skips malformed entries without aborting.
 pub(crate) fn parse_link_next_url(link_header: &str) -> Option<String> {
-    for part in link_header.split(',') {
-        let mut segments = part.split(';');
-        let raw_url = segments.next()?.trim();
-        let url = raw_url.strip_prefix('<')?.strip_suffix('>')?.trim();
+    for entry in split_link_entries(link_header) {
+        let trimmed = entry.trim();
+        let Some(rest) = trimmed.strip_prefix('<') else {
+            continue;
+        };
+        let Some((raw_url, params_raw)) = rest.split_once('>') else {
+            continue;
+        };
+        let url = raw_url.trim();
         if url.is_empty() {
             continue;
         }
-        let is_next = segments.any(|param| {
+
+        let is_next = split_link_params(params_raw).into_iter().any(|param| {
             let Some((key, val)) = param.trim().split_once('=') else {
                 return false;
             };
-            key.trim().eq_ignore_ascii_case("rel")
-                && val
-                    .trim()
-                    .trim_matches('"')
-                    .split_whitespace()
-                    .any(|rel| rel.eq_ignore_ascii_case("next"))
+            if !key.trim().eq_ignore_ascii_case("rel") {
+                return false;
+            }
+            let unquoted = unquote_link_param_value(val.trim());
+            unquoted
+                .split_whitespace()
+                .any(|rel| rel.eq_ignore_ascii_case("next"))
         });
+
         if is_next {
             return Some(url.to_string());
         }
     }
     None
+}
+
+fn split_link_entries(input: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut in_angle = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+
+        if in_angle {
+            if ch == '>' {
+                in_angle = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '<' => in_angle = true,
+            '"' => in_quotes = true,
+            ',' => {
+                entries.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if start <= input.len() {
+        entries.push(&input[start..]);
+    }
+    entries
+}
+
+fn split_link_params(input: &str) -> Vec<&str> {
+    let mut params = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_quotes = true,
+            ';' => {
+                let piece = input[start..idx].trim();
+                if !piece.is_empty() {
+                    params.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if start < input.len() {
+        let tail = input[start..].trim();
+        if !tail.is_empty() {
+            params.push(tail);
+        }
+    }
+    params
+}
+
+fn unquote_link_param_value(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub(crate) async fn read_bounded_body_strict(
@@ -214,7 +353,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_rfc8288_link_next_header() {
+    fn parses_rfc8288_link_next_header_including_commas_malformed_and_multiple_headers() {
         let header = r#"<https://api.github.com/repos/org/repo/pulls/1/reviews?page=2>; rel="next", <https://api.github.com/repos/org/repo/pulls/1/reviews?page=4>; rel="last""#;
         assert_eq!(
             parse_link_next_url(header).as_deref(),
@@ -224,10 +363,32 @@ mod tests {
         let no_next =
             r#"<https://api.github.com/repos/org/repo/pulls/1/reviews?page=1>; rel="prev""#;
         assert_eq!(parse_link_next_url(no_next), None);
+
+        // Comma inside quoted param + preceding malformed entry + comma inside URL.
+        let complex = r#"malformed-entry, <https://api.github.com/p1>; title="a, b; c"; rel="prev", <https://api.github.com/items?ids=1,2&page=2>; rel="first next""#;
+        assert_eq!(
+            parse_link_next_url(complex).as_deref(),
+            Some("https://api.github.com/items?ids=1,2&page=2")
+        );
+
+        // Multiple Link header lines.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            LINK,
+            HeaderValue::from_static(r#"<https://api.github.com/p1>; rel="prev""#),
+        );
+        headers.append(
+            LINK,
+            HeaderValue::from_static(r#"<https://api.github.com/p2>; rel="next""#),
+        );
+        assert_eq!(
+            parse_link_next_url_from_headers(&headers).as_deref(),
+            Some("https://api.github.com/p2")
+        );
     }
 
     #[test]
-    fn parses_rate_limit_headers_and_computes_backoff() {
+    fn parses_rate_limit_headers_and_handles_secondary_and_zero_retry_after_edges() {
         let now = DateTime::from_timestamp(1_700_000_000, 0).expect("valid ts");
         let mut headers = HeaderMap::new();
         headers.insert(X_RATELIMIT_LIMIT, HeaderValue::from_static("5000"));
@@ -252,6 +413,46 @@ mod tests {
         assert_eq!(
             backoff.next_allowed_at,
             DateTime::from_timestamp(1_700_000_045, 0).expect("ts")
+        );
+
+        // Secondary 403/429 without Retry-After and with remaining > 0 must NOT wait until hourly reset.
+        let secondary_no_retry = RateLimitInfo {
+            limit: Some(5000),
+            remaining: Some(4800),
+            reset_at: DateTime::from_timestamp(1_700_003_600, 0),
+            retry_after: None,
+        };
+        let secondary_backoff = compute_rate_limit_backoff(
+            Some(403),
+            &secondary_no_retry,
+            now,
+            Duration::from_secs(20),
+            Duration::from_secs(120),
+            "secondary rate limit".to_string(),
+        );
+        assert_eq!(
+            secondary_backoff.next_allowed_at,
+            DateTime::from_timestamp(1_700_000_040, 0).expect("ts")
+        );
+
+        // Zero Retry-After must fall back to bounded backoff rather than expiring immediately at `now`.
+        let zero_retry = RateLimitInfo {
+            limit: Some(5000),
+            remaining: Some(4000),
+            reset_at: DateTime::from_timestamp(1_700_003_600, 0),
+            retry_after: Some(Duration::ZERO),
+        };
+        let zero_backoff = compute_rate_limit_backoff(
+            Some(429),
+            &zero_retry,
+            now,
+            Duration::from_secs(20),
+            Duration::from_secs(120),
+            "retry-after zero".to_string(),
+        );
+        assert_eq!(
+            zero_backoff.next_allowed_at,
+            DateTime::from_timestamp(1_700_000_040, 0).expect("ts")
         );
     }
 }

@@ -10,6 +10,7 @@ use dispatch_core::{
 use tracing::{debug, warn};
 
 use super::GitHubPollerError;
+use super::client::PullRequestEtagCache;
 use super::config::ReviewerActorFilter;
 use super::store::{ReviewGateStore, ReviewGateStoreError};
 use super::types::{
@@ -17,33 +18,42 @@ use super::types::{
     PullRequestEvent, TrackedPullRequest,
 };
 
-/// Mutable per-PR observation state retained across poll cycles.
+const SUBMITTED_SEQ_TIEBREAKER_BITS: u32 = 20;
+const SUBMITTED_SEQ_TIEBREAKER_MASK: u64 = (1u64 << SUBMITTED_SEQ_TIEBREAKER_BITS) - 1;
+const MAX_SUBMITTED_AT_MILLIS: i64 = i64::MAX >> SUBMITTED_SEQ_TIEBREAKER_BITS;
+
+/// Mutable per-PR observation state (including committed conditional-GET ETags) retained across
+/// poll cycles.
 #[derive(Debug, Clone)]
 pub struct PullRequestTrackerState {
+    pub registration_id: u64,
     pub tracked: TrackedPullRequest,
+    pub etags: PullRequestEtagCache,
     pub last_head_sha: Option<GitCommitSha>,
     pub last_is_draft: Option<bool>,
     pub last_base_ref: Option<String>,
     pub last_ci_summary: Option<CiSummary>,
     pub last_review_decision: Option<ReviewGateDecision>,
-    pub recorded_review_ids: BTreeSet<ReviewId>,
+    pub ignored_review_ids: BTreeSet<ReviewId>,
 }
 
 impl PullRequestTrackerState {
     /// Initializes runtime tracking state for a newly registered pull request.
-    pub fn new(tracked: TrackedPullRequest) -> Self {
+    pub fn new(registration_id: u64, tracked: TrackedPullRequest) -> Self {
         Self {
+            registration_id,
             tracked,
+            etags: PullRequestEtagCache::default(),
             last_head_sha: None,
             last_is_draft: None,
             last_base_ref: None,
             last_ci_summary: None,
             last_review_decision: None,
-            recorded_review_ids: BTreeSet::new(),
+            ignored_review_ids: BTreeSet::new(),
         }
     }
 
-    /// Updates registration metadata while preserving observed poll state.
+    /// Updates registration metadata while preserving observed poll state and ETags.
     pub fn update_registration(&mut self, tracked: TrackedPullRequest) {
         self.tracked = tracked;
     }
@@ -119,46 +129,15 @@ pub(crate) async fn reconcile_pull_request_metadata<S: ReviewGateStore>(
 
     let gate = match store.get_gate(&org_id, &pr).await? {
         Some(existing) => {
-            sync_known_review_ids(state, &existing);
-            if state.last_review_decision.is_none() {
-                state.last_review_decision = Some(existing.evaluate());
-            }
-
-            if existing.head_sha() != &head_sha {
-                let old_sha = existing.head_sha().clone();
-                let (updated, changed) = store.advance_head(&org_id, &pr, head_sha.clone()).await?;
-                if changed {
-                    head_changed = true;
-                    state.last_ci_summary = None;
-                    events.push(PullRequestEvent::HeadAdvanced {
-                        org_id: org_id.clone(),
-                        ticket_id: ticket_id.clone(),
-                        pr: pr.clone(),
-                        old_sha,
-                        new_sha: head_sha.clone(),
-                        head_generation: updated.head_generation(),
-                    });
-
-                    let new_decision = updated.evaluate();
-                    let status_changed = state
-                        .last_review_decision
-                        .as_ref()
-                        .is_some_and(|prev| review_decision_status_changed(prev, &new_decision));
-                    state.last_review_decision = Some(new_decision.clone());
-                    if status_changed {
-                        events.push(PullRequestEvent::ReviewGateUpdated {
-                            org_id: org_id.clone(),
-                            ticket_id: ticket_id.clone(),
-                            pr: pr.clone(),
-                            head_generation: updated.head_generation(),
-                            decision: new_decision,
-                        });
-                    }
-                }
-                updated
-            } else {
-                existing
-            }
+            advance_existing_gate_if_needed(
+                state,
+                store,
+                existing,
+                &head_sha,
+                &mut head_changed,
+                &mut events,
+            )
+            .await?
         }
         None => {
             let author = pr_data
@@ -186,43 +165,15 @@ pub(crate) async fn reconcile_pull_request_metadata<S: ReviewGateStore>(
                             pr.number()
                         ))
                     })?;
-                    sync_known_review_ids(state, &loaded);
-                    state.last_review_decision = Some(loaded.evaluate());
-                    if loaded.head_sha() != &head_sha {
-                        let old_sha = loaded.head_sha().clone();
-                        let (updated, changed) =
-                            store.advance_head(&org_id, &pr, head_sha.clone()).await?;
-                        if changed {
-                            head_changed = true;
-                            state.last_ci_summary = None;
-                            events.push(PullRequestEvent::HeadAdvanced {
-                                org_id: org_id.clone(),
-                                ticket_id: ticket_id.clone(),
-                                pr: pr.clone(),
-                                old_sha,
-                                new_sha: head_sha.clone(),
-                                head_generation: updated.head_generation(),
-                            });
-                            let new_decision = updated.evaluate();
-                            let status_changed =
-                                state.last_review_decision.as_ref().is_some_and(|prev| {
-                                    review_decision_status_changed(prev, &new_decision)
-                                });
-                            state.last_review_decision = Some(new_decision.clone());
-                            if status_changed {
-                                events.push(PullRequestEvent::ReviewGateUpdated {
-                                    org_id: org_id.clone(),
-                                    ticket_id: ticket_id.clone(),
-                                    pr: pr.clone(),
-                                    head_generation: updated.head_generation(),
-                                    decision: new_decision,
-                                });
-                            }
-                        }
-                        updated
-                    } else {
-                        loaded
-                    }
+                    advance_existing_gate_if_needed(
+                        state,
+                        store,
+                        loaded,
+                        &head_sha,
+                        &mut head_changed,
+                        &mut events,
+                    )
+                    .await?
                 }
                 Err(other) => return Err(other.into()),
             }
@@ -272,6 +223,60 @@ pub(crate) async fn reconcile_pull_request_metadata<S: ReviewGateStore>(
         gate,
         events,
     })
+}
+
+async fn advance_existing_gate_if_needed<S: ReviewGateStore>(
+    state: &mut PullRequestTrackerState,
+    store: &S,
+    existing: ReviewGate,
+    head_sha: &GitCommitSha,
+    head_changed: &mut bool,
+    events: &mut Vec<PullRequestEvent>,
+) -> Result<ReviewGate, GitHubPollerError> {
+    if state.last_review_decision.is_none() {
+        state.last_review_decision = Some(existing.evaluate());
+    }
+
+    if existing.head_sha() == head_sha {
+        return Ok(existing);
+    }
+
+    let org_id = state.tracked.org_id.clone();
+    let ticket_id = state.tracked.ticket_id.clone();
+    let pr = state.tracked.pr.clone();
+    let old_sha = existing.head_sha().clone();
+
+    let (updated, changed) = store.advance_head(&org_id, &pr, head_sha.clone()).await?;
+    if changed {
+        *head_changed = true;
+        state.last_ci_summary = None;
+        events.push(PullRequestEvent::HeadAdvanced {
+            org_id: org_id.clone(),
+            ticket_id: ticket_id.clone(),
+            pr: pr.clone(),
+            old_sha,
+            new_sha: head_sha.clone(),
+            head_generation: updated.head_generation(),
+        });
+
+        let new_decision = updated.evaluate();
+        let status_changed = state
+            .last_review_decision
+            .as_ref()
+            .is_some_and(|prev| review_decision_status_changed(prev, &new_decision));
+        state.last_review_decision = Some(new_decision.clone());
+        if status_changed {
+            events.push(PullRequestEvent::ReviewGateUpdated {
+                org_id,
+                ticket_id,
+                pr,
+                head_generation: updated.head_generation(),
+                decision: new_decision,
+            });
+        }
+    }
+
+    Ok(updated)
 }
 
 /// Aggregates GitHub check runs strictly scoped to `current_head_sha`.
@@ -378,8 +383,33 @@ pub(crate) fn reconcile_check_runs(
     })
 }
 
+/// Computes a positive, submission-time-ordered `submitted_seq` for a GitHub review.
+///
+/// GitHub allocates `review.id` when a review draft is created rather than when it is submitted,
+/// so deriving `submitted_seq` from `submitted_at` (with a deterministic low-bit tie-breaker from
+/// `review.id`) preserves true chronological submission order even when an older pending draft is
+/// submitted after a newer review. Falls back to `review.id` when `submitted_at` is absent.
+pub(crate) fn derive_submitted_seq(review: &GitHubReview) -> Option<i64> {
+    if review.id == 0 {
+        return None;
+    }
+    if let Some(submitted_at) = review.submitted_at {
+        let millis = submitted_at.timestamp_millis();
+        if millis > 0 && millis <= MAX_SUBMITTED_AT_MILLIS {
+            let seq = ((millis as u64) << SUBMITTED_SEQ_TIEBREAKER_BITS)
+                | (review.id & SUBMITTED_SEQ_TIEBREAKER_MASK);
+            if let Ok(seq_i64) = i64::try_from(seq)
+                && seq_i64 > 0
+            {
+                return Some(seq_i64);
+            }
+        }
+    }
+    i64::try_from(review.id).ok().filter(|&seq| seq > 0)
+}
+
 /// Maps a single GitHub review DTO to a [`dispatch_core::ReviewRecord`] with deterministic
-/// [`ReviewId`] (`gh-review-{id}`) and positive monotonic `submitted_seq`.
+/// [`ReviewId`] (`gh-review-{id}`) and positive submission-ordered `submitted_seq`.
 pub fn map_github_review(pr: &PullRequestRef, review: &GitHubReview) -> Option<ReviewRecord> {
     let verdict = match review.parsed_state() {
         GitHubReviewState::Approved => ReviewVerdict::Approve,
@@ -388,10 +418,7 @@ pub fn map_github_review(pr: &PullRequestRef, review: &GitHubReview) -> Option<R
         GitHubReviewState::Pending | GitHubReviewState::Other(_) => return None,
     };
 
-    if review.id == 0 {
-        return None;
-    }
-    let submitted_seq = i64::try_from(review.id).ok()?;
+    let submitted_seq = derive_submitted_seq(review)?;
     let review_id = ReviewId::new(format!("gh-review-{}", review.id)).ok()?;
     let reviewer = review.user.as_ref()?.login.trim();
     if reviewer.is_empty() {
@@ -416,9 +443,9 @@ pub fn map_github_review(pr: &PullRequestRef, review: &GitHubReview) -> Option<R
     .ok()
 }
 
-/// Reconciles freshly fetched GitHub reviews idempotently against `store`, skipping already
-/// recorded review IDs, filtered actors, self-reviews, and malformed entries cleanly without
-/// crashing the poll cycle.
+/// Reconciles freshly fetched GitHub reviews idempotently against `store`, recording new reviews,
+/// revoking previously recorded reviews that transitioned to `DISMISSED`, and skipping filtered
+/// actors, self-reviews, and malformed entries cleanly without crashing the poll cycle.
 pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
     state: &mut PullRequestTrackerState,
     reviews: &[GitHubReview],
@@ -435,7 +462,6 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
         .clone()
         .unwrap_or_else(|| default_filter.clone());
 
-    sync_known_review_ids(state, &gate);
     if state.last_review_decision.is_none() {
         state.last_review_decision = Some(gate.evaluate());
     }
@@ -463,23 +489,46 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             continue;
         }
 
-        if state.recorded_review_ids.contains(record.id()) {
+        let review_id = record.id().clone();
+        if state.ignored_review_ids.contains(&review_id) {
+            continue;
+        }
+
+        let is_dismissed_now = matches!(raw_review.parsed_state(), GitHubReviewState::Dismissed);
+        let existing_recorded = gate
+            .reviews()
+            .iter()
+            .find(|recorded| recorded.review().id() == &review_id);
+
+        if let Some(existing) = existing_recorded {
+            if is_dismissed_now && !existing.is_dismissed() {
+                let (updated_gate, _changed) =
+                    store.dismiss_review(&org_id, &pr, &review_id).await?;
+                gate = updated_gate;
+            }
             continue;
         }
 
         let target_generation = resolve_submission_generation(&gate, record.commit_sha());
-        let review_id = record.id().clone();
 
         match store
             .record_review(&org_id, &pr, record, Some(target_generation))
             .await
         {
             Ok(updated_gate) => {
-                state.recorded_review_ids.insert(review_id);
                 gate = updated_gate;
+                if is_dismissed_now {
+                    let (dismissed_gate, _) =
+                        store.dismiss_review(&org_id, &pr, &review_id).await?;
+                    gate = dismissed_gate;
+                }
             }
             Err(ReviewGateStoreError::ReviewGate(ReviewGateError::DuplicateReviewId(_))) => {
-                state.recorded_review_ids.insert(review_id);
+                if is_dismissed_now {
+                    let (dismissed_gate, _) =
+                        store.dismiss_review(&org_id, &pr, &review_id).await?;
+                    gate = dismissed_gate;
+                }
             }
             Err(ReviewGateStoreError::ReviewGate(ReviewGateError::AuthorCannotReviewOwnPr {
                 ..
@@ -490,7 +539,7 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
                     review_id = %review_id,
                     "ignoring decisive self-review by PR author per ReviewGate rules"
                 );
-                state.recorded_review_ids.insert(review_id);
+                state.ignored_review_ids.insert(review_id);
             }
             Err(ReviewGateStoreError::ReviewGate(
                 ReviewGateError::DuplicateSubmissionSequence { .. },
@@ -501,7 +550,7 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
                     review_id = %review_id,
                     "skipping review with duplicate submission sequence"
                 );
-                state.recorded_review_ids.insert(review_id);
+                state.ignored_review_ids.insert(review_id);
             }
             Err(other) => return Err(other.into()),
         }
@@ -543,14 +592,6 @@ fn resolve_submission_generation(gate: &ReviewGate, commit_sha: &GitCommitSha) -
     0
 }
 
-fn sync_known_review_ids(state: &mut PullRequestTrackerState, gate: &ReviewGate) {
-    for recorded in gate.reviews() {
-        state
-            .recorded_review_ids
-            .insert(recorded.review().id().clone());
-    }
-}
-
 /// Returns `true` when the gate's approval status or blocking reasons changed meaningfully,
 /// ignoring head-SHA-only churn when both decisions remain locked for identical reasons.
 fn review_decision_status_changed(prev: &ReviewGateDecision, next: &ReviewGateDecision) -> bool {
@@ -573,6 +614,7 @@ fn review_decision_status_changed(prev: &ReviewGateDecision, next: &ReviewGateDe
 
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, Utc};
     use dispatch_core::RepoIdentifier;
 
     use super::*;
@@ -584,6 +626,12 @@ mod tests {
 
     fn pr(num: i64) -> PullRequestRef {
         PullRequestRef::new(RepoIdentifier::parse("acme/dispatch").expect("repo"), num).expect("pr")
+    }
+
+    fn parse_ts(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .expect("ts")
+            .with_timezone(&Utc)
     }
 
     #[test]
@@ -635,40 +683,56 @@ mod tests {
     }
 
     #[test]
-    fn map_github_review_maps_states_and_skips_pending() {
+    fn map_github_review_orders_by_submitted_at_even_when_draft_id_is_lower() {
         let pr_ref = pr(7);
         let commit = sha('c');
 
-        let approved = GitHubReview {
-            id: 42,
+        let earlier_approve = GitHubReview {
+            id: 200,
             user: Some(GitHubUser {
                 login: "Reviewer-One".to_string(),
             }),
             state: "APPROVED".to_string(),
             commit_id: Some(commit.as_str().to_string()),
             body: Some("looks good".to_string()),
-            submitted_at: None,
+            submitted_at: Some(parse_ts("2026-01-01T00:01:00Z")),
         };
-        let mapped = map_github_review(&pr_ref, &approved).expect("mapped approved");
-        assert_eq!(mapped.id().as_str(), "gh-review-42");
-        assert_eq!(mapped.reviewer(), "reviewer-one");
-        assert_eq!(mapped.verdict(), ReviewVerdict::Approve);
-        assert_eq!(mapped.submitted_seq(), 42);
+        let later_draft_rc = GitHubReview {
+            id: 100,
+            user: Some(GitHubUser {
+                login: "Reviewer-One".to_string(),
+            }),
+            state: "CHANGES_REQUESTED".to_string(),
+            commit_id: Some(commit.as_str().to_string()),
+            body: Some("found issue in draft".to_string()),
+            submitted_at: Some(parse_ts("2026-01-01T00:05:00Z")),
+        };
+
+        let mapped_approve = map_github_review(&pr_ref, &earlier_approve).expect("mapped approve");
+        let mapped_rc = map_github_review(&pr_ref, &later_draft_rc).expect("mapped rc");
+        assert_eq!(mapped_approve.id().as_str(), "gh-review-200");
+        assert_eq!(mapped_rc.id().as_str(), "gh-review-100");
+        assert!(
+            mapped_rc.submitted_seq() > mapped_approve.submitted_seq(),
+            "later submitted_at must have higher submitted_seq despite lower review.id"
+        );
 
         let dismissed = GitHubReview {
             id: 43,
             state: "DISMISSED".to_string(),
             body: None,
-            ..approved.clone()
+            submitted_at: None,
+            ..earlier_approve.clone()
         };
         let mapped_dismissed = map_github_review(&pr_ref, &dismissed).expect("mapped dismissed");
         assert_eq!(mapped_dismissed.verdict(), ReviewVerdict::Comment);
         assert_eq!(mapped_dismissed.summary(), "[dismissed]");
+        assert_eq!(mapped_dismissed.submitted_seq(), 43);
 
         let pending = GitHubReview {
             id: 44,
             state: "PENDING".to_string(),
-            ..approved
+            ..earlier_approve
         };
         assert!(map_github_review(&pr_ref, &pending).is_none());
     }

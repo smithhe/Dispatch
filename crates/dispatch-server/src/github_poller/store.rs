@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dispatch_core::{
-    GitCommitSha, OrgId, PullRequestRef, ReviewGate, ReviewGateError, ReviewRecord, TicketId,
+    GitCommitSha, OrgId, PullRequestRef, ReviewGate, ReviewGateError, ReviewId, ReviewRecord,
+    TicketId,
 };
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -73,6 +74,15 @@ pub trait ReviewGateStore: Send + Sync {
         review: ReviewRecord,
         submitted_head_generation: Option<i64>,
     ) -> Result<ReviewGate, ReviewGateStoreError>;
+
+    /// Atomically marks an existing review as dismissed/revoked, returning the updated gate and
+    /// whether the dismissal state changed.
+    async fn dismiss_review(
+        &self,
+        org_id: &OrgId,
+        pr: &PullRequestRef,
+        review_id: &ReviewId,
+    ) -> Result<(ReviewGate, bool), ReviewGateStoreError>;
 }
 
 /// PostgreSQL-backed [`ReviewGateStore`] delegating to [`ReviewGateRepository`].
@@ -132,6 +142,15 @@ impl ReviewGateStore for PostgresReviewGateStore {
             .repo
             .record_review(org_id, pr, review, submitted_head_generation)
             .await?)
+    }
+
+    async fn dismiss_review(
+        &self,
+        org_id: &OrgId,
+        pr: &PullRequestRef,
+        review_id: &ReviewId,
+    ) -> Result<(ReviewGate, bool), ReviewGateStoreError> {
+        Ok(self.repo.dismiss_review(org_id, pr, review_id).await?)
     }
 }
 
@@ -209,5 +228,20 @@ impl ReviewGateStore for InMemoryReviewGateStore {
         let target_gen = submitted_head_generation.unwrap_or_else(|| gate.head_generation());
         gate.record_review_at_generation(review, target_gen)?;
         Ok(gate.clone())
+    }
+
+    async fn dismiss_review(
+        &self,
+        org_id: &OrgId,
+        pr: &PullRequestRef,
+        review_id: &ReviewId,
+    ) -> Result<(ReviewGate, bool), ReviewGateStoreError> {
+        let mut guard = self.gates.write().await;
+        let key = (org_id.clone(), pr.clone());
+        let gate = guard.get_mut(&key).ok_or_else(|| {
+            ReviewGateStoreError::NotFound(format!("{}#{}", pr.repository(), pr.number()))
+        })?;
+        let changed = gate.dismiss_review(review_id)?;
+        Ok((gate.clone(), changed))
     }
 }

@@ -12,9 +12,11 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::GitHubPollerError;
-use super::client::{ConditionalFetch, GitHubConditionalClient};
+use super::client::{
+    ConditionalFetch, GitHubConditionalClient, PaginatedConditionalFetch, PullRequestEtagCache,
+};
 use super::config::GitHubPollerConfig;
-use super::http_utils::compute_rate_limit_backoff;
+use super::http_utils::{compute_rate_limit_backoff, requires_proactive_backoff};
 use super::state::{
     MetadataReconcileOutcome, PullRequestTrackerState, reconcile_check_runs,
     reconcile_pull_request_metadata, reconcile_reviews,
@@ -29,7 +31,7 @@ const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 1024;
 pub struct PollCycleOutcome {
     /// Pull requests polled during this sweep.
     pub polled_prs: Vec<PullRequestRef>,
-    /// Ordered events emitted during this sweep.
+    /// Ordered events committed and emitted during this sweep.
     pub events: Vec<PullRequestEvent>,
     /// Per-PR non-fatal errors encountered during this sweep.
     pub errors: Vec<(PullRequestRef, GitHubPollerError)>,
@@ -40,7 +42,9 @@ pub struct PollCycleOutcome {
 }
 
 struct PollerSharedState {
+    next_registration_id: u64,
     tracked: BTreeMap<PullRequestRef, PullRequestTrackerState>,
+    pr_locks: BTreeMap<PullRequestRef, Arc<Mutex<()>>>,
     priority_queue: VecDeque<PullRequestRef>,
     rate_limit_backoff: Option<RateLimitBackoff>,
     last_rate_limit: Option<RateLimitInfo>,
@@ -54,13 +58,28 @@ impl PollerSharedState {
         let mut hasher = state.build_hasher();
         hasher.write_u64(0x9e37_79b9_7f4a_7c15);
         Self {
+            next_registration_id: 1,
             tracked: BTreeMap::new(),
+            pr_locks: BTreeMap::new(),
             priority_queue: VecDeque::new(),
             rate_limit_backoff: None,
             last_rate_limit: None,
             consecutive_idle_cycles: 0,
             entropy: hasher.finish(),
         }
+    }
+
+    fn alloc_registration_id(&mut self) -> u64 {
+        let id = self.next_registration_id;
+        self.next_registration_id = self.next_registration_id.saturating_add(1);
+        id
+    }
+
+    fn pr_lock(&mut self, pr: &PullRequestRef) -> Arc<Mutex<()>> {
+        self.pr_locks
+            .entry(pr.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn enqueue_priority(&mut self, pr: PullRequestRef) {
@@ -94,7 +113,6 @@ impl PollerSharedState {
 /// down a running [`GitHubPoller`].
 #[derive(Clone)]
 pub struct GitHubPollerHandle {
-    client: GitHubConditionalClient,
     shared: Arc<Mutex<PollerSharedState>>,
     wake: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
@@ -117,9 +135,10 @@ impl GitHubPollerHandle {
                 existing.update_registration(tracked);
                 false
             } else {
+                let reg_id = guard.alloc_registration_id();
                 guard
                     .tracked
-                    .insert(pr.clone(), PullRequestTrackerState::new(tracked));
+                    .insert(pr.clone(), PullRequestTrackerState::new(reg_id, tracked));
                 true
             };
             guard.consecutive_idle_cycles = 0;
@@ -130,14 +149,19 @@ impl GitHubPollerHandle {
         inserted
     }
 
-    /// Stops tracking `pr` and clears all cached conditional-GET ETags for it.
+    /// Stops tracking `pr` and drops all committed conditional-GET ETags for it.
     pub async fn untrack_pr(&self, pr: &PullRequestRef) -> bool {
-        let removed = {
-            let mut guard = self.shared.lock().await;
-            guard.priority_queue.retain(|queued| queued != pr);
-            guard.tracked.remove(pr).is_some()
-        };
-        self.client.clear_pr_cache(pr).await;
+        let mut guard = self.shared.lock().await;
+        guard.priority_queue.retain(|queued| queued != pr);
+        let removed = guard.tracked.remove(pr).is_some();
+        if removed
+            && guard
+                .pr_locks
+                .get(pr)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            guard.pr_locks.remove(pr);
+        }
         removed
     }
 
@@ -162,6 +186,12 @@ impl GitHubPollerHandle {
     pub async fn tracked_prs(&self) -> Vec<PullRequestRef> {
         let guard = self.shared.lock().await;
         guard.tracked.keys().cloned().collect()
+    }
+
+    /// Returns a snapshot of the committed conditional-GET ETags for `pr`, if tracked.
+    pub async fn cached_etag_snapshot(&self, pr: &PullRequestRef) -> Option<PullRequestEtagCache> {
+        let guard = self.shared.lock().await;
+        guard.tracked.get(pr).map(|state| state.etags.clone())
     }
 
     /// Returns the currently active rate-limit backoff deadline, if any.
@@ -214,7 +244,6 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let handle = GitHubPollerHandle {
-            client: client.clone(),
             shared: Arc::clone(&shared),
             wake: Arc::clone(&wake),
             shutdown_tx,
@@ -237,8 +266,8 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         &self.client
     }
 
-    /// Runs a single synchronous polling pass across all currently tracked PRs, emitting any
-    /// resulting events to the configured event channel and returning the full sweep summary.
+    /// Runs a single synchronous polling pass across all currently tracked PRs, committing each
+    /// stage atomically, emitting resulting events, and returning the full sweep summary.
     pub async fn poll_once(&self) -> PollCycleOutcome {
         let mut outcome = PollCycleOutcome::default();
         let now = Utc::now();
@@ -259,15 +288,14 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         }
 
         for pr in prs {
-            match self.poll_single_pr(&pr).await {
-                Ok(pr_events) => {
+            let (pr_events, pr_error) = self.poll_single_pr(&pr).await;
+            outcome.events.extend(pr_events);
+
+            match pr_error {
+                None => {
                     outcome.polled_prs.push(pr);
-                    for event in pr_events {
-                        let _ = self.event_tx.send(event.clone()).await;
-                        outcome.events.push(event);
-                    }
                 }
-                Err(GitHubPollerError::RateLimited(backoff)) => {
+                Some(GitHubPollerError::RateLimited(backoff)) => {
                     let deadline = backoff.next_allowed_at;
                     {
                         let mut guard = self.shared.lock().await;
@@ -279,7 +307,7 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
                         .push((pr, GitHubPollerError::RateLimited(backoff)));
                     break;
                 }
-                Err(err) => {
+                Some(err) => {
                     outcome.errors.push((pr, err));
                 }
             }
@@ -305,7 +333,8 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         outcome
     }
 
-    /// Polls a single tracked pull request immediately, respecting any active rate-limit backoff.
+    /// Polls a single tracked pull request immediately, serialized per PR and respecting any
+    /// active rate-limit backoff.
     pub async fn poll_pr(
         &self,
         pr: &PullRequestRef,
@@ -318,23 +347,20 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
             }
         }
 
-        match self.poll_single_pr(pr).await {
-            Ok(events) => {
-                for event in &events {
-                    let _ = self.event_tx.send(event.clone()).await;
-                }
-                Ok(events)
-            }
-            Err(GitHubPollerError::RateLimited(backoff)) => {
+        let (events, err) = self.poll_single_pr(pr).await;
+        match err {
+            None => Ok(events),
+            Some(GitHubPollerError::RateLimited(backoff)) => {
                 let mut guard = self.shared.lock().await;
                 guard.rate_limit_backoff = Some(backoff.clone());
                 Err(GitHubPollerError::RateLimited(backoff))
             }
-            Err(err) => Err(err),
+            Some(other) => Err(other),
         }
     }
 
-    /// Runs the adaptive background polling loop until [`GitHubPollerHandle::shutdown`] is called.
+    /// Runs the adaptive background polling loop until [`GitHubPollerHandle::shutdown`] is called
+    /// or all [`GitHubPollerHandle`] clones are dropped.
     pub async fn run(mut self) {
         info!("starting outbound GitHub conditional-GET poller");
 
@@ -343,7 +369,6 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
                 break;
             }
 
-            // Drain any priority immediate-refresh requests unless globally rate-limited.
             if let Some(priority_pr) = self.pop_priority_if_allowed().await {
                 if let Err(err) = self.poll_pr(&priority_pr).await {
                     warn!(
@@ -363,8 +388,8 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
             );
 
             tokio::select! {
-                _ = self.shutdown_rx.changed() => {
-                    if *self.shutdown_rx.borrow() {
+                changed = self.shutdown_rx.changed() => {
+                    if changed.is_err() || *self.shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -432,118 +457,201 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         )
     }
 
+    /// Polls a single PR across all 3 endpoints, strictly serialized per PR.
+    ///
+    /// Each stage commits its updated [`PullRequestTrackerState`] (including ETags) and emits its
+    /// events immediately upon reconciliation + persistence success, so an error in a later stage
+    /// never discards earlier progress or leaves stale/uncommitted ETags cached.
     async fn poll_single_pr(
         &self,
         pr: &PullRequestRef,
-    ) -> Result<Vec<PullRequestEvent>, GitHubPollerError> {
+    ) -> (Vec<PullRequestEvent>, Option<GitHubPollerError>) {
+        let pr_lock = {
+            let mut guard = self.shared.lock().await;
+            if !guard.tracked.contains_key(pr) {
+                return (Vec::new(), None);
+            }
+            guard.pr_lock(pr)
+        };
+        let _serial_guard = pr_lock.lock().await;
+
         let mut state = {
             let guard = self.shared.lock().await;
             let Some(existing) = guard.tracked.get(pr) else {
-                return Ok(Vec::new());
+                return (Vec::new(), None);
             };
             existing.clone()
         };
+        let reg_id = state.registration_id;
 
-        let mut events = Vec::new();
+        let mut emitted = Vec::new();
         let mut latest_gate = None;
 
-        // 1. Conditional GET for PR metadata.
-        let pr_fetch = self.client.fetch_pull_request(pr).await?;
+        // Stage 1: Conditional GET for PR metadata.
+        let pr_fetch = match self
+            .client
+            .fetch_pull_request(pr, state.etags.pr_etag())
+            .await
+        {
+            Ok(fetch) => fetch,
+            Err(err) => return (emitted, Some(err)),
+        };
         self.observe_rate_limit(pr_fetch.rate_limit()).await;
 
         match pr_fetch {
             ConditionalFetch::NotModified { .. } => {}
-            ConditionalFetch::Modified { data, .. } => {
+            ConditionalFetch::Modified { data, etag, .. } => {
+                if !self.is_registration_active(pr, reg_id).await {
+                    return (emitted, None);
+                }
                 match reconcile_pull_request_metadata(
                     &mut state,
                     &data,
                     self.client.config().default_review_policy,
                     self.store.as_ref(),
                 )
-                .await?
+                .await
                 {
-                    MetadataReconcileOutcome::Terminal {
+                    Ok(MetadataReconcileOutcome::Terminal {
                         events: terminal_events,
-                    } => {
-                        self.remove_tracked_pr(pr).await;
-                        return Ok(terminal_events);
+                    }) => {
+                        if self.remove_tracked_pr_if_matching(pr, reg_id).await {
+                            self.emit_events(&terminal_events, &mut emitted).await;
+                        }
+                        return (emitted, None);
                     }
-                    MetadataReconcileOutcome::Open {
+                    Ok(MetadataReconcileOutcome::Open {
                         head_sha,
                         head_changed,
                         gate,
                         events: meta_events,
-                    } => {
+                    }) => {
+                        state.etags.set_pr_etag(etag);
                         if head_changed {
-                            self.client.rotate_check_runs_head(pr, &head_sha).await;
+                            state.etags.rotate_check_runs_head(&head_sha);
                         }
+                        if !self.commit_state_if_matching(pr, reg_id, &state).await {
+                            return (emitted, None);
+                        }
+                        self.emit_events(&meta_events, &mut emitted).await;
                         latest_gate = Some(gate);
-                        events.extend(meta_events);
+                    }
+                    Err(err) => return (emitted, Some(err)),
+                }
+            }
+        }
+
+        if self.is_currently_rate_limited().await {
+            return (emitted, None);
+        }
+
+        // Stage 2: Conditional GET for check runs strictly scoped to current head SHA.
+        if let Some(current_head_sha) = state.last_head_sha.clone() {
+            let cached_pages = state.etags.check_runs_pages_for(&current_head_sha).to_vec();
+            let checks_fetch = match self
+                .client
+                .fetch_check_runs(pr, &current_head_sha, &cached_pages)
+                .await
+            {
+                Ok(fetch) => fetch,
+                Err(err) => return (emitted, Some(err)),
+            };
+            self.observe_rate_limit(checks_fetch.rate_limit()).await;
+
+            match checks_fetch {
+                PaginatedConditionalFetch::NotModified { pages, .. } => {
+                    if !pages.is_empty() {
+                        state.etags.set_check_runs_pages(&current_head_sha, pages);
+                        if !self.commit_state_if_matching(pr, reg_id, &state).await {
+                            return (emitted, None);
+                        }
+                    }
+                }
+                PaginatedConditionalFetch::Modified { items, pages, .. } => {
+                    if !self.is_registration_active(pr, reg_id).await {
+                        return (emitted, None);
+                    }
+                    let ci_event = reconcile_check_runs(&mut state, &current_head_sha, &items);
+                    state.etags.set_check_runs_pages(&current_head_sha, pages);
+                    if !self.commit_state_if_matching(pr, reg_id, &state).await {
+                        return (emitted, None);
+                    }
+                    if let Some(event) = ci_event {
+                        self.emit_events(&[event], &mut emitted).await;
                     }
                 }
             }
         }
 
-        // If quota just reached zero on the metadata fetch, persist updated state and defer.
         if self.is_currently_rate_limited().await {
-            self.commit_state(pr, state).await;
-            return Ok(events);
+            return (emitted, None);
         }
 
-        // 2. Conditional GET for check runs strictly for the current head SHA.
-        if let Some(current_head_sha) = state.last_head_sha.clone() {
-            let checks_fetch = self.client.fetch_check_runs(pr, &current_head_sha).await?;
-            self.observe_rate_limit(checks_fetch.rate_limit()).await;
-
-            if let ConditionalFetch::Modified { data, .. } = checks_fetch
-                && let Some(ci_event) = reconcile_check_runs(&mut state, &current_head_sha, &data)
-            {
-                events.push(ci_event);
-            }
-        }
-
-        if self.is_currently_rate_limited().await {
-            self.commit_state(pr, state).await;
-            return Ok(events);
-        }
-
-        // 3. Conditional GET for PR reviews and idempotent ReviewGate ingestion.
+        // Stage 3: Conditional GET for PR reviews and idempotent ReviewGate ingestion.
         if state.last_head_sha.is_some() {
-            let reviews_fetch = self.client.fetch_reviews(pr).await?;
+            let cached_pages = state.etags.reviews_pages().to_vec();
+            let reviews_fetch = match self.client.fetch_reviews(pr, &cached_pages).await {
+                Ok(fetch) => fetch,
+                Err(err) => return (emitted, Some(err)),
+            };
             self.observe_rate_limit(reviews_fetch.rate_limit()).await;
 
-            if let ConditionalFetch::Modified { data, .. } = reviews_fetch {
-                let gate = match latest_gate {
-                    Some(g) => g,
-                    None => match self
-                        .store
-                        .get_gate(&state.tracked.org_id, &state.tracked.pr)
-                        .await?
-                    {
+            match reviews_fetch {
+                PaginatedConditionalFetch::NotModified { pages, .. } => {
+                    if !pages.is_empty() {
+                        state.etags.set_reviews_pages(pages);
+                        let _ = self.commit_state_if_matching(pr, reg_id, &state).await;
+                    }
+                }
+                PaginatedConditionalFetch::Modified { items, pages, .. } => {
+                    if !self.is_registration_active(pr, reg_id).await {
+                        return (emitted, None);
+                    }
+                    let gate = match latest_gate {
                         Some(g) => g,
-                        None => {
-                            self.commit_state(pr, state).await;
-                            return Ok(events);
-                        }
-                    },
-                };
+                        None => match self
+                            .store
+                            .get_gate(&state.tracked.org_id, &state.tracked.pr)
+                            .await
+                        {
+                            Ok(Some(g)) => g,
+                            Ok(None) => return (emitted, None),
+                            Err(err) => return (emitted, Some(err.into())),
+                        },
+                    };
 
-                if let Some(review_event) = reconcile_reviews(
-                    &mut state,
-                    &data,
-                    &self.client.config().reviewer_filter,
-                    self.store.as_ref(),
-                    gate,
-                )
-                .await?
-                {
-                    events.push(review_event);
+                    let review_event = match reconcile_reviews(
+                        &mut state,
+                        &items,
+                        &self.client.config().reviewer_filter,
+                        self.store.as_ref(),
+                        gate,
+                    )
+                    .await
+                    {
+                        Ok(ev) => ev,
+                        Err(err) => return (emitted, Some(err)),
+                    };
+
+                    state.etags.set_reviews_pages(pages);
+                    if !self.commit_state_if_matching(pr, reg_id, &state).await {
+                        return (emitted, None);
+                    }
+                    if let Some(event) = review_event {
+                        self.emit_events(&[event], &mut emitted).await;
+                    }
                 }
             }
         }
 
-        self.commit_state(pr, state).await;
-        Ok(events)
+        (emitted, None)
+    }
+
+    async fn emit_events(&self, events: &[PullRequestEvent], emitted: &mut Vec<PullRequestEvent>) {
+        for event in events {
+            let _ = self.event_tx.send(event.clone()).await;
+            emitted.push(event.clone());
+        }
     }
 
     async fn observe_rate_limit(&self, rate_limit: &RateLimitInfo) {
@@ -552,7 +660,7 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         let mut guard = self.shared.lock().await;
         guard.last_rate_limit = Some(rate_limit.clone());
 
-        if rate_limit.remaining == Some(0) || rate_limit.retry_after.is_some() {
+        if requires_proactive_backoff(rate_limit) {
             let backoff = compute_rate_limit_backoff(
                 None,
                 rate_limit,
@@ -570,23 +678,57 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         guard.active_backoff(Utc::now()).is_some()
     }
 
-    async fn commit_state(&self, pr: &PullRequestRef, updated: PullRequestTrackerState) {
-        let mut guard = self.shared.lock().await;
-        if let Some(slot) = guard.tracked.get_mut(pr) {
-            // Preserve any concurrent registration update while committing observed poll state.
-            let latest_registration = slot.tracked.clone();
-            *slot = updated;
-            slot.tracked = latest_registration;
-        }
+    async fn is_registration_active(&self, pr: &PullRequestRef, expected_reg_id: u64) -> bool {
+        let guard = self.shared.lock().await;
+        guard
+            .tracked
+            .get(pr)
+            .is_some_and(|slot| slot.registration_id == expected_reg_id)
     }
 
-    async fn remove_tracked_pr(&self, pr: &PullRequestRef) {
-        {
-            let mut guard = self.shared.lock().await;
-            guard.priority_queue.retain(|queued| queued != pr);
-            guard.tracked.remove(pr);
+    async fn commit_state_if_matching(
+        &self,
+        pr: &PullRequestRef,
+        expected_reg_id: u64,
+        updated: &PullRequestTrackerState,
+    ) -> bool {
+        let mut guard = self.shared.lock().await;
+        let Some(slot) = guard.tracked.get_mut(pr) else {
+            return false;
+        };
+        if slot.registration_id != expected_reg_id {
+            return false;
         }
-        self.client.clear_pr_cache(pr).await;
+        // Preserve any concurrent registration metadata update while committing observed state.
+        let latest_registration = slot.tracked.clone();
+        *slot = updated.clone();
+        slot.tracked = latest_registration;
+        true
+    }
+
+    async fn remove_tracked_pr_if_matching(
+        &self,
+        pr: &PullRequestRef,
+        expected_reg_id: u64,
+    ) -> bool {
+        let mut guard = self.shared.lock().await;
+        let matches = guard
+            .tracked
+            .get(pr)
+            .is_some_and(|slot| slot.registration_id == expected_reg_id);
+        if !matches {
+            return false;
+        }
+        guard.priority_queue.retain(|queued| queued != pr);
+        guard.tracked.remove(pr);
+        if guard
+            .pr_locks
+            .get(pr)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            guard.pr_locks.remove(pr);
+        }
+        true
     }
 }
 

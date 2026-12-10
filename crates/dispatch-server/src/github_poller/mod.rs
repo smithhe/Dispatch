@@ -21,8 +21,8 @@ pub mod types;
 use thiserror::Error;
 
 pub use client::{
-    ConditionalFetch, GITHUB_ACCEPT_HEADER, GITHUB_API_VERSION, GitHubConditionalClient,
-    PullRequestEtagCache,
+    CachedPage, ConditionalFetch, GITHUB_ACCEPT_HEADER, GITHUB_API_VERSION,
+    GitHubConditionalClient, PaginatedConditionalFetch, PullRequestEtagCache,
 };
 pub use config::{
     DEFAULT_ACTIVE_POLL_INTERVAL, DEFAULT_GITHUB_API_BASE_URL, DEFAULT_GITHUB_USER_AGENT,
