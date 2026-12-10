@@ -51,15 +51,11 @@ const MAX_INITIAL_DOWNLOAD_CAPACITY_BYTES: usize = 256 * 1024;
 const ALLOWED_TEXT_MEDIA_TYPES: &[&str] = &[
     "text/plain",
     "text/markdown",
-    "text/csv",
     "text/x-diff",
     "text/x-patch",
     "application/json",
     "application/x-ndjson",
     "application/ndjson",
-    "application/yaml",
-    "application/x-yaml",
-    "text/yaml",
 ];
 
 const ALLOWED_BINARY_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];

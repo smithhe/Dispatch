@@ -2550,4 +2550,129 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
         );
     }
     err_task.abort();
+
+    // 9. Multiple Cookie/Set-Cookie headers on the same physical line (JSON-escaped newlines and
+    //    multi-field JSON) plus RFC 7230 obs-fold Cookie headers.
+    let multi_cookie_same_line = concat!(
+        r#"{"stderr":"Cookie: sid=same_line_ck_1\nSet-Cookie: sess=same_line_ck_2; HttpOnly"}"#,
+        "\n",
+        r#"{"a":"Cookie: \"quoted_ck_a\"","b":"Cookie: sid=same_line_ck_3"}"#,
+        "\n",
+        "Cookie:\r\n  sid=obs_fold_ck_4\n",
+    );
+    let multi_ck_out = redactor.redact_str(multi_cookie_same_line);
+    let multi_ck_str = multi_ck_out.redacted_str().unwrap();
+    for secret in [
+        "same_line_ck_1",
+        "same_line_ck_2",
+        "quoted_ck_a",
+        "same_line_ck_3",
+        "obs_fold_ck_4",
+    ] {
+        assert!(
+            !multi_ck_str.contains(secret),
+            "multi-cookie/obs-fold case leaked `{secret}`: {multi_ck_str}"
+        );
+    }
+    for line in multi_ck_str.lines().take(2) {
+        let _: serde_json::Value =
+            serde_json::from_str(line).expect("multi-cookie JSON line must remain valid");
+    }
+
+    // 10. Embedded serialized JSON inside `field_context == None` JSON string leaves.
+    let embedded_json_doc = json!({
+        "stdout": r#"{"cookies":{"sid":"embedded_cookie_secret"}}"#,
+        "har_trace": r#"[{"name":"Authorization","value":"embedded_har_auth"}]"#,
+        "escaped_key": r#"{"\u0070assword":"embedded_u70_secret"}"#
+    })
+    .to_string();
+    let embedded_out = redactor.redact_json_str(&embedded_json_doc);
+    let embedded_str = embedded_out.redacted_str().unwrap();
+    for secret in [
+        "embedded_cookie_secret",
+        "embedded_har_auth",
+        "embedded_u70_secret",
+    ] {
+        assert!(
+            !embedded_str.contains(secret),
+            "embedded JSON string leaked `{secret}`: {embedded_str}"
+        );
+    }
+    let _: serde_json::Value =
+        serde_json::from_str(embedded_str).expect("redacted embedded JSON doc must remain valid");
+
+    // 11. Folded multi-parameter `Authorization` headers, folded quoted `X-Api-Key`, JSON-escaped
+    //     `\n` obs-fold quoted values, and NDJSON indented obs-fold quoted continuation lines.
+    let folded_cases = concat!(
+        "Authorization: Digest username=\"alice\",\r\n  response=\"folded_digest_resp_1\"\r\nHost: example.com\n",
+        "X-Api-Key:\r\n  \"folded_xapi_dq_2\"\n",
+        "X-Api-Key:\n  'folded_xapi_sq_3'\n",
+        r#"{"log":"Authorization:\n  'json_obs_fold_sq_4'"}"#,
+        "\n",
+        r#"{"log":"X-Api-Key:\n  \"json_obs_fold_dq_5\""}"#,
+        "\n",
+    );
+    let folded_out = redactor.redact_str(folded_cases);
+    let folded_str = folded_out.redacted_str().unwrap();
+    for secret in [
+        "folded_digest_resp_1",
+        "folded_xapi_dq_2",
+        "folded_xapi_sq_3",
+        "json_obs_fold_sq_4",
+        "json_obs_fold_dq_5",
+    ] {
+        assert!(
+            !folded_str.contains(secret),
+            "obs-fold case leaked `{secret}`: {folded_str}"
+        );
+    }
+    assert!(folded_str.contains("Host: example.com"));
+
+    let ndjson_obs_fold = "Authorization:\n  \"ndjson_obs_fold_quoted_secret\"\n{\"ok\":true}\n";
+    let ndjson_obs_out = redactor.redact_ndjson_str(ndjson_obs_fold);
+    let ndjson_obs_str = ndjson_obs_out.redacted_str().unwrap();
+    assert!(
+        !ndjson_obs_str.contains("ndjson_obs_fold_quoted_secret"),
+        "NDJSON obs-fold quoted continuation leaked: {ndjson_obs_str}"
+    );
+    assert!(ndjson_obs_str.contains(r#"{"ok":true}"#));
+
+    // 12. Colon-less HTTP(S) URL userinfo tokens (git/CI deploy tokens) redacted without breaking
+    //     benign `ssh://git@github.com/...` or `@`-path URLs.
+    let url_tok_input = concat!(
+        "clone=https://glpat-abc123secret@gitlab.com/org/repo.git\n",
+        "deploy=https://my_deploy_token_99@github.com/org/repo.git\n",
+        "ssh=ssh://git@github.com/org/repo.git\n",
+        "path=https://example.com/@handle/repo\n",
+    );
+    let url_tok_out = redactor.redact_str(url_tok_input);
+    let url_tok_str = url_tok_out.redacted_str().unwrap();
+    assert!(!url_tok_str.contains("glpat-abc123secret"));
+    assert!(!url_tok_str.contains("my_deploy_token_99"));
+    assert!(url_tok_str.contains("https://[REDACTED]@gitlab.com/org/repo.git"));
+    assert!(url_tok_str.contains("https://[REDACTED]@github.com/org/repo.git"));
+    assert!(url_tok_str.contains("ssh://git@github.com/org/repo.git"));
+    assert!(url_tok_str.contains("https://example.com/@handle/repo"));
+
+    // 13. Unstructured/unparsed text formats (`text/yaml`, `text/csv`) fail closed until
+    //     dedicated structured redaction exists.
+    for unsupported_ct in ["text/yaml", "application/yaml", "text/csv"] {
+        assert!(
+            matches!(
+                mem_store
+                    .put_artifact(PutArtifactRequest::new(
+                        sample_scope(),
+                        ArtifactKind::FinalEvidence,
+                        "data.txt",
+                        ArtifactPayload::Text {
+                            bytes: b"password: secret".to_vec(),
+                            content_type: unsupported_ct.to_string(),
+                        },
+                    ))
+                    .await,
+                Err(StorageError::UnsupportedContentType { .. })
+            ),
+            "expected UnsupportedContentType for `{unsupported_ct}`"
+        );
+    }
 }
