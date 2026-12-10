@@ -192,11 +192,12 @@ impl Redactor {
 
     /// Redacts newline-delimited JSON (`application/x-ndjson` / `application/ndjson`).
     ///
-    /// Lines that parse as JSON objects or arrays are scrubbed via structured JSON redaction
-    /// ([`Self::redact_json_value`]) and re-serialized so duplicate keys cannot bypass redaction.
-    /// Contiguous non-object/non-array lines are accumulated with their original line endings and
-    /// passed together to [`Self::redact_str`] so multiline secrets (such as raw PEM blocks,
-    /// HTTP `obs-fold` headers, or multiline `extra_secrets`) remain fully redacted.
+    /// Lines that parse as JSON objects, arrays, or strings are scrubbed via structured JSON
+    /// redaction ([`Self::redact_json_value`]) and re-serialized so duplicate keys and `\uXXXX`
+    /// escape sequences cannot bypass redaction. Contiguous non-JSON lines are accumulated with
+    /// their original line endings and passed together to [`Self::redact_str`] so multiline
+    /// secrets (such as raw PEM blocks, HTTP `obs-fold` headers, or multiline `extra_secrets`)
+    /// remain fully redacted.
     pub fn redact_ndjson_str(&self, input: &str) -> RedactionResult {
         let mut out = String::with_capacity(input.len());
         let mut raw_buf = String::new();
@@ -228,7 +229,7 @@ impl Redactor {
                 },
             };
             if !line.trim().is_empty()
-                && let Ok(parsed @ (Value::Object(_) | Value::Array(_))) =
+                && let Ok(parsed @ (Value::Object(_) | Value::Array(_) | Value::String(_))) =
                     serde_json::from_str::<Value>(line)
             {
                 flush_raw(&mut raw_buf, &mut out, &mut total_count, &mut categories);
@@ -309,12 +310,11 @@ impl Redactor {
                     }
                 });
 
-                // Detect HAR 1.2 cookie objects (`{"name": "sid", "value": "...", ...}`) under a
-                // `"cookies"` container so only cookie values are redacted while cookie metadata
-                // (`name`, `domain`, `path`, `expires`) stays readable. Non-HAR objects under
-                // `"cookies"` (such as `{"session_id": "opaque"}` maps or nested `{"request": [...]}`
-                // containers) redact leaf values and propagate `CookieEntryList` into nested
-                // objects/arrays.
+                // Detect HAR 1.2 / browser cookie entry objects (`{"name": "sid", "value": "...", ...}`)
+                // under a `"cookies"` container only when every key in the object belongs to the
+                // strict cookie metadata allowlist. This prevents dictionary-shaped `"cookies"` maps
+                // that happen to contain keys named `"name"` and `"value"` alongside other cookies
+                // or nested containers from dropping cookie redaction on sibling entries.
                 let is_har_cookie_entry = field_context
                     == Some(SensitiveJsonField::CookieEntryList)
                     && map.iter().any(|(k, v)| {
@@ -323,7 +323,8 @@ impl Redactor {
                     })
                     && map.iter().any(|(k, _)| {
                         matches!(k.trim().to_ascii_lowercase().as_str(), "value" | "values")
-                    });
+                    })
+                    && map.keys().all(|k| is_har_cookie_metadata_key(k));
 
                 Value::Object(
                     map.iter()
@@ -575,6 +576,47 @@ fn cred_key_regex_fragment() -> String {
     format!(r"(?:[A-Za-z0-9_-]*[_-])?(?:{suffixes})")
 }
 
+fn is_har_cookie_metadata_key(raw_key: &str) -> bool {
+    let normalized = raw_key.trim().to_ascii_lowercase().replace('-', "_");
+    matches!(
+        normalized.as_str(),
+        "name"
+            | "key"
+            | "value"
+            | "values"
+            | "domain"
+            | "path"
+            | "expires"
+            | "expirationdate"
+            | "expiration_date"
+            | "maxage"
+            | "max_age"
+            | "httponly"
+            | "http_only"
+            | "secure"
+            | "samesite"
+            | "same_site"
+            | "comment"
+            | "partitioned"
+            | "priority"
+            | "size"
+            | "hostonly"
+            | "host_only"
+            | "session"
+            | "storeid"
+            | "store_id"
+            | "sourcescheme"
+            | "source_scheme"
+            | "sourceport"
+            | "source_port"
+            | "sameparty"
+            | "same_party"
+            | "partitionkey"
+            | "partition_key"
+            | "url"
+    )
+}
+
 fn is_unix_pwd_path(key: &str, value: &str) -> bool {
     let trimmed_key = key.trim().trim_matches(|c| matches!(c, '"' | '\'' | '\\'));
     let trimmed_val = value.trim();
@@ -665,14 +707,14 @@ fn collect_pem_private_key_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 
 static AUTH_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(?:proxy-)?authorization"|'(?:proxy-)?authorization'|(?:proxy-)?authorization)(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
+        r#"(?i)(?:"(?:proxy-)?authorization"|'(?:proxy-)?authorization'|(?:proxy-)?authorization)(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted authorization regex")
 });
 
 static AUTH_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(?:proxy-)?authorization\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(?:proxy-)?authorization\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded authorization regex")
 });
@@ -684,14 +726,14 @@ static AUTH_HEADER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static SENSITIVE_HEADER_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)"|'(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)'|(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
+        r#"(?i)(?:"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)"|'(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)'|(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted sensitive header regex")
 });
 
 static SENSITIVE_HEADER_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded sensitive header regex")
 });
@@ -1042,14 +1084,14 @@ fn collect_standalone_bearer_spans(input: &str, spans: &mut Vec<RedactionSpan>) 
 
 static COOKIE_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(set-cookie|cookie)"|'(set-cookie|cookie)'|(set-cookie|cookie))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
+        r#"(?i)(?:"(set-cookie|cookie)"|'(set-cookie|cookie)'|(set-cookie|cookie))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted cookie regex")
 });
 
 static COOKIE_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(set-cookie|cookie)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(set-cookie|cookie)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded cookie regex")
 });
@@ -1448,7 +1490,7 @@ static AWS_SIGV4_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CLOUD_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     let key = cred_key_regex_fragment();
     let pattern = format!(
-        r#"(?i)(?:"{key}"|'{key}'|{key})(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\"|([^\s"',;}}\)>&#\\\{{\[]+))"#
+        r#"(?i)(?:"{key}"|'{key}'|{key})(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\"|([^\s"',;}}\)>&#\\\{{\[]+))"#
     );
     Regex::new(&pattern).expect("valid cloud assignment regex")
 });
@@ -1456,7 +1498,7 @@ static CLOUD_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CLOUD_ASSIGNMENT_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     let key = cred_key_regex_fragment();
     let pattern = format!(
-        r#"(?i)\\"{key}\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#
+        r#"(?i)\\"{key}\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\[^\\\r\n]|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])+)\\""#
     );
     Regex::new(&pattern).expect("valid double-encoded cloud assignment regex")
 });

@@ -1971,21 +1971,87 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
         "[REDACTED]"
     );
 
-    // 20. JSON-escaped `\n` / `\r` inside `\"...\"` values are redacted without leaking.
+    // 20. JSON-escaped `\n` / `\r` and triple-backslash `\\\n` / `\\\t` inside `\"...\"` values
+    //     are redacted without leaking.
     let escaped_nl_cases = [
         (r#"{"stderr":"X-Api-Key: \"key\npart2\""}"#, "part2"),
         (r#"{"stderr":"export API_KEY=\"tok\r\n123\""}"#, "123"),
         (r#"{"stderr":"Authorization: \"opaque\nline2\""}"#, "line2"),
         (r#"{"stderr":"Cookie: \"sid=val\npart2\""}"#, "part2"),
+        (r#"{"stderr":"export API_KEY=\"tok\\\n123\""}"#, "123"),
+        (r#"{"stderr":"X-Api-Key: \"key\\\npart2\""}"#, "part2"),
+        (
+            r#"{"stderr":"Authorization: \"opaque\\\tsecret\""}"#,
+            "secret",
+        ),
+        (r#"{"stderr":"Cookie: \"sid=ck\\\npart2\""}"#, "part2"),
     ];
     for (raw, needle) in escaped_nl_cases {
         let out = redactor.redact_str(raw);
         let text = out.redacted_str().unwrap();
         assert!(
             !text.contains(needle),
-            "escaped newline inside \\\"...\\\" leaked `{needle}`: {text}"
+            "escaped newline/backslash inside \\\"...\\\" leaked `{needle}`: {text}"
         );
         let _: serde_json::Value =
             serde_json::from_str(text).expect("redacted escaped-newline JSON must be valid");
+    }
+
+    // 21. Dictionary-shaped `"cookies"` map that happens to include `"name"` and `"value"` keys
+    //     alongside other cookies or nested containers must NOT drop cookie context on siblings.
+    let colliding_cookie_map = json!({
+        "cookies": {
+            "name": "alice_cookie",
+            "value": "one_cookie",
+            "session_id": "sibling_opaque_secret",
+            "request": [
+                { "name": "sid", "value": "nested_har_secret", "httpOnly": true }
+            ]
+        }
+    });
+    let (colliding_redacted, _, _) = redactor.redact_json_value(&colliding_cookie_map);
+    assert_eq!(colliding_redacted["cookies"]["name"], "[REDACTED]");
+    assert_eq!(colliding_redacted["cookies"]["value"], "[REDACTED]");
+    assert_eq!(colliding_redacted["cookies"]["session_id"], "[REDACTED]");
+    assert_eq!(colliding_redacted["cookies"]["request"][0]["name"], "sid");
+    assert_eq!(
+        colliding_redacted["cookies"]["request"][0]["value"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        colliding_redacted["cookies"]["request"][0]["httpOnly"],
+        true
+    );
+
+    // 22. Top-level JSON string NDJSON lines with `\uXXXX` escapes and JSON-escaped multiline
+    //     extra secrets are decoded and redacted cleanly.
+    let escaped_ndjson_redactor =
+        Redactor::with_extra_secrets(["opaque_esc_secret", multiline_extra]);
+    let escaped_ndjson = concat!(
+        r#""op\u0061que_esc_secret""#,
+        "\n",
+        r#""ghp_\u0061bcdefghijklmnop""#,
+        "\n",
+        r#""MULTI_LINE_PART_ONE\nMULTI_LINE_PART_TWO""#,
+        "\n",
+    );
+    let escaped_ndjson_out = escaped_ndjson_redactor.redact_ndjson_str(escaped_ndjson);
+    let escaped_ndjson_str = escaped_ndjson_out.redacted_str().unwrap();
+    for secret in [
+        "opaque_esc_secret",
+        "op\\u0061que_esc_secret",
+        "ghp_abcdefghijklmnop",
+        "ghp_\\u0061bcdefghijklmnop",
+        "MULTI_LINE_PART_ONE",
+        "MULTI_LINE_PART_TWO",
+    ] {
+        assert!(
+            !escaped_ndjson_str.contains(secret),
+            "escaped top-level JSON string NDJSON leaked `{secret}`: {escaped_ndjson_str}"
+        );
+    }
+    assert_eq!(escaped_ndjson_str.lines().count(), 3);
+    for line in escaped_ndjson_str.lines() {
+        assert_eq!(line, r#""[REDACTED]""#);
     }
 }
