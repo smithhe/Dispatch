@@ -2675,4 +2675,102 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "expected UnsupportedContentType for `{unsupported_ct}`"
         );
     }
+
+    // 14. Indented NDJSON objects after blank lines or `Authorization:` still receive structured
+    //     JSON redaction (never bypassed by `obs-fold` buffering).
+    let indented_ndjson = concat!(
+        "\n",
+        r#"  {"\u0070assword":"ind_pw_secret","cookies":{"sid":"ind_ck_secret"}}"#,
+        "\n",
+        "Authorization:\n",
+        r#"  {"\u0070assword":"auth_ind_pw_secret"}"#,
+        "\n",
+    );
+    let indented_out = redactor.redact_ndjson_str(indented_ndjson);
+    let indented_str = indented_out.redacted_str().unwrap();
+    for secret in ["ind_pw_secret", "ind_ck_secret", "auth_ind_pw_secret"] {
+        assert!(
+            !indented_str.contains(secret),
+            "indented NDJSON object leaked `{secret}`: {indented_str}"
+        );
+    }
+
+    // 15. Root-path HTTP(S) URLs with `@` in query or fragment are NOT falsely corrupted.
+    let benign_at_urls = concat!(
+        "q=https://example.com?email=alice@example.org\n",
+        "f=https://example.com#section@2\n",
+        "p=https://example.com:8443?email=bob@example.org\n",
+    );
+    let benign_at_out = redactor.redact_str(benign_at_urls);
+    assert_eq!(benign_at_out.redacted_str().unwrap(), benign_at_urls);
+    assert_eq!(benign_at_out.redaction_count, 0);
+
+    // 16. Mid-value `obs-fold` on `X-Amz-Security-Token` and `X-Api-Key` redacts continuation
+    //     lines while preserving subsequent headers and same-line trailing fields.
+    let mid_fold_input = concat!(
+        "X-Amz-Security-Token: amz_part1\r\n  amz_part2\r\nHost: example.com\n",
+        r#"{"log":"X-Api-Key: xapi_part1\n  xapi_part2\nnext=ok"}"#,
+        "\n",
+        "X-Api-Key: single_line_key status=200\n",
+    );
+    let mid_fold_out = redactor.redact_str(mid_fold_input);
+    let mid_fold_str = mid_fold_out.redacted_str().unwrap();
+    for secret in [
+        "amz_part1",
+        "amz_part2",
+        "xapi_part1",
+        "xapi_part2",
+        "single_line_key",
+    ] {
+        assert!(
+            !mid_fold_str.contains(secret),
+            "mid-value obs-fold header leaked `{secret}`: {mid_fold_str}"
+        );
+    }
+    assert!(mid_fold_str.contains("Host: example.com"));
+    assert!(mid_fold_str.contains("status=200"));
+
+    // 17. Structural JSON `extra_secrets` inside embedded JSON strings and over-nested embedded
+    //     JSON beyond `MAX_EMBEDDED_JSON_DEPTH` both fail closed.
+    let blob_redactor = Redactor::with_extra_secrets([
+        r#"{"opaque":"blob_secret_1"}"#,
+        r#"{"opaque": "spaced_blob_secret_2"}"#,
+    ]);
+    let blob_doc = json!({
+        "a": r#"{"opaque":"blob_secret_1"}"#,
+        "b": r#"{"opaque": "spaced_blob_secret_2"}"#,
+    })
+    .to_string();
+    let blob_out = blob_redactor.redact_json_str(&blob_doc);
+    let blob_str = blob_out.redacted_str().unwrap();
+    assert!(!blob_str.contains("blob_secret_1"));
+    assert!(!blob_str.contains("spaced_blob_secret_2"));
+
+    let mut deep = r#"{"\u0070assword":"deep_nested_secret"}"#.to_string();
+    for _ in 0..5 {
+        deep = json!({ "wrapped": deep }).to_string();
+    }
+    let deep_out = redactor.redact_json_str(&deep);
+    let deep_str = deep_out.redacted_str().unwrap();
+    assert!(
+        !deep_str.contains("deep_nested_secret"),
+        "over-nested embedded JSON leaked secret: {deep_str}"
+    );
+
+    // 18. Folded comma-combined `Set-Cookie` headers redact both cookies while keeping attributes.
+    let folded_sc = concat!(
+        "Set-Cookie: sid=fold_sc_1; Path=/,\r\n  session=fold_sc_2; HttpOnly\n",
+        r#"{"log":"Set-Cookie: sid=fold_sc_3; Path=/,\n  session=fold_sc_4; HttpOnly"}"#,
+        "\n",
+    );
+    let folded_sc_out = redactor.redact_str(folded_sc);
+    let folded_sc_str = folded_sc_out.redacted_str().unwrap();
+    for secret in ["fold_sc_1", "fold_sc_2", "fold_sc_3", "fold_sc_4"] {
+        assert!(
+            !folded_sc_str.contains(secret),
+            "folded comma-combined Set-Cookie leaked `{secret}`: {folded_sc_str}"
+        );
+    }
+    assert!(folded_sc_str.contains("Path=/"));
+    assert!(folded_sc_str.contains("HttpOnly"));
 }
