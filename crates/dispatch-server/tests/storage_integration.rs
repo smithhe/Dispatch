@@ -726,52 +726,36 @@ fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn minimal_valid_png() -> Vec<u8> {
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    // 1x1 RGB IHDR
-    let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
-    out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
-    // Minimal zlib-compressed 1x1 scanline
-    let idat = [0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01];
-    out.extend_from_slice(&png_chunk(b"IDAT", &idat));
-    out.extend_from_slice(&png_chunk(b"IEND", &[]));
+fn minimal_valid_image(format: image::ImageFormat) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    match format {
+        image::ImageFormat::Jpeg => {
+            let img = image::RgbImage::from_pixel(1, 1, image::Rgb([200, 100, 50]));
+            img.write_to(&mut cursor, format).expect("encode jpeg");
+        }
+        _ => {
+            let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 255]));
+            img.write_to(&mut cursor, format).expect("encode image");
+        }
+    }
     out
+}
+
+fn minimal_valid_png() -> Vec<u8> {
+    minimal_valid_image(image::ImageFormat::Png)
 }
 
 fn minimal_valid_jpeg() -> Vec<u8> {
-    let mut out = vec![0xFF, 0xD8];
-    // SOF0: length=11 (8+3*1), precision=8, height=1, width=1, components=1
-    out.extend_from_slice(&[
-        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
-    ]);
-    // SOS: length=8, components=1, id=1, table=0, spectral=0,63,0
-    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
-    // Entropy bytes + EOI
-    out.extend_from_slice(&[0x00, 0xFF, 0xD9]);
-    out
+    minimal_valid_image(image::ImageFormat::Jpeg)
 }
 
 fn minimal_valid_gif() -> Vec<u8> {
-    let mut out = b"GIF89a".to_vec();
-    // Logical screen 1x1, no GCT
-    out.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
-    // Image descriptor 1x1, no LCT
-    out.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
-    // LZW min code size=2, 1-byte subblock, terminator, trailer
-    out.extend_from_slice(&[0x02, 0x01, 0x44, 0x00, 0x3B]);
-    out
+    minimal_valid_image(image::ImageFormat::Gif)
 }
 
 fn minimal_valid_webp() -> Vec<u8> {
-    // RIFF header + WEBP + VP8L chunk (4 bytes payload)
-    let mut out = b"RIFF".to_vec();
-    let payload_size = 4u32 + 8 + 4; // "WEBP" + chunk header + 4 bytes
-    out.extend_from_slice(&payload_size.to_le_bytes());
-    out.extend_from_slice(b"WEBP");
-    out.extend_from_slice(b"VP8L");
-    out.extend_from_slice(&4u32.to_le_bytes());
-    out.extend_from_slice(&[0x2F, 0x00, 0x00, 0x00]);
-    out
+    minimal_valid_image(image::ImageFormat::WebP)
 }
 
 #[tokio::test]
@@ -779,8 +763,8 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
     let store = ArtifactStore::from_config_with_options(
         &memory_config(),
         ArtifactStoreOptions {
-            max_artifact_bytes: 256,
-            max_binary_artifact_bytes: 128,
+            max_artifact_bytes: 2048,
+            max_binary_artifact_bytes: 1024,
             extra_secrets: Vec::new(),
         },
     )
@@ -928,6 +912,141 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
         Err(StorageError::BinarySignatureMismatch { .. })
     ));
 
+    // Plaintext smuggled inside PNG IDAT, oversized sRGB, JPEG SOS, GIF sub-blocks, WebP VP8L,
+    // and WebP ANMF nested EXIF sub-chunk must ALL fail decode/validation!
+    let mut png_idat_smuggle = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_idat_smuggle.extend_from_slice(&png_chunk(
+        b"IHDR",
+        &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0],
+    ));
+    png_idat_smuggle.extend_from_slice(&png_chunk(
+        b"IDAT",
+        b"Authorization: Bearer smuggled_in_idat",
+    ));
+    png_idat_smuggle.extend_from_slice(&png_chunk(b"IEND", &[]));
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "idat-smuggle.png",
+                ArtifactPayload::binary(png_idat_smuggle, "image/png"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    let mut png_oversized_srgb = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_oversized_srgb.extend_from_slice(&png_chunk(
+        b"IHDR",
+        &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0],
+    ));
+    png_oversized_srgb.extend_from_slice(&png_chunk(b"sRGB", b"Bearer oversized_srgb_chunk"));
+    png_oversized_srgb.extend_from_slice(&png_chunk(
+        b"IDAT",
+        &[0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01],
+    ));
+    png_oversized_srgb.extend_from_slice(&png_chunk(b"IEND", &[]));
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "srgb-smuggle.png",
+                ArtifactPayload::binary(png_oversized_srgb, "image/png"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    let mut jpeg_sos_smuggle = vec![0xFF, 0xD8];
+    jpeg_sos_smuggle.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    jpeg_sos_smuggle
+        .extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+    jpeg_sos_smuggle.extend_from_slice(b"Authorization: Bearer smuggled_in_jpeg_sos");
+    jpeg_sos_smuggle.extend_from_slice(&[0xFF, 0xD9]);
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "sos-smuggle.jpg",
+                ArtifactPayload::binary(jpeg_sos_smuggle, "image/jpeg"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    let mut gif_subblock_smuggle = b"GIF89a".to_vec();
+    gif_subblock_smuggle.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+    gif_subblock_smuggle.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+    gif_subblock_smuggle.push(0x02);
+    let gif_secret = b"Authorization: Bearer gif_secret";
+    gif_subblock_smuggle.push(gif_secret.len() as u8);
+    gif_subblock_smuggle.extend_from_slice(gif_secret);
+    gif_subblock_smuggle.extend_from_slice(&[0x00, 0x3B]);
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "lzw-smuggle.gif",
+                ArtifactPayload::binary(gif_subblock_smuggle, "image/gif"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    let webp_secret = b"Authorization: Bearer webp_vp8l_smuggle";
+    let pad = webp_secret.len() & 1;
+    let mut webp_vp8l_smuggle = b"RIFF".to_vec();
+    let riff_len = (4 + 8 + webp_secret.len() + pad) as u32;
+    webp_vp8l_smuggle.extend_from_slice(&riff_len.to_le_bytes());
+    webp_vp8l_smuggle.extend_from_slice(b"WEBP");
+    webp_vp8l_smuggle.extend_from_slice(b"VP8L");
+    webp_vp8l_smuggle.extend_from_slice(&(webp_secret.len() as u32).to_le_bytes());
+    webp_vp8l_smuggle.extend_from_slice(webp_secret);
+    if pad == 1 {
+        webp_vp8l_smuggle.push(0);
+    }
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "vp8l-smuggle.webp",
+                ArtifactPayload::binary(webp_vp8l_smuggle, "image/webp"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // WebP ANMF carrying a nested EXIF sub-chunk must be rejected.
+    let mut webp_anmf_exif = b"RIFF".to_vec();
+    let anmf_payload_len = 16u32 + (8 + 6);
+    let anmf_riff_len = 4u32 + (8 + anmf_payload_len);
+    webp_anmf_exif.extend_from_slice(&anmf_riff_len.to_le_bytes());
+    webp_anmf_exif.extend_from_slice(b"WEBP");
+    webp_anmf_exif.extend_from_slice(b"ANMF");
+    webp_anmf_exif.extend_from_slice(&anmf_payload_len.to_le_bytes());
+    webp_anmf_exif.extend_from_slice(&[0u8; 16]);
+    webp_anmf_exif.extend_from_slice(b"EXIF");
+    webp_anmf_exif.extend_from_slice(&6u32.to_le_bytes());
+    webp_anmf_exif.extend_from_slice(b"secret");
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "anmf-exif.webp",
+                ArtifactPayload::binary(webp_anmf_exif, "image/webp"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
     // 3. Disallowed binary content types (e.g. `application/octet-stream`, `image/svg+xml`) fail closed.
     assert!(matches!(
         store
@@ -966,19 +1085,40 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
         Err(StorageError::BinaryNotAllowedForLogs)
     ));
 
-    // 5. Valid metadata-free PNG, JPEG, GIF, and WebP evidence all succeed and round-trip cleanly.
-    for (file, media_type, bytes) in [
-        ("shot.png", "image/png", valid_png.clone()),
-        ("shot.jpg", "image/jpeg", minimal_valid_jpeg()),
-        ("shot.gif", "image/gif", minimal_valid_gif()),
-        ("shot.webp", "image/webp", minimal_valid_webp()),
+    // 5. Valid metadata-free PNG, JPEG, GIF, and WebP evidence all succeed, re-encode cleanly,
+    //    and decode back to valid 1x1 images with verified SHA-256 integrity.
+    for (file, media_type, format, bytes) in [
+        (
+            "shot.png",
+            "image/png",
+            image::ImageFormat::Png,
+            valid_png.clone(),
+        ),
+        (
+            "shot.jpg",
+            "image/jpeg",
+            image::ImageFormat::Jpeg,
+            minimal_valid_jpeg(),
+        ),
+        (
+            "shot.gif",
+            "image/gif",
+            image::ImageFormat::Gif,
+            minimal_valid_gif(),
+        ),
+        (
+            "shot.webp",
+            "image/webp",
+            image::ImageFormat::WebP,
+            minimal_valid_webp(),
+        ),
     ] {
         let stored_img = store
             .put_artifact(PutArtifactRequest::new(
                 sample_scope(),
                 ArtifactKind::FinalEvidence,
                 file,
-                ArtifactPayload::binary(bytes.clone(), media_type),
+                ArtifactPayload::binary(bytes, media_type),
             ))
             .await
             .unwrap_or_else(|e| panic!("valid {media_type} failed: {e}"));
@@ -986,7 +1126,10 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
             .get_artifact(&stored_img.object_key, Some(&stored_img.sha256))
             .await
             .expect("get image");
-        assert_eq!(got_img.bytes.as_ref(), bytes.as_slice());
+        let decoded = image::ImageReader::with_format(std::io::Cursor::new(&got_img.bytes), format)
+            .decode()
+            .unwrap_or_else(|e| panic!("re-encoded {media_type} failed decode: {e}"));
+        assert_eq!((decoded.width(), decoded.height()), (1, 1));
     }
 
     // 6. Size ceilings enforced for both text and binary payloads.
@@ -996,13 +1139,13 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
                 sample_scope(),
                 ArtifactKind::VerboseToolLog,
                 "big.log",
-                ArtifactPayload::plain_text("a".repeat(257)),
+                ArtifactPayload::plain_text("a".repeat(2049)),
             ))
             .await,
         Err(StorageError::PayloadTooLarge { .. })
     ));
     let mut oversized_png = valid_png;
-    oversized_png.resize(129, 0);
+    oversized_png.resize(1025, 0);
     assert!(matches!(
         store
             .put_artifact(PutArtifactRequest::new(
@@ -1356,4 +1499,148 @@ Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
             .unwrap()
             .contains("[REDACTED]")
     );
+
+    // 6. Double-encoded JSON values containing AND ending with escaped backslashes (`\\`),
+    //    plus double-encoded RFC 6265 quoted cookies.
+    let double_backslash = json!({
+        "stdout": r#"{"client_secret":"pass\\word","api_key":"my_bs_val\\","Authorization":"auth\\tail","X-Api-Key":"key\\end","Cookie":"sid=\"quoted_double_cookie\"; theme=dark","Set-Cookie":"sess=\"set_double_cookie\"; HttpOnly"}"#
+    })
+    .to_string();
+    let dbl_bs_res = redactor.redact_str(&double_backslash);
+    let dbl_bs_str = dbl_bs_res.redacted_str().unwrap();
+    for secret in [
+        "pass",
+        "word",
+        "my_bs_val",
+        "auth",
+        "tail",
+        "key\\end",
+        "quoted_double_cookie",
+        "set_double_cookie",
+        "dark",
+    ] {
+        assert!(
+            !dbl_bs_str.contains(secret),
+            "double-encoded backslash/cookie leaked `{secret}`: {dbl_bs_str}"
+        );
+    }
+    let parsed_outer: serde_json::Value =
+        serde_json::from_str(dbl_bs_str).expect("outer JSON must remain valid");
+    let inner_json: serde_json::Value =
+        serde_json::from_str(parsed_outer["stdout"].as_str().unwrap())
+            .expect("inner double-encoded JSON must remain valid");
+    assert_eq!(inner_json["client_secret"], "[REDACTED]");
+    assert_eq!(inner_json["api_key"], "[REDACTED]");
+    assert_eq!(inner_json["Authorization"], "[REDACTED]");
+    assert_eq!(inner_json["X-Api-Key"], "[REDACTED]");
+    assert_eq!(
+        inner_json["Cookie"],
+        r#"sid="[REDACTED]"; theme=[REDACTED]"#
+    );
+    assert_eq!(inner_json["Set-Cookie"], r#"sess="[REDACTED]"; HttpOnly"#);
+
+    // 7. JSON-embedded shell/env double-quoted assignments (`KEY=\"secret\"`) and quoted headers.
+    let shell_in_json = json!({
+        "stderr": "export AWS_SECRET_ACCESS_KEY=\"shell_aws_sec\"\nOIDC_CLIENT_SECRET=\"shell_oidc_sec\"\nX-Api-Key: \"shell_x_api\"\nAuthorization: \"shell_opaque_auth\"\nWEBHOOK_SECRET=\"shell_whsec\""
+    })
+    .to_string();
+    let shell_res = redactor.redact_str(&shell_in_json);
+    let shell_str = shell_res.redacted_str().unwrap();
+    for secret in [
+        "shell_aws_sec",
+        "shell_oidc_sec",
+        "shell_x_api",
+        "shell_opaque_auth",
+        "shell_whsec",
+    ] {
+        assert!(
+            !shell_str.contains(secret),
+            "JSON-embedded shell/header leaked `{secret}`: {shell_str}"
+        );
+    }
+    let _: serde_json::Value = serde_json::from_str(shell_str)
+        .expect("redacted JSON-embedded shell log must remain valid");
+
+    // 8. Nested JSON objects propagate parent sensitive context & HAR-style header objects.
+    let nested_meta = json!({
+        "client_secret": { "value": "nested_opaque_secret", "previous": ["prev_sec_1"] },
+        "Authorization": { "raw": "nested_opaque_auth" },
+        "headers": [
+            { "name": "Authorization", "value": "har_opaque_auth" },
+            { "name": "Cookie", "value": "sid=har_cookie_sec" },
+            { "name": "Content-Type", "value": "application/json" }
+        ]
+    });
+    let (nested_redacted, nested_count, _) = redactor.redact_json_value(&nested_meta);
+    assert!(nested_count >= 5);
+    assert_eq!(nested_redacted["client_secret"]["value"], "[REDACTED]");
+    assert_eq!(
+        nested_redacted["client_secret"]["previous"][0],
+        "[REDACTED]"
+    );
+    assert_eq!(nested_redacted["Authorization"]["raw"], "[REDACTED]");
+    assert_eq!(nested_redacted["headers"][0]["value"], "[REDACTED]");
+    assert_eq!(nested_redacted["headers"][1]["value"], "sid=[REDACTED]");
+    assert_eq!(nested_redacted["headers"][2]["value"], "application/json");
+    assert_eq!(redactor.redact_json_value(&nested_redacted).1, 0);
+
+    // 9. Unified sensitive suffix coverage (including `access_token`, `refresh_token`, `id_token`,
+    //    `auth_token`, `pwd`, `webhook_secret`, `signing_secret`, and hyphenated keys).
+    let unified_json = json!({
+        "access_token": "uni_access_1",
+        "refresh_token": "uni_refresh_2",
+        "id_token": "uni_id_3",
+        "auth_token": "uni_auth_4",
+        "pwd": "uni_pwd_5",
+        "webhook_secret": "uni_wh_6",
+        "signing_secret": "uni_sig_7",
+        "client-secret": "uni_hyphen_8",
+        "access-token": "uni_hyphen_9"
+    })
+    .to_string();
+    let unified_str = redactor.redact_str(&unified_json);
+    let unified_text = unified_str.redacted_str().unwrap();
+    for secret in [
+        "uni_access_1",
+        "uni_refresh_2",
+        "uni_id_3",
+        "uni_auth_4",
+        "uni_pwd_5",
+        "uni_wh_6",
+        "uni_sig_7",
+        "uni_hyphen_8",
+        "uni_hyphen_9",
+    ] {
+        assert!(
+            !unified_text.contains(secret),
+            "unified sensitive key leaked `{secret}`: {unified_text}"
+        );
+    }
+
+    // 10. Empty Cookie / Digest value at end of JSON string must not corrupt surrounding JSON.
+    let empty_cookie_json = r#"{"log": "Cookie: sid=", "other": "visible_val"}"#;
+    let empty_cookie_out = redactor.redact_str(empty_cookie_json);
+    let empty_cookie_parsed: serde_json::Value =
+        serde_json::from_str(empty_cookie_out.redacted_str().unwrap())
+            .expect("empty cookie at end of JSON string must remain valid JSON");
+    assert_eq!(empty_cookie_parsed["other"], "visible_val");
+
+    let empty_digest_json = r#"{"log": "Authorization: Digest username=", "other": "visible_val"}"#;
+    let empty_digest_out = redactor.redact_str(empty_digest_json);
+    let empty_digest_parsed: serde_json::Value =
+        serde_json::from_str(empty_digest_out.redacted_str().unwrap())
+            .expect("empty digest at end of JSON string must remain valid JSON");
+    assert_eq!(empty_digest_parsed["other"], "visible_val");
+
+    // 11. Google API key followed by a hyphen-delimited suffix must still be redacted.
+    let google_hyphen = format!(
+        "key=AIza{}-us-east1 AIza{}-end",
+        "B".repeat(35),
+        "C".repeat(35)
+    );
+    let google_out = redactor.redact_str(&google_hyphen);
+    let google_str = google_out.redacted_str().unwrap();
+    assert!(!google_str.contains("AIza"));
+    assert!(google_str.contains("-us-east1"));
+    assert!(google_str.contains("-end"));
 }

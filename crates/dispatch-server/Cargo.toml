@@ -23,6 +23,7 @@ dispatch-core.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true
 http.workspace = true
+image.workspace = true
 object_store.workspace = true
 openidconnect.workspace = true
 rand.workspace = true

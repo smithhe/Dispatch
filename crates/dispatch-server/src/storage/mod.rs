@@ -145,7 +145,8 @@ pub enum ArtifactPayload {
         content_type: String,
     },
     /// Explicit binary evidence artifact (raster screenshots only) validated against an explicit
-    /// content-type allowlist, size ceiling, and file magic-byte signature. Disallowed for logs.
+    /// content-type allowlist, size ceiling, forbidden-metadata/trailing-byte checks, and full
+    /// pixel decode + clean metadata-free re-encoding. Disallowed for logs.
     Binary {
         bytes: Vec<u8>,
         content_type: String,
@@ -559,8 +560,16 @@ impl ArtifactStore {
                             max_bytes: self.max_binary_artifact_bytes,
                         });
                     }
-                    binary::validate_binary_image(&bytes, &normalized_ct)?;
-                    (bytes, normalized_ct, 0, Vec::new())
+                    let max_binary_bytes = self.max_binary_artifact_bytes;
+                    let ct_for_task = normalized_ct.clone();
+                    let sanitized_bytes = tokio::task::spawn_blocking(move || {
+                        binary::sanitize_binary_image(&bytes, &ct_for_task, max_binary_bytes)
+                    })
+                    .await
+                    .map_err(|_| {
+                        StorageError::Backend("binary image sanitization task failed".to_string())
+                    })??;
+                    (sanitized_bytes, normalized_ct, 0, Vec::new())
                 }
             };
 

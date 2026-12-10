@@ -1,45 +1,118 @@
-//! Structural raster-image validation for explicit [`super::ArtifactPayload::Binary`] uploads.
+//! Decode-and-reencode raster image sanitization for explicit [`super::ArtifactPayload::Binary`]
+//! uploads.
 //!
-//! Because binary evidence artifacts bypass text secret redaction, a leading magic-byte check alone
-//! is insufficient: a caller could smuggle plaintext logs after a PNG/JPEG header or embed secrets
-//! inside metadata chunks (`tEXt`/`iTXt`/`zTXt`/`eXIf`, JPEG `COM`/`APP1` EXIF/XMP, GIF comments,
-//! or WebP `EXIF`/`XMP ` chunks) or trailing data after EOF.
+//! Because binary evidence artifacts bypass text secret redaction, container framing checks alone
+//! cannot prevent plaintext smuggling inside opaque image payloads (`IDAT`, JPEG `SOS` scan bytes,
+//! GIF LZW sub-blocks, or WebP `VP8 `/`VP8L`/`ANMF` chunks) or oversized ancillary chunks.
 //!
-//! Each supported raster format (`image/png`, `image/jpeg`, `image/gif`, `image/webp`) is parsed
-//! structurally from header to exact EOF, rejecting malformed frames, forbidden text/metadata
-//! chunks, and any trailing bytes.
+//! Every supported raster format (`image/png`, `image/jpeg`, `image/gif`, `image/webp`) is:
+//! 1. Checked against forbidden metadata chunks (`tEXt`/`zTXt`/`iTXt`/`eXIf`, JPEG `COM`/`APP1`–`APP15`,
+//!    GIF Comment/Plain Text/Application extensions, WebP `EXIF`/`XMP `/`ICCP`) and trailing bytes
+//!    past container EOF so hostile smuggling attempts fail closed.
+//! 2. Decoded under strict dimension and decoded-allocation limits via the pure-Rust `image` crate
+//!    with the exact declared [`image::ImageFormat`], rejecting malformed or smuggled pixel streams.
+//! 3. Re-encoded into a clean, metadata-free raster image bounded by `max_binary_bytes` so zero
+//!    non-pixel bytes or hidden container metadata can ever reach object storage.
+
+use std::io::Cursor;
+
+use image::{ImageFormat, ImageReader, Limits};
 
 use super::StorageError;
 
-/// Validates that `bytes` is a structurally well-formed, metadata-free raster image matching
-/// `media_type` with zero trailing data after EOF.
-pub(crate) fn validate_binary_image(bytes: &[u8], media_type: &str) -> Result<(), StorageError> {
-    let ok = match media_type {
-        "image/png" => validate_png(bytes),
-        "image/jpeg" => validate_jpeg(bytes),
-        "image/gif" => validate_gif(bytes),
-        "image/webp" => validate_webp(bytes),
-        _ => false,
+const MAX_IMAGE_WIDTH: u32 = 8_192;
+const MAX_IMAGE_HEIGHT: u32 = 8_192;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Validates, decodes under strict limits, and re-encodes a permitted raster image into clean,
+/// metadata-free bytes bounded by `max_binary_bytes`.
+pub(crate) fn sanitize_binary_image(
+    bytes: &[u8],
+    media_type: &str,
+    max_binary_bytes: usize,
+) -> Result<Vec<u8>, StorageError> {
+    let format = match media_type {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::WebP,
+        _ => {
+            return Err(StorageError::UnsupportedContentType {
+                payload_kind: "binary",
+                content_type: media_type.to_string(),
+            });
+        }
     };
 
-    if !ok {
+    // 1. Reject forbidden metadata chunks, non-spec ancillary chunks, and trailing bytes upfront.
+    let container_clean = match format {
+        ImageFormat::Png => check_png_no_metadata_or_trailing(bytes),
+        ImageFormat::Jpeg => check_jpeg_no_metadata_or_trailing(bytes),
+        ImageFormat::Gif => check_gif_no_metadata_or_trailing(bytes),
+        ImageFormat::WebP => check_webp_no_metadata_or_trailing(bytes),
+        _ => false,
+    };
+    if !container_clean {
         return Err(StorageError::BinarySignatureMismatch {
             content_type: media_type.to_string(),
         });
     }
-    Ok(())
+
+    // 2. Decode pixel data strictly as the declared format under bounded dimensions/memory.
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_WIDTH);
+    limits.max_image_height = Some(MAX_IMAGE_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|_| StorageError::BinarySignatureMismatch {
+            content_type: media_type.to_string(),
+        })?;
+
+    if decoded.width() == 0 || decoded.height() == 0 {
+        return Err(StorageError::BinarySignatureMismatch {
+            content_type: media_type.to_string(),
+        });
+    }
+
+    // 3. Re-encode pixels into a fresh metadata-free container so no non-pixel bytes survive.
+    let mut sanitized = Vec::with_capacity(bytes.len().min(max_binary_bytes));
+    {
+        let mut cursor = Cursor::new(&mut sanitized);
+        let encode_res = match format {
+            ImageFormat::Jpeg => decoded.to_rgb8().write_to(&mut cursor, ImageFormat::Jpeg),
+            ImageFormat::Png => decoded.to_rgba8().write_to(&mut cursor, ImageFormat::Png),
+            ImageFormat::Gif => decoded.to_rgba8().write_to(&mut cursor, ImageFormat::Gif),
+            ImageFormat::WebP => decoded.to_rgba8().write_to(&mut cursor, ImageFormat::WebP),
+            _ => unreachable!("handled above"),
+        };
+        encode_res.map_err(|_| StorageError::BinarySignatureMismatch {
+            content_type: media_type.to_string(),
+        })?;
+    }
+
+    if sanitized.len() > max_binary_bytes {
+        return Err(StorageError::PayloadTooLarge {
+            actual_bytes: sanitized.len(),
+            max_bytes: max_binary_bytes,
+        });
+    }
+
+    Ok(sanitized)
 }
 
-/// Validates PNG chunk structure, IEEE CRC-32 checksums, strict safe-chunk allowlist (blocking
-/// `tEXt`, `zTXt`, `iTXt`, `eXIf`, `iCCP`, and unknown ancillary chunks), required `IHDR`/`IDAT`/
-/// `IEND` chunks, and exact EOF after `IEND`.
-fn validate_png(bytes: &[u8]) -> bool {
+/// Checks PNG chunk framing, exact spec lengths on ancillary chunks, absence of text/metadata
+/// chunks (`tEXt`, `zTXt`, `iTXt`, `eXIf`, `iCCP`, unknown chunks), and exact EOF after `IEND`.
+fn check_png_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
         return false;
     }
 
-    let mut pos = 8;
+    let mut pos = 8usize;
     let mut chunk_index = 0usize;
     let mut saw_idat = false;
     let mut saw_iend = false;
@@ -64,49 +137,35 @@ fn validate_png(bytes: &[u8]) -> bool {
             return false;
         }
 
-        let stored_crc = u32::from_be_bytes([
-            bytes[data_end],
-            bytes[data_end + 1],
-            bytes[data_end + 2],
-            bytes[data_end + 3],
-        ]);
-        let computed_crc = crc32_ieee(&bytes[pos + 4..data_end]);
-        if stored_crc != computed_crc {
-            return false;
-        }
-
         if chunk_index == 0 {
             if chunk_type != b"IHDR" || len != 13 {
                 return false;
             }
-            let width = u32::from_be_bytes([
-                bytes[header_end],
-                bytes[header_end + 1],
-                bytes[header_end + 2],
-                bytes[header_end + 3],
-            ]);
-            let height = u32::from_be_bytes([
-                bytes[header_end + 4],
-                bytes[header_end + 5],
-                bytes[header_end + 6],
-                bytes[header_end + 7],
-            ]);
-            if width == 0 || height == 0 {
-                return false;
-            }
         } else {
-            match chunk_type {
-                b"PLTE" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB" | b"bKGD" | b"pHYs" | b"sBIT" => {}
-                b"IDAT" => saw_idat = true,
+            let allowed = match chunk_type {
+                b"PLTE" => (3..=768).contains(&len) && len.is_multiple_of(3),
+                b"tRNS" => len <= 256,
+                b"gAMA" => len == 4,
+                b"cHRM" => len == 32,
+                b"sRGB" => len == 1,
+                b"bKGD" => matches!(len, 1 | 2 | 6),
+                b"pHYs" => len == 9,
+                b"sBIT" => (1..=4).contains(&len),
+                b"IDAT" => {
+                    saw_idat = true;
+                    true
+                }
                 b"IEND" => {
                     if len != 0 || crc_end != bytes.len() {
                         return false;
                     }
                     saw_iend = true;
+                    true
                 }
-                // Reject `tEXt`, `zTXt`, `iTXt`, `eXIf`, `iCCP`, duplicate `IHDR`, and any
-                // unknown chunk that could carry unredacted metadata or smuggled text.
-                _ => return false,
+                _ => false,
+            };
+            if !allowed {
+                return false;
             }
         }
 
@@ -117,27 +176,14 @@ fn validate_png(bytes: &[u8]) -> bool {
     saw_idat && saw_iend
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-/// Validates JPEG marker structure from `SOI` (`0xFFD8`) through frame/scan headers and entropy
-/// data to exact `EOI` (`0xFFD9`), rejecting `COM` (`0xFE`), `APP1`–`APP15` (EXIF/XMP/ICC),
-/// non-JFIF `APP0`, and trailing bytes after `EOI`.
-fn validate_jpeg(bytes: &[u8]) -> bool {
+/// Checks JPEG marker structure, rejecting `COM` (`0xFE`), `APP1`–`APP15` (EXIF/XMP/ICC),
+/// non-JFIF `APP0`, malformed segment lengths, and any trailing bytes after `EOI` (`0xFFD9`).
+fn check_jpeg_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return false;
     }
 
-    let mut pos = 2;
+    let mut pos = 2usize;
     let mut saw_sof = false;
     let mut saw_sos = false;
 
@@ -155,13 +201,9 @@ fn validate_jpeg(bytes: &[u8]) -> bool {
         pos += 1;
 
         match marker {
-            // EOI: must be at exact EOF after at least one frame and scan.
             0xD9 => return saw_sof && saw_sos && pos == bytes.len(),
-            // Standalone markers without length prefix (TEM, RST0..RST7) are invalid outside scans.
             0x01 | 0xD0..=0xD7 | 0xD8 | 0x00 => return false,
-            // Reject comments (`COM`), EXIF/XMP (`APP1`), ICC (`APP2`), and all other `APPn`.
             0xE1..=0xEF | 0xFE => return false,
-            // Allow only a minimal standard JFIF `APP0` header (16 bytes including length).
             0xE0 => {
                 let Some((seg_start, seg_end)) = read_jpeg_segment(bytes, pos) else {
                     return false;
@@ -172,7 +214,6 @@ fn validate_jpeg(bytes: &[u8]) -> bool {
                 }
                 pos = seg_end;
             }
-            // Start of Frame (baseline / extended / progressive / lossless).
             0xC0..=0xC3 => {
                 let Some((seg_start, seg_end)) = read_jpeg_segment(bytes, pos) else {
                     return false;
@@ -180,36 +221,48 @@ fn validate_jpeg(bytes: &[u8]) -> bool {
                 if seg_end - seg_start < 6 {
                     return false;
                 }
-                let height = u16::from_be_bytes([bytes[seg_start + 1], bytes[seg_start + 2]]);
-                let width = u16::from_be_bytes([bytes[seg_start + 3], bytes[seg_start + 4]]);
-                if width == 0 || height == 0 {
+                let nf = bytes[seg_start + 5] as usize;
+                if nf == 0 || seg_end - seg_start != 6 + 3 * nf {
                     return false;
                 }
                 saw_sof = true;
                 pos = seg_end;
             }
-            // Huffman tables, quantization tables, restart interval.
-            0xC4 | 0xDB | 0xDD => {
+            0xDD => {
+                let Some((seg_start, seg_end)) = read_jpeg_segment(bytes, pos) else {
+                    return false;
+                };
+                if seg_end - seg_start != 2 {
+                    return false;
+                }
+                pos = seg_end;
+            }
+            0xC4 | 0xDB => {
                 let Some((_, seg_end)) = read_jpeg_segment(bytes, pos) else {
                     return false;
                 };
                 pos = seg_end;
             }
-            // Start of Scan: skip header then scan entropy-coded data to next marker.
             0xDA => {
                 if !saw_sof {
                     return false;
                 }
-                let Some((_, seg_end)) = read_jpeg_segment(bytes, pos) else {
+                let Some((seg_start, seg_end)) = read_jpeg_segment(bytes, pos) else {
                     return false;
                 };
+                if seg_end - seg_start < 4 {
+                    return false;
+                }
+                let ns = bytes[seg_start] as usize;
+                if ns == 0 || seg_end - seg_start != 4 + 2 * ns {
+                    return false;
+                }
                 saw_sos = true;
                 pos = seg_end;
 
                 let mut found_next_marker = false;
                 while pos < bytes.len() {
                     if bytes[pos] == 0xFF {
-                        // Skip fill `0xFF` bytes.
                         let mut next = pos + 1;
                         while next < bytes.len() && bytes[next] == 0xFF {
                             next += 1;
@@ -218,7 +271,6 @@ fn validate_jpeg(bytes: &[u8]) -> bool {
                             return false;
                         }
                         let code = bytes[next];
-                        // `0xFF 0x00` is byte-stuffed literal 0xFF; `0xD0..=0xD7` are restart markers.
                         if code == 0x00 || (0xD0..=0xD7).contains(&code) {
                             pos = next + 1;
                             continue;
@@ -256,16 +308,10 @@ fn read_jpeg_segment(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     Some((len_end, seg_end))
 }
 
-/// Validates GIF87a/GIF89a container structure, allowing only image descriptors and Graphic
-/// Control Extensions (`0xF9`) while rejecting Comment (`0xFE`), Plain Text (`0x01`), and
-/// Application (`0xFF`) extensions as well as any trailing bytes after the `0x3B` trailer.
-fn validate_gif(bytes: &[u8]) -> bool {
+/// Checks GIF container structure, allowing only image descriptors and Graphic Control Extensions
+/// (`0xF9`), rejecting Comment/Plain Text/Application extensions and any trailing bytes after `0x3B`.
+fn check_gif_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     if bytes.len() < 14 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
-        return false;
-    }
-    let width = u16::from_le_bytes([bytes[6], bytes[7]]);
-    let height = u16::from_le_bytes([bytes[8], bytes[9]]);
-    if width == 0 || height == 0 {
         return false;
     }
     let packed = bytes[10];
@@ -284,14 +330,17 @@ fn validate_gif(bytes: &[u8]) -> bool {
     let mut saw_image = false;
     while pos < bytes.len() {
         match bytes[pos] {
-            // Trailer: must be exact EOF with at least one image frame.
             0x3B => return saw_image && pos + 1 == bytes.len(),
-            // Image Descriptor.
             0x2C => {
                 let Some(desc_end) = pos.checked_add(10) else {
                     return false;
                 };
                 if desc_end > bytes.len() {
+                    return false;
+                }
+                let frame_w = u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]);
+                let frame_h = u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]);
+                if frame_w == 0 || frame_h == 0 {
                     return false;
                 }
                 let local_packed = bytes[pos + 9];
@@ -306,8 +355,7 @@ fn validate_gif(bytes: &[u8]) -> bool {
                     }
                     pos = next;
                 }
-                // LZW minimum code size byte + image data sub-blocks.
-                if pos >= bytes.len() || bytes[pos] > 12 {
+                if pos >= bytes.len() || !(2..=12).contains(&bytes[pos]) {
                     return false;
                 }
                 pos += 1;
@@ -317,17 +365,10 @@ fn validate_gif(bytes: &[u8]) -> bool {
                 pos = after_subblocks;
                 saw_image = true;
             }
-            // Extension block: allow ONLY Graphic Control Extension (`0xF9`).
             0x21 => {
-                if pos + 2 >= bytes.len() {
+                if pos + 2 >= bytes.len() || bytes[pos + 1] != 0xF9 {
                     return false;
                 }
-                let label = bytes[pos + 1];
-                if label != 0xF9 {
-                    // Reject Comment (`0xFE`), Plain Text (`0x01`), Application (`0xFF`), etc.
-                    return false;
-                }
-                // Graphic Control Extension is always 1 byte block size (4) + 4 bytes + 0x00.
                 let Some(ext_end) = pos.checked_add(8) else {
                     return false;
                 };
@@ -360,10 +401,9 @@ fn skip_gif_subblocks(bytes: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-/// Validates RIFF/WebP chunk structure, exact RIFF length == EOF, allowlisted image chunks only
-/// (`VP8 `, `VP8L`, `VP8X` without EXIF/XMP/ICCP flags, `ALPH`, `ANIM`, `ANMF`), and rejects
-/// `EXIF`, `XMP `, `ICCP`, and unknown chunks.
-fn validate_webp(bytes: &[u8]) -> bool {
+/// Checks RIFF/WebP chunk structure, exact RIFF length == EOF, nested `ANMF` sub-chunks, `ANIM`
+/// 6-byte length, and absence of `EXIF`/`XMP `/`ICCP`/unknown chunks.
+fn check_webp_no_metadata_or_trailing(bytes: &[u8]) -> bool {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return false;
     }
@@ -372,58 +412,81 @@ fn validate_webp(bytes: &[u8]) -> bool {
         return false;
     }
 
-    let mut pos = 12;
+    check_webp_chunks(&bytes[12..], false)
+}
+
+fn check_webp_chunks(slice: &[u8], inside_anmf: bool) -> bool {
+    let mut pos = 0usize;
     let mut saw_image_chunk = false;
 
-    while pos < bytes.len() {
+    while pos < slice.len() {
         let Some(header_end) = pos.checked_add(8) else {
             return false;
         };
-        if header_end > bytes.len() {
+        if header_end > slice.len() {
             return false;
         }
-        let fourcc = &bytes[pos..pos + 4];
+        let fourcc = &slice[pos..pos + 4];
         let chunk_size = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
+            slice[pos + 4],
+            slice[pos + 5],
+            slice[pos + 6],
+            slice[pos + 7],
         ]) as usize;
-        let padded_size = match chunk_size.checked_add(chunk_size & 1) {
-            Some(v) => v,
-            None => return false,
+        let Some(data_end) = header_end.checked_add(chunk_size) else {
+            return false;
+        };
+        let Some(padded_size) = chunk_size.checked_add(chunk_size & 1) else {
+            return false;
         };
         let Some(chunk_end) = header_end.checked_add(padded_size) else {
             return false;
         };
-        if chunk_end > bytes.len() {
+        if chunk_end > slice.len() {
             return false;
         }
 
         match fourcc {
-            b"VP8 " | b"VP8L" | b"ANMF" => {
+            b"VP8 " | b"VP8L" => {
                 if chunk_size == 0 {
                     return false;
                 }
                 saw_image_chunk = true;
             }
-            b"VP8X" => {
+            b"ALPH" => {
+                if chunk_size == 0 {
+                    return false;
+                }
+            }
+            b"VP8X" if !inside_anmf => {
                 if chunk_size != 10 {
                     return false;
                 }
-                let flags = bytes[header_end];
-                // Reject ICCP (0x20), EXIF (0x08), or XMP (0x04) metadata flags.
+                let flags = slice[header_end];
                 if flags & 0x2C != 0 {
                     return false;
                 }
             }
-            b"ALPH" | b"ANIM" => {}
-            // Reject `EXIF`, `XMP `, `ICCP`, and any unknown FourCC.
+            b"ANIM" if !inside_anmf => {
+                if chunk_size != 6 {
+                    return false;
+                }
+            }
+            b"ANMF" if !inside_anmf => {
+                // ANMF header is 16 bytes followed by nested RIFF sub-chunks (`ALPH`, `VP8 `, `VP8L`).
+                if chunk_size <= 16 {
+                    return false;
+                }
+                if !check_webp_chunks(&slice[header_end + 16..data_end], true) {
+                    return false;
+                }
+                saw_image_chunk = true;
+            }
             _ => return false,
         }
 
         pos = chunk_end;
     }
 
-    saw_image_chunk && pos == bytes.len()
+    saw_image_chunk && pos == slice.len()
 }

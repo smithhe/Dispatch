@@ -199,21 +199,41 @@ impl Redactor {
                     })
                     .collect(),
             ),
-            Value::Object(map) => Value::Object(
-                map.iter()
-                    .map(|(k, v)| {
-                        let key_res = self.redact_str(k);
-                        *total_count += key_res.redaction_count;
-                        categories.extend(key_res.redacted_categories.iter().copied());
-                        let scrubbed_key = String::from_utf8(key_res.redacted_bytes)
-                            .expect("redacting valid UTF-8 always yields valid UTF-8");
-                        let child_ctx = classify_sensitive_json_key(k);
-                        let scrubbed_val =
-                            self.redact_json_inner(v, child_ctx, total_count, categories);
-                        (scrubbed_key, scrubbed_val)
+            Value::Object(map) => {
+                // Detect HAR-style header/kv objects such as `{"name": "Authorization", "value": "..."}`.
+                let har_ctx = map
+                    .iter()
+                    .find(|(k, _)| {
+                        matches!(
+                            k.trim().to_ascii_lowercase().as_str(),
+                            "name" | "key" | "header"
+                        )
                     })
-                    .collect(),
-            ),
+                    .and_then(|(_, v)| v.as_str())
+                    .and_then(classify_sensitive_json_key);
+
+                Value::Object(
+                    map.iter()
+                        .map(|(k, v)| {
+                            let key_res = self.redact_str(k);
+                            *total_count += key_res.redaction_count;
+                            categories.extend(key_res.redacted_categories.iter().copied());
+                            let scrubbed_key = String::from_utf8(key_res.redacted_bytes)
+                                .expect("redacting valid UTF-8 always yields valid UTF-8");
+                            let is_har_value = matches!(
+                                k.trim().to_ascii_lowercase().as_str(),
+                                "value" | "values"
+                            );
+                            let child_ctx = classify_sensitive_json_key(k)
+                                .or(if is_har_value { har_ctx } else { None })
+                                .or(field_context);
+                            let scrubbed_val =
+                                self.redact_json_inner(v, child_ctx, total_count, categories);
+                            (scrubbed_key, scrubbed_val)
+                        })
+                        .collect(),
+                )
+            }
             primitive => primitive.clone(),
         }
     }
@@ -343,6 +363,36 @@ fn apply_spans(input: &str, mut spans: Vec<RedactionSpan>) -> RedactionResult {
     }
 }
 
+const CRED_SUFFIXES: &[&str] = &[
+    "secret_access_key",
+    "access_key_id",
+    "session_token",
+    "application_key_id",
+    "application_key",
+    "client_secret",
+    "api_key",
+    "api_secret",
+    "private_key",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "password",
+    "passwd",
+    "pwd",
+    "webhook_secret",
+    "signing_secret",
+];
+
+fn cred_key_regex_fragment() -> String {
+    let suffixes = CRED_SUFFIXES
+        .iter()
+        .map(|s| s.replace('_', "[_-]"))
+        .collect::<Vec<_>>()
+        .join("|");
+    format!(r"(?:[A-Za-z0-9_-]*[_-])?(?:{suffixes})")
+}
+
 fn classify_sensitive_json_key(raw_key: &str) -> Option<SensitiveJsonField> {
     let lower = raw_key.trim().to_ascii_lowercase();
     let normalized = lower.replace('-', "_");
@@ -360,26 +410,6 @@ fn classify_sensitive_json_key(raw_key: &str) -> Option<SensitiveJsonField> {
         | "x_csrf_token"
         | "x_dispatch_csrf" => Some(SensitiveJsonField::SensitiveHeader),
         other => {
-            const CRED_SUFFIXES: &[&str] = &[
-                "secret_access_key",
-                "access_key_id",
-                "session_token",
-                "application_key_id",
-                "application_key",
-                "client_secret",
-                "api_key",
-                "api_secret",
-                "private_key",
-                "access_token",
-                "refresh_token",
-                "id_token",
-                "auth_token",
-                "password",
-                "passwd",
-                "pwd",
-                "webhook_secret",
-                "signing_secret",
-            ];
             if CRED_SUFFIXES.iter().any(|suffix| {
                 other == *suffix
                     || (other.ends_with(suffix)
@@ -446,14 +476,14 @@ fn collect_pem_private_key_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
 
 static AUTH_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(?:proxy-)?authorization"|'(?:proxy-)?authorization'|(?:proxy-)?authorization)[ \t]*[:=][ \t]*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)')"#,
+        r#"(?i)(?:"(?:proxy-)?authorization"|'(?:proxy-)?authorization'|(?:proxy-)?authorization)(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted authorization regex")
 });
 
 static AUTH_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(?:proxy-)?authorization\\"[ \t]*:[ \t]*\\"((?:\\\\\\"|\\\\[^"]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(?:proxy-)?authorization\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded authorization regex")
 });
@@ -465,14 +495,14 @@ static AUTH_HEADER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static SENSITIVE_HEADER_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)"|'(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)'|(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf))[ \t]*[:=][ \t]*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)')"#,
+        r#"(?i)(?:"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)"|'(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)'|(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted sensitive header regex")
 });
 
 static SENSITIVE_HEADER_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)\\"[ \t]*:[ \t]*\\"((?:\\\\\\"|\\\\[^"]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(?:x-api-key|x-auth-token|x-amz-security-token|x-csrf-token|x-dispatch-csrf)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded sensitive header regex")
 });
@@ -537,10 +567,18 @@ fn scan_token_len(rest: &[u8]) -> usize {
     len
 }
 
+fn looks_like_closing_json_quote(bytes: &[u8], quote_pos: usize) -> bool {
+    let mut next = quote_pos + 1;
+    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+        next += 1;
+    }
+    next >= bytes.len() || matches!(bytes[next], b',' | b'}' | b']')
+}
+
 /// Scans the remainder of a multi-parameter `Authorization` header (such as `Digest` or
 /// `AWS4-HMAC-SHA256`), preserving quoted parameter values like `username="Mufasa", response="..."`
-/// while stopping cleanly at raw or JSON-escaped newlines (`\r`, `\n`, `\r`, `\n`) or an
-/// unescaped enclosing JSON string quote.
+/// while stopping cleanly at raw or JSON-escaped newlines (`\r`, `\n`) or an unescaped enclosing
+/// JSON string quote.
 fn scan_multi_param_auth_len(rest: &str) -> usize {
     let bytes = rest.as_bytes();
     let mut pos = 0;
@@ -566,7 +604,7 @@ fn scan_multi_param_auth_len(rest: &str) -> usize {
                 pos += 1;
                 continue;
             }
-            if pos > 0 && bytes[pos - 1] == b'=' {
+            if pos > 0 && bytes[pos - 1] == b'=' && !looks_like_closing_json_quote(bytes, pos) {
                 in_param_quote = true;
                 pos += 1;
                 continue;
@@ -629,7 +667,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         {
             continue;
         }
-        let Some(val_match) = caps.get(1).or_else(|| caps.get(2)) else {
+        let Some(val_match) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) else {
             continue;
         };
         emit_quoted_auth_value(
@@ -717,7 +755,7 @@ fn collect_authorization_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         {
             continue;
         }
-        if let Some(val) = caps.get(1).or_else(|| caps.get(2)) {
+        if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
             spans.push(RedactionSpan {
                 start: val.start(),
                 end: val.end(),
@@ -815,14 +853,14 @@ fn collect_standalone_bearer_spans(input: &str, spans: &mut Vec<RedactionSpan>) 
 
 static COOKIE_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:"(set-cookie|cookie)"|'(set-cookie|cookie)'|(set-cookie|cookie))[ \t]*[:=][ \t]*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)')"#,
+        r#"(?i)(?:"(set-cookie|cookie)"|'(set-cookie|cookie)'|(set-cookie|cookie))(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\")"#,
     )
     .expect("valid quoted cookie regex")
 });
 
 static COOKIE_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\\"(set-cookie|cookie)\\"[ \t]*:[ \t]*\\"((?:\\\\\\"|\\\\[^"]|[^"\\\r\n])+)\\""#,
+        r#"(?i)\\"(set-cookie|cookie)\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#,
     )
     .expect("valid double-encoded cookie regex")
 });
@@ -849,7 +887,7 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             .or_else(|| caps.get(2))
             .or_else(|| caps.get(3))
             .map_or("", |m| m.as_str());
-        let Some(val) = caps.get(4).or_else(|| caps.get(5)) else {
+        let Some(val) = caps.get(4).or_else(|| caps.get(5)).or_else(|| caps.get(6)) else {
             continue;
         };
         collect_cookie_value_spans(
@@ -885,8 +923,8 @@ fn collect_cookie_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
             continue;
         };
         let raw_val = val.as_str();
-        // Let `COOKIE_QUOTED_RE` handle `"cookie": "sid=..."` / `cookie: "sid=..."` wrappers.
-        if raw_val.starts_with('"') || raw_val.starts_with('\'') {
+        // Let `COOKIE_QUOTED_RE` handle `"cookie": "sid=..."` / `cookie: \"sid=...\"` wrappers.
+        if raw_val.starts_with('"') || raw_val.starts_with('\'') || raw_val.starts_with("\\\"") {
             continue;
         }
         let line_end = find_cookie_header_end(raw_val);
@@ -929,7 +967,10 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
             continue;
         }
         if matches!(b, b'"' | b'\'') {
-            if pos > 0 && bytes[pos - 1] == b'=' {
+            if pos > 0
+                && bytes[pos - 1] == b'='
+                && !(b == b'"' && looks_like_closing_json_quote(bytes, pos))
+            {
                 in_raw_quote = Some(b);
                 pos += 1;
                 continue;
@@ -945,8 +986,8 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
 }
 
 /// Walks a `Cookie` or `Set-Cookie` header value, redacting both unquoted values and RFC 6265
-/// §4.1.1 quoted values (including `\"...\"` inside JSON-escaped logs) while keeping cookie names
-/// and `Set-Cookie` attributes (`Path`, `HttpOnly`, `Secure`, `SameSite`) intact.
+/// §4.1.1 quoted values (including `\"...\"` inside single-encoded JSON and `\\\"...\\\"` inside
+/// double-encoded JSON) while keeping cookie names and `Set-Cookie` attributes intact.
 fn collect_cookie_value_spans(
     header_val: &str,
     base_offset: usize,
@@ -990,12 +1031,16 @@ fn collect_cookie_value_spans(
         if let Some(eq) = eq_pos {
             let val_start = eq + 1;
             if val_start < bytes.len() {
-                if bytes[val_start] == b'\\' && bytes.get(val_start + 1) == Some(&b'"') {
-                    // JSON-escaped RFC 6265 quoted cookie value (`name=\"secret\"`).
-                    let inner_start = val_start + 2;
+                if bytes[val_start..].starts_with(b"\\\\\\\"") {
+                    // Double-encoded JSON RFC 6265 quoted cookie value (`name=\\\"secret\\\"`).
+                    let inner_start = val_start + 4;
                     let mut cur = inner_start;
                     while cur < bytes.len() {
-                        if bytes[cur] == b'\\' && bytes.get(cur + 1) == Some(&b'"') {
+                        if bytes[cur..].starts_with(b"\\\\\\\\") {
+                            cur += 4;
+                            continue;
+                        }
+                        if bytes[cur..].starts_with(b"\\\\\\\"") {
                             break;
                         }
                         if bytes[cur] == b'\\' && cur + 1 < bytes.len() {
@@ -1011,14 +1056,43 @@ fn collect_cookie_value_spans(
                             category: RedactionCategory::CookieHeader,
                         });
                     }
-                    pos = if cur + 1 < bytes.len() && bytes[cur] == b'\\' && bytes[cur + 1] == b'"'
-                    {
+                    pos = if bytes[cur..].starts_with(b"\\\\\\\"") {
+                        cur + 4
+                    } else {
+                        cur
+                    };
+                } else if bytes[val_start..].starts_with(b"\\\"") {
+                    // Single-encoded JSON RFC 6265 quoted cookie value (`name=\"secret\"`).
+                    let inner_start = val_start + 2;
+                    let mut cur = inner_start;
+                    while cur < bytes.len() {
+                        if bytes[cur..].starts_with(b"\\\\") {
+                            cur += 2;
+                            continue;
+                        }
+                        if bytes[cur..].starts_with(b"\\\"") {
+                            break;
+                        }
+                        if bytes[cur] == b'\\' && cur + 1 < bytes.len() {
+                            cur += 2;
+                            continue;
+                        }
+                        cur += 1;
+                    }
+                    if cur > inner_start {
+                        spans.push(RedactionSpan {
+                            start: base_offset + inner_start,
+                            end: base_offset + cur,
+                            category: RedactionCategory::CookieHeader,
+                        });
+                    }
+                    pos = if bytes[cur..].starts_with(b"\\\"") {
                         cur + 2
                     } else {
                         cur
                     };
                 } else if matches!(bytes[val_start], b'"' | b'\'') {
-                    // RFC 6265 quoted cookie value (`name="secret"` or `name='secret'`).
+                    // Raw RFC 6265 quoted cookie value (`name="secret"` or `name='secret'`).
                     let quote = bytes[val_start];
                     let inner_start = val_start + 1;
                     let mut cur = inner_start;
@@ -1132,10 +1206,10 @@ fn collect_prefixed_token_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
     }
 
     for mat in GOOGLE_API_KEY_RE.find_iter(input) {
-        let followed_by_key_char = bytes
+        let followed_by_word_char = bytes
             .get(mat.end())
-            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-        if is_valid_token_start(bytes, mat.start()) && !followed_by_key_char {
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if is_valid_token_start(bytes, mat.start()) && !followed_by_word_char {
             spans.push(RedactionSpan {
                 start: mat.start(),
                 end: mat.end(),
@@ -1158,17 +1232,19 @@ static AWS_SIGV4_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static CLOUD_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?:"(?:[A-Za-z0-9_-]*_)?(?:secret_access_key|access_key_id|session_token|application_key_id|application_key|client_secret|api_key|api_secret|private_key|password|passwd)"|'(?:[A-Za-z0-9_-]*_)?(?:secret_access_key|access_key_id|session_token|application_key_id|application_key|client_secret|api_key|api_secret|private_key|password|passwd)'|(?:[A-Za-z0-9_-]*_)?(?:secret_access_key|access_key_id|session_token|application_key_id|application_key|client_secret|api_key|api_secret|private_key|password|passwd))[ \t]*[:=][ \t]*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|([^\s"',;}\)>&#\\]+))"#,
-    )
-    .expect("valid cloud assignment regex")
+    let key = cred_key_regex_fragment();
+    let pattern = format!(
+        r#"(?i)(?:"{key}"|'{key}'|{key})(?:[ \t]|\\t)*[:=](?:[ \t]|\\t)*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\"|([^\s"',;}}\)>&#\\]+))"#
+    );
+    Regex::new(&pattern).expect("valid cloud assignment regex")
 });
 
 static CLOUD_ASSIGNMENT_ESCAPED_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\\"(?:[A-Za-z0-9_-]*_)?(?:secret_access_key|access_key_id|session_token|application_key_id|application_key|client_secret|api_key|api_secret|private_key|password|passwd)\\"[ \t]*:[ \t]*\\"((?:\\\\\\"|\\\\[^"]|[^"\\\r\n])+)\\""#,
-    )
-    .expect("valid double-encoded cloud assignment regex")
+    let key = cred_key_regex_fragment();
+    let pattern = format!(
+        r#"(?i)\\"{key}\\"[ \t]*:[ \t]*\\"((?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])+)\\""#
+    );
+    Regex::new(&pattern).expect("valid double-encoded cloud assignment regex")
 });
 
 fn collect_cloud_credential_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
@@ -1215,13 +1291,13 @@ fn collect_cloud_credential_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
         {
             continue;
         }
-        if let Some(val) = caps.get(1).or_else(|| caps.get(2)) {
+        if let Some(val) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
             spans.push(RedactionSpan {
                 start: val.start(),
                 end: val.end(),
                 category: RedactionCategory::CloudCredential,
             });
-        } else if let Some(val) = caps.get(3) {
+        } else if let Some(val) = caps.get(4) {
             let text = val.as_str();
             if !matches!(
                 text.to_ascii_lowercase().as_str(),
