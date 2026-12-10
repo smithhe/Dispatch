@@ -3006,4 +3006,64 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "malformed/folded quoted case leaked `{needle}`: {text}"
         );
     }
+
+    // 30. Direct `redact_json_value` (used for `request.metadata`) catches non-JSON structural
+    //     fragments, AND dual-occurrence structural + leaf copies do not suppress structural fallback.
+    let meta_frag_redactor = Redactor::with_extra_secrets([r#""note":"meta_frag_secret""#]);
+    let (meta_frag_val, meta_frag_cnt, meta_frag_cats) =
+        meta_frag_redactor.redact_json_value(&json!({ "note": "meta_frag_secret" }));
+    assert_eq!(meta_frag_val, REDACTED_PLACEHOLDER);
+    assert!(meta_frag_cnt >= 1);
+    assert!(meta_frag_cats.contains(&RedactionCategory::ExtraSecret));
+
+    let dual_redactor = Redactor::with_extra_secrets([r#""note": "dual_frag_secret""#]);
+    let dual_out = dual_redactor.redact_json_str(
+        r#"{"note": "dual_frag_secret", "copy": "\"note\": \"dual_frag_secret\""}"#,
+    );
+    assert!(
+        !dual_out
+            .redacted_str()
+            .unwrap()
+            .contains("dual_frag_secret"),
+        "dual structural + leaf occurrence leaked: {}",
+        dual_out.redacted_str().unwrap()
+    );
+
+    // 31. Non-empty quoted / escaped-quoted values immediately followed by `obs-fold`, plus
+    //     malformed/folded escaped-quoted `X-Api-Key` fallbacks.
+    let round14_fold_cases = [
+        (
+            "X-Api-Key: \"a\"\r\n  leaked_nonempty_xapi\n",
+            "leaked_nonempty_xapi",
+        ),
+        (
+            "Authorization: 'a'\r\n  leaked_nonempty_auth\n",
+            "leaked_nonempty_auth",
+        ),
+        (
+            "Cookie: \"sid=a\"\r\n  sid2=leaked_nonempty_ck\n",
+            "leaked_nonempty_ck",
+        ),
+        (
+            "Cookie: \\\"sid=a\\\"\r\n  sid2=leaked_nonempty_esc_ck\n",
+            "leaked_nonempty_esc_ck",
+        ),
+        (
+            "X-Api-Key: \\\"\\\"\r\n  leaked_xapi_esc_fold\n",
+            "leaked_xapi_esc_fold",
+        ),
+        ("X-Api-Key: \\\"esc_part1\\\n  esc_part2\\\"\n", "esc_part2"),
+        (
+            "X-Api-Key: \\\"esc_bare\"esc_quote\\\"\nHost: ok_esc\n",
+            "esc_quote",
+        ),
+    ];
+    for (raw, needle) in round14_fold_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(needle),
+            "Round 14 folded/escaped-quoted case leaked `{needle}`: {text}"
+        );
+    }
 }
