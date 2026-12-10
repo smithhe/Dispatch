@@ -2876,4 +2876,53 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
     assert!(folded_quoted_str.contains("Host: ok1"));
     assert!(folded_quoted_str.contains("Host: ok2"));
     assert!(folded_quoted_str.contains("Host: ok3"));
+
+    // 23. Indented `\uXXXX`-escaped JSON scalar strings after log-prefixed foldable headers.
+    let scalar_redactor = Redactor::with_extra_secrets(["opaque_scalar_secret"]);
+    let scalar_ndjson = concat!(
+        "INFO X-Api-Key: head_tok\n",
+        "  \"\\u006fpaque_scalar_secret\"\n",
+        "  \"dsp_\\u0077rk_leakedToken12345\"\n",
+        "  \"keep_benign_scalar\"\n",
+    );
+    let scalar_out = scalar_redactor.redact_ndjson_str(scalar_ndjson);
+    let scalar_str = scalar_out.redacted_str().unwrap();
+    assert!(!scalar_str.contains("head_tok"));
+    assert!(!scalar_str.contains("opaque_scalar_secret"));
+    assert!(!scalar_str.contains("006fpaque"));
+    assert!(!scalar_str.contains("leakedToken12345"));
+    assert!(scalar_str.contains("keep_benign_scalar"));
+
+    // 24. Non-JSON `extra_secrets` containing punctuation (`user:supersecret`) redact only their
+    //     matching leaf and preserve sibling JSON/NDJSON fields.
+    let colon_redactor = Redactor::with_extra_secrets(["user:supersecret"]);
+    let colon_json_out = colon_redactor.redact_json_str(r#"{"ok":true,"note":"user:supersecret"}"#);
+    let colon_parsed: serde_json::Value =
+        serde_json::from_str(colon_json_out.redacted_str().unwrap()).unwrap();
+    assert_eq!(colon_parsed["ok"], true);
+    assert_eq!(colon_parsed["note"], REDACTED_PLACEHOLDER);
+
+    let colon_nd_out =
+        colon_redactor.redact_ndjson_str("{\"ok\":true,\"note\":\"user:supersecret\"}\n");
+    let colon_nd_parsed: serde_json::Value =
+        serde_json::from_str(colon_nd_out.redacted_str().unwrap().trim()).unwrap();
+    assert_eq!(colon_nd_parsed["ok"], true);
+    assert_eq!(colon_nd_parsed["note"], REDACTED_PLACEHOLDER);
+
+    // 25. Empty quoted header values (`""` / `''`) do not eat trailing same-line fields.
+    let empty_quoted = concat!(
+        "X-Api-Key: \"\" status=200\n",
+        "Authorization: '' request_id=abc\n",
+        "Cookie: \"\" request_id=def\n",
+    );
+    let empty_quoted_out = redactor.redact_str(empty_quoted);
+    assert_eq!(empty_quoted_out.redacted_str().unwrap(), empty_quoted);
+
+    // 26. Mid-value folded quoted `Cookie:` header preserves balanced quotes and following lines.
+    let folded_cookie_q = "Cookie: \"sid=fold_ck_1\r\n  fold_ck_2\"\nHost: ok_ck\n";
+    let folded_cookie_out = redactor.redact_str(folded_cookie_q);
+    let folded_cookie_str = folded_cookie_out.redacted_str().unwrap();
+    assert!(!folded_cookie_str.contains("fold_ck_1"));
+    assert!(!folded_cookie_str.contains("fold_ck_2"));
+    assert!(folded_cookie_str.contains("Cookie: \"sid=[REDACTED]\"\nHost: ok_ck\n"));
 }
