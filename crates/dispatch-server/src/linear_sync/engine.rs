@@ -124,6 +124,7 @@ pub(crate) struct PendingLocalRepair {
     pub(crate) previous_stage: TicketStage,
     pub(crate) target_stage: TicketStage,
     pub(crate) steps: Vec<TicketWorkflow>,
+    pub(crate) pushed_updated_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) struct EngineRuntimeState {
@@ -608,7 +609,7 @@ where
                 )
                 .await?;
             drop(issue_guard);
-            if let Some(evicted) = outcome.evicted {
+            for evicted in outcome.evicted {
                 self.delete_evicted_outbox_if_still_absent(&evicted).await;
             }
             return Ok(OutboundSyncOutcome::BufferedDuringOutage {
@@ -679,7 +680,9 @@ where
                     }
                     Err(db_err) if is_retryable_db_error(&db_err) => {
                         // Linear already applied `target_stage`, but local DB failed after
-                        // bounded retries. Keep the echo confirmed (preventing false `Stop Ticket`)
+                        // bounded retries. Keep the echo confirmed (preventing false `Stop Ticket`),
+                        // record `result.updated_at` in `last_applied_updated_at` so delayed
+                        // pre-push frames stay `IgnoredStaleEvent` even after echo TTL expiry,
                         // and register a pending local repair so the arriving echo or next
                         // reconciliation heals local DB cleanly.
                         {
@@ -687,6 +690,14 @@ where
                             state
                                 .echo_cache
                                 .confirm(linear_issue_id, echo_seq, result.updated_at);
+                            if let Some(ts) = result.updated_at {
+                                record_applied_timestamp(
+                                    &mut state.last_applied_updated_at,
+                                    linear_issue_id,
+                                    ts,
+                                    self.config.echo_marker_capacity,
+                                );
+                            }
                             state.pending_local_repairs.insert(
                                 linear_issue_id.to_string(),
                                 PendingLocalRepair {
@@ -696,6 +707,7 @@ where
                                     previous_stage,
                                     target_stage,
                                     steps,
+                                    pushed_updated_at: result.updated_at,
                                 },
                             );
                         }
@@ -760,7 +772,7 @@ where
                     )
                     .await?;
                 drop(issue_guard);
-                if let Some(evicted) = outcome.evicted {
+                for evicted in outcome.evicted {
                     self.delete_evicted_outbox_if_still_absent(&evicted).await;
                 }
                 Ok(OutboundSyncOutcome::BufferedAfterTransientFailure {
@@ -839,7 +851,7 @@ where
     async fn delete_evicted_outbox_if_still_absent(&self, evicted: &BufferedOutboundMutation) {
         // Synchronize on the evicted issue's lock (after dropping the caller's own issue lock to
         // preserve strict single-lock ordering) and verify the key is still absent from memory and
-        // reservations before deleting its durable outbox row.
+        // neither reserved nor pinned by reconciliation before deleting its durable outbox row.
         let _evicted_guard = self.lock_issue(&evicted.linear_issue_id).await;
         let still_absent = {
             let state = self.state.lock().expect("lock sync state");
@@ -849,13 +861,21 @@ where
                 .is_none()
                 && !state
                     .outage_queue
-                    .is_reserved(&evicted.org_id, &evicted.ticket_id)
+                    .is_protected(&evicted.org_id, &evicted.ticket_id)
         };
-        if still_absent {
-            let _ = self
+        if still_absent
+            && let Err(err) = self
                 .store
                 .delete_outage_mutation(&evicted.org_id, &evicted.ticket_id)
-                .await;
+                .await
+        {
+            tracing::warn!(
+                org_id = %evicted.org_id,
+                ticket_id = %evicted.ticket_id,
+                linear_issue_id = %evicted.linear_issue_id,
+                error = %err,
+                "failed to delete evicted durable outbox row after DropOldest eviction"
+            );
         }
     }
 
@@ -871,12 +891,13 @@ where
             return Ok(InboundSyncOutcome::IgnoredNonIssue);
         }
         let _issue_guard = self.lock_issue(&event.entity_id).await;
-        self.handle_inbound_event_locked(event).await
+        self.handle_inbound_event_locked(event, false).await
     }
 
     pub(crate) async fn handle_inbound_event_locked(
         &self,
         event: &NormalizedLinearEvent,
+        defer_assignment_expectation_update: bool,
     ) -> Result<InboundSyncOutcome, LinearBidirectionalError> {
         if event.resource != ResourceKind::Issue {
             return Ok(InboundSyncOutcome::IgnoredNonIssue);
@@ -986,7 +1007,7 @@ where
                         .await?,
                 );
             }
-            if reassignment_reason.is_some() {
+            if !defer_assignment_expectation_update && reassignment_reason.is_some() {
                 self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
             }
             {
@@ -1022,7 +1043,11 @@ where
             .expect("lock sync state")
             .pending_local_repairs
             .get(&event.entity_id)
-            .filter(|r| r.linear_state_id == *linear_state_id)
+            .filter(|r| {
+                r.linear_state_id == *linear_state_id
+                    && (!event.has_server_timestamp
+                        || r.pushed_updated_at.is_none_or(|ts| event.updated_at >= ts))
+            })
             .cloned();
         let mut matched_local_repair = false;
         if let Some(repair) = pending_repair {
@@ -1115,6 +1140,19 @@ where
             let mut state = self.state.lock().expect("lock sync state");
             state.echo_cache.invalidate(&event.entity_id);
             state.pending_local_repairs.remove(&event.entity_id);
+        } else if echo_match == EchoMatchResult::External && !matched_local_repair {
+            // A non-stale external move back to the unhealed local stage (`observed_stage ==
+            // current_stage`) supersedes any armed `PendingLocalRepair` for a different state so
+            // a later genuine external move cannot match a stale repair and bypass `Stop Ticket`
+            // or completion gates.
+            let mut state = self.state.lock().expect("lock sync state");
+            if state
+                .pending_local_repairs
+                .get(&event.entity_id)
+                .is_some_and(|r| r.linear_state_id != *linear_state_id)
+            {
+                state.pending_local_repairs.remove(&event.entity_id);
+            }
         }
 
         let stop_reason = if has_active_execution {
@@ -1138,10 +1176,6 @@ where
                 self.trigger_ticket_stop(&org_id, &ticket.id, &event.entity_id, reason)
                     .await?,
             );
-        }
-
-        if reassignment_reason.is_some() {
-            self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
         }
 
         let metadata_updated = self
@@ -1178,6 +1212,10 @@ where
                     stage_update_rejected = Some(err.to_string());
                 }
             }
+        }
+
+        if !defer_assignment_expectation_update && reassignment_reason.is_some() {
+            self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
         }
 
         if event.has_server_timestamp {

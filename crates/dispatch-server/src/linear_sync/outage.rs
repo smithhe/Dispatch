@@ -52,16 +52,16 @@ struct QueuedMutation {
 pub struct EnqueueOutcome {
     /// `true` if this mutation coalesced onto an already-buffered entry for the same ticket.
     pub coalesced: bool,
-    /// If [`OutageOverflowPolicy::DropOldest`] evicted an older ticket to make room, the evicted
-    /// mutation (including its `linear_issue_id` so durable outbox cleanup can synchronize per issue).
-    pub evicted: Option<BufferedOutboundMutation>,
+    /// Any older ticket mutations evicted under [`OutageOverflowPolicy::DropOldest`] (including
+    /// their `linear_issue_id` so durable outbox cleanup can synchronize per issue).
+    pub evicted: Vec<BufferedOutboundMutation>,
     /// The resulting buffered entry stored in the queue (reflecting any coalesced baseline).
     pub stored: BufferedOutboundMutation,
 }
 
 /// Bounded FIFO buffer for outbound Linear mutations during outages, coalescing repeated
-/// transitions for the same `(org_id, ticket_id)` in place with sequence-tracked ordering and
-/// pre-commit capacity reservation.
+/// transitions for the same `(org_id, ticket_id)` in place with sequence-tracked ordering,
+/// pre-commit capacity reservation, and active-reconciliation pinning.
 #[derive(Debug, Clone)]
 pub struct OutageMutationQueue {
     max_entries: usize,
@@ -69,6 +69,7 @@ pub struct OutageMutationQueue {
     entries: HashMap<(OrgId, TicketId), QueuedMutation>,
     order: VecDeque<((OrgId, TicketId), u64)>,
     reserved_keys: HashSet<(OrgId, TicketId)>,
+    pinned_keys: HashMap<(OrgId, TicketId), usize>,
     next_seq: u64,
     evicted_count: u64,
 }
@@ -81,6 +82,7 @@ impl OutageMutationQueue {
             entries: HashMap::new(),
             order: VecDeque::new(),
             reserved_keys: HashSet::new(),
+            pinned_keys: HashMap::new(),
             next_seq: 0,
             evicted_count: 0,
         }
@@ -112,6 +114,36 @@ impl OutageMutationQueue {
     pub fn is_reserved(&self, org_id: &OrgId, ticket_id: &TicketId) -> bool {
         self.reserved_keys
             .contains(&(org_id.clone(), ticket_id.clone()))
+    }
+
+    /// Pins `(org_id, ticket_id)` while reconciliation is actively flushing or resolving a
+    /// conflict on it so concurrent [`OutageOverflowPolicy::DropOldest`] enqueues cannot evict
+    /// the entry mid-flight.
+    pub fn pin_reconciling(&mut self, org_id: &OrgId, ticket_id: &TicketId) {
+        let count = self
+            .pinned_keys
+            .entry((org_id.clone(), ticket_id.clone()))
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Releases a reconciliation pin previously acquired via [`Self::pin_reconciling`].
+    pub fn unpin_reconciling(&mut self, org_id: &OrgId, ticket_id: &TicketId) {
+        let key = (org_id.clone(), ticket_id.clone());
+        if let Some(count) = self.pinned_keys.get_mut(&key) {
+            if *count <= 1 {
+                self.pinned_keys.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Returns `true` if `(org_id, ticket_id)` is currently protected by either an in-flight
+    /// writer slot reservation or an active reconciliation pin.
+    pub fn is_protected(&self, org_id: &OrgId, ticket_id: &TicketId) -> bool {
+        let key = (org_id.clone(), ticket_id.clone());
+        self.reserved_keys.contains(&key) || self.pinned_keys.contains_key(&key)
     }
 
     /// Reserves a slot for `(org_id, ticket_id)` before committing a local workflow update so
@@ -194,12 +226,12 @@ impl OutageMutationQueue {
             }
             return Ok(EnqueueOutcome {
                 coalesced: true,
-                evicted: None,
+                evicted: Vec::new(),
                 stored: existing.mutation.clone(),
             });
         }
 
-        let mut evicted = None;
+        let mut evicted = Vec::new();
         match self.overflow_policy {
             OutageOverflowPolicy::RejectNew => {
                 let extra_reserved = self
@@ -220,18 +252,22 @@ impl OutageMutationQueue {
                 }
             }
             OutageOverflowPolicy::DropOldest => {
-                if self.entries.len() >= self.max_entries {
-                    // Evict the oldest live entry that does NOT hold an active reservation so an
-                    // in-flight coalescing writer never loses its expected_prior_stage baseline or
-                    // races with durable outbox deletion.
-                    if let Some(pos) = self.order.iter().position(|(k, seq)| {
+                // Evict oldest unprotected entries until `entries.len() < max_entries` so any
+                // temporary overshoot while existing keys were reserved/pinned shrinks back to
+                // `max_entries` once those keys release.
+                while self.entries.len() >= self.max_entries {
+                    let Some(pos) = self.order.iter().position(|(k, seq)| {
                         !self.reserved_keys.contains(k)
+                            && !self.pinned_keys.contains_key(k)
                             && self.entries.get(k).is_some_and(|e| e.seq == *seq)
-                    }) && let Some((oldest_key, _)) = self.order.remove(pos)
+                    }) else {
+                        break;
+                    };
+                    if let Some((oldest_key, _)) = self.order.remove(pos)
                         && let Some(removed) = self.entries.remove(&oldest_key)
                     {
                         self.evicted_count = self.evicted_count.saturating_add(1);
-                        evicted = Some(removed.mutation);
+                        evicted.push(removed.mutation);
                     }
                 }
             }
@@ -709,8 +745,12 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            outcome.evicted.as_ref().map(|m| m.ticket_id.as_str()),
-            Some("tkt_2")
+            outcome
+                .evicted
+                .iter()
+                .map(|m| m.ticket_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tkt_2"]
         );
         let remaining: Vec<String> = drop_q
             .drain_all()
@@ -841,16 +881,17 @@ mod tests {
                 TicketStage::Backlog,
             ))
             .unwrap();
-        assert!(outcome.evicted.is_none());
+        assert!(outcome.evicted.is_empty());
         assert_eq!(drop_q.len(), 2);
         assert_eq!(drop_q.evicted_count(), 0);
         drop_q.cancel_reservation(&org, &t3);
         assert!(!drop_q.has_pending_reservations());
 
-        // 3. DropOldest skips keys holding an active reservation and evicts the oldest unreserved
-        //    entry instead so an in-flight coalescing writer preserves its baseline.
+        // 3. DropOldest skips keys holding an active reservation or reconciliation pin, and once
+        //    protected keys release, subsequent enqueues shrink `entries.len()` back to `max_entries`.
         drop_q.reserve_slot(&org, &t1).unwrap();
-        let outcome = drop_q
+        drop_q.pin_reconciling(&org, &t2);
+        let overshoot = drop_q
             .enqueue(sample_mutation(
                 "tkt_3",
                 TicketStage::Ready,
@@ -858,11 +899,30 @@ mod tests {
                 TicketStage::Backlog,
             ))
             .unwrap();
-        assert_eq!(
-            outcome.evicted.as_ref().map(|m| m.ticket_id.as_str()),
-            Some("tkt_2")
-        );
+        assert!(overshoot.evicted.is_empty());
+        assert_eq!(drop_q.len(), 3);
         assert!(drop_q.get(&org, &t1).is_some());
+        assert!(drop_q.get(&org, &t2).is_some());
+
+        // Release protection and enqueue tkt_4 -> loop evicts BOTH tkt_1 and tkt_2, restoring len == 2!
         drop_q.cancel_reservation(&org, &t1);
+        drop_q.unpin_reconciling(&org, &t2);
+        let shrink = drop_q
+            .enqueue(sample_mutation(
+                "tkt_4",
+                TicketStage::Ready,
+                "st-r",
+                TicketStage::Backlog,
+            ))
+            .unwrap();
+        assert_eq!(
+            shrink
+                .evicted
+                .iter()
+                .map(|m| m.ticket_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tkt_1", "tkt_2"]
+        );
+        assert_eq!(drop_q.len(), 2);
     }
 }

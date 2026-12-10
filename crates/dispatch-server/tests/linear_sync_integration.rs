@@ -3685,12 +3685,18 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
     );
     assert!(mem_store.get_ticket_stop(&org, &tkt.id).is_some());
 
-    // Retry reconcile: MUST NOT push the reverted `InReview` mutation to Linear!
+    // Retry reconcile: MUST still report the `AssignmentReassigned` conflict (no silent conflict
+    // loss!) and MUST NOT push the reverted `InReview` mutation to Linear!
     let retry = engine
         .reconcile_after_reconnect(None)
         .await
         .expect("retry reconcile succeeds");
     assert_eq!(retry.outbound_flushed, 0);
+    assert_eq!(retry.conflicts.len(), 1);
+    assert!(matches!(
+        retry.conflicts[0].reason,
+        OutageConflictReason::AssignmentReassigned { .. }
+    ));
     assert_eq!(engine.health(), SyncHealth::Healthy);
     assert_eq!(engine.buffered_outbound_count(), 0);
     assert!(mem_store.list_outage_mutations().await.unwrap().is_empty());
@@ -3711,4 +3717,269 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             .stage(),
         TicketStage::InProgress
     );
+
+    // 2. Non-revertable `Done` completion buffered during outage with delegate reassignment +
+    //    `delete_outage_mutation` failure: retry MUST still detect reassignment (because
+    //    `expected_assignments` update was deferred) and MUST NOT push `Done` onto the reassigned
+    //    Linear issue!
+    let tkt_done = make_ticket(
+        &org,
+        "tkt_r4_done_del",
+        Some("lin-r4-done-del"),
+        TicketStage::InProgress,
+        TicketKind::NonCode,
+    );
+    mem_store.insert_ticket(tkt_done.clone());
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r4_done_del",
+        "tkt_r4_done_del",
+    ));
+    engine.register_ticket_assignment(
+        "lin-r4-done-del",
+        TicketAssignmentExpectation {
+            expected_delegate_id: Some("actor-dispatch-bot".into()),
+            expected_assignee_id: None,
+        },
+    );
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r4-done-del".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("actor-dispatch-bot".into()),
+        title: Some("Done Del Retry".into()),
+        description: None,
+        updated_at: t1,
+    });
+
+    engine.mark_degraded("outage for done reassignment retry");
+    engine
+        .push_complete_non_code_ticket(&org, &team, &tkt_done.id, true)
+        .await
+        .expect("buffer Done during outage");
+
+    // Human reassigns delegate in Linear while keeping Linear state InProgress.
+    let t2 = t1 + ChronoDuration::seconds(5);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r4-done-del".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("human-delegate-77".into()),
+        title: Some("Done Del Retry".into()),
+        description: None,
+        updated_at: t2,
+    });
+
+    *store.fail_delete_outbox_remaining.lock().unwrap() = 1;
+    assert!(engine.reconcile_after_reconnect(None).await.is_err());
+    assert_eq!(engine.health(), SyncHealth::Degraded);
+    assert_eq!(engine.buffered_outbound_count(), 1);
+    // Local stage remains Done because `Done -> InProgress` cannot revert.
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt_done.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Done
+    );
+
+    let done_retry = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("retry succeeds without pushing Done");
+    assert_eq!(done_retry.outbound_flushed, 0);
+    assert_eq!(done_retry.conflicts.len(), 1);
+    assert!(matches!(
+        done_retry.conflicts[0].reason,
+        OutageConflictReason::AssignmentReassigned { .. }
+    ));
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-r4-done-del")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-in-progress"),
+        "retry must NEVER push Done onto a human-reassigned Linear issue"
+    );
+}
+
+#[tokio::test]
+async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale_frame_keeps_it() {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::new());
+    let mem_store = Arc::new(InMemorySyncStore::new());
+    let store = Arc::new(FaultySyncStore::new(Arc::clone(&mem_store)));
+    graphql.set_team_states("lin-team-r4", standard_five_states());
+
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig {
+            echo_marker_ttl: Duration::from_millis(15),
+            ..LinearSyncConfig::default()
+        },
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+    let org = OrgId::new("org_1").unwrap();
+    let team = TeamId::new("team_r4").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-r4", None)
+        .await
+        .expect("enroll");
+
+    let tkt = make_ticket(
+        &org,
+        "tkt_r4_disarm",
+        Some("lin-r4-disarm"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt.clone());
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r4_disarm",
+        "tkt_r4_disarm",
+    ));
+
+    let t0 = Utc::now() - ChronoDuration::seconds(20);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r4-disarm".into(),
+        team_id: Some("lin-team-r4".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Disarm".into()),
+        description: None,
+        updated_at: t0,
+    });
+
+    // Push InProgress -> InReview, fail all local retries so PendingLocalRepair is armed while
+    // local DB stays InProgress.
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_stage_transition(&org, &team, &tkt.id, TicketStage::InReview)
+            .await
+            .is_err()
+    );
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+    let pushed_ts = graphql.get_issue_sync("lin-r4-disarm").unwrap().updated_at;
+
+    // Wait for echo marker TTL to expire.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 1. Delayed pre-push frame (`pushed_ts - 5s`, `st-in-progress`) MUST be ignored as stale
+    //    without disarming the live repair.
+    let stale_ts = pushed_ts - ChronoDuration::seconds(5);
+    let stale_event = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r4-disarm",
+            stale_ts,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r4-disarm".into(),
+        created_at: None,
+        updated_at: stale_ts,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r4".into()),
+            state_id: Some("st-in-progress".into()),
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        engine.handle_inbound_event(&stale_event).await.unwrap(),
+        InboundSyncOutcome::IgnoredStaleEvent { .. }
+    ));
+
+    // 2. Non-stale external move back to `st-in-progress` (`observed_stage == current_stage`)
+    //    MUST disarm the stale `PendingLocalRepair`.
+    let back_ts = pushed_ts + ChronoDuration::seconds(5);
+    let back_event = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r4-disarm",
+            back_ts,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r4-disarm".into(),
+        created_at: None,
+        updated_at: back_ts,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r4".into()),
+            state_id: Some("st-in-progress".into()),
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        engine.handle_inbound_event(&back_event).await.unwrap(),
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::InProgress,
+            external_stop: None,
+            ..
+        }
+    ));
+
+    // 3. Later genuine external move to `st-in-review` MUST NOT match the disarmed repair: it
+    //    MUST apply as an external edit and trigger `Stop Ticket`!
+    let ext_ts = pushed_ts + ChronoDuration::seconds(10);
+    let ext_review_event = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r4-disarm",
+            ext_ts,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r4-disarm".into(),
+        created_at: None,
+        updated_at: ext_ts,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r4".into()),
+            state_id: Some("st-in-review".into()),
+            ..Default::default()
+        }),
+    };
+    let ext_out = engine
+        .handle_inbound_event(&ext_review_event)
+        .await
+        .expect("genuine external move applies and stops");
+    assert!(matches!(
+        ext_out,
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::InReview,
+            external_stop: Some(ref stop),
+            ..
+        } if matches!(stop.reason, ExternalStopReason::StageMovedOutOfInProgress { .. })
+    ));
+    assert!(mem_store.get_ticket_stop(&org, &tkt.id).is_some());
 }

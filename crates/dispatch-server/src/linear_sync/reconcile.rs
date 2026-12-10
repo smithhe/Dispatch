@@ -1,5 +1,7 @@
 //! Serialized post-outage catch-up reconciliation and conflict-checked outbound buffer flushing.
 
+use std::sync::{Arc, Mutex};
+
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{OrgId, TicketId, TicketStage};
 use serde::{Deserialize, Serialize};
@@ -7,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::linear_subscriptions::{EventSource, NormalizedLinearEvent, ResourceKind};
 
 use super::engine::{
-    InboundSyncOutcome, LinearSyncEngine, advance_watermark, is_retryable_db_error,
-    record_applied_timestamp,
+    EngineRuntimeState, InboundSyncOutcome, LinearSyncEngine, advance_watermark,
+    is_retryable_db_error, record_applied_timestamp,
 };
 use super::graphql::{LinearGraphqlClient, UpdateLinearIssueInput};
 use super::outage::BufferedOutboundMutation;
@@ -68,6 +70,32 @@ pub struct ReconciliationReport {
     pub conflicts: Vec<OutageConflict>,
     pub external_stops: Vec<ExternalStopTriggered>,
     pub permanent_failures: Vec<FailedOutboundFlush>,
+}
+
+struct OutageReconcilePinGuard {
+    state: Arc<Mutex<EngineRuntimeState>>,
+    org_id: OrgId,
+    ticket_id: TicketId,
+}
+
+impl OutageReconcilePinGuard {
+    fn new(state: Arc<Mutex<EngineRuntimeState>>, org_id: OrgId, ticket_id: TicketId) -> Self {
+        Self {
+            state,
+            org_id,
+            ticket_id,
+        }
+    }
+}
+
+impl Drop for OutageReconcilePinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .outage_queue
+                .unpin_reconciling(&self.org_id, &self.ticket_id);
+        }
+    }
 }
 
 impl<G, S> LinearSyncEngine<G, S>
@@ -322,14 +350,18 @@ where
     ) -> Result<(), LinearBidirectionalError> {
         let _issue_guard = self.lock_issue(linear_issue_id).await;
 
-        let Some(mutation) = self
-            .state
-            .lock()
-            .expect("lock sync state")
-            .outage_queue
-            .get(org_id, ticket_id)
-            .cloned()
-        else {
+        let Some((mutation, _pin_guard)) = ({
+            let mut state = self.state.lock().expect("lock sync state");
+            state.outage_queue.get(org_id, ticket_id).cloned().map(|m| {
+                state.outage_queue.pin_reconciling(&m.org_id, &m.ticket_id);
+                let guard = OutageReconcilePinGuard::new(
+                    Arc::clone(&self.state),
+                    m.org_id.clone(),
+                    m.ticket_id.clone(),
+                );
+                (m, guard)
+            })
+        }) else {
             return Ok(());
         };
 
@@ -396,8 +428,9 @@ where
             .store
             .has_active_execution(&mutation.org_id, &mutation.ticket_id)
             .await?;
-        let enforce_default_actor =
-            has_active_execution && mutation.expected_prior_stage == Some(TicketStage::InProgress);
+        // Keep enforcing `config.dispatch_actor_id` whenever the buffered outage mutation left
+        // `InProgress` so conflict retries after stopping an active run still detect reassignment.
+        let enforce_default_actor = mutation.expected_prior_stage == Some(TicketStage::InProgress);
         let reassignment =
             self.detect_assignment_change(&remote.id, &remote_snapshot, enforce_default_actor);
 
@@ -456,7 +489,10 @@ where
         // 2. External delegate/assignee reassignment during outage: reconcile inbound and stop.
         if let Some(reassign_reason) = reassignment {
             let synthetic_event = build_synthetic_issue_event(&remote);
-            let mut stop = match self.handle_inbound_event_locked(&synthetic_event).await? {
+            let mut stop = match self
+                .handle_inbound_event_locked(&synthetic_event, true)
+                .await?
+            {
                 InboundSyncOutcome::Applied { external_stop, .. } => external_stop,
                 _ => None,
             };
@@ -507,7 +543,10 @@ where
                 .is_some_and(|expected| mapping.stage != expected)
         {
             let synthetic_event = build_synthetic_issue_event(&remote);
-            let mut stop = match self.handle_inbound_event_locked(&synthetic_event).await? {
+            let mut stop = match self
+                .handle_inbound_event_locked(&synthetic_event, true)
+                .await?
+            {
                 InboundSyncOutcome::Applied { external_stop, .. } => external_stop,
                 _ => None,
             };
@@ -634,15 +673,24 @@ where
         }
         let _issue_guard = self.lock_issue(&event.entity_id).await;
 
-        let buffered_match = self
-            .state
-            .lock()
-            .expect("lock sync state")
-            .outage_queue
-            .find_by_linear_issue_id(&event.entity_id)
-            .cloned();
+        let buffered_match = {
+            let mut state = self.state.lock().expect("lock sync state");
+            state
+                .outage_queue
+                .find_by_linear_issue_id(&event.entity_id)
+                .cloned()
+                .map(|m| {
+                    state.outage_queue.pin_reconciling(&m.org_id, &m.ticket_id);
+                    let guard = OutageReconcilePinGuard::new(
+                        Arc::clone(&self.state),
+                        m.org_id.clone(),
+                        m.ticket_id.clone(),
+                    );
+                    (m, guard)
+                })
+        };
 
-        if let Some(ref buffered_mut) = buffered_match
+        if let Some((ref buffered_mut, ref _pin_guard)) = buffered_match
             && let Some(ref snap) = event.issue
             && let Some(ref state_id) = snap.state_id
         {
@@ -650,8 +698,8 @@ where
                 .store
                 .has_active_execution(&buffered_mut.org_id, &buffered_mut.ticket_id)
                 .await?;
-            let enforce_default_actor = has_active_execution
-                && buffered_mut.expected_prior_stage == Some(TicketStage::InProgress);
+            let enforce_default_actor =
+                buffered_mut.expected_prior_stage == Some(TicketStage::InProgress);
             let reassignment =
                 self.detect_assignment_change(&event.entity_id, snap, enforce_default_actor);
             let mapped_stage = self
@@ -676,7 +724,7 @@ where
 
             // External conflict during outage: apply inbound conflict & stop FIRST, then remove
             // the buffered mutation so a transient DB error never drops the outbox entry or stop.
-            let mut stop = match self.handle_inbound_event_locked(event).await? {
+            let mut stop = match self.handle_inbound_event_locked(event, true).await? {
                 InboundSyncOutcome::Applied { external_stop, .. } => {
                     report.inbound_applied = report.inbound_applied.saturating_add(1);
                     external_stop
@@ -766,7 +814,7 @@ where
             return Ok(());
         }
 
-        match self.handle_inbound_event_locked(event).await? {
+        match self.handle_inbound_event_locked(event, false).await? {
             InboundSyncOutcome::SuppressedEcho { .. } => {
                 report.inbound_echoes_suppressed =
                     report.inbound_echoes_suppressed.saturating_add(1);
