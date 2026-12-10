@@ -3066,4 +3066,88 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "Round 14 folded/escaped-quoted case leaked `{needle}`: {text}"
         );
     }
+
+    // 32. Direct `redact_json_value` catches spaced non-JSON structural fragments (preserving
+    //     spaces inside string literals) without over-redacting sibling fields for leaf secrets.
+    let spaced_meta_redactor = Redactor::with_extra_secrets([r#""note": "meta_spaced_secret""#]);
+    let (spaced_meta_val, spaced_meta_cnt, spaced_meta_cats) =
+        spaced_meta_redactor.redact_json_value(&json!({ "note": "meta_spaced_secret" }));
+    assert_eq!(spaced_meta_val, REDACTED_PLACEHOLDER);
+    assert!(spaced_meta_cnt >= 1);
+    assert!(spaced_meta_cats.contains(&RedactionCategory::ExtraSecret));
+
+    let spaced_inner_redactor = Redactor::with_extra_secrets([r#""note": "hello world secret""#]);
+    let (spaced_inner_val, _, _) =
+        spaced_inner_redactor.redact_json_value(&json!({ "note": "hello world secret" }));
+    assert_eq!(spaced_inner_val, REDACTED_PLACEHOLDER);
+
+    let leaf_punct_redactor = Redactor::with_extra_secrets(["user: supersecret"]);
+    let (leaf_punct_val, _, _) =
+        leaf_punct_redactor.redact_json_value(&json!({ "ok": true, "note": "user: supersecret" }));
+    assert_eq!(leaf_punct_val["ok"], true);
+    assert_eq!(leaf_punct_val["note"], REDACTED_PLACEHOLDER);
+
+    // 33. Quoted / escaped-quoted continuations after `obs-fold`, single quotes inside malformed
+    //     escaped-quoted auth/API-key headers, and bare `"` inside malformed escaped-quoted cookies.
+    let round15_cases = [
+        (
+            "X-Api-Key: \"a\"\r\n  \"leaked_after_fold_xapi\"\nHost: ok_r15_1\n",
+            "leaked_after_fold_xapi",
+            Some("Host: ok_r15_1"),
+        ),
+        (
+            "Authorization: 'a'\r\n  'leaked_after_fold_auth'\nHost: ok_r15_2\n",
+            "leaked_after_fold_auth",
+            Some("Host: ok_r15_2"),
+        ),
+        (
+            "Cookie: \"sid=a\"\r\n  \"sid2=leaked_after_fold_ck\"\nHost: ok_r15_3\n",
+            "leaked_after_fold_ck",
+            Some("Host: ok_r15_3"),
+        ),
+        (
+            "X-Api-Key:\r\n  \\\"abc'leaked_sq_fold\\\"\nHost: ok_r15_4\n",
+            "leaked_sq_fold",
+            Some("Host: ok_r15_4"),
+        ),
+        (
+            "X-Api-Key: \\\"esc_part1'leaked_sq_bs\\\n  esc_part2\\\"\nHost: ok_r15_5\n",
+            "leaked_sq_bs",
+            Some("Host: ok_r15_5"),
+        ),
+        (
+            "Authorization: \\\"a\\\"\r\n  'leaked_esc_auth_fold'\nHost: ok_r15_6\n",
+            "leaked_esc_auth_fold",
+            Some("Host: ok_r15_6"),
+        ),
+        (
+            "Cookie: \\\"sid=abc\"leaked_cookie_bare_q\\\"\nHost: ok_r15_7\n",
+            "leaked_cookie_bare_q",
+            Some("Host: ok_r15_7"),
+        ),
+        (
+            "Cookie: \\\"sid=dbl_bs_secret\\\\\"; sid2=leaked_after_dbl_bs\\\"\nHost: ok_r15_8\n",
+            "leaked_after_dbl_bs",
+            Some("Host: ok_r15_8"),
+        ),
+        (
+            r#"{"h": "X-Api-Key: \"a\"\r\n  \"leaked_json_fold\"", "ok": true}"#,
+            "leaked_json_fold",
+            Some(r#""ok": true"#),
+        ),
+    ];
+    for (raw, secret, preserved) in round15_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 15 case leaked `{secret}`: {text}"
+        );
+        if let Some(keep) = preserved {
+            assert!(
+                text.contains(keep),
+                "Round 15 case over-redacted `{keep}`: {text}"
+            );
+        }
+    }
 }

@@ -424,6 +424,7 @@ impl Redactor {
             &mut categories,
         );
         if matches!(redacted, Value::Object(_) | Value::Array(_))
+            && self.has_structural_extra_secrets()
             && let Ok(serialized) = serde_json::to_string(&redacted)
             && self.redacted_json_leaks_structural_extra("", value, &serialized)
         {
@@ -435,6 +436,12 @@ impl Redactor {
             );
         }
         (redacted, total_count, categories)
+    }
+
+    fn has_structural_extra_secrets(&self) -> bool {
+        self.extra_secrets
+            .iter()
+            .any(|s| !s.is_empty() && s.contains(['{', '}', '[', ']', '"', ':', ',']))
     }
 
     fn parsed_json_extra_secrets(&self) -> Vec<Value> {
@@ -454,8 +461,9 @@ impl Redactor {
     /// Returns `true` if a caller-supplied `extra_secret` containing JSON punctuation was NOT
     /// fully scrubbed by leaf/key redaction:
     /// - still appears in `serialized`, OR
-    /// - matched `raw` outside any individual JSON key or scalar leaf (i.e. spans JSON syntax
-    ///   such as `"note": "opaque_secret"` whose whitespace was normalized by `serde_json`), OR
+    /// - matched `raw` or compact `serialized`/`parsed` JSON outside any individual JSON key or
+    ///   scalar leaf (i.e. spans JSON syntax such as `"note": "opaque_secret"` whose whitespace
+    ///   was normalized by `serde_json`), OR
     /// - parses as a JSON object/array whose canonical representation matches pre-redaction
     ///   `parsed` (catching blobs containing built-in sensitive keys whose leaf mutation would
     ///   otherwise mask a post-redaction match).
@@ -465,8 +473,13 @@ impl Redactor {
         parsed: &Value,
         serialized: &str,
     ) -> bool {
+        if !self.has_structural_extra_secrets() {
+            return false;
+        }
         let mut canonical_parsed: Option<String> = None;
         let mut raw_scalar_spans: Option<Vec<(usize, usize)>> = None;
+        let mut serialized_scalar_spans: Option<Vec<(usize, usize)>> = None;
+        let mut parsed_scalar_spans: Option<Vec<(usize, usize)>> = None;
         for secret in &self.extra_secrets {
             let s = secret.as_str();
             if s.is_empty() || !s.contains(['{', '}', '[', ']', '"', ':', ',']) {
@@ -492,11 +505,33 @@ impl Redactor {
                 {
                     return true;
                 }
-            } else if !raw.is_empty() && raw.contains(s) {
-                let spans = raw_scalar_spans
-                    .get_or_insert_with(|| collect_raw_json_scalar_interior_spans(raw));
-                if raw_json_has_structural_match(raw, s, spans) {
-                    return true;
+            } else {
+                if !raw.is_empty() && raw.contains(s) {
+                    let spans = raw_scalar_spans
+                        .get_or_insert_with(|| collect_raw_json_scalar_interior_spans(raw));
+                    if raw_json_has_structural_match(raw, s, spans) {
+                        return true;
+                    }
+                }
+                let compact = compact_json_structural_whitespace(s);
+                if !compact.is_empty() {
+                    if serialized.contains(&compact) {
+                        let spans = serialized_scalar_spans.get_or_insert_with(|| {
+                            collect_raw_json_scalar_interior_spans(serialized)
+                        });
+                        if raw_json_has_structural_match(serialized, &compact, spans) {
+                            return true;
+                        }
+                    }
+                    let pre = canonical_parsed
+                        .get_or_insert_with(|| serde_json::to_string(parsed).unwrap_or_default());
+                    if pre.contains(&compact) {
+                        let spans = parsed_scalar_spans
+                            .get_or_insert_with(|| collect_raw_json_scalar_interior_spans(pre));
+                        if raw_json_has_structural_match(pre, &compact, spans) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -865,6 +900,49 @@ fn collect_raw_json_scalar_interior_spans(raw: &str) -> Vec<(usize, usize)> {
         }
     }
     spans
+}
+
+/// Strips insignificant ASCII JSON whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) outside
+/// double-quoted string literals so spaced non-JSON structural fragments (for example
+/// `"note": "secret"`) match compact `serde_json::to_string` output while preserving spaces
+/// inside string literals.
+fn compact_json_structural_whitespace(s: &str) -> String {
+    fn compact_with_initial_state(s: &str, mut in_string: bool) -> (String, bool) {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    out.push(b);
+                    out.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_string = false;
+                }
+                out.push(b);
+            } else if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                if b == b'"' {
+                    in_string = true;
+                }
+                out.push(b);
+            }
+            i += 1;
+        }
+        let text = String::from_utf8(out)
+            .expect("dropping ASCII whitespace outside quotes preserves UTF-8");
+        (text, in_string)
+    }
+
+    let (compact, ended_in_string) = compact_with_initial_state(s, false);
+    if ended_in_string && !s.trim_start().starts_with(['"', '{', '[', ':', ',']) {
+        compact_with_initial_state(s, true).0
+    } else {
+        compact
+    }
 }
 
 /// Returns `true` if ANY occurrence of `needle` in `raw` spans outside a single JSON string
@@ -1419,10 +1497,12 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
     let bytes = rest.as_bytes();
     let mut pos = 0;
     let mut in_param_quote: Option<u8> = None;
+    let mut after_obs_fold = false;
 
     while pos < bytes.len() {
         if let Some(fold_len) = obs_fold_continuation_len(bytes, pos) {
             pos += fold_len;
+            after_obs_fold = true;
             continue;
         }
         let b = bytes[pos];
@@ -1436,6 +1516,7 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
             if matches!(bytes.get(pos + 1), Some(b'\r' | b'\n')) {
                 if let Some(fold_len) = obs_fold_continuation_len(bytes, pos + 1) {
                     pos += 1 + fold_len;
+                    after_obs_fold = true;
                     continue;
                 }
                 pos += 1;
@@ -1443,6 +1524,7 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
             }
             if pos + 1 < bytes.len() {
                 pos += 2;
+                after_obs_fold = false;
                 continue;
             }
         }
@@ -1451,21 +1533,24 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
                 in_param_quote = None;
             }
             pos += 1;
+            after_obs_fold = false;
             continue;
         }
         if matches!(b, b'"' | b'\'') {
-            let starts_quoted_value = pos == 0 || bytes[pos - 1] == b'=';
             if b == b'"' && looks_like_closing_json_quote(bytes, pos) {
                 break;
             }
+            let starts_quoted_value = pos == 0 || bytes[pos - 1] == b'=' || after_obs_fold;
             if starts_quoted_value {
                 in_param_quote = Some(b);
                 pos += 1;
+                after_obs_fold = false;
                 continue;
             }
-            if b == b'"' && rest.starts_with(r#"\""#) {
-                // Inside a malformed/unclosed escaped-quoted fallback (e.g. `\"bare"quote\"`),
-                // continue past a mid-value bare `"` that is not an enclosing JSON string close.
+            if rest.starts_with(r#"\""#) {
+                // Inside a malformed/unclosed escaped-quoted fallback (e.g. `\"bare"quote\"` or
+                // `\"abc'def\"`), continue past mid-value bare quotes that are not an enclosing
+                // JSON string close.
                 pos += 1;
                 continue;
             }
@@ -1473,6 +1558,9 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
         }
         if b == b'}' {
             break;
+        }
+        if !matches!(b, b' ' | b'\t') {
+            after_obs_fold = false;
         }
         pos += 1;
     }
@@ -1861,10 +1949,12 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
     let bytes = raw_val.as_bytes();
     let mut pos = 0;
     let mut in_raw_quote = false;
+    let mut after_obs_fold = false;
 
     while pos < bytes.len() {
         if let Some(fold_len) = obs_fold_continuation_len(bytes, pos) {
             pos += fold_len;
+            after_obs_fold = true;
             continue;
         }
         let b = bytes[pos];
@@ -1878,6 +1968,7 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
             if matches!(bytes.get(pos + 1), Some(b'\r' | b'\n')) {
                 if let Some(fold_len) = obs_fold_continuation_len(bytes, pos + 1) {
                     pos += 1 + fold_len;
+                    after_obs_fold = true;
                     continue;
                 }
                 pos += 1;
@@ -1885,6 +1976,7 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
             }
             if pos + 1 < bytes.len() {
                 pos += 2;
+                after_obs_fold = false;
                 continue;
             }
         }
@@ -1893,20 +1985,33 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
                 in_raw_quote = false;
             }
             pos += 1;
+            after_obs_fold = false;
             continue;
         }
         if b == b'"' {
+            if looks_like_closing_json_quote(bytes, pos) {
+                break;
+            }
             let mut back = pos;
             while back > 0 && matches!(bytes[back - 1], b' ' | b'\t') {
                 back -= 1;
             }
-            let starts_quoted_value = pos == 0 || (back > 0 && bytes[back - 1] == b'=');
-            if starts_quoted_value && !looks_like_closing_json_quote(bytes, pos) {
+            let starts_quoted_value =
+                pos == 0 || after_obs_fold || (back > 0 && bytes[back - 1] == b'=');
+            if starts_quoted_value {
                 in_raw_quote = true;
+                pos += 1;
+                after_obs_fold = false;
+                continue;
+            }
+            if raw_val.starts_with(r#"\""#) {
                 pos += 1;
                 continue;
             }
             break;
+        }
+        if !matches!(b, b' ' | b'\t') {
+            after_obs_fold = false;
         }
         pos += 1;
     }
