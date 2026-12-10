@@ -1,0 +1,660 @@
+//! Adaptive conditional-GET GitHub poller, tracked PR registry, and on-demand refresh handle.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use dispatch_core::PullRequestRef;
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use super::GitHubPollerError;
+use super::client::{ConditionalFetch, GitHubConditionalClient};
+use super::config::GitHubPollerConfig;
+use super::http_utils::compute_rate_limit_backoff;
+use super::state::{
+    MetadataReconcileOutcome, PullRequestTrackerState, reconcile_check_runs,
+    reconcile_pull_request_metadata, reconcile_reviews,
+};
+use super::store::ReviewGateStore;
+use super::types::{PullRequestEvent, RateLimitBackoff, RateLimitInfo, TrackedPullRequest};
+
+const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Summary returned by a single synchronous [`GitHubPoller::poll_once`] sweep.
+#[derive(Debug, Default)]
+pub struct PollCycleOutcome {
+    /// Pull requests polled during this sweep.
+    pub polled_prs: Vec<PullRequestRef>,
+    /// Ordered events emitted during this sweep.
+    pub events: Vec<PullRequestEvent>,
+    /// Per-PR non-fatal errors encountered during this sweep.
+    pub errors: Vec<(PullRequestRef, GitHubPollerError)>,
+    /// If a primary or secondary rate limit is active, the earliest UTC time to resume polling.
+    pub deferred_until: Option<DateTime<Utc>>,
+    /// Most recently observed GitHub rate-limit headers.
+    pub last_rate_limit: Option<RateLimitInfo>,
+}
+
+struct PollerSharedState {
+    tracked: BTreeMap<PullRequestRef, PullRequestTrackerState>,
+    priority_queue: VecDeque<PullRequestRef>,
+    rate_limit_backoff: Option<RateLimitBackoff>,
+    last_rate_limit: Option<RateLimitInfo>,
+    consecutive_idle_cycles: u32,
+    entropy: u64,
+}
+
+impl PollerSharedState {
+    fn new() -> Self {
+        let state = RandomState::new();
+        let mut hasher = state.build_hasher();
+        hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+        Self {
+            tracked: BTreeMap::new(),
+            priority_queue: VecDeque::new(),
+            rate_limit_backoff: None,
+            last_rate_limit: None,
+            consecutive_idle_cycles: 0,
+            entropy: hasher.finish(),
+        }
+    }
+
+    fn enqueue_priority(&mut self, pr: PullRequestRef) {
+        if !self.priority_queue.contains(&pr) {
+            self.priority_queue.push_back(pr);
+        }
+    }
+
+    fn active_backoff(&mut self, now: DateTime<Utc>) -> Option<RateLimitBackoff> {
+        match &self.rate_limit_backoff {
+            Some(backoff) if backoff.next_allowed_at > now => Some(backoff.clone()),
+            Some(_) => {
+                self.rate_limit_backoff = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn next_unit_f64(&mut self) -> f64 {
+        self.entropy = self.entropy.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.entropy;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 11) as f64) / ((1_u64 << 53) as f64)
+    }
+}
+
+/// Cloneable control handle for registering PRs, triggering immediate refreshes, and shutting
+/// down a running [`GitHubPoller`].
+#[derive(Clone)]
+pub struct GitHubPollerHandle {
+    client: GitHubConditionalClient,
+    shared: Arc<Mutex<PollerSharedState>>,
+    wake: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for GitHubPollerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubPollerHandle").finish_non_exhaustive()
+    }
+}
+
+impl GitHubPollerHandle {
+    /// Registers (or updates) an open pull request for active polling and immediately wakes the
+    /// poller loop. Returns `true` when this PR was newly added.
+    pub async fn track_pr(&self, tracked: TrackedPullRequest) -> bool {
+        let pr = tracked.pr.clone();
+        let inserted = {
+            let mut guard = self.shared.lock().await;
+            let is_new = if let Some(existing) = guard.tracked.get_mut(&pr) {
+                existing.update_registration(tracked);
+                false
+            } else {
+                guard
+                    .tracked
+                    .insert(pr.clone(), PullRequestTrackerState::new(tracked));
+                true
+            };
+            guard.consecutive_idle_cycles = 0;
+            guard.enqueue_priority(pr);
+            is_new
+        };
+        self.wake.notify_one();
+        inserted
+    }
+
+    /// Stops tracking `pr` and clears all cached conditional-GET ETags for it.
+    pub async fn untrack_pr(&self, pr: &PullRequestRef) -> bool {
+        let removed = {
+            let mut guard = self.shared.lock().await;
+            guard.priority_queue.retain(|queued| queued != pr);
+            guard.tracked.remove(pr).is_some()
+        };
+        self.client.clear_pr_cache(pr).await;
+        removed
+    }
+
+    /// Requests an immediate out-of-band refresh for a tracked pull request without waiting for
+    /// the next scheduled polling tick (for example after Dispatch pushes commits, opens a PR, or
+    /// requests a review). Returns `false` if `pr` is not currently tracked.
+    pub async fn trigger_refresh(&self, pr: PullRequestRef) -> bool {
+        let enqueued = {
+            let mut guard = self.shared.lock().await;
+            if !guard.tracked.contains_key(&pr) {
+                return false;
+            }
+            guard.consecutive_idle_cycles = 0;
+            guard.enqueue_priority(pr);
+            true
+        };
+        self.wake.notify_one();
+        enqueued
+    }
+
+    /// Returns a sorted list of all currently tracked pull requests.
+    pub async fn tracked_prs(&self) -> Vec<PullRequestRef> {
+        let guard = self.shared.lock().await;
+        guard.tracked.keys().cloned().collect()
+    }
+
+    /// Returns the currently active rate-limit backoff deadline, if any.
+    pub async fn next_allowed_at(&self) -> Option<DateTime<Utc>> {
+        let mut guard = self.shared.lock().await;
+        guard
+            .active_backoff(Utc::now())
+            .map(|backoff| backoff.next_allowed_at)
+    }
+
+    /// Signals the background [`GitHubPoller::run`] loop to exit cleanly.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.wake.notify_waiters();
+    }
+}
+
+/// Outbound-only adaptive conditional-GET GitHub PR, CI, and review poller.
+pub struct GitHubPoller<S: ReviewGateStore> {
+    client: GitHubConditionalClient,
+    store: Arc<S>,
+    shared: Arc<Mutex<PollerSharedState>>,
+    wake: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
+    event_tx: mpsc::Sender<PullRequestEvent>,
+}
+
+impl<S: ReviewGateStore> GitHubPoller<S> {
+    /// Creates a new poller, returning `(poller, handle, events_rx)` using the default bounded
+    /// event channel capacity.
+    pub fn new(
+        config: GitHubPollerConfig,
+        store: Arc<S>,
+    ) -> Result<(Self, GitHubPollerHandle, mpsc::Receiver<PullRequestEvent>), GitHubPollerError>
+    {
+        let (event_tx, event_rx) = mpsc::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+        let (poller, handle) = Self::with_event_sender(config, store, event_tx)?;
+        Ok((poller, handle, event_rx))
+    }
+
+    /// Creates a new poller emitting events into a caller-supplied `mpsc::Sender`.
+    pub fn with_event_sender(
+        config: GitHubPollerConfig,
+        store: Arc<S>,
+        event_tx: mpsc::Sender<PullRequestEvent>,
+    ) -> Result<(Self, GitHubPollerHandle), GitHubPollerError> {
+        let client = GitHubConditionalClient::new(config)?;
+        let shared = Arc::new(Mutex::new(PollerSharedState::new()));
+        let wake = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let handle = GitHubPollerHandle {
+            client: client.clone(),
+            shared: Arc::clone(&shared),
+            wake: Arc::clone(&wake),
+            shutdown_tx,
+        };
+
+        let poller = Self {
+            client,
+            store,
+            shared,
+            wake,
+            shutdown_rx,
+            event_tx,
+        };
+
+        Ok((poller, handle))
+    }
+
+    /// Returns a reference to the underlying conditional-GET GitHub client.
+    pub const fn client(&self) -> &GitHubConditionalClient {
+        &self.client
+    }
+
+    /// Runs a single synchronous polling pass across all currently tracked PRs, emitting any
+    /// resulting events to the configured event channel and returning the full sweep summary.
+    pub async fn poll_once(&self) -> PollCycleOutcome {
+        let mut outcome = PollCycleOutcome::default();
+        let now = Utc::now();
+
+        let (prs, active_backoff) = {
+            let mut guard = self.shared.lock().await;
+            if let Some(backoff) = guard.active_backoff(now) {
+                (Vec::new(), Some(backoff))
+            } else {
+                guard.priority_queue.clear();
+                (guard.tracked.keys().cloned().collect(), None)
+            }
+        };
+
+        if let Some(backoff) = active_backoff {
+            outcome.deferred_until = Some(backoff.next_allowed_at);
+            return outcome;
+        }
+
+        for pr in prs {
+            match self.poll_single_pr(&pr).await {
+                Ok(pr_events) => {
+                    outcome.polled_prs.push(pr);
+                    for event in pr_events {
+                        let _ = self.event_tx.send(event.clone()).await;
+                        outcome.events.push(event);
+                    }
+                }
+                Err(GitHubPollerError::RateLimited(backoff)) => {
+                    let deadline = backoff.next_allowed_at;
+                    {
+                        let mut guard = self.shared.lock().await;
+                        guard.rate_limit_backoff = Some(backoff.clone());
+                    }
+                    outcome.deferred_until = Some(deadline);
+                    outcome
+                        .errors
+                        .push((pr, GitHubPollerError::RateLimited(backoff)));
+                    break;
+                }
+                Err(err) => {
+                    outcome.errors.push((pr, err));
+                }
+            }
+
+            let maybe_deferred = {
+                let mut guard = self.shared.lock().await;
+                guard.active_backoff(Utc::now()).map(|b| b.next_allowed_at)
+            };
+            if let Some(deadline) = maybe_deferred {
+                outcome.deferred_until = Some(deadline);
+                break;
+            }
+        }
+
+        let mut guard = self.shared.lock().await;
+        outcome.last_rate_limit = guard.last_rate_limit.clone();
+        if outcome.events.is_empty() {
+            guard.consecutive_idle_cycles = guard.consecutive_idle_cycles.saturating_add(1);
+        } else {
+            guard.consecutive_idle_cycles = 0;
+        }
+
+        outcome
+    }
+
+    /// Polls a single tracked pull request immediately, respecting any active rate-limit backoff.
+    pub async fn poll_pr(
+        &self,
+        pr: &PullRequestRef,
+    ) -> Result<Vec<PullRequestEvent>, GitHubPollerError> {
+        let now = Utc::now();
+        {
+            let mut guard = self.shared.lock().await;
+            if let Some(backoff) = guard.active_backoff(now) {
+                return Err(GitHubPollerError::RateLimited(backoff));
+            }
+        }
+
+        match self.poll_single_pr(pr).await {
+            Ok(events) => {
+                for event in &events {
+                    let _ = self.event_tx.send(event.clone()).await;
+                }
+                Ok(events)
+            }
+            Err(GitHubPollerError::RateLimited(backoff)) => {
+                let mut guard = self.shared.lock().await;
+                guard.rate_limit_backoff = Some(backoff.clone());
+                Err(GitHubPollerError::RateLimited(backoff))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Runs the adaptive background polling loop until [`GitHubPollerHandle::shutdown`] is called.
+    pub async fn run(mut self) {
+        info!("starting outbound GitHub conditional-GET poller");
+
+        loop {
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
+
+            // Drain any priority immediate-refresh requests unless globally rate-limited.
+            if let Some(priority_pr) = self.pop_priority_if_allowed().await {
+                if let Err(err) = self.poll_pr(&priority_pr).await {
+                    warn!(
+                        pr_repo = %priority_pr.repository(),
+                        pr_number = priority_pr.number(),
+                        error = %err,
+                        "priority GitHub PR refresh failed"
+                    );
+                }
+                continue;
+            }
+
+            let delay = self.compute_next_sleep_duration().await;
+            debug!(
+                delay_ms = delay.as_millis(),
+                "GitHub poller sleeping until next tick"
+            );
+
+            tokio::select! {
+                _ = self.shutdown_rx.changed() => {
+                    if *self.shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = self.wake.notified() => {
+                    // Loop back to drain priority refresh queue or recompute sleep.
+                }
+                _ = tokio::time::sleep(delay) => {
+                    let outcome = self.poll_once().await;
+                    for (pr, err) in &outcome.errors {
+                        warn!(
+                            pr_repo = %pr.repository(),
+                            pr_number = pr.number(),
+                            error = %err,
+                            "GitHub PR poll cycle error"
+                        );
+                    }
+                }
+            }
+        }
+
+        info!("stopped outbound GitHub conditional-GET poller");
+    }
+
+    async fn pop_priority_if_allowed(&self) -> Option<PullRequestRef> {
+        let mut guard = self.shared.lock().await;
+        if guard.active_backoff(Utc::now()).is_some() {
+            return None;
+        }
+        while let Some(pr) = guard.priority_queue.pop_front() {
+            if guard.tracked.contains_key(&pr) {
+                return Some(pr);
+            }
+        }
+        None
+    }
+
+    async fn compute_next_sleep_duration(&self) -> Duration {
+        let config = self.client.config();
+        let now = Utc::now();
+        let mut guard = self.shared.lock().await;
+
+        if let Some(backoff) = guard.active_backoff(now) {
+            return (backoff.next_allowed_at - now)
+                .to_std()
+                .unwrap_or(Duration::from_millis(50));
+        }
+
+        let unit = guard.next_unit_f64();
+        let has_tracked = !guard.tracked.is_empty();
+        let low_quota = guard
+            .last_rate_limit
+            .as_ref()
+            .and_then(|rl| rl.remaining)
+            .filter(|&rem| rem > 0 && rem <= config.low_quota_threshold);
+
+        compute_adaptive_delay(
+            config.active_poll_interval,
+            config.idle_backoff_max_interval,
+            config.jitter_ratio,
+            has_tracked,
+            guard.consecutive_idle_cycles,
+            low_quota,
+            config.low_quota_threshold,
+            unit,
+        )
+    }
+
+    async fn poll_single_pr(
+        &self,
+        pr: &PullRequestRef,
+    ) -> Result<Vec<PullRequestEvent>, GitHubPollerError> {
+        let mut state = {
+            let guard = self.shared.lock().await;
+            let Some(existing) = guard.tracked.get(pr) else {
+                return Ok(Vec::new());
+            };
+            existing.clone()
+        };
+
+        let mut events = Vec::new();
+        let mut latest_gate = None;
+
+        // 1. Conditional GET for PR metadata.
+        let pr_fetch = self.client.fetch_pull_request(pr).await?;
+        self.observe_rate_limit(pr_fetch.rate_limit()).await;
+
+        match pr_fetch {
+            ConditionalFetch::NotModified { .. } => {}
+            ConditionalFetch::Modified { data, .. } => {
+                match reconcile_pull_request_metadata(
+                    &mut state,
+                    &data,
+                    self.client.config().default_review_policy,
+                    self.store.as_ref(),
+                )
+                .await?
+                {
+                    MetadataReconcileOutcome::Terminal {
+                        events: terminal_events,
+                    } => {
+                        self.remove_tracked_pr(pr).await;
+                        return Ok(terminal_events);
+                    }
+                    MetadataReconcileOutcome::Open {
+                        head_sha,
+                        head_changed,
+                        gate,
+                        events: meta_events,
+                    } => {
+                        if head_changed {
+                            self.client.rotate_check_runs_head(pr, &head_sha).await;
+                        }
+                        latest_gate = Some(gate);
+                        events.extend(meta_events);
+                    }
+                }
+            }
+        }
+
+        // If quota just reached zero on the metadata fetch, persist updated state and defer.
+        if self.is_currently_rate_limited().await {
+            self.commit_state(pr, state).await;
+            return Ok(events);
+        }
+
+        // 2. Conditional GET for check runs strictly for the current head SHA.
+        if let Some(current_head_sha) = state.last_head_sha.clone() {
+            let checks_fetch = self.client.fetch_check_runs(pr, &current_head_sha).await?;
+            self.observe_rate_limit(checks_fetch.rate_limit()).await;
+
+            if let ConditionalFetch::Modified { data, .. } = checks_fetch
+                && let Some(ci_event) = reconcile_check_runs(&mut state, &current_head_sha, &data)
+            {
+                events.push(ci_event);
+            }
+        }
+
+        if self.is_currently_rate_limited().await {
+            self.commit_state(pr, state).await;
+            return Ok(events);
+        }
+
+        // 3. Conditional GET for PR reviews and idempotent ReviewGate ingestion.
+        if state.last_head_sha.is_some() {
+            let reviews_fetch = self.client.fetch_reviews(pr).await?;
+            self.observe_rate_limit(reviews_fetch.rate_limit()).await;
+
+            if let ConditionalFetch::Modified { data, .. } = reviews_fetch {
+                let gate = match latest_gate {
+                    Some(g) => g,
+                    None => match self
+                        .store
+                        .get_gate(&state.tracked.org_id, &state.tracked.pr)
+                        .await?
+                    {
+                        Some(g) => g,
+                        None => {
+                            self.commit_state(pr, state).await;
+                            return Ok(events);
+                        }
+                    },
+                };
+
+                if let Some(review_event) = reconcile_reviews(
+                    &mut state,
+                    &data,
+                    &self.client.config().reviewer_filter,
+                    self.store.as_ref(),
+                    gate,
+                )
+                .await?
+                {
+                    events.push(review_event);
+                }
+            }
+        }
+
+        self.commit_state(pr, state).await;
+        Ok(events)
+    }
+
+    async fn observe_rate_limit(&self, rate_limit: &RateLimitInfo) {
+        let now = Utc::now();
+        let config = self.client.config();
+        let mut guard = self.shared.lock().await;
+        guard.last_rate_limit = Some(rate_limit.clone());
+
+        if rate_limit.remaining == Some(0) || rate_limit.retry_after.is_some() {
+            let backoff = compute_rate_limit_backoff(
+                None,
+                rate_limit,
+                now,
+                config.active_poll_interval,
+                config.idle_backoff_max_interval,
+                "GitHub API rate-limit quota exhausted".to_string(),
+            );
+            guard.rate_limit_backoff = Some(backoff);
+        }
+    }
+
+    async fn is_currently_rate_limited(&self) -> bool {
+        let mut guard = self.shared.lock().await;
+        guard.active_backoff(Utc::now()).is_some()
+    }
+
+    async fn commit_state(&self, pr: &PullRequestRef, updated: PullRequestTrackerState) {
+        let mut guard = self.shared.lock().await;
+        if let Some(slot) = guard.tracked.get_mut(pr) {
+            // Preserve any concurrent registration update while committing observed poll state.
+            let latest_registration = slot.tracked.clone();
+            *slot = updated;
+            slot.tracked = latest_registration;
+        }
+    }
+
+    async fn remove_tracked_pr(&self, pr: &PullRequestRef) {
+        {
+            let mut guard = self.shared.lock().await;
+            guard.priority_queue.retain(|queued| queued != pr);
+            guard.tracked.remove(pr);
+        }
+        self.client.clear_pr_cache(pr).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_adaptive_delay(
+    active_interval: Duration,
+    idle_max_interval: Duration,
+    jitter_ratio: f64,
+    has_tracked_prs: bool,
+    consecutive_idle_cycles: u32,
+    low_quota_remaining: Option<u64>,
+    low_quota_threshold: u64,
+    unit_random: f64,
+) -> Duration {
+    let base = if !has_tracked_prs {
+        let shift = consecutive_idle_cycles.min(6);
+        let factor = 1u32 << shift;
+        active_interval
+            .saturating_mul(factor)
+            .min(idle_max_interval)
+    } else if let Some(remaining) = low_quota_remaining
+        && low_quota_threshold > 0
+    {
+        // Linearly stretch from active_interval toward idle_max_interval as remaining approaches 0.
+        let pressure = 1.0 - (remaining as f64 / low_quota_threshold as f64).clamp(0.0, 1.0);
+        let active_secs = active_interval.as_secs_f64();
+        let max_secs = idle_max_interval.as_secs_f64();
+        let stretched = active_secs + (max_secs - active_secs) * pressure;
+        Duration::from_secs_f64(stretched.clamp(active_secs, max_secs))
+    } else {
+        active_interval
+    };
+
+    let clamped_unit = if unit_random.is_finite() {
+        unit_random.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let offset = (clamped_unit * 2.0 - 1.0) * jitter_ratio.clamp(0.0, 0.5);
+    let max_secs = idle_max_interval.as_secs_f64().max(0.001);
+    let jittered = (base.as_secs_f64() * (1.0 + offset)).clamp(0.001, max_secs);
+    Duration::from_secs_f64(jittered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_delay_stretches_when_idle_or_low_quota_and_respects_bounds() {
+        let active = Duration::from_secs(20);
+        let max_idle = Duration::from_secs(120);
+
+        let active_mid = compute_adaptive_delay(active, max_idle, 0.0, true, 0, None, 50, 0.5);
+        assert_eq!(active_mid, Duration::from_secs(20));
+
+        // Low quota (half threshold) stretches midway between 20s and 120s -> 70s.
+        let throttled = compute_adaptive_delay(active, max_idle, 0.0, true, 0, Some(25), 50, 0.5);
+        assert_eq!(throttled, Duration::from_secs(70));
+
+        // No tracked PRs backs off exponentially up to idle_max_interval.
+        let idle = compute_adaptive_delay(active, max_idle, 0.0, false, 4, None, 50, 0.5);
+        assert_eq!(idle, Duration::from_secs(120));
+
+        // Jitter stays within [0.85 * 20s, 1.15 * 20s].
+        let low = compute_adaptive_delay(active, max_idle, 0.15, true, 0, None, 50, 0.0);
+        let high = compute_adaptive_delay(active, max_idle, 0.15, true, 0, None, 50, 1.0);
+        assert_eq!(low, Duration::from_secs(17));
+        assert_eq!(high, Duration::from_secs(23));
+    }
+}
