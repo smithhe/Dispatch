@@ -3767,4 +3767,62 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
             "Round 22 case over-redacted `{keep}`: {text}"
         );
     }
+
+    // 43. Round 23: raw & JSON-escaped `},` followed by folded secrets, `quote_at` sync with
+    //     Python-prefixed strings, direct sibling Python-prefixed strings after `,`, and
+    //     non-folded literal `\n` after an auth scheme (`Bearer\n}`).
+    let round23_cases = [
+        (
+            "X-Api-Key: part1\r\n  },\r\n  leaked_r23_raw\r\nHost: ok_r23_1\n",
+            "leaked_r23_raw",
+            "Host: ok_r23_1",
+        ),
+        (
+            r#"X-Api-Key: part1\n  },\n  leaked_r23_esc\nHost: ok_r23_2"#,
+            "leaked_r23_esc",
+            r#"\nHost: ok_r23_2"#,
+        ),
+        (
+            "log: b'abc ' Cookie: sid=part1', 'leaked_r23_py_ck'\nHost: ok_r23_3\n",
+            "leaked_r23_py_ck",
+            "Host: ok_r23_3",
+        ),
+        (
+            "log: b'abc ' Authorization: Bearer \"part1' } leaked_r23_py_auth\"\nHost: ok_r23_4\n",
+            "leaked_r23_py_auth",
+            "Host: ok_r23_4",
+        ),
+        (
+            r#"["Cookie: sid=r23_s1", {'body': b"{'h': 'Cookie: sid=r23_s2', 'safe': 'ok'}", 'status': 200}]"#,
+            "r23_s2",
+            "'status': 200}]",
+        ),
+        (
+            "{'body': b'Cookie: sid=r23_s3', 'status': 200}",
+            "r23_s3",
+            ", 'status': 200}",
+        ),
+        (
+            r#"['Cookie: sid=r23_sib', b'{"truncated": 1', 'status': 200]"#,
+            "r23_sib",
+            r#", b'{"truncated": 1', 'status': 200]"#,
+        ),
+        (
+            r#"msg={Authorization: Bearer\n} next=ok_r23_8"#,
+            "Authorization: [REDACTED]",
+            "} next=ok_r23_8",
+        ),
+    ];
+    for (raw, forbidden, keep) in round23_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(forbidden),
+            "Round 23 case failed forbidden check `{forbidden}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 23 case over-redacted `{keep}`: {text}"
+        );
+    }
 }
