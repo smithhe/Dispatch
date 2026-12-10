@@ -704,6 +704,76 @@ prose: basic auth failed because the token expired for cupbearer note
     assert!(json_scrubbed.contains("end"));
 }
 
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[4..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+fn minimal_valid_png() -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    // 1x1 RGB IHDR
+    let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+    out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    // Minimal zlib-compressed 1x1 scanline
+    let idat = [0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01];
+    out.extend_from_slice(&png_chunk(b"IDAT", &idat));
+    out.extend_from_slice(&png_chunk(b"IEND", &[]));
+    out
+}
+
+fn minimal_valid_jpeg() -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8];
+    // SOF0: length=11 (8+3*1), precision=8, height=1, width=1, components=1
+    out.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    // SOS: length=8, components=1, id=1, table=0, spectral=0,63,0
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+    // Entropy bytes + EOI
+    out.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+    out
+}
+
+fn minimal_valid_gif() -> Vec<u8> {
+    let mut out = b"GIF89a".to_vec();
+    // Logical screen 1x1, no GCT
+    out.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+    // Image descriptor 1x1, no LCT
+    out.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+    // LZW min code size=2, 1-byte subblock, terminator, trailer
+    out.extend_from_slice(&[0x02, 0x01, 0x44, 0x00, 0x3B]);
+    out
+}
+
+fn minimal_valid_webp() -> Vec<u8> {
+    // RIFF header + WEBP + VP8L chunk (4 bytes payload)
+    let mut out = b"RIFF".to_vec();
+    let payload_size = 4u32 + 8 + 4; // "WEBP" + chunk header + 4 bytes
+    out.extend_from_slice(&payload_size.to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(b"VP8L");
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&[0x2F, 0x00, 0x00, 0x00]);
+    out
+}
+
 #[tokio::test]
 async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal() {
     let store = ArtifactStore::from_config_with_options(
@@ -730,7 +800,8 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
         Err(StorageError::Redaction(RedactionError::InvalidUtf8))
     ));
 
-    // 2. Raw text/secrets smuggled as Binary `image/png` fails magic-byte check.
+    // 2. Raw text/secrets smuggled as Binary `image/png` (both without and WITH PNG magic prefix!)
+    //    must fail structural validation.
     assert!(matches!(
         store
             .put_artifact(PutArtifactRequest::new(
@@ -741,6 +812,117 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
                     b"Authorization: Bearer sneaky_secret".to_vec(),
                     "image/png"
                 ),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    let mut magic_smuggle = b"\x89PNG\r\n\x1a\n".to_vec();
+    magic_smuggle.extend_from_slice(b"Authorization: Bearer smuggled_after_png_magic");
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "smuggle.png",
+                ArtifactPayload::binary(magic_smuggle, "image/png"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // PNG carrying a `tEXt` metadata chunk with credentials must be rejected.
+    let mut png_with_text = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_with_text.extend_from_slice(&png_chunk(
+        b"IHDR",
+        &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0],
+    ));
+    png_with_text.extend_from_slice(&png_chunk(b"tEXt", b"Comment\0Bearer secret_in_text_chunk"));
+    png_with_text.extend_from_slice(&png_chunk(
+        b"IDAT",
+        &[0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01],
+    ));
+    png_with_text.extend_from_slice(&png_chunk(b"IEND", &[]));
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "meta.png",
+                ArtifactPayload::binary(png_with_text, "image/png"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // PNG with trailing bytes after IEND must be rejected.
+    let mut png_with_trailing = minimal_valid_png();
+    png_with_trailing.extend_from_slice(b"trailing_secret_payload");
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "trailing.png",
+                ArtifactPayload::binary(png_with_trailing, "image/png"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // JPEG carrying a COM comment segment must be rejected.
+    let mut jpeg_with_com = vec![0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x08];
+    jpeg_with_com.extend_from_slice(b"secret");
+    jpeg_with_com.extend_from_slice(&minimal_valid_jpeg()[2..]);
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "comment.jpg",
+                ArtifactPayload::binary(jpeg_with_com, "image/jpeg"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // GIF carrying a Comment Extension (0x21 0xFE) must be rejected.
+    let mut gif_with_comment = b"GIF89a".to_vec();
+    gif_with_comment.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+    gif_with_comment.extend_from_slice(&[0x21, 0xFE, 0x06]);
+    gif_with_comment.extend_from_slice(b"secret");
+    gif_with_comment.push(0x00);
+    gif_with_comment.extend_from_slice(&minimal_valid_gif()[13..]);
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "comment.gif",
+                ArtifactPayload::binary(gif_with_comment, "image/gif"),
+            ))
+            .await,
+        Err(StorageError::BinarySignatureMismatch { .. })
+    ));
+
+    // WebP carrying an EXIF metadata chunk must be rejected.
+    let mut webp_with_exif = b"RIFF".to_vec();
+    let total = 4u32 + (8 + 4) + (8 + 6);
+    webp_with_exif.extend_from_slice(&total.to_le_bytes());
+    webp_with_exif.extend_from_slice(b"WEBP");
+    webp_with_exif.extend_from_slice(b"VP8L");
+    webp_with_exif.extend_from_slice(&4u32.to_le_bytes());
+    webp_with_exif.extend_from_slice(&[0x2F, 0x00, 0x00, 0x00]);
+    webp_with_exif.extend_from_slice(b"EXIF");
+    webp_with_exif.extend_from_slice(&6u32.to_le_bytes());
+    webp_with_exif.extend_from_slice(b"secret");
+    assert!(matches!(
+        store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                "exif.webp",
+                ArtifactPayload::binary(webp_with_exif, "image/webp"),
             ))
             .await,
         Err(StorageError::BinarySignatureMismatch { .. })
@@ -770,8 +952,8 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
         Err(StorageError::UnsupportedContentType { .. })
     ));
 
-    // 4. Binary payloads are disallowed for verbose logs even with valid PNG magic header.
-    let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    // 4. Binary payloads are disallowed for verbose logs even with a valid PNG image.
+    let valid_png = minimal_valid_png();
     assert!(matches!(
         store
             .put_artifact(PutArtifactRequest::new(
@@ -784,21 +966,28 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
         Err(StorageError::BinaryNotAllowedForLogs)
     ));
 
-    // 5. Valid PNG evidence succeeds and round-trips cleanly.
-    let stored_png = store
-        .put_artifact(PutArtifactRequest::new(
-            sample_scope(),
-            ArtifactKind::FinalEvidence,
-            "shot.png",
-            ArtifactPayload::binary(valid_png.clone(), "image/png"),
-        ))
-        .await
-        .expect("valid png evidence");
-    let got_png = store
-        .get_artifact(&stored_png.object_key, Some(&stored_png.sha256))
-        .await
-        .expect("get png");
-    assert_eq!(got_png.bytes.as_ref(), valid_png.as_slice());
+    // 5. Valid metadata-free PNG, JPEG, GIF, and WebP evidence all succeed and round-trip cleanly.
+    for (file, media_type, bytes) in [
+        ("shot.png", "image/png", valid_png.clone()),
+        ("shot.jpg", "image/jpeg", minimal_valid_jpeg()),
+        ("shot.gif", "image/gif", minimal_valid_gif()),
+        ("shot.webp", "image/webp", minimal_valid_webp()),
+    ] {
+        let stored_img = store
+            .put_artifact(PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::FinalEvidence,
+                file,
+                ArtifactPayload::binary(bytes.clone(), media_type),
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("valid {media_type} failed: {e}"));
+        let got_img = store
+            .get_artifact(&stored_img.object_key, Some(&stored_img.sha256))
+            .await
+            .expect("get image");
+        assert_eq!(got_img.bytes.as_ref(), bytes.as_slice());
+    }
 
     // 6. Size ceilings enforced for both text and binary payloads.
     assert!(matches!(
@@ -969,4 +1158,202 @@ fn object_store_config_validation_fails_closed_on_all_invalid_inputs() {
         ArtifactStore::from_config(&mutated),
         Err(StorageError::InvalidConfig(_))
     ));
+}
+
+#[tokio::test]
+async fn redaction_handles_structured_json_metadata_quoted_cookies_digest_boundaries_and_escaped_json()
+ {
+    let redactor = Redactor::new();
+
+    // 1. Structured JSON metadata preserves field-name context and stays idempotent.
+    let raw_meta = json!({
+        "Authorization": "opaque_header_secret",
+        "Proxy-Authorization": "Bearer bearer_in_meta_secret",
+        "X-Api-Key": "x_api_meta_secret",
+        "Cookie": "theme=\"dark\"; dispatch_session=\"quoted_meta_cookie\"; sid=plain_meta_cookie",
+        "Set-Cookie": "sid=\"set_cookie_meta_secret\"; Path=/; HttpOnly",
+        "client_secret": "oauth_client_meta_secret",
+        "aws_secret_access_key": "aws_meta_secret_key",
+        "oidc_client_secret": "oidc_meta_secret",
+        "headers": {
+            "authorization": ["opaque_arr_secret_1", "Basic dXNlcjpwYXNz"]
+        },
+        "safe_label": "review-round-2"
+    });
+    let (redacted_meta, count1, cats1) = redactor.redact_json_value(&raw_meta);
+    let rendered_meta = redacted_meta.to_string();
+    assert!(
+        count1 >= 10,
+        "expected >=10 metadata redactions, got {count1}"
+    );
+    assert!(cats1.contains(&RedactionCategory::AuthorizationHeader));
+    assert!(cats1.contains(&RedactionCategory::CookieHeader));
+    assert!(cats1.contains(&RedactionCategory::CloudCredential));
+    for forbidden in [
+        "opaque_header_secret",
+        "bearer_in_meta_secret",
+        "x_api_meta_secret",
+        "quoted_meta_cookie",
+        "plain_meta_cookie",
+        "set_cookie_meta_secret",
+        "oauth_client_meta_secret",
+        "aws_meta_secret_key",
+        "oidc_meta_secret",
+        "opaque_arr_secret_1",
+        "dXNlcjpwYXNz",
+    ] {
+        assert!(
+            !rendered_meta.contains(forbidden),
+            "structured metadata leaked `{forbidden}`: {rendered_meta}"
+        );
+    }
+    assert_eq!(redacted_meta["Authorization"], "[REDACTED]");
+    assert_eq!(redacted_meta["Proxy-Authorization"], "Bearer [REDACTED]");
+    assert_eq!(redacted_meta["safe_label"], "review-round-2");
+    assert!(
+        redacted_meta["Set-Cookie"]
+            .as_str()
+            .unwrap()
+            .contains("Path=/; HttpOnly")
+    );
+    // Idempotency on structured JSON.
+    let (redacted_meta_2, count2, cats2) = redactor.redact_json_value(&redacted_meta);
+    assert_eq!(redacted_meta_2, redacted_meta);
+    assert_eq!(count2, 0);
+    assert!(cats2.is_empty());
+
+    // End-to-end through `ArtifactStore::put_artifact` metadata persistence.
+    let store = ArtifactStore::from_config(&memory_config()).unwrap();
+    let stored = store
+        .put_artifact(
+            PutArtifactRequest::new(
+                sample_scope(),
+                ArtifactKind::Decisions,
+                "meta-check.json",
+                ArtifactPayload::json("{}"),
+            )
+            .with_metadata(raw_meta),
+        )
+        .await
+        .unwrap();
+    let stored_meta_str = stored.metadata.to_string();
+    assert!(!stored_meta_str.contains("opaque_header_secret"));
+    assert!(!stored_meta_str.contains("oauth_client_meta_secret"));
+
+    // 2. RFC 6265 §4.1.1 quoted cookies (single, Set-Cookie, multi-cookie, single-quoted wrapper).
+    let cookie_input = "\
+Cookie: dispatch_session=\"opaque_quoted_cookie_1\"
+Set-Cookie: sid=\"opaque_set_cookie_2\"; HttpOnly; Secure
+Cookie: theme=\"dark\"; dispatch_session=opaque_after_quoted_3
+'cookie': 'sid=\"opaque_nested_quoted_4\"'
+";
+    let cookie_res = redactor.redact_str(cookie_input);
+    let cookie_out = cookie_res.redacted_str().unwrap();
+    for secret in [
+        "opaque_quoted_cookie_1",
+        "opaque_set_cookie_2",
+        "opaque_after_quoted_3",
+        "opaque_nested_quoted_4",
+    ] {
+        assert!(
+            !cookie_out.contains(secret),
+            "cookie leaked `{secret}`:\n{cookie_out}"
+        );
+    }
+    assert!(cookie_out.contains("; HttpOnly; Secure"));
+    assert_eq!(redactor.redact_str(cookie_out).redaction_count, 0);
+
+    // 3. Unquoted `Authorization: Digest` and JSON-embedded `AWS4-HMAC-SHA256` with `\n`.
+    let digest_line = "Authorization: Digest username=\"Mufasa\", realm=\"test\", nonce=\"dcd98b71\", response=\"6629fae49393a05397450978507c4ef1\"\nNext: visible_line";
+    let digest_out = redactor.redact_str(digest_line);
+    let digest_str = digest_out.redacted_str().unwrap();
+    for secret in ["Mufasa", "dcd98b71", "6629fae49393a05397450978507c4ef1"] {
+        assert!(
+            !digest_str.contains(secret),
+            "Digest leaked `{secret}`: {digest_str}"
+        );
+    }
+    assert!(digest_str.contains("Next: visible_line"));
+
+    let aws4_json = json!({
+        "log": "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260615/us-east-1/s3/aws4_request, Signature=deadbeef1234\nNextLine=still_visible"
+    })
+    .to_string();
+    let aws4_out = redactor.redact_str(&aws4_json);
+    let aws4_str = aws4_out.redacted_str().unwrap();
+    assert!(!aws4_str.contains("deadbeef1234"));
+    assert!(!aws4_str.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(aws4_str.contains("NextLine=still_visible"));
+
+    // 4. Trailing non-word characters on Google API key, B2 app key, Slack token, and JWT.
+    let trailing_non_word = format!(
+        "google=AIza{} b2=K004abcdefghijklmnopqrst== jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_abc- slack=xoxb-1234567890- end",
+        "A".repeat(34) + "-"
+    );
+    let boundary_res = redactor.redact_str(&trailing_non_word);
+    let boundary_str = boundary_res.redacted_str().unwrap();
+    assert!(!boundary_str.contains("AIza"));
+    assert!(!boundary_str.contains("K004"));
+    assert!(!boundary_str.contains("=="));
+    assert!(!boundary_str.contains("sig_abc-"));
+    assert!(!boundary_str.contains("xoxb-1234567890-"));
+    assert!(boundary_str.contains("end"));
+
+    // 5. JSON-embedded `\n` env vars, underscore-prefixed env vars (`OIDC_CLIENT_SECRET=`),
+    //    and escaped quotes `\"` in single- and double-encoded JSON.
+    let env_json = json!({
+        "stderr": "start\nAWS_SECRET_ACCESS_KEY=aws_after_nl_1\nOBJECT_STORE_SECRET_ACCESS_KEY=b2_after_nl_2\nOIDC_CLIENT_SECRET=oidc_secret_3\nLINEAR_OAUTH_CLIENT_SECRET=lin_client_sec_4\nend"
+    })
+    .to_string();
+    let env_out = redactor.redact_str(&env_json);
+    let env_str = env_out.redacted_str().unwrap();
+    for secret in [
+        "aws_after_nl_1",
+        "b2_after_nl_2",
+        "oidc_secret_3",
+        "lin_client_sec_4",
+    ] {
+        assert!(
+            !env_str.contains(secret),
+            "env var leaked `{secret}`: {env_str}"
+        );
+    }
+    assert!(env_str.contains("end"));
+
+    let single_escaped = r#"{"client_secret": "part1\"part2", "ok": true}"#;
+    let single_out = redactor.redact_str(single_escaped);
+    let single_str = single_out.redacted_str().unwrap();
+    assert!(!single_str.contains("part1"));
+    assert!(!single_str.contains("part2"));
+    let parsed_single: serde_json::Value =
+        serde_json::from_str(single_str).expect("redacted JSON must remain valid JSON");
+    assert_eq!(parsed_single["client_secret"], "[REDACTED]");
+    assert_eq!(parsed_single["ok"], true);
+
+    let double_encoded = json!({
+        "stdout": r#"{"Authorization":"opaque_double_1","X-Api-Key":"key_double_2","Cookie":"sid=cookie_double_3","client_secret":"partA\"partB"}"#
+    })
+    .to_string();
+    let double_out = redactor.redact_str(&double_encoded);
+    let double_str = double_out.redacted_str().unwrap();
+    for secret in [
+        "opaque_double_1",
+        "key_double_2",
+        "cookie_double_3",
+        "partA",
+        "partB",
+    ] {
+        assert!(
+            !double_str.contains(secret),
+            "double-encoded JSON leaked `{secret}`: {double_str}"
+        );
+    }
+    let parsed_double: serde_json::Value =
+        serde_json::from_str(double_str).expect("outer double-encoded JSON must remain valid JSON");
+    assert!(
+        parsed_double["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]")
+    );
 }

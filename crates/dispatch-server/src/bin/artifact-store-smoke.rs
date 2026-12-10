@@ -364,7 +364,7 @@ async fn main() -> anyhow::Result<()> {
     let all_deleted = cleanup_errors.is_empty() && deleted_keys.len() == uploaded_keys.len();
     let passed = check_result.is_ok() && all_deleted;
     let error = match (&check_result, all_deleted) {
-        (Err(err), _) => Some(err.to_string()),
+        (Err(err), _) => Some(format!("{err:#}")),
         (Ok(()), false) => Some("one or more smoke objects failed cleanup".to_string()),
         (Ok(()), true) => None,
     };

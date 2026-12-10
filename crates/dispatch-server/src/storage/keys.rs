@@ -9,13 +9,14 @@
 //!   `<prefix>/logs/<org_id>/<project_id>/<kind>/<artifact_id>/<file_name>`
 
 use chrono::{DateTime, TimeDelta, Utc};
+use dispatch_core::config::MAX_OBJECT_STORE_KEY_SEGMENT_LEN;
 use dispatch_core::{ExecutionId, GoalId, OrgId, ProjectId, TicketId};
 use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 
 use super::StorageError;
 
-const MAX_KEY_SEGMENT_LEN: usize = 128;
+const MAX_KEY_SEGMENT_LEN: usize = MAX_OBJECT_STORE_KEY_SEGMENT_LEN;
 const MAX_OBJECT_KEY_LEN: usize = 1024;
 
 /// Retention classification governing both the object key prefix and `expires_at` metadata.
