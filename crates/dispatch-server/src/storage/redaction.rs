@@ -1489,20 +1489,27 @@ fn scan_token_with_obs_fold_len(
             ) {
                 break;
             }
-            if matches!(bytes[after_fold], b'"' | b'\'')
-                || bytes[after_fold..].starts_with(br#"\""#)
-                || !is_token_delimiter(bytes[after_fold])
-            {
-                let sub_len = scan_auth_header_value_len(
-                    &rest[after_fold..],
-                    base_offset + after_fold,
-                    enclosing_quote,
-                    crossed_raw_newline,
-                    quote_tracker,
-                );
-                if sub_len > 0 {
-                    return after_fold + sub_len;
-                }
+            let in_active_container = enclosing_quote.is_some() && !crossed_raw_newline;
+            let is_lone_closing_delimiter =
+                !in_active_container && matches!(bytes[after_fold], b'}' | b')' | b']') && {
+                    let mut cur = after_fold + 1;
+                    while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+                        cur += 1;
+                    }
+                    cur >= bytes.len() || matches!(bytes[cur], b'\r' | b'\n')
+                };
+            if is_lone_closing_delimiter {
+                break;
+            }
+            let sub_len = scan_auth_header_value_len(
+                &rest[after_fold..],
+                base_offset + after_fold,
+                enclosing_quote,
+                crossed_raw_newline,
+                quote_tracker,
+            );
+            if sub_len > 0 {
+                return after_fold + sub_len;
             }
             break;
         }
@@ -1640,10 +1647,10 @@ struct EnclosingQuoteTracker<'a> {
     bytes: &'a [u8],
     cursor: usize,
     open_quote: Option<u8>,
-    budget_line_start: usize,
-    budget_line_end: usize,
-    budget_remaining: usize,
-    container_stack: Vec<u8>,
+    index_line_start: usize,
+    index_line_end: usize,
+    line_close_map: std::collections::HashMap<usize, usize>,
+    container_stack: Vec<(usize, u8)>,
 }
 
 impl<'a> EnclosingQuoteTracker<'a> {
@@ -1652,9 +1659,9 @@ impl<'a> EnclosingQuoteTracker<'a> {
             bytes,
             cursor: 0,
             open_quote: None,
-            budget_line_start: 0,
-            budget_line_end: 0,
-            budget_remaining: 0,
+            index_line_start: 0,
+            index_line_end: 0,
+            line_close_map: std::collections::HashMap::new(),
             container_stack: Vec::new(),
         }
     }
@@ -1695,8 +1702,11 @@ impl<'a> EnclosingQuoteTracker<'a> {
         self.open_quote
     }
 
-    fn ensure_line_budget(&mut self, abs_pos: usize) {
-        if abs_pos >= self.budget_line_start && abs_pos < self.budget_line_end {
+    /// Lazily indexes matching quoted-string and balanced-container (`{`/`[`/`(`) closing offsets
+    /// for the physical line containing `abs_pos` in a single $O(\text{line\_len})$ pass so every
+    /// subsequent closing-quote lookup on that line is $O(1)$ without size, depth, or budget caps.
+    fn ensure_line_index(&mut self, abs_pos: usize) {
+        if abs_pos >= self.index_line_start && abs_pos < self.index_line_end {
             return;
         }
         let clamped = abs_pos.min(self.bytes.len());
@@ -1708,28 +1718,75 @@ impl<'a> EnclosingQuoteTracker<'a> {
         while line_end < self.bytes.len() && !matches!(self.bytes[line_end], b'\r' | b'\n') {
             line_end += 1;
         }
-        self.budget_line_start = line_start;
-        self.budget_line_end = line_end.max(line_start + 1);
-        // Allow up to 2 * line_len byte inspections across all closing-quote checks on a single
-        // physical line: large enough for realistic multi-KB/MB sibling strings and nested
-        // containers, while strictly bounding total work across the entire input to O(n).
-        self.budget_remaining = (line_end - line_start).saturating_mul(2).max(64);
-    }
+        self.index_line_start = line_start;
+        self.index_line_end = line_end.max(line_start + 1);
+        self.line_close_map.clear();
+        self.container_stack.clear();
 
-    fn charge_budget(&mut self, steps: usize) -> bool {
-        if self.budget_remaining < steps {
-            self.budget_remaining = 0;
-            return false;
-        }
-        self.budget_remaining -= steps;
-        true
-    }
-
-    fn is_container_item_end(&mut self, mut pos: usize) -> bool {
-        while pos < self.bytes.len() && matches!(self.bytes[pos], b' ' | b'\t') {
-            if !self.charge_budget(1) {
-                return false;
+        let mut in_quote: Option<(usize, u8)> = None;
+        let mut i = line_start;
+        while i < line_end {
+            let b = self.bytes[i];
+            if let Some((q_start, q)) = in_quote {
+                if b == b'\\' {
+                    if i + 1 < line_end {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if b == q {
+                    self.line_close_map.insert(q_start, i);
+                    in_quote = None;
+                }
+                i += 1;
+                continue;
             }
+            if b == b'\\' {
+                if i + 1 < line_end {
+                    i += 2;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    let valid_open_boundary = i == line_start
+                        || matches!(
+                            self.bytes[i - 1],
+                            b' ' | b'\t' | b'{' | b'[' | b':' | b',' | b'=' | b'('
+                        );
+                    if valid_open_boundary {
+                        in_quote = Some((i, b));
+                    }
+                }
+                b'{' | b'[' | b'(' => {
+                    let expected_close = match b {
+                        b'{' => b'}',
+                        b'[' => b']',
+                        _ => b')',
+                    };
+                    self.container_stack.push((i, expected_close));
+                }
+                b'}' | b']' | b')' => {
+                    if let Some(&(open_pos, expected)) = self.container_stack.last()
+                        && expected == b
+                    {
+                        self.container_stack.pop();
+                        self.line_close_map.insert(open_pos, i);
+                    } else {
+                        self.container_stack.clear();
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn is_container_item_end(&self, mut pos: usize) -> bool {
+        while pos < self.bytes.len() && matches!(self.bytes[pos], b' ' | b'\t') {
             pos += 1;
         }
         pos >= self.bytes.len()
@@ -1739,64 +1796,11 @@ impl<'a> EnclosingQuoteTracker<'a> {
             )
     }
 
-    fn balanced_container_closes_on_line(&mut self, start: usize) -> bool {
-        self.container_stack.clear();
-        let mut in_quote: Option<u8> = None;
-        let mut i = start;
-        while i < self.bytes.len() {
-            if !self.charge_budget(1) {
-                return false;
-            }
-            let b = self.bytes[i];
-            if matches!(b, b'\r' | b'\n') {
-                return false;
-            }
-            if let Some(q) = in_quote {
-                if b == b'\\' {
-                    if i + 1 < self.bytes.len()
-                        && !matches!(self.bytes[i + 1], b'\r' | b'\n')
-                        && self.charge_budget(1)
-                    {
-                        i += 2;
-                        continue;
-                    }
-                    return false;
-                }
-                if b == q {
-                    in_quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => in_quote = Some(b),
-                b'{' | b'[' | b'(' => {
-                    self.container_stack.push(match b {
-                        b'{' => b'}',
-                        b'[' => b']',
-                        _ => b')',
-                    });
-                }
-                b'}' | b']' | b')' => {
-                    if self.container_stack.pop() != Some(b) {
-                        return false;
-                    }
-                    if self.container_stack.is_empty() {
-                        return self.is_container_item_end(i + 1);
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        false
-    }
-
     /// Returns `true` when `self.bytes[abs_quote_pos]` closes an active enclosing single- or
     /// double-quoted container string on the same physical line (i.e.
     /// `enclosing_quote == Some(self.bytes[abs_quote_pos])`, no raw `\r`/`\n` has been crossed
     /// since the header began, and horizontal whitespace leads to EOF, `}`, `]`, `)`, EOL, or `,`
-    /// followed by a valid JSON/Python container successor within the per-line $O(n)$ budget).
+    /// followed by a valid JSON/Python container successor).
     fn is_enclosing_quote_close(
         &mut self,
         enclosing_quote: Option<u8>,
@@ -1809,12 +1813,8 @@ impl<'a> EnclosingQuoteTracker<'a> {
         if crossed_raw_newline || self.bytes.get(abs_quote_pos) != Some(&q) {
             return false;
         }
-        self.ensure_line_budget(abs_quote_pos);
         let mut next = abs_quote_pos + 1;
         while next < self.bytes.len() && matches!(self.bytes[next], b' ' | b'\t') {
-            if !self.charge_budget(1) {
-                return false;
-            }
             next += 1;
         }
         if next >= self.bytes.len()
@@ -1827,43 +1827,19 @@ impl<'a> EnclosingQuoteTracker<'a> {
         }
         let mut val = next + 1;
         while val < self.bytes.len() && matches!(self.bytes[val], b' ' | b'\t') {
-            if !self.charge_budget(1) {
-                return false;
-            }
             val += 1;
         }
         if val >= self.bytes.len() || matches!(self.bytes[val], b'\r' | b'\n') {
             return true;
         }
         match self.bytes[val] {
-            b'"' | b'\'' => {
-                let item_q = self.bytes[val];
-                let mut i = val + 1;
-                while i < self.bytes.len() {
-                    if !self.charge_budget(1) {
-                        return false;
-                    }
-                    if self.bytes[i] == b'\\' {
-                        if i + 1 < self.bytes.len()
-                            && !matches!(self.bytes[i + 1], b'\r' | b'\n')
-                            && self.charge_budget(1)
-                        {
-                            i += 2;
-                            continue;
-                        }
-                        return false;
-                    }
-                    if matches!(self.bytes[i], b'\r' | b'\n') {
-                        return false;
-                    }
-                    if self.bytes[i] == item_q {
-                        return self.is_container_item_end(i + 1);
-                    }
-                    i += 1;
-                }
-                false
+            b'"' | b'\'' | b'{' | b'[' | b'(' => {
+                self.ensure_line_index(abs_quote_pos);
+                self.line_close_map
+                    .get(&val)
+                    .copied()
+                    .is_some_and(|close_pos| self.is_container_item_end(close_pos + 1))
             }
-            b'{' | b'[' | b'(' => self.balanced_container_closes_on_line(val),
             b'-' | b'0'..=b'9' => {
                 let mut i = val + 1;
                 while i < self.bytes.len()
@@ -1872,23 +1848,16 @@ impl<'a> EnclosingQuoteTracker<'a> {
                         b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
                     )
                 {
-                    if !self.charge_budget(1) {
-                        return false;
-                    }
                     i += 1;
                 }
                 self.is_container_item_end(i)
             }
-            _ => {
-                for kw in ["true", "false", "null", "True", "False", "None"] {
-                    if self.bytes[val..].starts_with(kw.as_bytes())
+            _ => ["true", "false", "null", "True", "False", "None"]
+                .iter()
+                .any(|kw| {
+                    self.bytes[val..].starts_with(kw.as_bytes())
                         && self.is_container_item_end(val + kw.len())
-                    {
-                        return true;
-                    }
-                }
-                false
-            }
+                }),
         }
     }
 }

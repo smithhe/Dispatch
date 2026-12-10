@@ -3642,4 +3642,57 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
         adv_elapsed < std::time::Duration::from_secs(2),
         "adversarial nested container closer took {adv_elapsed:?} (expected O(n))"
     );
+
+    // 41. Round 21: folded continuation lines starting with `}` / `,` (inside active quoted
+    //     containers and raw `obs-fold`), and nested sibling containers each holding a `Cookie:`
+    //     or folded `X-Api-Key:` header without budget exhaustion or over-redaction.
+    let round21_folded_cases = [
+        (
+            r#"{"h": "X-Api-Key: part1\n  }leaked_r21_json", "ok": true}"#,
+            "leaked_r21_json",
+            r#""ok": true}"#,
+        ),
+        (
+            "X-Api-Key: part1\r\n  }leaked_r21_brace\nHost: ok_r21_2\n",
+            "leaked_r21_brace",
+            "Host: ok_r21_2",
+        ),
+        (
+            "X-Api-Key: part1\r\n  ,leaked_r21_comma\nHost: ok_r21_3\n",
+            "leaked_r21_comma",
+            "Host: ok_r21_3",
+        ),
+    ];
+    for (raw, secret, keep) in round21_folded_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(secret),
+            "Round 21 folded case leaked `{secret}`: {text}"
+        );
+        assert!(
+            text.contains(keep),
+            "Round 21 folded case over-redacted `{keep}`: {text}"
+        );
+    }
+
+    let nested_cookie_arr = format!(
+        "{}'ok_r21_nested'{}",
+        "['Cookie: sid=r21_ck', ".repeat(10),
+        "]".repeat(10)
+    );
+    let nested_cookie_out = redactor.redact_str(&nested_cookie_arr);
+    let nested_cookie_str = nested_cookie_out.redacted_str().unwrap();
+    assert!(!nested_cookie_str.contains("r21_ck"));
+    assert!(nested_cookie_str.contains(&format!("'ok_r21_nested'{}", "]".repeat(10))));
+
+    let nested_xapi_arr = r#"["X-Api-Key: r21_s1\n  ", ["X-Api-Key: r21_s2\n  ", ["X-Api-Key: r21_s3\n  ", "ok_r21"]]]"#;
+    let nested_xapi_out = redactor.redact_str(nested_xapi_arr);
+    let nested_xapi_str = nested_xapi_out.redacted_str().unwrap();
+    for s in ["r21_s1", "r21_s2", "r21_s3"] {
+        assert!(!nested_xapi_str.contains(s));
+    }
+    let parsed_nested: serde_json::Value = serde_json::from_str(nested_xapi_str)
+        .expect("nested folded X-Api-Key JSON arrays must remain valid JSON");
+    assert_eq!(parsed_nested[1][1][1], "ok_r21");
 }
