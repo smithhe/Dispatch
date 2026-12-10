@@ -6,13 +6,14 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
+use utoipa::ToSchema;
 
 use crate::guardrails::{ExecutionGuardrails, GoalGuardrails, GuardrailError};
 
 const DEFAULT_WEB_ORIGINS: &str = "http://localhost:5173,http://tauri.localhost,tauri://localhost";
 
 /// Supported artifact storage backends compatible with the Rust `object_store` crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectStoreBackend {
     Memory,

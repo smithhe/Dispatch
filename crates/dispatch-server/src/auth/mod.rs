@@ -22,6 +22,7 @@ use dispatch_core::{AgentId, CredentialId, OrgId, ServerConfig};
 use serde::Serialize;
 use thiserror::Error;
 use url::{Host, Url};
+use utoipa::ToSchema;
 
 pub use crypto::SecretToken;
 pub use extractors::{OwnerPrincipal, WorkerPrincipal};
@@ -138,10 +139,13 @@ pub enum AuthError {
     Internal,
 }
 
-#[derive(Serialize)]
-struct AuthErrorBody {
-    error: &'static str,
-    message: &'static str,
+/// Standard secret-free JSON error payload returned by Dispatch API endpoints.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ErrorResponse {
+    /// Stable machine-readable error code (e.g. `unauthorized`, `csrf_rejected`, `bad_request`).
+    pub error: &'static str,
+    /// Human-readable diagnostic message without secret material.
+    pub message: &'static str,
 }
 
 impl IntoResponse for AuthError {
@@ -211,7 +215,7 @@ impl IntoResponse for AuthError {
 
         let mut response = (
             status,
-            Json(AuthErrorBody {
+            Json(ErrorResponse {
                 error: code,
                 message,
             }),

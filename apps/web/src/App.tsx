@@ -5,13 +5,8 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  BOARD_COLUMNS,
-  type NavSection,
-  type RuntimeKind,
-  type ServerMeta,
-  type TicketStage,
-} from "./types";
+import { createApiClient } from "./api/client";
+import { BOARD_COLUMNS, type NavSection, type ServerMeta } from "./types";
 
 const NAV_ITEMS: readonly { id: NavSection; label: string }[] = [
   { id: "dashboard", label: "Dashboard" },
@@ -29,22 +24,6 @@ const AI_RESIZE_KEY_STEP = 16;
 const AI_RESIZE_KEY_FAST_STEP = 40;
 const DEFAULT_DESKTOP_API_BASE_URL = "http://127.0.0.1:8080";
 
-const VALID_STAGES: ReadonlySet<string> = new Set<TicketStage>([
-  "backlog",
-  "ready",
-  "in_progress",
-  "blocked",
-  "in_review",
-  "done",
-]);
-
-const VALID_RUNTIMES: ReadonlySet<string> = new Set<RuntimeKind>([
-  "codex",
-  "hermes",
-  "cursor_cloud",
-  "antigravity",
-]);
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -53,38 +32,30 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function isServerMeta(value: unknown): value is ServerMeta {
   if (!isRecord(value)) {
     return false;
   }
   if (
     value.service !== "dispatch-server" ||
-    typeof value.version !== "string" ||
+    !isNonEmptyString(value.version) ||
     typeof value.oidc_configured !== "boolean" ||
-    !isFiniteNumber(value.log_retention_days)
+    !isFiniteNumber(value.log_retention_days) ||
+    value.log_retention_days < 0 ||
+    !isNonEmptyString(value.object_store_backend)
   ) {
     return false;
   }
-  if (
-    value.object_store_backend !== "memory" &&
-    value.object_store_backend !== "local" &&
-    value.object_store_backend !== "s3"
-  ) {
-    return false;
-  }
-  if (
-    !Array.isArray(value.stages) ||
-    !value.stages.every(
-      (stage) => typeof stage === "string" && VALID_STAGES.has(stage),
-    )
-  ) {
+  if (!Array.isArray(value.stages) || !value.stages.every(isNonEmptyString)) {
     return false;
   }
   if (
     !Array.isArray(value.runtimes) ||
-    !value.runtimes.every(
-      (runtime) => typeof runtime === "string" && VALID_RUNTIMES.has(runtime),
-    )
+    !value.runtimes.every(isNonEmptyString)
   ) {
     return false;
   }
@@ -141,11 +112,11 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    const apiBaseUrl = resolveApiBaseUrl();
+    const apiClient = createApiClient({ baseUrl: resolveApiBaseUrl() });
 
-    fetch(`${apiBaseUrl}/api/v1/meta`, { signal: controller.signal })
-      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
-      .then((data) => {
+    apiClient
+      .getMeta(controller.signal)
+      .then((data: unknown) => {
         if (isServerMeta(data)) {
           setServerMeta(data);
         }

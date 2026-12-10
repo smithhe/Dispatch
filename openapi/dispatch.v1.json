@@ -1,0 +1,1133 @@
+{
+  "components": {
+    "schemas": {
+      "AgentId": {
+        "description": "Strongly typed persistent agent identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "CredentialId": {
+        "description": "Opaque handle referencing a stored credential; never contains raw secret material.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "CsrfTokenResponse": {
+        "description": "Session-bound CSRF token returned for browser cookie sessions.",
+        "properties": {
+          "csrf_token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "csrf_token"
+        ],
+        "type": "object"
+      },
+      "DesktopExchangeRequest": {
+        "description": "Payload submitted by a native desktop or mobile client to exchange an OIDC authorization code.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "flow_verifier": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "state",
+          "flow_verifier"
+        ],
+        "type": "object"
+      },
+      "DesktopExchangeResponse": {
+        "description": "Issued native owner bearer token and session metadata.",
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/DesktopOwnerSummary"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "access_token",
+          "token_type",
+          "session_id",
+          "expires_at",
+          "owner"
+        ],
+        "type": "object"
+      },
+      "DesktopOwnerSummary": {
+        "description": "Identity claims summary for the authenticated owner on native exchange.",
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject"
+        ],
+        "type": "object"
+      },
+      "DesktopStartResponse": {
+        "description": "Parameters returned to initiate a native desktop or mobile OIDC + PKCE login flow.",
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "flow_verifier": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorization_url",
+          "state",
+          "flow_verifier",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ErrorResponse": {
+        "description": "Standard secret-free JSON error payload returned by Dispatch API endpoints.",
+        "properties": {
+          "error": {
+            "description": "Stable machine-readable error code (e.g. `unauthorized`, `csrf_rejected`, `bad_request`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message without secret material.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ExecutionGuardrails": {
+        "description": "Per-execution time guardrails (waiting time excluded; branch/session preserved).\n\nUses signed `i64` seconds so all validated values fit natively in PostgreSQL `BIGINT` / SQLx.",
+        "properties": {
+          "hard_ceiling_secs": {
+            "description": "Hard ceiling to force-stop runaway loops (default: 90m).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "soft_checkpoint_secs": {
+            "description": "Soft checkpoint/yield threshold for auto-continuation (default: 45m).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "stall_timeout_secs": {
+            "description": "Cancel after zero heartbeats/events for this duration (default: 10m).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "stall_timeout_secs",
+          "soft_checkpoint_secs",
+          "hard_ceiling_secs"
+        ],
+        "type": "object"
+      },
+      "GoalGuardrails": {
+        "description": "Goal-wide default allowances before pausing to the Decision Inbox.\n\nUses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.",
+        "properties": {
+          "max_active_secs": {
+            "description": "Maximum active execution time across subtasks (default: 4h).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_attempts": {
+            "description": "Maximum scheduled execution attempts across subtasks (default: 15).",
+            "format": "int32",
+            "type": "integer"
+          },
+          "max_review_rounds": {
+            "description": "Maximum unsuccessful review-and-fix rounds before escalation (default: 3).",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_active_secs",
+          "max_attempts",
+          "max_review_rounds"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "description": "Liveness health check response payload.",
+        "properties": {
+          "service": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "service",
+          "version"
+        ],
+        "type": "object"
+      },
+      "IssueWorkerTokenRequest": {
+        "description": "Request payload to issue a revocable worker bearer token bound to an organization and agent.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "ttl_secs": {
+            "format": "int64",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "org_id",
+          "agent_id"
+        ],
+        "type": "object"
+      },
+      "IssueWorkerTokenResponse": {
+        "description": "One-time response containing the newly issued worker bearer token and its metadata.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "bearer_token": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "token_id": {
+            "$ref": "#/components/schemas/CredentialId"
+          },
+          "token_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_id",
+          "org_id",
+          "agent_id",
+          "bearer_token",
+          "token_type",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "LogoutResponse": {
+        "description": "Confirmation returned when revoking the active owner session.",
+        "properties": {
+          "revoked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "MetaResponse": {
+        "description": "Public server architecture capabilities, defaults, and guardrails metadata.",
+        "properties": {
+          "execution_guardrails": {
+            "$ref": "#/components/schemas/ExecutionGuardrails"
+          },
+          "goal_guardrails": {
+            "$ref": "#/components/schemas/GoalGuardrails"
+          },
+          "log_retention_days": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "object_store_backend": {
+            "$ref": "#/components/schemas/ObjectStoreBackend"
+          },
+          "oidc_configured": {
+            "type": "boolean"
+          },
+          "runtimes": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            },
+            "type": "array"
+          },
+          "service": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/TicketStage"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "version",
+          "stages",
+          "runtimes",
+          "oidc_configured",
+          "object_store_backend",
+          "log_retention_days",
+          "execution_guardrails",
+          "goal_guardrails"
+        ],
+        "type": "object"
+      },
+      "ObjectStoreBackend": {
+        "description": "Supported artifact storage backends compatible with the Rust `object_store` crate.",
+        "enum": [
+          "memory",
+          "local",
+          "s3"
+        ],
+        "type": "string"
+      },
+      "OrgId": {
+        "description": "Strongly typed organization identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "OwnerMeResponse": {
+        "description": "Summary of the currently authenticated owner session.",
+        "properties": {
+          "auth_method": {
+            "$ref": "#/components/schemas/SessionKind"
+          },
+          "email": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "session_id",
+          "auth_method",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "RevokeWorkerTokenResponse": {
+        "description": "Confirmation returned after revoking a worker bearer token.",
+        "properties": {
+          "revoked": {
+            "type": "boolean"
+          },
+          "token_id": {
+            "$ref": "#/components/schemas/CredentialId"
+          }
+        },
+        "required": [
+          "token_id",
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "RuntimeKind": {
+        "description": "First-class agent execution runtimes supported by Dispatch.",
+        "enum": [
+          "codex",
+          "hermes",
+          "cursor_cloud",
+          "antigravity"
+        ],
+        "type": "string"
+      },
+      "SessionKind": {
+        "description": "Transport mechanism used to present an owner session.",
+        "enum": [
+          "web_cookie",
+          "native_bearer"
+        ],
+        "type": "string"
+      },
+      "TicketStage": {
+        "description": "Canonical 6-column workflow stages synchronized with per-team issue tracker states.",
+        "enum": [
+          "backlog",
+          "ready",
+          "in_progress",
+          "blocked",
+          "in_review",
+          "done"
+        ],
+        "type": "string"
+      },
+      "WorkerMeResponse": {
+        "description": "Authenticated worker principal metadata returned by `/api/v1/worker/me`.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "token_id": {
+            "$ref": "#/components/schemas/CredentialId"
+          }
+        },
+        "required": [
+          "token_id",
+          "org_id",
+          "agent_id",
+          "expires_at"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "csrf_token": {
+        "description": "Session-bound CSRF header required on state-changing requests authenticated via the owner session cookie.",
+        "in": "header",
+        "name": "x-dispatch-csrf",
+        "type": "apiKey"
+      },
+      "owner_bearer": {
+        "bearerFormat": "opaque",
+        "description": "Revocable native desktop/mobile owner bearer token issued via desktop PKCE exchange.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "owner_cookie": {
+        "description": "HttpOnly owner session cookie issued after Web OIDC + PKCE login.",
+        "in": "cookie",
+        "name": "dispatch_session",
+        "type": "apiKey"
+      },
+      "worker_bearer": {
+        "bearerFormat": "opaque",
+        "description": "Revocable agent worker bearer token bound to an organization and agent identity.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "HTTP API contract for the Dispatch orchestration server.",
+    "license": {
+      "name": "MIT"
+    },
+    "title": "Dispatch API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/auth/callback": {
+      "get": {
+        "operationId": "web_callback",
+        "parameters": [
+          {
+            "description": "Authorization code returned by the identity provider.",
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque anti-CSRF state value issued during `/api/v1/auth/login`.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "OAuth 2.0 / OIDC error code if the identity provider rejected authentication.",
+            "in": "query",
+            "name": "error",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Redirects to the configured web application origin after setting session and CSRF cookies.",
+            "headers": {
+              "Location": {
+                "description": "Post-login web application URL",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "description": "Session, CSRF, and cleared transaction cookies",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or expired OIDC callback parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "OIDC identity verification failed"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authenticated subject is not permitted"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "OIDC authentication unavailable or insecure deployment"
+          }
+        },
+        "summary": "`GET /api/v1/auth/callback` — completes Web OIDC + PKCE login, verifies ID token + nonce +\n`OIDC_ALLOWED_SUBJECT`, creates a server-side session, and sets `HttpOnly; SameSite=Strict`\nsession cookies.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/csrf": {
+      "get": {
+        "operationId": "auth_csrf",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CsrfTokenResponse"
+                }
+              }
+            },
+            "description": "Session-bound CSRF token for browser cookie requests"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF tokens are only issued for browser cookie sessions"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          }
+        ],
+        "summary": "`GET /api/v1/auth/csrf` — safely and idempotently returns the session-bound CSRF token\nfor an active `WebCookie` owner session without mutating session state (CORS-restricted to\nconfigured `DISPATCH_WEB_ORIGIN` origins so split-host same-site frontends and concurrent\nbrowser tabs can retrieve the token without invalidating each other).",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/desktop/exchange": {
+      "post": {
+        "operationId": "desktop_exchange",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesktopExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesktopExchangeResponse"
+                }
+              }
+            },
+            "description": "Native owner bearer token issued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload or expired callback flow"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "OIDC identity verification failed"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authenticated subject is not permitted"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "OIDC authentication unavailable or insecure deployment"
+          }
+        },
+        "summary": "`POST /api/v1/auth/desktop/exchange` — exchanges a native/desktop authorization code + state +\none-time `flow_verifier` for a revocable owner bearer token.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/desktop/start": {
+      "post": {
+        "operationId": "desktop_start",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesktopStartResponse"
+                }
+              }
+            },
+            "description": "Native PKCE authorization flow initialized"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many pending authentication flows"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "OIDC authentication unavailable or insecure deployment"
+          }
+        },
+        "summary": "`POST /api/v1/auth/desktop/start` — initiates a native Tauri/Android system-browser PKCE\nflow targeting `OIDC_DESKTOP_REDIRECT_URI` (e.g. `dispatch://auth/callback`).",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/login": {
+      "get": {
+        "operationId": "web_login",
+        "responses": {
+          "302": {
+            "description": "Redirects to the OIDC identity provider authorization URL and sets the login-binding transaction cookie.",
+            "headers": {
+              "Location": {
+                "description": "OIDC identity provider authorization URL",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "description": "HttpOnly OIDC login transaction binding cookie",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too many pending authentication flows"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "OIDC authentication unavailable or insecure deployment"
+          }
+        },
+        "summary": "`GET /api/v1/auth/login` — starts a browser OIDC + PKCE (S256) flow and redirects to the IdP.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "description": "Cookie-authenticated requests are automatically CSRF-verified by [`OwnerPrincipal`].",
+        "operationId": "auth_logout",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogoutResponse"
+                }
+              }
+            },
+            "description": "Active owner session revoked"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/auth/logout` — revokes the active owner session and clears browser cookies.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "operationId": "auth_me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerMeResponse"
+                }
+              }
+            },
+            "description": "Authenticated owner session summary"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/auth/me` — returns the authenticated owner summary without leaking secrets.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/worker-tokens": {
+      "post": {
+        "operationId": "issue_worker_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueWorkerTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueWorkerTokenResponse"
+                }
+              }
+            },
+            "description": "Revocable worker bearer token issued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid worker token parameters or unknown organization/agent reference"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/auth/worker-tokens` — owner-only endpoint issuing a revocable worker bearer token.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/worker-tokens/{token_id}/revoke": {
+      "post": {
+        "operationId": "revoke_worker_token",
+        "parameters": [
+          {
+            "description": "Worker token credential identifier to revoke",
+            "in": "path",
+            "name": "token_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CredentialId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeWorkerTokenResponse"
+                }
+              }
+            },
+            "description": "Worker token revocation status"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid worker token credential identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/auth/worker-tokens/{token_id}/revoke` — owner-only immediate worker token revocation.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/meta": {
+      "get": {
+        "operationId": "meta",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaResponse"
+                }
+              }
+            },
+            "description": "Secret-free server capabilities and defaults"
+          }
+        },
+        "summary": "`GET /api/v1/meta` — returns secret-free server metadata, supported stages/runtimes, and guardrail defaults.",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/v1/worker/me": {
+      "get": {
+        "operationId": "worker_me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerMeResponse"
+                }
+              }
+            },
+            "description": "Authenticated worker token principal metadata"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/worker/me` — worker-only endpoint confirming `WorkerPrincipal` authentication.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Service is healthy"
+          }
+        },
+        "summary": "`GET /healthz` — unauthenticated liveness check.",
+        "tags": [
+          "system"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "description": "Service health and public capability metadata",
+      "name": "system"
+    },
+    {
+      "description": "Owner OIDC + PKCE sessions, CSRF protection, and worker token administration",
+      "name": "auth"
+    },
+    {
+      "description": "Agent worker bearer-token endpoints",
+      "name": "worker"
+    }
+  ]
+}

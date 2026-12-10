@@ -1,36 +1,26 @@
-export type TicketStage =
-  | "backlog"
-  | "ready"
-  | "in_progress"
-  | "blocked"
-  | "in_review"
-  | "done";
+import type { components } from "./api/generated/schema";
 
-export type RuntimeKind = "codex" | "hermes" | "cursor_cloud" | "antigravity";
+export type TicketStage = components["schemas"]["TicketStage"];
+export type RuntimeKind = components["schemas"]["RuntimeKind"];
+export type ObjectStoreBackend = components["schemas"]["ObjectStoreBackend"];
+export type ExecutionGuardrails = components["schemas"]["ExecutionGuardrails"];
+export type GoalGuardrails = components["schemas"]["GoalGuardrails"];
+export type ApiMetaResponse = components["schemas"]["MetaResponse"];
 
-export interface ExecutionGuardrails {
-  stall_timeout_secs: number;
-  soft_checkpoint_secs: number;
-  hard_ceiling_secs: number;
-}
+/**
+ * Forward-compatible string union preserving autocomplete for known OpenAPI enum
+ * variants while allowing additive values from newer servers without breaking older clients.
+ */
+export type ExtensibleEnum<T extends string> = T | (string & {});
 
-export interface GoalGuardrails {
-  max_active_secs: number;
-  max_attempts: number;
-  max_review_rounds: number;
-}
-
-export interface ServerMeta {
-  service: string;
-  version: string;
-  stages: TicketStage[];
-  runtimes: RuntimeKind[];
-  oidc_configured: boolean;
-  object_store_backend: "memory" | "local" | "s3";
-  log_retention_days: number;
-  execution_guardrails: ExecutionGuardrails;
-  goal_guardrails: GoalGuardrails;
-}
+export type ServerMeta = Omit<
+  ApiMetaResponse,
+  "stages" | "runtimes" | "object_store_backend"
+> & {
+  stages: ExtensibleEnum<TicketStage>[];
+  runtimes: ExtensibleEnum<RuntimeKind>[];
+  object_store_backend: ExtensibleEnum<ObjectStoreBackend>;
+};
 
 export type NavSection =
   | "dashboard"

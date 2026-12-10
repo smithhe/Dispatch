@@ -107,6 +107,38 @@ jobs:
       - name: Build web app
         run: pnpm --filter @dispatch/web build
 
+  openapi-drift:
+    name: OpenAPI Spec & Client Drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep in sync with rust-toolchain.toml
+          toolchain: 1.100.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install web dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify OpenAPI spec and TypeScript client are up to date
+        run: ./scripts/check-openapi-drift.sh
+
   desktop:
     name: Desktop Tauri (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

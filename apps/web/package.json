@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "generate:api": "openapi-typescript ../../openapi/dispatch.v1.json -o src/api/generated/schema.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
@@ -17,6 +18,7 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
+    "openapi-typescript": "^7.13.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
   }

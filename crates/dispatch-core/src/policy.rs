@@ -4,6 +4,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
+use utoipa::ToSchema;
 
 use crate::domain::ActionType;
 use crate::guardrails::{ExecutionGuardrails, GoalGuardrails};
@@ -78,8 +79,9 @@ pub enum PolicyError {
 }
 
 /// Canonical lowercase `<owner>/<repo>` repository identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]
 #[serde(try_from = "String")]
+#[schema(value_type = String, min_length = 3, max_length = 140)]
 pub struct RepoIdentifier(String);
 
 impl RepoIdentifier {
@@ -159,7 +161,9 @@ impl fmt::Display for RepoIdentifier {
 }
 
 /// Explicit operational tier of a [`TargetEnvironment`], replacing string-prefix heuristics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentTier {
     Development,
@@ -191,7 +195,7 @@ struct RawTargetEnvironment {
 }
 
 /// Canonical lowercase target environment name paired with an explicit [`EnvironmentTier`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "RawTargetEnvironment")]
 pub struct TargetEnvironment {
     name: String,
@@ -308,7 +312,7 @@ struct RawPolicyScope {
 /// Invariant: every environment `name` inside `environments` maps to a single [`EnvironmentTier`]
 /// (conflicting tiers for the same environment name are rejected at construction and
 /// deserialization).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "RawPolicyScope")]
 pub struct PolicyScope {
     repositories: BTreeSet<RepoIdentifier>,
@@ -471,7 +475,7 @@ impl PolicyScope {
 }
 
 /// Top-level policy ceiling configured for a project within an organization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicy {
     pub org_id: OrgId,
@@ -499,7 +503,7 @@ impl ProjectPolicy {
 ///
 /// Invariant: a goal's scope must always belong to the same organization and project and be a
 /// subset of (or equal to) its parent project's scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GoalScope {
     org_id: OrgId,
@@ -577,7 +581,7 @@ struct RawSubtaskScope {
 /// restoring persisted subtasks, callers should use [`Self::validate_restored`] /
 /// [`Self::validate_chain`] with the authoritative persisted parent chain rather than trusting
 /// `ancestor_ticket_ids` in isolation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "RawSubtaskScope")]
 pub struct SubtaskScope {
     org_id: OrgId,

@@ -3,6 +3,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
+use utoipa::ToSchema;
 
 const MAX_ID_LEN: usize = 128;
 
@@ -60,8 +61,14 @@ fn validate_id(kind: &'static str, raw: &str) -> Result<(), IdError> {
 macro_rules! define_id {
     ($(#[$meta:meta])* $name:ident, $label:literal) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]
         #[serde(try_from = "String")]
+        #[schema(
+            value_type = String,
+            min_length = 1,
+            max_length = 128,
+            pattern = "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$"
+        )]
         pub struct $name(String);
 
         impl $name {
@@ -177,8 +184,9 @@ define_id!(
 );
 
 /// Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]
 #[serde(try_from = "String")]
+#[schema(value_type = String, min_length = 64, max_length = 64)]
 pub struct Sha256Digest(String);
 
 impl Sha256Digest {
@@ -238,8 +246,9 @@ impl fmt::Display for Sha256Digest {
 }
 
 /// Canonical lowercase hexadecimal Git commit SHA (40-char SHA-1 or 64-char SHA-256).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]
 #[serde(try_from = "String")]
+#[schema(value_type = String, min_length = 40, max_length = 64)]
 pub struct GitCommitSha(String);
 
 impl GitCommitSha {
