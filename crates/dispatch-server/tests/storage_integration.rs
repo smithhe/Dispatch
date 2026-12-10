@@ -2773,4 +2773,107 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
     }
     assert!(folded_sc_str.contains("Path=/"));
     assert!(folded_sc_str.contains("HttpOnly"));
+
+    // 19. Log-prefixed / timestamped NDJSON folded headers with quoted continuations AND indented
+    //     embedded-JSON strings under foldable headers.
+    let prefixed_ndjson = concat!(
+        "INFO Authorization:\n",
+        "  \"prefixed_auth_secret\"\n",
+        "2026-06-15T12:00:00Z X-Api-Key:\n",
+        "  \"ts_xapi_secret\"\n",
+        "X-Api-Key: k1_head\n",
+        "  \"{\\\"\\\\u0070assword\\\":\\\"ind_emb_pw_secret\\\"}\"\n",
+        "{\"ok\":true}\n",
+    );
+    let prefixed_out = redactor.redact_ndjson_str(prefixed_ndjson);
+    let prefixed_str = prefixed_out.redacted_str().unwrap();
+    for secret in [
+        "prefixed_auth_secret",
+        "ts_xapi_secret",
+        "k1_head",
+        "ind_emb_pw_secret",
+    ] {
+        assert!(
+            !prefixed_str.contains(secret),
+            "prefixed/embedded NDJSON obs-fold leaked `{secret}`: {prefixed_str}"
+        );
+    }
+    assert!(prefixed_str.contains(r#"{"ok":true}"#));
+
+    // 20. Structural JSON `extra_secrets` on top-level JSON, NDJSON lines, and canonicalized
+    //     whitespace / key-order / `\uXXXX` formatting variants.
+    let canon_redactor = Redactor::with_extra_secrets([r#"{"b": 2, "opaque": "canon_secret"}"#]);
+    for payload in [
+        r#"{"opaque":"canon_secret","b":2}"#,
+        r#"{"\u006fpaque":"canon_secret","b":2}"#,
+    ] {
+        let top_out = canon_redactor.redact_json_str(payload);
+        assert!(
+            !top_out.redacted_str().unwrap().contains("canon_secret"),
+            "top-level structural extra_secret leaked on `{payload}`: {}",
+            top_out.redacted_str().unwrap()
+        );
+        let nd_out = canon_redactor.redact_ndjson_str(&format!("{payload}\n{{\"ok\":true}}\n"));
+        let nd_str = nd_out.redacted_str().unwrap();
+        assert!(
+            !nd_str.contains("canon_secret"),
+            "NDJSON structural extra_secret leaked on `{payload}`: {nd_str}"
+        );
+        assert!(nd_str.contains(r#"{"ok":true}"#));
+        let emb_out = canon_redactor.redact_json_str(&json!({ "blob": payload }).to_string());
+        assert!(
+            !emb_out.redacted_str().unwrap().contains("canon_secret"),
+            "embedded canonical extra_secret leaked on `{payload}`: {}",
+            emb_out.redacted_str().unwrap()
+        );
+    }
+
+    // 21. `scan_token_with_obs_fold_len` boundary handling: trailing fold before delimiter/EOF
+    //     does not corrupt JSON/next line, and trailing spaces before a valid fold still scrub
+    //     the continuation line.
+    let fold_boundary_json = r#"{"log":"X-Api-Key: secret_tail_1\n\t"}"#;
+    let fold_boundary_out = redactor.redact_str(fold_boundary_json);
+    let fold_boundary_str = fold_boundary_out.redacted_str().unwrap();
+    assert!(!fold_boundary_str.contains("secret_tail_1"));
+    let parsed_fb: serde_json::Value = serde_json::from_str(fold_boundary_str)
+        .expect("trailing \\n\\t in JSON X-Api-Key must remain valid JSON");
+    assert_eq!(parsed_fb["log"], "X-Api-Key: [REDACTED]\n\t");
+
+    let next_line_preserve = "X-Api-Key: secret_tail_2\n  \"keep_next\"\n";
+    let next_line_out = redactor.redact_str(next_line_preserve);
+    let next_line_str = next_line_out.redacted_str().unwrap();
+    assert!(!next_line_str.contains("secret_tail_2"));
+    assert!(next_line_str.contains("\n  \"keep_next\"\n"));
+
+    let space_before_fold = "X-Api-Key: sp_part1 \r\n  sp_part2\r\nHost: ok.example\n";
+    let space_before_out = redactor.redact_str(space_before_fold);
+    let space_before_str = space_before_out.redacted_str().unwrap();
+    assert!(!space_before_str.contains("sp_part1"));
+    assert!(!space_before_str.contains("sp_part2"));
+    assert!(space_before_str.contains("Host: ok.example"));
+
+    // 22. Raw quoted sensitive/Authorization header values with mid-value `obs-fold`.
+    let folded_quoted = concat!(
+        "X-Api-Key: \"fq_part1\r\n  fq_part2\"\nHost: ok1\n",
+        "X-Api-Key: 'fsq_part1\r\n  fsq_part2'\nHost: ok2\n",
+        "Authorization: \"faq_part1\r\n  faq_part2\"\nHost: ok3\n",
+    );
+    let folded_quoted_out = redactor.redact_str(folded_quoted);
+    let folded_quoted_str = folded_quoted_out.redacted_str().unwrap();
+    for secret in [
+        "fq_part1",
+        "fq_part2",
+        "fsq_part1",
+        "fsq_part2",
+        "faq_part1",
+        "faq_part2",
+    ] {
+        assert!(
+            !folded_quoted_str.contains(secret),
+            "mid-value folded quoted header leaked `{secret}`: {folded_quoted_str}"
+        );
+    }
+    assert!(folded_quoted_str.contains("Host: ok1"));
+    assert!(folded_quoted_str.contains("Host: ok2"));
+    assert!(folded_quoted_str.contains("Host: ok3"));
 }
