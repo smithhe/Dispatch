@@ -2925,4 +2925,85 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
     assert!(!folded_cookie_str.contains("fold_ck_1"));
     assert!(!folded_cookie_str.contains("fold_ck_2"));
     assert!(folded_cookie_str.contains("Cookie: \"sid=[REDACTED]\"\nHost: ok_ck\n"));
+
+    // 27. Structural `extra_secrets` with redacted sibling (`count > 0`) and JSON-structured
+    //     credential blobs containing built-in sensitive keys (`api_key`).
+    let frag_redactor = Redactor::with_extra_secrets([r#""note": "opaque_frag_secret""#]);
+    let frag_out = frag_redactor
+        .redact_json_str(r#"{"note": "opaque_frag_secret", "Authorization": "Bearer other_tok"}"#);
+    let frag_str = frag_out.redacted_str().unwrap();
+    assert!(
+        !frag_str.contains("opaque_frag_secret"),
+        "non-JSON structural fragment leaked when sibling redacted: {frag_str}"
+    );
+    assert!(!frag_str.contains("other_tok"));
+
+    let sa_secret = r#"{"account_id":"secret-acct-99","api_key":"k123456"}"#;
+    let sa_redactor = Redactor::with_extra_secrets([sa_secret]);
+    let sa_top_out = sa_redactor.redact_json_str(sa_secret);
+    let sa_top_str = sa_top_out.redacted_str().unwrap();
+    assert!(!sa_top_str.contains("secret-acct-99"));
+    assert!(!sa_top_str.contains("k123456"));
+
+    let sa_nested_out = sa_redactor.redact_json_str(&format!(r#"{{"ok":true,"sa":{sa_secret}}}"#));
+    let sa_nested_parsed: serde_json::Value =
+        serde_json::from_str(sa_nested_out.redacted_str().unwrap()).unwrap();
+    assert_eq!(sa_nested_parsed["ok"], true);
+    assert_eq!(sa_nested_parsed["sa"], REDACTED_PLACEHOLDER);
+
+    // 28. Empty quotes immediately followed by RFC 7230 `obs-fold` still redact continuation.
+    let empty_fold = concat!(
+        "X-Api-Key: \"\"\r\n  leaked_xapi_fold\n",
+        "Authorization: ''\r\n  leaked_auth_fold\n",
+        "Cookie: \"\"\r\n  sid=leaked_ck_fold_1\n",
+        "Cookie: \\\"\\\"\r\n  sid=leaked_ck_fold_2\n",
+    );
+    let empty_fold_out = redactor.redact_str(empty_fold);
+    let empty_fold_str = empty_fold_out.redacted_str().unwrap();
+    for secret in [
+        "leaked_xapi_fold",
+        "leaked_auth_fold",
+        "leaked_ck_fold_1",
+        "leaked_ck_fold_2",
+    ] {
+        assert!(
+            !empty_fold_str.contains(secret),
+            "empty quote + obs-fold leaked `{secret}`: {empty_fold_str}"
+        );
+    }
+
+    // 29. Bare `"`, `\\"`, and `\` + literal `\n` inside quoted / escaped-quoted headers never
+    //     cause unquoted fallback to be skipped while single-line quoted regex rejects them.
+    let malformed_quoted_cases = [
+        (
+            r#"{"a": "Cookie: \"sid=bare_q_secret_1", "b": "x=\"y\""}"#,
+            "bare_q_secret_1",
+        ),
+        (r#"Cookie: \"sid="bare_q_secret_2"\""#, "bare_q_secret_2"),
+        (
+            r#"Cookie: \"sid=dbl_bs_secret_3\\" foo \"bar\""#,
+            "dbl_bs_secret_3",
+        ),
+        (
+            "Cookie: \\\"sid=esc_nl_part1\\\n  esc_nl_part2\\\"",
+            "esc_nl_part2",
+        ),
+        (
+            "X-Api-Key: \"q_bs_nl_1\\\n  q_bs_nl_2\"\nHost: ok_bs\n",
+            "q_bs_nl_2",
+        ),
+        (
+            "Authorization: \"auth_bs_nl_1\\\n  auth_bs_nl_2\"\n",
+            "auth_bs_nl_2",
+        ),
+        ("Cookie: \"sid=ck_bs_nl_1\\\n  ck_bs_nl_2\"\n", "ck_bs_nl_2"),
+    ];
+    for (raw, needle) in malformed_quoted_cases {
+        let out = redactor.redact_str(raw);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            !text.contains(needle),
+            "malformed/folded quoted case leaked `{needle}`: {text}"
+        );
+    }
 }

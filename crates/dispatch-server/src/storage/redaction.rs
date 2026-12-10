@@ -183,7 +183,7 @@ impl Redactor {
                 let (redacted_val, count, mut categories) = self.redact_json_value(&parsed);
                 match serde_json::to_string(&redacted_val) {
                     Ok(serialized) => {
-                        if self.redacted_json_leaks_structural_extra(input, &serialized, count) {
+                        if self.redacted_json_leaks_structural_extra(input, &parsed, &serialized) {
                             self.collect_categories(input, &mut categories);
                             categories.insert(RedactionCategory::ExtraSecret);
                             let placeholder = serde_json::to_string(REDACTED_PLACEHOLDER)
@@ -360,7 +360,7 @@ impl Redactor {
                 let (redacted_val, count, mut line_cats) = self.redact_json_value(&parsed);
                 match serde_json::to_string(&redacted_val) {
                     Ok(serialized) => {
-                        if self.redacted_json_leaks_structural_extra(line, &serialized, count) {
+                        if self.redacted_json_leaks_structural_extra(line, &parsed, &serialized) {
                             self.collect_categories(line, &mut line_cats);
                             line_cats.insert(RedactionCategory::ExtraSecret);
                             total_count += count.max(1);
@@ -414,30 +414,47 @@ impl Redactor {
     pub fn redact_json_value(&self, value: &Value) -> (Value, usize, BTreeSet<RedactionCategory>) {
         let mut total_count = 0;
         let mut categories = BTreeSet::new();
-        let redacted = self.redact_json_inner(value, None, 0, &mut total_count, &mut categories);
-        if matches!(redacted, Value::Object(_) | Value::Array(_))
-            && let Ok(serialized) = serde_json::to_string(&redacted)
-            && self.redacted_json_leaks_structural_extra("", &serialized, total_count)
-        {
-            categories.insert(RedactionCategory::ExtraSecret);
-            return (
-                Value::String(REDACTED_PLACEHOLDER.to_string()),
-                total_count.max(1),
-                categories,
-            );
-        }
+        let json_extra_values = self.parsed_json_extra_secrets();
+        let redacted = self.redact_json_inner(
+            value,
+            None,
+            0,
+            &json_extra_values,
+            &mut total_count,
+            &mut categories,
+        );
         (redacted, total_count, categories)
     }
 
-    /// Returns `true` if a caller-supplied `extra_secret` containing JSON punctuation still
-    /// matches `serialized` after leaf/key redaction (either directly or after canonicalizing a
-    /// JSON-structured extra secret), or matched `raw` directly without triggering any redaction.
+    fn parsed_json_extra_secrets(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for secret in &self.extra_secrets {
+            let s = secret.as_str();
+            if s.trim_start().starts_with(['{', '['])
+                && let Ok(val @ (Value::Object(_) | Value::Array(_))) =
+                    serde_json::from_str::<Value>(s)
+            {
+                out.push(val);
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if a caller-supplied `extra_secret` containing JSON punctuation was NOT
+    /// fully scrubbed by leaf/key redaction:
+    /// - still appears in `serialized`, OR
+    /// - matched `raw` outside any individual JSON key or scalar leaf (i.e. spans JSON syntax
+    ///   such as `"note": "opaque_secret"` whose whitespace was normalized by `serde_json`), OR
+    /// - parses as a JSON object/array whose canonical representation matches pre-redaction
+    ///   `parsed` (catching blobs containing built-in sensitive keys whose leaf mutation would
+    ///   otherwise mask a post-redaction match).
     fn redacted_json_leaks_structural_extra(
         &self,
         raw: &str,
+        parsed: &Value,
         serialized: &str,
-        count: usize,
     ) -> bool {
+        let mut canonical_parsed: Option<String> = None;
         for secret in &self.extra_secrets {
             let s = secret.as_str();
             if s.is_empty() || !s.contains(['{', '}', '[', ']', '"', ':', ',']) {
@@ -447,13 +464,26 @@ impl Redactor {
                 return true;
             }
             if s.trim_start().starts_with(['{', '['])
-                && let Ok(secret_val) = serde_json::from_str::<Value>(s)
+                && let Ok(secret_val @ (Value::Object(_) | Value::Array(_))) =
+                    serde_json::from_str::<Value>(s)
                 && let Ok(canonical_secret) = serde_json::to_string(&secret_val)
-                && serialized.contains(&canonical_secret)
             {
-                return true;
-            }
-            if count == 0 && !raw.is_empty() && raw.contains(s) {
+                if serialized.contains(&canonical_secret) {
+                    return true;
+                }
+                // Check canonical pre-redaction `parsed` only when `secret_val` was not already
+                // replaced as a whole subtree inside `redact_json_inner`.
+                let pre = canonical_parsed
+                    .get_or_insert_with(|| serde_json::to_string(parsed).unwrap_or_default());
+                if pre.contains(&canonical_secret)
+                    && !json_value_contains_subtree(parsed, &secret_val)
+                {
+                    return true;
+                }
+            } else if !raw.is_empty()
+                && raw.contains(s)
+                && !json_value_contains_leaf_substring(parsed, s)
+            {
                 return true;
             }
         }
@@ -465,13 +495,30 @@ impl Redactor {
         value: &Value,
         field_context: Option<SensitiveJsonField>,
         depth: usize,
+        json_extra_values: &[Value],
         total_count: &mut usize,
         categories: &mut BTreeSet<RedactionCategory>,
     ) -> Value {
+        if !json_extra_values.is_empty()
+            && matches!(value, Value::Object(_) | Value::Array(_))
+            && json_extra_values
+                .iter()
+                .any(|secret_val| value == secret_val)
+        {
+            *total_count += 1;
+            categories.insert(RedactionCategory::ExtraSecret);
+            return Value::String(REDACTED_PLACEHOLDER.to_string());
+        }
         match value {
             Value::String(text) => {
-                let scrubbed =
-                    self.redact_json_string(text, field_context, depth, total_count, categories);
+                let scrubbed = self.redact_json_string(
+                    text,
+                    field_context,
+                    depth,
+                    json_extra_values,
+                    total_count,
+                    categories,
+                );
                 Value::String(scrubbed)
             }
             Value::Array(items) => {
@@ -485,7 +532,14 @@ impl Redactor {
                     items
                         .iter()
                         .map(|item| {
-                            self.redact_json_inner(item, item_ctx, depth, total_count, categories)
+                            self.redact_json_inner(
+                                item,
+                                item_ctx,
+                                depth,
+                                json_extra_values,
+                                total_count,
+                                categories,
+                            )
                         })
                         .collect(),
                 )
@@ -559,6 +613,7 @@ impl Redactor {
                                 v,
                                 child_ctx,
                                 depth,
+                                json_extra_values,
                                 total_count,
                                 categories,
                             );
@@ -626,6 +681,7 @@ impl Redactor {
         text: &str,
         field_context: Option<SensitiveJsonField>,
         depth: usize,
+        json_extra_values: &[Value],
         total_count: &mut usize,
         categories: &mut BTreeSet<RedactionCategory>,
     ) -> String {
@@ -648,15 +704,12 @@ impl Redactor {
                         &embedded,
                         None,
                         depth + 1,
+                        json_extra_values,
                         &mut embedded_count,
                         categories,
                     );
                     if let Ok(serialized) = serde_json::to_string(&scrubbed_embedded) {
-                        if self.redacted_json_leaks_structural_extra(
-                            text,
-                            &serialized,
-                            embedded_count,
-                        ) {
+                        if self.redacted_json_leaks_structural_extra(text, &embedded, &serialized) {
                             *total_count += embedded_count.max(1);
                             self.collect_categories(text, categories);
                             categories.insert(RedactionCategory::ExtraSecret);
@@ -743,6 +796,35 @@ impl Redactor {
                 REDACTED_PLACEHOLDER.to_string()
             }
         }
+    }
+}
+
+fn json_value_contains_subtree(haystack: &Value, needle: &Value) -> bool {
+    if haystack == needle {
+        return true;
+    }
+    match haystack {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_value_contains_subtree(item, needle)),
+        Value::Object(map) => map
+            .values()
+            .any(|val| json_value_contains_subtree(val, needle)),
+        _ => false,
+    }
+}
+
+fn json_value_contains_leaf_substring(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(needle),
+        Value::Number(num) => num.to_string().contains(needle),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_value_contains_leaf_substring(item, needle)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(needle) || json_value_contains_leaf_substring(v, needle)),
+        Value::Bool(_) | Value::Null => false,
     }
 }
 
@@ -1137,9 +1219,23 @@ fn scan_token_with_obs_fold_len(rest: &[u8]) -> usize {
     last_token_end
 }
 
+fn followed_by_obs_fold_after_ws(bytes: &[u8], pos: usize) -> bool {
+    let mut cur = pos;
+    while cur < bytes.len() {
+        if matches!(bytes[cur], b' ' | b'\t') {
+            cur += 1;
+        } else if bytes[cur..].starts_with(br"\t") {
+            cur += 2;
+        } else {
+            break;
+        }
+    }
+    obs_fold_continuation_len(bytes, cur).is_some()
+}
+
 /// Returns `true` when `rest` starts with `"` or `'` and closes that quote on the same physical
-/// line (so single-line `*_QUOTED_RE` handles it). Returns `false` for folded quoted values
-/// (`"part1\r\n  part2"`) so the unquoted scanner falls through and scrubs across `obs-fold`.
+/// line with a sequence accepted by `*_QUOTED_RE` (rejecting backslash-escaped literal `\r`/`\n`
+/// and empty quotes immediately followed by an `obs-fold` continuation).
 fn quoted_value_closes_on_same_line(rest: &str) -> bool {
     let bytes = rest.as_bytes();
     let Some(&quote) = bytes.first() else {
@@ -1154,12 +1250,18 @@ fn quoted_value_closes_on_same_line(rest: &str) -> bool {
         if matches!(b, b'\r' | b'\n') {
             return false;
         }
-        if b == b'\\' && i + 1 < bytes.len() {
+        if b == b'\\' {
+            let Some(&next) = bytes.get(i + 1) else {
+                return false;
+            };
+            if matches!(next, b'\r' | b'\n') {
+                return false;
+            }
             i += 2;
             continue;
         }
         if b == quote {
-            return true;
+            return i > 1 || !followed_by_obs_fold_after_ws(bytes, i + 1);
         }
         i += 1;
     }
@@ -1167,7 +1269,8 @@ fn quoted_value_closes_on_same_line(rest: &str) -> bool {
 }
 
 /// Returns `true` when `rest` starts with `\"` (JSON-escaped double quote) and closes that
-/// escaped quote on the same physical line before any literal `\r`/`\n`.
+/// escaped quote on the same physical line using ONLY sequences accepted by
+/// `ESCAPED_JSON_VALUE_PATTERN`, and when empty (`\"\"`) is not followed by an `obs-fold`.
 fn escaped_quoted_value_closes_on_same_line(rest: &str) -> bool {
     let bytes = rest.as_bytes();
     if !bytes.starts_with(br#"\""#) {
@@ -1175,29 +1278,39 @@ fn escaped_quoted_value_closes_on_same_line(rest: &str) -> bool {
     }
     let mut i = 2;
     while i < bytes.len() {
-        if matches!(bytes[i], b'\r' | b'\n') {
-            return false;
-        }
         if bytes[i..].starts_with(br"\\\\") {
             i += 4;
             continue;
         }
-        if bytes[i..].starts_with(br#"\\\""#) {
+        if bytes[i..].starts_with(br"\\\")
+            && let Some(&next) = bytes.get(i + 3)
+            && !matches!(next, b'\\' | b'\r' | b'\n')
+        {
             i += 4;
             continue;
         }
-        if bytes[i..].starts_with(br"\\") {
-            i += 2;
+        if bytes[i..].starts_with(br"\\")
+            && let Some(&next) = bytes.get(i + 2)
+            && !matches!(next, b'"' | b'\\' | b'\r' | b'\n')
+        {
+            i += 3;
             continue;
         }
         if bytes[i..].starts_with(br#"\""#) {
-            return true;
+            return i > 2 || !followed_by_obs_fold_after_ws(bytes, i + 2);
         }
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(&next) = bytes.get(i + 1)
+            && !matches!(next, b'"' | b'\\' | b'\r' | b'\n')
+        {
             i += 2;
             continue;
         }
-        i += 1;
+        if !matches!(bytes[i], b'"' | b'\\' | b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+        return false;
     }
     false
 }
@@ -1259,6 +1372,14 @@ fn scan_auth_header_value_len(rest: &str) -> usize {
         }
         if b == b'\\' {
             if matches!(bytes.get(pos + 1), Some(b'r' | b'n')) {
+                break;
+            }
+            if matches!(bytes.get(pos + 1), Some(b'\r' | b'\n')) {
+                if let Some(fold_len) = obs_fold_continuation_len(bytes, pos + 1) {
+                    pos += 1 + fold_len;
+                    continue;
+                }
+                pos += 1;
                 break;
             }
             if pos + 1 < bytes.len() {
@@ -1679,6 +1800,14 @@ fn find_cookie_header_end(raw_val: &str) -> usize {
         }
         if b == b'\\' {
             if matches!(bytes.get(pos + 1), Some(b'r' | b'n')) {
+                break;
+            }
+            if matches!(bytes.get(pos + 1), Some(b'\r' | b'\n')) {
+                if let Some(fold_len) = obs_fold_continuation_len(bytes, pos + 1) {
+                    pos += 1 + fold_len;
+                    continue;
+                }
+                pos += 1;
                 break;
             }
             if pos + 1 < bytes.len() {
