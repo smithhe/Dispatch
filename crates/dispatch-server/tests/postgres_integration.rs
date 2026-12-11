@@ -2759,8 +2759,93 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
         TicketStage::InReview
     );
     assert_eq!(sync_store.list_outage_mutations().await.unwrap().len(), 1);
+
+    // Enqueue a second ticket's outbox row, then coalesce a second transition onto `parent_id`
+    // and assert `ON CONFLICT` preserves `expected_prior_stage`, ORs `had_active_execution`,
+    // increments `coalesced_count`, and preserves original `ORDER BY seq ASC` ordering.
+    let child_outbox_item = BufferedOutboundMutation {
+        org_id: org.clone(),
+        team_id: team.clone(),
+        ticket_id: child_id.clone(),
+        linear_issue_id: "lin-pg-child".into(),
+        target_stage: TicketStage::InReview,
+        target_linear_state_id: "st-review".into(),
+        expected_prior_stage: Some(TicketStage::InProgress),
+        had_active_execution: false,
+        enqueued_at: wm2,
+        coalesced_count: 0,
+    };
+    let mut child_review = work
+        .get_ticket(&org, &child_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow;
+    child_review.transition_to(TicketStage::InReview).unwrap();
+    assert!(
+        sync_store
+            .apply_ticket_workflow_steps_with_outbox(
+                &org,
+                &child_id,
+                &[child_review],
+                &child_outbox_item
+            )
+            .await
+            .unwrap()
+    );
+
+    let coalesced_parent_item = BufferedOutboundMutation {
+        org_id: org.clone(),
+        team_id: team.clone(),
+        ticket_id: parent_id.clone(),
+        linear_issue_id: "lin-pg-parent".into(),
+        target_stage: TicketStage::InProgress,
+        target_linear_state_id: "st-in-progress".into(),
+        expected_prior_stage: Some(TicketStage::InReview),
+        had_active_execution: false,
+        enqueued_at: wm2,
+        coalesced_count: 0,
+    };
+    let mut parent_back_to_ip = work
+        .get_ticket(&org, &parent_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .workflow;
+    parent_back_to_ip
+        .transition_to(TicketStage::InProgress)
+        .unwrap();
+    assert!(
+        sync_store
+            .apply_ticket_workflow_steps_with_outbox(
+                &org,
+                &parent_id,
+                &[parent_back_to_ip],
+                &coalesced_parent_item
+            )
+            .await
+            .unwrap()
+    );
+
+    let queued = sync_store.list_outage_mutations().await.unwrap();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].ticket_id, parent_id);
+    assert_eq!(queued[1].ticket_id, child_id);
+    assert_eq!(queued[0].target_stage, TicketStage::InProgress);
+    assert_eq!(queued[0].target_linear_state_id, "st-in-progress");
+    assert_eq!(
+        queued[0].expected_prior_stage,
+        Some(TicketStage::InProgress)
+    );
+    assert!(queued[0].had_active_execution);
+    assert_eq!(queued[0].coalesced_count, 1);
+
     sync_store
         .delete_outage_mutation(&org, &parent_id)
+        .await
+        .unwrap();
+    sync_store
+        .delete_outage_mutation(&org, &child_id)
         .await
         .unwrap();
     assert!(sync_store.list_outage_mutations().await.unwrap().is_empty());

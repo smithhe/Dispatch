@@ -129,6 +129,7 @@ pub(crate) struct PendingLocalRepair {
 
 pub(crate) struct EngineRuntimeState {
     pub(crate) health: SyncHealth,
+    pub(crate) degraded_epoch: u64,
     pub(crate) outage_queue: OutageMutationQueue,
     pub(crate) echo_cache: EchoSuppressionCache,
     pub(crate) pending_local_repairs: HashMap<String, PendingLocalRepair>,
@@ -220,6 +221,7 @@ where
         config.validate()?;
         let runtime = EngineRuntimeState {
             health: SyncHealth::Healthy,
+            degraded_epoch: 0,
             outage_queue: OutageMutationQueue::new(
                 config.outage_queue_capacity,
                 config.outage_overflow_policy,
@@ -277,6 +279,11 @@ where
         let (loaded_outbox, transitioned_degraded) = {
             let mut state = self.state.lock().expect("lock sync state");
             for binding in &bindings {
+                state
+                    .team_by_linear_team
+                    .retain(|_, (existing_org, existing_team)| {
+                        existing_org != &binding.org_id || existing_team != &binding.team_id
+                    });
                 state.team_by_linear_team.insert(
                     binding.linear_team_id.clone(),
                     (binding.org_id.clone(), binding.team_id.clone()),
@@ -289,6 +296,7 @@ where
             let transitioned =
                 if !state.outage_queue.is_empty() && state.health == SyncHealth::Healthy {
                     state.health = SyncHealth::Degraded;
+                    state.degraded_epoch = state.degraded_epoch.wrapping_add(1);
                     true
                 } else {
                     false
@@ -380,9 +388,13 @@ where
         team_id: TeamId,
         linear_team_id: impl Into<String>,
     ) {
-        self.state
-            .lock()
-            .expect("lock sync state")
+        let mut state = self.state.lock().expect("lock sync state");
+        state
+            .team_by_linear_team
+            .retain(|_, (existing_org, existing_team)| {
+                existing_org != &org_id || existing_team != &team_id
+            });
+        state
             .team_by_linear_team
             .insert(linear_team_id.into(), (org_id, team_id));
     }
@@ -614,6 +626,9 @@ where
                     reservation_guard,
                 )
                 .await?;
+            if target_stage == TicketStage::InProgress {
+                self.rearm_default_actor_on_enter_in_progress(linear_issue_id);
+            }
             drop(issue_guard);
             for evicted in outcome.evicted {
                 self.delete_evicted_outbox_if_still_absent(&evicted).await;
@@ -655,6 +670,9 @@ where
                                     self.config.echo_marker_capacity,
                                 );
                             }
+                        }
+                        if target_stage == TicketStage::InProgress {
+                            self.rearm_default_actor_on_enter_in_progress(linear_issue_id);
                         }
                         if let Some(ts) = result.updated_at {
                             let _ = self.store.save_issue_watermark(ts).await;
@@ -745,6 +763,7 @@ where
                     state.echo_cache.cancel(linear_issue_id, echo_seq);
                     let prev = state.health;
                     state.health = SyncHealth::Degraded;
+                    state.degraded_epoch = state.degraded_epoch.wrapping_add(1);
                     let reserved = state.outage_queue.reserve_slot(org_id, ticket_id);
                     (prev, reserved)
                 };
@@ -789,6 +808,9 @@ where
                         reservation_guard,
                     )
                     .await?;
+                if target_stage == TicketStage::InProgress {
+                    self.rearm_default_actor_on_enter_in_progress(linear_issue_id);
+                }
                 drop(issue_guard);
                 for evicted in outcome.evicted {
                     self.delete_evicted_outbox_if_still_absent(&evicted).await;
@@ -921,25 +943,11 @@ where
             return Ok(InboundSyncOutcome::IgnoredNonIssue);
         }
 
-        if event.has_server_timestamp {
-            let is_stale = {
-                let state = self.state.lock().expect("lock sync state");
-                state
-                    .last_applied_updated_at
-                    .get(&event.entity_id)
-                    .is_some_and(|&last| event.updated_at < last)
-                    || state
-                        .pending_local_repairs
-                        .get(&event.entity_id)
-                        .and_then(|r| r.pushed_updated_at)
-                        .is_some_and(|ts| event.updated_at < ts)
-            };
-            if is_stale {
-                return Ok(InboundSyncOutcome::IgnoredStaleEvent {
-                    linear_issue_id: event.entity_id.clone(),
-                    event_updated_at: event.updated_at,
-                });
-            }
+        if self.is_event_stale(event) {
+            return Ok(InboundSyncOutcome::IgnoredStaleEvent {
+                linear_issue_id: event.entity_id.clone(),
+                event_updated_at: event.updated_at,
+            });
         }
 
         let mut snapshot = event.issue.clone();
@@ -1178,6 +1186,9 @@ where
             let _ = self
                 .apply_metadata_updates(&org_id, &ticket.id, &ticket, &snapshot)
                 .await?;
+            if !defer_assignment_update {
+                self.rearm_default_actor_from_snapshot(&event.entity_id, &snapshot);
+            }
             if event.has_server_timestamp {
                 let mut state = self.state.lock().expect("lock sync state");
                 record_applied_timestamp(
@@ -1276,8 +1287,12 @@ where
             }
         }
 
-        if !defer_assignment_update && reassignment_reason.is_some() {
-            self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
+        if !defer_assignment_update {
+            if reassignment_reason.is_some() {
+                self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
+            } else {
+                self.rearm_default_actor_from_snapshot(&event.entity_id, &snapshot);
+            }
         }
 
         if event.has_server_timestamp {
@@ -1416,21 +1431,101 @@ where
         }
     }
 
+    pub(crate) fn is_event_stale(&self, event: &NormalizedLinearEvent) -> bool {
+        if !event.has_server_timestamp {
+            return false;
+        }
+        let state = self.state.lock().expect("lock sync state");
+        state
+            .last_applied_updated_at
+            .get(&event.entity_id)
+            .is_some_and(|&last| event.updated_at < last)
+            || state
+                .pending_local_repairs
+                .get(&event.entity_id)
+                .and_then(|r| r.pushed_updated_at)
+                .is_some_and(|ts| event.updated_at < ts)
+            || state
+                .echo_cache
+                .is_older_than_confirmed(&event.entity_id, event.updated_at)
+    }
+
     pub(crate) fn update_assignment_expectation_from_snapshot(
         &self,
         linear_issue_id: &str,
         snapshot: &LinearIssueEventSnapshot,
     ) {
         let mut state = self.state.lock().expect("lock sync state");
+        let existing = state.expected_assignments.get(linear_issue_id);
+        let delegate_enforced = existing.map_or(self.config.dispatch_actor_id.is_some(), |exp| {
+            exp.expected_delegate_id.is_some()
+        });
+        let assignee_enforced = existing.is_some_and(|exp| exp.expected_assignee_id.is_some());
+
+        if !delegate_enforced && !assignee_enforced {
+            return;
+        }
+
         let entry = state
             .expected_assignments
             .entry(linear_issue_id.to_string())
             .or_default();
-        if snapshot.has_delegate_field {
+        if snapshot.has_delegate_field && delegate_enforced {
             entry.expected_delegate_id = snapshot.delegate_id.clone();
         }
-        if snapshot.has_assignee_field {
+        if snapshot.has_assignee_field && assignee_enforced {
             entry.expected_assignee_id = snapshot.assignee_id.clone();
+        }
+    }
+
+    pub(crate) fn rearm_default_actor_on_enter_in_progress(&self, linear_issue_id: &str) {
+        let Some(ref actor_id) = self.config.dispatch_actor_id else {
+            return;
+        };
+        let mut state = self.state.lock().expect("lock sync state");
+        let should_remove = match state.expected_assignments.get_mut(linear_issue_id) {
+            Some(exp) if exp.expected_delegate_id.is_none() => {
+                if exp.expected_assignee_id.is_none() {
+                    true
+                } else {
+                    exp.expected_delegate_id = Some(actor_id.clone());
+                    false
+                }
+            }
+            _ => false,
+        };
+        if should_remove {
+            state.expected_assignments.remove(linear_issue_id);
+        }
+    }
+
+    pub(crate) fn rearm_default_actor_from_snapshot(
+        &self,
+        linear_issue_id: &str,
+        snapshot: &LinearIssueEventSnapshot,
+    ) {
+        let Some(ref actor_id) = self.config.dispatch_actor_id else {
+            return;
+        };
+        if !snapshot.has_delegate_field
+            || snapshot.delegate_id.as_deref() != Some(actor_id.as_str())
+        {
+            return;
+        }
+        let mut state = self.state.lock().expect("lock sync state");
+        let should_remove = match state.expected_assignments.get_mut(linear_issue_id) {
+            Some(exp) if exp.expected_delegate_id.is_none() => {
+                if exp.expected_assignee_id.is_none() {
+                    true
+                } else {
+                    exp.expected_delegate_id = Some(actor_id.clone());
+                    false
+                }
+            }
+            _ => false,
+        };
+        if should_remove {
+            state.expected_assignments.remove(linear_issue_id);
         }
     }
 
@@ -1467,6 +1562,9 @@ where
             let mut state = self.state.lock().expect("lock sync state");
             let prev = state.health;
             state.health = next;
+            if next == SyncHealth::Degraded {
+                state.degraded_epoch = state.degraded_epoch.wrapping_add(1);
+            }
             prev
         };
         if previous != next {

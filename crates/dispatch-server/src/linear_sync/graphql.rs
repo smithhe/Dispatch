@@ -281,7 +281,7 @@ impl ReqwestLinearGraphqlClient {
         Ok(self)
     }
 
-    async fn post_graphql(
+    async fn post_graphql_raw(
         &self,
         query: &str,
         variables: Value,
@@ -353,7 +353,15 @@ impl ReqwestLinearGraphqlClient {
                 self.auth.raw_secret(),
             ))
         })?;
+        Ok(parsed)
+    }
 
+    async fn post_graphql(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<Value, LinearBidirectionalError> {
+        let parsed = self.post_graphql_raw(query, variables).await?;
         let errors = extract_graphql_errors(&parsed, self.auth.raw_secret());
         if !errors.is_empty() {
             return Err(LinearSyncError::GraphQl(errors.join("; ")).into());
@@ -505,15 +513,9 @@ impl LinearGraphqlClient for ReqwestLinearGraphqlClient {
         linear_issue_id: &str,
     ) -> Result<Option<LinearIssueSnapshot>, LinearBidirectionalError> {
         let body = self
-            .post_graphql(ISSUE_GET_QUERY, json!({ "id": linear_issue_id }))
+            .post_graphql_raw(ISSUE_GET_QUERY, json!({ "id": linear_issue_id }))
             .await?;
-        let Some(issue) = body.pointer("/data/issue") else {
-            return Ok(None);
-        };
-        if issue.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(parse_issue_snapshot(issue)?))
+        parse_get_issue_response(&body, linear_issue_id, self.auth.raw_secret())
     }
 
     async fn fetch_catchup_issues(
@@ -612,6 +614,49 @@ fn parse_issue_snapshot(node: &Value) -> Result<LinearIssueSnapshot, LinearSyncE
     })
 }
 
+fn is_linear_entity_not_found_error(err: &Value) -> bool {
+    if let Some(ext_type) = err.pointer("/extensions/type").and_then(Value::as_str)
+        && ext_type.eq_ignore_ascii_case("EntityNotFound")
+    {
+        return true;
+    }
+    if let Some(ext_code) = err.pointer("/extensions/code").and_then(Value::as_str)
+        && ext_code.eq_ignore_ascii_case("ENTITY_NOT_FOUND")
+    {
+        return true;
+    }
+    err.get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|msg| msg.to_ascii_lowercase().contains("entity not found"))
+}
+
+fn parse_get_issue_response(
+    body: &Value,
+    linear_issue_id: &str,
+    secret: &str,
+) -> Result<Option<LinearIssueSnapshot>, LinearBidirectionalError> {
+    if let Some(errs) = body.get("errors").and_then(Value::as_array)
+        && !errs.is_empty()
+    {
+        if errs.iter().all(is_linear_entity_not_found_error) {
+            return Ok(None);
+        }
+        let messages = extract_graphql_errors(body, secret);
+        return Err(LinearSyncError::GraphQl(messages.join("; ")).into());
+    }
+
+    let Some(issue) = body.pointer("/data/issue") else {
+        return Err(LinearSyncError::Decode(format!(
+            "get_issue response missing `/data/issue` for `{linear_issue_id}`"
+        ))
+        .into());
+    };
+    if issue.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(parse_issue_snapshot(issue)?))
+}
+
 fn extract_graphql_errors(body: &Value, secret: &str) -> Vec<String> {
     body.get("errors")
         .and_then(Value::as_array)
@@ -681,5 +726,98 @@ fn truncate_snippet(input: &str, max_chars: usize) -> String {
         format!("{snippet}...")
     } else {
         snippet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_get_issue_response_returns_none_for_explicit_null_issue() {
+        let body = json!({ "data": { "issue": null } });
+        let parsed = parse_get_issue_response(&body, "lin-1", "secret").expect("valid null");
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn parse_get_issue_response_rejects_missing_data_or_issue_field() {
+        for body in [json!({}), json!({ "data": {} }), json!({ "data": null })] {
+            let err = parse_get_issue_response(&body, "lin-1", "secret")
+                .expect_err("malformed payload must fail decode");
+            assert!(
+                matches!(
+                    err,
+                    LinearBidirectionalError::Transport(LinearSyncError::Decode(_))
+                ),
+                "expected Decode error for {body}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_get_issue_response_maps_linear_entity_not_found_errors_to_none() {
+        let payloads = [
+            json!({
+                "errors": [{
+                    "message": "Entity not found: Issue",
+                    "extensions": { "type": "EntityNotFound" }
+                }],
+                "data": null
+            }),
+            json!({
+                "errors": [{
+                    "message": "Could not locate issue",
+                    "extensions": { "code": "ENTITY_NOT_FOUND" }
+                }]
+            }),
+            json!({
+                "errors": [{
+                    "message": "Entity not found"
+                }],
+                "data": { "issue": null }
+            }),
+        ];
+
+        for body in payloads {
+            let parsed =
+                parse_get_issue_response(&body, "lin-1", "secret").expect("not-found maps to None");
+            assert!(parsed.is_none(), "expected None for {body}");
+        }
+    }
+
+    #[test]
+    fn parse_get_issue_response_returns_graphql_error_for_other_or_mixed_errors() {
+        let payloads = [
+            json!({
+                "errors": [{
+                    "message": "Rate limit exceeded",
+                    "extensions": { "code": "RATELIMITED" }
+                }]
+            }),
+            json!({
+                "errors": [
+                    {
+                        "message": "Entity not found: Issue",
+                        "extensions": { "type": "EntityNotFound" }
+                    },
+                    {
+                        "message": "Internal server error"
+                    }
+                ]
+            }),
+        ];
+
+        for body in payloads {
+            let err = parse_get_issue_response(&body, "lin-1", "secret")
+                .expect_err("non-not-found GraphQL errors must remain errors");
+            assert!(
+                matches!(
+                    err,
+                    LinearBidirectionalError::Transport(LinearSyncError::GraphQl(_))
+                ),
+                "expected GraphQl error for {body}, got {err:?}"
+            );
+        }
     }
 }

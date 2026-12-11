@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{OrgId, TicketId, TicketStage};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::linear_subscriptions::{EventSource, NormalizedLinearEvent, ResourceKind};
 
@@ -98,6 +99,61 @@ impl Drop for OutageReconcilePinGuard {
     }
 }
 
+struct ReconcilingHealthGuard {
+    state: Arc<Mutex<EngineRuntimeState>>,
+    notifications_tx: Option<mpsc::Sender<SyncNotification>>,
+    disarmed: bool,
+}
+
+impl ReconcilingHealthGuard {
+    fn new(
+        state: Arc<Mutex<EngineRuntimeState>>,
+        notifications_tx: Option<mpsc::Sender<SyncNotification>>,
+    ) -> Self {
+        Self {
+            state,
+            notifications_tx,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ReconcilingHealthGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let transitioned = if let Ok(mut state) = self.state.lock() {
+            if state.health == SyncHealth::Reconciling {
+                state.health = SyncHealth::Degraded;
+                state.degraded_epoch = state.degraded_epoch.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if transitioned
+            && let Some(ref tx) = self.notifications_tx
+            && let Err(err) = tx.try_send(SyncNotification::HealthChanged {
+                previous: SyncHealth::Reconciling,
+                current: SyncHealth::Degraded,
+                reason: "reconciliation cancelled".to_string(),
+            })
+        {
+            tracing::warn!(
+                error = %err,
+                "dropping Linear sync notification (channel full or closed)"
+            );
+        }
+    }
+}
+
 impl<G, S> LinearSyncEngine<G, S>
 where
     G: LinearGraphqlClient,
@@ -115,14 +171,30 @@ where
         since_override: Option<DateTime<Utc>>,
     ) -> Result<ReconciliationReport, LinearBidirectionalError> {
         let _reconcile_guard = self.reconcile_lock.lock().await;
-        self.transition_health(
-            SyncHealth::Reconciling,
-            "Linear reconnected; starting catch-up and outbound reconciliation".to_string(),
-        );
+        let (previous_health, start_epoch) = {
+            let mut state = self.state.lock().expect("lock sync state");
+            let prev = state.health;
+            state.health = SyncHealth::Reconciling;
+            (prev, state.degraded_epoch)
+        };
+        if previous_health != SyncHealth::Reconciling {
+            self.notify(SyncNotification::HealthChanged {
+                previous: previous_health,
+                current: SyncHealth::Reconciling,
+                reason: "Linear reconnected; starting catch-up and outbound reconciliation"
+                    .to_string(),
+            });
+        }
+        let mut health_guard =
+            ReconcilingHealthGuard::new(Arc::clone(&self.state), self.notifications_tx.clone());
 
-        match self.reconcile_inner(since_override).await {
-            Ok(report) => Ok(report),
+        match self.reconcile_inner(since_override, start_epoch).await {
+            Ok(report) => {
+                health_guard.disarm();
+                Ok(report)
+            }
             Err(err) => {
+                health_guard.disarm();
                 // Never leave health wedged in `Reconciling` on any error path.
                 self.transition_health(
                     SyncHealth::Degraded,
@@ -136,6 +208,7 @@ where
     async fn reconcile_inner(
         &self,
         since_override: Option<DateTime<Utc>>,
+        start_epoch: u64,
     ) -> Result<ReconciliationReport, LinearBidirectionalError> {
         // Reconcile pending local repairs BEFORE fetching catch-up issues so any diverged remote
         // state advances `last_applied_updated_at` ahead of catch-up and pre-divergence snapshots
@@ -190,16 +263,22 @@ where
                     notified.as_mut().enable();
                     None
                 } else {
-                    let prev = state.health;
-                    state.health = SyncHealth::Healthy;
-                    drop(state);
-                    if prev != SyncHealth::Healthy {
-                        self.notify(SyncNotification::HealthChanged {
-                            previous: prev,
-                            current: SyncHealth::Healthy,
-                            reason: "Linear catch-up and outbound reconciliation complete"
-                                .to_string(),
-                        });
+                    if state.health == SyncHealth::Reconciling
+                        && state.degraded_epoch == start_epoch
+                    {
+                        let prev = state.health;
+                        state.health = SyncHealth::Healthy;
+                        drop(state);
+                        if prev != SyncHealth::Healthy {
+                            self.notify(SyncNotification::HealthChanged {
+                                previous: prev,
+                                current: SyncHealth::Healthy,
+                                reason: "Linear catch-up and outbound reconciliation complete"
+                                    .to_string(),
+                            });
+                        }
+                    } else {
+                        state.health = SyncHealth::Degraded;
                     }
                     break;
                 }
@@ -557,6 +636,7 @@ where
 
         // 3. Already converged remotely to our target state without any assignment conflict.
         if remote.state_id.as_deref() == Some(mutation.target_linear_state_id.as_str()) {
+            self.rearm_default_actor_from_snapshot(&remote.id, &remote_snapshot);
             self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
                 .await?;
             report.outbound_already_converged = report.outbound_already_converged.saturating_add(1);
@@ -700,6 +780,9 @@ where
             return Ok(());
         }
         let _issue_guard = self.lock_issue(&event.entity_id).await;
+        if self.is_event_stale(event) {
+            return Ok(());
+        }
 
         let buffered_match = {
             let mut state = self.state.lock().expect("lock sync state");
@@ -745,10 +828,12 @@ where
 
             if reassignment.is_none() {
                 if mapped_stage == buffered_mut.expected_prior_stage {
+                    self.rearm_default_actor_from_snapshot(&event.entity_id, snap);
                     // Pre-outage state caught in overlap window: let outbound flush push target.
                     return Ok(());
                 }
                 if mapped_stage == Some(buffered_mut.target_stage) {
+                    self.rearm_default_actor_from_snapshot(&event.entity_id, snap);
                     self.complete_buffered_ticket(&buffered_mut.org_id, &buffered_mut.ticket_id)
                         .await?;
                     report.outbound_already_converged =
@@ -760,6 +845,7 @@ where
             // External conflict during outage: apply inbound conflict & stop FIRST, then remove
             // the buffered mutation so a transient DB error never drops the outbox entry or stop.
             let mut stop = match self.handle_inbound_event_locked(event, true).await? {
+                InboundSyncOutcome::IgnoredStaleEvent { .. } => return Ok(()),
                 InboundSyncOutcome::Applied { external_stop, .. } => {
                     report.inbound_applied = report.inbound_applied.saturating_add(1);
                     external_stop

@@ -573,7 +573,12 @@ impl EchoSuppressionCache {
             return EchoMatchResult::External;
         };
 
-        // 1. Check whether the event matches any active (unexpired) outbound write's target state.
+        // 1. Check whether the event matches an active (unexpired) outbound write's target state.
+        //    When the inbound event lacks a server timestamp OR a marker has no confirmed
+        //    `server_updated_at`, ONLY allow matching against the latest active marker
+        //    (`markers.back()`) so superseded historical stages cannot falsely suppress a genuine
+        //    external revert (e.g. `InProgress -> Ready`) as `Echo`.
+        let latest_seq = markers.back().map(|m| m.seq);
         let matches_own_write = markers.iter().rev().any(|marker| {
             if now.saturating_duration_since(marker.recorded_at) >= self.ttl {
                 return false;
@@ -583,7 +588,7 @@ impl EchoSuppressionCache {
             }
             match marker.server_updated_at {
                 Some(expected_ts) if has_server_timestamp => event_updated_at <= expected_ts,
-                _ => true,
+                _ => Some(marker.seq) == latest_seq,
             }
         });
         if matches_own_write {
@@ -606,6 +611,24 @@ impl EchoSuppressionCache {
         }
 
         EchoMatchResult::External
+    }
+
+    /// Returns `true` when `event_updated_at` is strictly older than an unexpired confirmed
+    /// outbound write marker for `linear_issue_id`.
+    pub fn is_older_than_confirmed(
+        &self,
+        linear_issue_id: &str,
+        event_updated_at: DateTime<Utc>,
+    ) -> bool {
+        let now = Instant::now();
+        self.by_issue.get(linear_issue_id).is_some_and(|markers| {
+            markers.iter().any(|marker| {
+                now.saturating_duration_since(marker.recorded_at) < self.ttl
+                    && marker
+                        .server_updated_at
+                        .is_some_and(|expected_ts| event_updated_at < expected_ts)
+            })
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -859,6 +882,61 @@ mod tests {
                 t2,
                 true,
                 start + Duration::from_secs(35)
+            ),
+            EchoMatchResult::External
+        );
+
+        // Untimestamped external revert (`InProgress -> Ready`) after `Ready -> InProgress` MUST
+        // NOT match the superseded historical `st-ready` marker!
+        let mut revert_cache = EchoSuppressionCache::new(16, Duration::from_secs(30));
+        let r1 = revert_cache.record_pending_at("iss-2", "st-ready", start);
+        revert_cache.confirm("iss-2", r1, Some(t1));
+        let r2 = revert_cache.record_pending_at(
+            "iss-2",
+            "st-in-progress",
+            start + Duration::from_secs(1),
+        );
+        revert_cache.confirm("iss-2", r2, Some(t2));
+        assert_eq!(
+            revert_cache.check_echo_at(
+                "iss-2",
+                "st-ready",
+                t3,
+                false,
+                start + Duration::from_secs(2)
+            ),
+            EchoMatchResult::External
+        );
+        // Latest marker (`st-in-progress`) still matches untimestamped echoes.
+        assert_eq!(
+            revert_cache.check_echo_at(
+                "iss-2",
+                "st-in-progress",
+                t3,
+                false,
+                start + Duration::from_secs(2)
+            ),
+            EchoMatchResult::Echo
+        );
+
+        // Earlier `st-ready` push returning `updated_at: None` followed by `st-in-progress` at t2:
+        // timestamped external revert `st-ready` at t3 > t2 MUST be External (not Echo)!
+        let mut null_ts_cache = EchoSuppressionCache::new(16, Duration::from_secs(30));
+        let n1 = null_ts_cache.record_pending_at("iss-3", "st-ready", start);
+        null_ts_cache.confirm("iss-3", n1, None);
+        let n2 = null_ts_cache.record_pending_at(
+            "iss-3",
+            "st-in-progress",
+            start + Duration::from_secs(1),
+        );
+        null_ts_cache.confirm("iss-3", n2, Some(t2));
+        assert_eq!(
+            null_ts_cache.check_echo_at(
+                "iss-3",
+                "st-ready",
+                t3,
+                true,
+                start + Duration::from_secs(2)
             ),
             EchoMatchResult::External
         );
