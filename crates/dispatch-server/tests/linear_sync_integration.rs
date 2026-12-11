@@ -4067,10 +4067,34 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             .get_ticket_stop(&org, &tkt_live_untracked.id)
             .is_some()
     );
+    // Keep mock Linear remote in sync with the live reassignment and drain scenario 5 before scenario 6.
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-live-untracked".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("human-delegate-91".into()),
+        title: Some("Live Untracked".into()),
+        description: None,
+        updated_at: t5,
+    });
+    let rec5 = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("reconcile scenario 5");
+    assert_eq!(rec5.conflicts.len(), 1);
+    assert!(matches!(
+        rec5.conflicts[0].reason,
+        OutageConflictReason::AssignmentReassigned { .. }
+    ));
+    assert_eq!(engine.buffered_outbound_count(), 0);
 
     // 6. Buffered `Ready -> InProgress` outage transition (with active execution, `delegate_id:
     //    None`, and `config.dispatch_actor_id` set) MUST NOT anchor `expected_assignments` or
-    //    falsely trigger `DelegateReassigned` on a live inbound event or reconnect conflict!
+    //    falsely trigger `DelegateReassigned` on a live inbound event or reconnect!
     let tkt_ready_inprog = make_ticket(
         &org,
         "tkt_r8_ready_ip",
@@ -4151,6 +4175,30 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             .get_ticket_stop(&org, &tkt_ready_inprog.id)
             .is_none(),
         "buffered Ready -> InProgress with delegate: None must NOT falsely stop"
+    );
+
+    // Reconnect MUST flush `lin-r8-ready-ip` to `st-in-progress` with zero `AssignmentReassigned`
+    // conflicts, proving `expected_assignments` was never anchored.
+    let rec6 = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("reconcile scenario 6");
+    assert_eq!(rec6.conflicts.len(), 0);
+    assert_eq!(rec6.outbound_flushed, 1);
+    assert_eq!(engine.health(), SyncHealth::Healthy);
+    assert_eq!(engine.buffered_outbound_count(), 0);
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-r8-ready-ip")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-in-progress")
+    );
+    assert!(
+        mem_store
+            .get_ticket_stop(&org, &tkt_ready_inprog.id)
+            .is_none()
     );
 }
 
