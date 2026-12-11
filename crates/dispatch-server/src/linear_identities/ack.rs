@@ -136,16 +136,13 @@ pub enum AgentSessionAckOutcome {
 struct LatestSessionPromptEntry {
     prompt_hash: [u8; 32],
     leader_id: u64,
-    updated_at: DateTime<Utc>,
-    from_update_fallback: bool,
     seen_at: Instant,
     seq: u64,
 }
 
 /// Bounded cache storing ONLY the most recently acknowledged prompt hash per `(org_id, session_id)`
-/// so unchanged persisted prompts on `agentSessionUpdated` echoes (and trailing dual-stream
-/// `created`/`prompted` duplicates for the exact same `(prompt_hash, updated_at)`) are suppressed
-/// while legitimate `A -> B -> A` prompt sequences within the TTL still ack normally.
+/// so unchanged persisted prompts on `agentSessionUpdated` echoes are suppressed while legitimate
+/// `A -> B -> A` prompt sequences within the TTL still ack normally.
 struct LatestSessionPromptCache {
     max_entries: usize,
     ttl: Duration,
@@ -178,20 +175,12 @@ impl LatestSessionPromptCache {
         })
     }
 
-    fn matches_trailing_dual_stream(
-        &mut self,
-        session_key: &str,
-        prompt_hash: [u8; 32],
-        updated_at: DateTime<Utc>,
-        now: Instant,
-    ) -> bool {
+    fn latest_leader_id(&mut self, session_key: &str, now: Instant) -> Option<u64> {
         self.evict_expired(now);
-        self.entries.get(session_key).is_some_and(|entry| {
-            entry.from_update_fallback
-                && entry.prompt_hash == prompt_hash
-                && entry.updated_at == updated_at
-                && now.saturating_duration_since(entry.seen_at) < self.ttl
-        })
+        self.entries
+            .get(session_key)
+            .filter(|entry| now.saturating_duration_since(entry.seen_at) < self.ttl)
+            .map(|entry| entry.leader_id)
     }
 
     /// Updates the latest acknowledged prompt hash for `session_key` only if `leader_id` is at
@@ -202,8 +191,6 @@ impl LatestSessionPromptCache {
         session_key: String,
         prompt_hash: [u8; 32],
         leader_id: u64,
-        updated_at: DateTime<Utc>,
-        from_update_fallback: bool,
         now: Instant,
     ) {
         self.evict_expired(now);
@@ -237,8 +224,6 @@ impl LatestSessionPromptCache {
             LatestSessionPromptEntry {
                 prompt_hash,
                 leader_id,
-                updated_at,
-                from_update_fallback,
                 seen_at: now,
                 seq,
             },
@@ -275,14 +260,31 @@ struct InFlightPromptLeader {
     rx: watch::Receiver<Option<bool>>,
 }
 
-type InFlightPromptMap = HashMap<(String, [u8; 32]), InFlightPromptLeader>;
+type InFlightPromptMap = HashMap<(String, [u8; 32]), Vec<InFlightPromptLeader>>;
 
 struct AckDedupeState {
     completed: DedupeCache,
+    completed_update_twins: DedupeCache,
     latest_prompts: LatestSessionPromptCache,
     in_flight: HashMap<String, watch::Receiver<Option<bool>>>,
     in_flight_prompts: InFlightPromptMap,
     next_leader_id: u64,
+}
+
+fn dual_stream_twin_key(
+    session_key: &str,
+    prompt_hash: [u8; 32],
+    updated_at: DateTime<Utc>,
+) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in prompt_hash {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!(
+        "{session_key}:{hex}:{}",
+        updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    )
 }
 
 struct InFlightGuard {
@@ -304,21 +306,25 @@ impl InFlightGuard {
             guard.in_flight.remove(&self.event_key);
             if let Some(hash) = self.prompt_hash {
                 let pkey = (self.session_key.clone(), hash);
-                if guard
-                    .in_flight_prompts
-                    .get(&pkey)
-                    .is_some_and(|leader| leader.leader_id == self.leader_id)
-                {
-                    guard.in_flight_prompts.remove(&pkey);
+                if let Some(leaders) = guard.in_flight_prompts.get_mut(&pkey) {
+                    leaders.retain(|leader| leader.leader_id != self.leader_id);
+                    if leaders.is_empty() {
+                        guard.in_flight_prompts.remove(&pkey);
+                    }
                 }
                 guard.latest_prompts.set_latest(
                     self.session_key.clone(),
                     hash,
                     self.leader_id,
-                    self.event_updated_at,
-                    self.from_update_fallback,
                     Instant::now(),
                 );
+                if self.from_update_fallback {
+                    guard.completed_update_twins.record(dual_stream_twin_key(
+                        &self.session_key,
+                        hash,
+                        self.event_updated_at,
+                    ));
+                }
             }
             guard.completed.record(self.event_key.clone());
         }
@@ -336,12 +342,11 @@ impl Drop for InFlightGuard {
                 guard.in_flight.remove(&self.event_key);
                 if let Some(hash) = self.prompt_hash {
                     let pkey = (self.session_key.clone(), hash);
-                    if guard
-                        .in_flight_prompts
-                        .get(&pkey)
-                        .is_some_and(|leader| leader.leader_id == self.leader_id)
-                    {
-                        guard.in_flight_prompts.remove(&pkey);
+                    if let Some(leaders) = guard.in_flight_prompts.get_mut(&pkey) {
+                        leaders.retain(|leader| leader.leader_id != self.leader_id);
+                        if leaders.is_empty() {
+                            guard.in_flight_prompts.remove(&pkey);
+                        }
                     }
                 }
             }
@@ -382,6 +387,10 @@ impl AgentSessionAckService {
         config.validate()?;
         let dedupe = Arc::new(Mutex::new(AckDedupeState {
             completed: DedupeCache::new(config.ack_dedupe_capacity, config.ack_dedupe_ttl),
+            completed_update_twins: DedupeCache::new(
+                config.ack_dedupe_capacity,
+                config.ack_dedupe_ttl,
+            ),
             latest_prompts: LatestSessionPromptCache::new(
                 config.ack_dedupe_capacity,
                 config.ack_dedupe_ttl,
@@ -656,8 +665,9 @@ impl AgentSessionAckService {
         // recently acknowledged prompt matches this event's prompt (allowing `A -> B -> A` while
         // suppressing `updatedAt` echoes carrying the unchanged persisted prompt).
         // Conversely, for a trailing `created`/`prompted` event arriving after an `update`
-        // fallback already committed for the exact same `(prompt_hash, updated_at)`, suppress the
-        // dual-stream duplicate and record `event_key` in `completed`.
+        // fallback already committed for the exact same `(session_key, prompt_hash, updated_at)`
+        // (even if a newer turn has since advanced `latest_prompts`), suppress the dual-stream
+        // duplicate and record `event_key` in `completed`.
         if let Some(hash) = prompt_hash {
             if is_update_fallback {
                 if guard
@@ -667,32 +677,42 @@ impl AgentSessionAckService {
                     guard.completed.record(event_key.to_string());
                     return LeadershipAcquisition::AlreadyCompleted;
                 }
-            } else if guard.latest_prompts.matches_trailing_dual_stream(
-                session_key,
-                hash,
-                event_updated_at,
-                now,
-            ) {
-                guard.completed.record(event_key.to_string());
-                return LeadershipAcquisition::AlreadyCompleted;
+            } else {
+                let twin_key = dual_stream_twin_key(session_key, hash, event_updated_at);
+                if guard.completed_update_twins.contains_at(&twin_key, now) {
+                    guard.completed.record(event_key.to_string());
+                    return LeadershipAcquisition::AlreadyCompleted;
+                }
             }
         }
         if let Some(rx) = guard.in_flight.get(event_key) {
             return LeadershipAcquisition::WaitForLeader(rx.clone());
         }
-        // Scope in-flight prompt coalescing strictly to dual-stream duplicates (at least one side
-        // is an `update` fallback — and when a trailing `created`/`prompted` follows an in-flight
-        // `update`, require matching `updated_at`) so distinct overlapping `prompted` turns with
-        // identical text are never collapsed onto a stale leader.
-        if let Some(hash) = prompt_hash
-            && let Some(leader) = guard
+        // Scope in-flight prompt coalescing strictly to dual-stream duplicates across all active
+        // leaders for `(session_key, prompt_hash)`:
+        // - `is_update_fallback` coalesces only onto a non-superseded active leader (so an `A ->
+        //   B -> A` update fallback never collapses onto an older in-flight `A#1` once `B#2` has
+        //   committed to `latest_prompts`).
+        // - a trailing `created`/`prompted` coalesces only onto an active `update`-fallback leader
+        //   with the exact same `updated_at`.
+        if let Some(hash) = prompt_hash {
+            let latest_leader_id = if is_update_fallback {
+                guard.latest_prompts.latest_leader_id(session_key, now)
+            } else {
+                None
+            };
+            if let Some(leaders) = guard
                 .in_flight_prompts
                 .get(&(session_key.to_string(), hash))
-        {
-            let is_dual_stream_dup = is_update_fallback
-                || (leader.from_update_fallback && leader.updated_at == event_updated_at);
-            if is_dual_stream_dup {
-                return LeadershipAcquisition::WaitForLeader(leader.rx.clone());
+                && let Some(matched) = leaders.iter().rev().find(|leader| {
+                    if is_update_fallback {
+                        latest_leader_id.is_none_or(|latest_id| latest_id <= leader.leader_id)
+                    } else {
+                        leader.from_update_fallback && leader.updated_at == event_updated_at
+                    }
+                })
+            {
+                return LeadershipAcquisition::WaitForLeader(matched.rx.clone());
             }
         }
         guard.next_leader_id = guard.next_leader_id.saturating_add(1);
@@ -700,15 +720,16 @@ impl AgentSessionAckService {
         let (tx, rx) = watch::channel(None);
         guard.in_flight.insert(event_key.to_string(), rx.clone());
         if let Some(hash) = prompt_hash {
-            guard.in_flight_prompts.insert(
-                (session_key.to_string(), hash),
-                InFlightPromptLeader {
+            guard
+                .in_flight_prompts
+                .entry((session_key.to_string(), hash))
+                .or_default()
+                .push(InFlightPromptLeader {
                     leader_id,
                     updated_at: event_updated_at,
                     from_update_fallback: is_update_fallback,
                     rx,
-                },
-            );
+                });
         }
         LeadershipAcquisition::Acquired(InFlightGuard {
             state: Arc::clone(&self.dedupe),

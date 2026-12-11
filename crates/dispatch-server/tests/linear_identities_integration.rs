@@ -2708,3 +2708,243 @@ async fn round4_non_prompt_short_circuit_ack_dual_stream_and_oauth_clock() {
         "lin_oauth_r4_future_clock_refreshed"
     );
 }
+
+#[tokio::test]
+async fn round5_multi_leader_coalescing_superseded_guard_and_envelope_precedence() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let planner = AgentId::new("agent_planner").unwrap();
+
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: planner.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-planner".into(),
+            linear_actor_id: "lin-actor-planner".into(),
+            oauth_client_id: "client-planner".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_planner_token"),
+                None,
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::hours(1)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let ack_svc = AgentSessionAckService::new(
+        cfg,
+        registry,
+        token_store,
+        oauth_client,
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+
+    let make_session_evt =
+        |session_id: &str, dedupe: &str, action: &str, prompt: Option<&str>, ts| {
+            NormalizedLinearEvent {
+                dedupe_key: dedupe.into(),
+                resource: ResourceKind::AgentSession,
+                action: action.into(),
+                entity_id: session_id.into(),
+                created_at: Some(ts),
+                updated_at: ts,
+                has_server_timestamp: true,
+                has_updated_at: true,
+                observed_at: ts,
+                source: EventSource::Subscription,
+                field_shape: vec!["id".into()],
+                issue: None,
+                comment: None,
+                agent_session: Some(LinearAgentSessionEventSnapshot {
+                    issue_id: Some("lin-issue-1".into()),
+                    app_user_id: Some("lin-actor-planner".into()),
+                    actor_id: None,
+                    status: Some("active".into()),
+                    prompt_body: prompt.map(str::to_string),
+                    assignee_id: None,
+                    delegate_id: None,
+                }),
+            }
+        };
+
+    // 1. Multi-leader `in_flight_prompts`: `U1` (`update`, t1, slow) is in flight, `P2`
+    //    (`prompted`, t2 != t1) acquires its own leader without overwriting `U1`, and trailing
+    //    dual-stream twin `P1` (`prompted`, t1) STILL coalesces onto `U1`.
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(120));
+    let t1 = Utc::now();
+    let t2 = t1 + ChronoDuration::seconds(2);
+    let u1 = make_session_evt("as-multi-leader", "k-ml-u1", "update", Some("retry"), t1);
+    let p2 = make_session_evt("as-multi-leader", "k-ml-p2", "prompted", Some("retry"), t2);
+    let p1 = make_session_evt("as-multi-leader", "k-ml-p1", "prompted", Some("retry"), t1);
+    let su1 = ack_svc.clone();
+    let sp2 = ack_svc.clone();
+    let sp1 = ack_svc.clone();
+    let ou1 = org.clone();
+    let op2 = org.clone();
+    let op1 = org.clone();
+    let (ru1, rp2, rp1) = tokio::join!(
+        async move { su1.handle_event(&ou1, &u1).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            sp2.handle_event(&op2, &p2).await
+        },
+        async move {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            sp1.handle_event(&op1, &p1).await
+        },
+    );
+    assert!(matches!(ru1.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(matches!(rp2.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(
+        matches!(
+            rp1.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "trailing twin P1(t1) must still coalesce onto in-flight U1(t1) even after P2(t2) joined"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+
+    // 2. Superseded-leader guard: `A#1` (slow) is in flight, `B#2` (fast) commits to
+    //    `latest_prompts`, and `A#3` arrives via `update` fallback while `A#1` is still in flight.
+    //    `A#3` MUST NOT coalesce onto stale `A#1` and must ack independently.
+    state.graphql_requests.lock().unwrap().clear();
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(120));
+    let t_sup = Utc::now();
+    let a1 = make_session_evt(
+        "as-superseded",
+        "k-sup-a1",
+        "prompted",
+        Some("retry"),
+        t_sup,
+    );
+    let b2 = make_session_evt(
+        "as-superseded",
+        "k-sup-b2",
+        "prompted",
+        Some("continue"),
+        t_sup + ChronoDuration::seconds(1),
+    );
+    let a3 = make_session_evt(
+        "as-superseded",
+        "k-sup-a3",
+        "update",
+        Some("retry"),
+        t_sup + ChronoDuration::seconds(2),
+    );
+    let sa1 = ack_svc.clone();
+    let sb2 = ack_svc.clone();
+    let sa3 = ack_svc.clone();
+    let oa1 = org.clone();
+    let ob2 = org.clone();
+    let oa3 = org.clone();
+    let (ra1, rb2, ra3) = tokio::join!(
+        async move { sa1.handle_event(&oa1, &a1).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            sb2.handle_event(&ob2, &b2).await
+        },
+        async move {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            sa3.handle_event(&oa3, &a3).await
+        },
+    );
+    assert!(matches!(ra1.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(matches!(rb2.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(
+        matches!(ra3.unwrap(), AgentSessionAckOutcome::Acked(_)),
+        "update fallback A#3 after B#2 committed must NOT coalesce onto superseded in-flight A#1"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // 3. Delayed trailing dual-stream twin after `latest_prompts` has advanced to a newer turn:
+    //    `U1(deploy, t1)` commits, `P2(ship, t2)` commits and advances `latest_prompts`, then
+    //    delayed `P1(deploy, t1)` arrives — STILL suppressed via `completed_update_twins`.
+    state.graphql_requests.lock().unwrap().clear();
+    let td1 = Utc::now();
+    let td2 = td1 + ChronoDuration::seconds(3);
+    let du1 = make_session_evt("as-delayed-twin", "k-dt-u1", "update", Some("deploy"), td1);
+    let dp2 = make_session_evt("as-delayed-twin", "k-dt-p2", "prompted", Some("ship"), td2);
+    let dp1 = make_session_evt(
+        "as-delayed-twin",
+        "k-dt-p1",
+        "prompted",
+        Some("deploy"),
+        td1,
+    );
+    assert!(matches!(
+        ack_svc.handle_event(&org, &du1).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(matches!(
+        ack_svc.handle_event(&org, &dp2).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &dp1).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "delayed trailing prompted twin P1(t1) must still suppress after latest_prompts advanced"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+
+    // 4. Envelope-over-entity precedence: an explicit envelope prompt (`promptContext` or
+    //    `agentActivity.content.type == "prompt"`) MUST NOT be vetoed by a stale non-`prompt`
+    //    `agentActivity` sitting on the nested `data` entity node.
+    let now = Utc::now();
+    let env_over_stale_node = json!({
+        "data": {
+            "agentSessionEvent": {
+                "action": "prompted",
+                "type": "AgentSession",
+                "promptContext": "Fresh prompt on envelope",
+                "data": {
+                    "id": "as-env-precedence",
+                    "createdAt": now.to_rfc3339(),
+                    "updatedAt": now.to_rfc3339(),
+                    "status": "active",
+                    "appUser": { "id": "lin-actor-planner" },
+                    "agentActivity": {
+                        "content": {
+                            "type": "thought",
+                            "body": "Stale agent thought on entity node"
+                        }
+                    },
+                    "comment": { "body": "Initial comment" }
+                }
+            }
+        }
+    });
+    let extracted = extract_subscription_events("sub-env-prec", &env_over_stale_node, now);
+    assert_eq!(
+        extracted[0]
+            .agent_session
+            .as_ref()
+            .and_then(|s| s.prompt_body.as_deref()),
+        Some("Fresh prompt on envelope"),
+        "stale non-prompt activity on entity node must not veto explicit envelope prompt"
+    );
+}

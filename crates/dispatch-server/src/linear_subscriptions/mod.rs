@@ -728,20 +728,25 @@ pub(crate) fn extract_agent_session_event_snapshot_with_envelope(
     };
     let extract_comment_prompt =
         |val: &Value| -> Option<String> { non_empty(val.pointer("/comment/body")) };
-    // Short-circuit `prompt_body` to `None` whenever the envelope or entity explicitly carries a
-    // non-`prompt` `/agentActivity/content/type` (e.g. Dispatch's own `thought`/`response` ack) so
-    // it cannot fall through to the session's initial persisted `/comment/body`. Otherwise
-    // prioritize explicit event-level prompts ahead of `/comment/body`.
-    let prompt_body =
-        if envelope.is_some_and(is_non_prompt_activity) || is_non_prompt_activity(node) {
-            None
-        } else {
-            envelope
-                .and_then(extract_direct_prompt)
-                .or_else(|| extract_direct_prompt(node))
-                .or_else(|| envelope.and_then(extract_comment_prompt))
-                .or_else(|| extract_comment_prompt(node))
-        };
+    // Enforce envelope-over-entity precedence while short-circuiting non-`prompt` agent activities
+    // (`thought`, `response`, `action`, `error`, `elicitation`) to `None` so they cannot fall back
+    // to the session's initial persisted `/comment/body`:
+    // 1. If the outer envelope carries a non-`prompt` activity, short-circuit to `None`.
+    // 2. Otherwise, if the outer envelope carries an explicit direct prompt, use it even if `node`
+    //    holds a stale non-`prompt` activity.
+    // 3. Otherwise, if `node` carries a non-`prompt` activity, short-circuit to `None`.
+    // 4. Otherwise, fall back to `node` direct fields, then envelope/node `/comment/body`.
+    let prompt_body = if envelope.is_some_and(is_non_prompt_activity) {
+        None
+    } else if let Some(envelope_prompt) = envelope.and_then(extract_direct_prompt) {
+        Some(envelope_prompt)
+    } else if is_non_prompt_activity(node) {
+        None
+    } else {
+        extract_direct_prompt(node)
+            .or_else(|| envelope.and_then(extract_comment_prompt))
+            .or_else(|| extract_comment_prompt(node))
+    };
 
     Some(LinearAgentSessionEventSnapshot {
         issue_id: issue_obj
