@@ -3,9 +3,11 @@
 //! `AgentSession` acknowledgements.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
@@ -17,9 +19,10 @@ use dispatch_server::linear_identities::{
     AgentActivityKind, AgentAvailability, AgentIdentityEligibility, AgentIdentityGraphqlService,
     AgentRoutingAction, AgentSessionAckOutcome, AgentSessionAckService,
     InMemoryAgentAvailabilityProvider, InMemoryLinearAgentTokenStore, InMemoryLinearIdentityStore,
-    LinearAgentToken, LinearAgentTokenStore, LinearEventRouter, LinearIdentitiesConfig,
-    LinearIdentityError, LinearIdentityRegistry, LinearOAuthAppCredentials, LinearOAuthClient,
-    OAuthSecret, RegisterLinearAgentIdentityRequest, ReqwestLinearAgentGraphqlClient,
+    LinearAgentIdentity, LinearAgentToken, LinearAgentTokenStore, LinearEventRouter,
+    LinearIdentitiesConfig, LinearIdentityError, LinearIdentityRegistry, LinearIdentityStore,
+    LinearOAuthAppCredentials, LinearOAuthClient, OAuthSecret, RegisterLinearAgentIdentityRequest,
+    ReqwestLinearAgentGraphqlClient,
 };
 use dispatch_server::linear_subscriptions::client::extract_subscription_events;
 use dispatch_server::linear_subscriptions::{
@@ -1585,4 +1588,435 @@ async fn oauth_singleflight_leeway_fallback_expires_in_bounds_401_retry_and_canc
         persisted.refresh_token.as_ref().map(OAuthSecret::expose),
         Some("lin_refresh_rotated_new")
     );
+
+    // 7. Forced 401 refresh preserves stored token on transient OAuth 503, and deletes ONLY on
+    //    permanent OAuth rejection (`invalid_grant`).
+    *state.fail_next_graphql_with.lock().unwrap() =
+        Some((StatusCode::UNAUTHORIZED, "revoked token".into()));
+    *state.fail_next_oauth_with.lock().unwrap() =
+        Some((StatusCode::SERVICE_UNAVAILABLE, "oauth 503 blip".into()));
+    assert!(
+        gql_svc
+            .post_attributed_comment(&org, &agent, "lin-issue-503", "fails transiently")
+            .await
+            .is_err()
+    );
+    let still_stored = token_store
+        .get_token(&org, &agent)
+        .await
+        .unwrap()
+        .expect("transient 503 during forced refresh must NOT delete stored credentials");
+    assert_eq!(
+        still_stored.refresh_token.as_ref().map(OAuthSecret::expose),
+        Some("lin_refresh_rotated_new")
+    );
+    assert_eq!(still_stored.scopes, vec!["read", "write"]);
+
+    *state.fail_next_graphql_with.lock().unwrap() =
+        Some((StatusCode::UNAUTHORIZED, "revoked token".into()));
+    *state.fail_next_oauth_with.lock().unwrap() = Some((
+        StatusCode::BAD_REQUEST,
+        r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#.into(),
+    ));
+    assert!(
+        gql_svc
+            .post_attributed_comment(&org, &agent, "lin-issue-ig", "fails permanently")
+            .await
+            .is_err()
+    );
+    assert!(
+        token_store.get_token(&org, &agent).await.unwrap().is_none(),
+        "permanent invalid_grant rejection must delete invalidated credentials"
+    );
+
+    // 8. Fast-path `<2s` ack does NOT stall behind a slow proactive leeway refresh while the
+    //    cached token is still unexpired, yet the background refresh still updates `token_store`.
+    token_store
+        .put_token(
+            &org,
+            &agent,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_valid_in_leeway"),
+                Some(OAuthSecret::new_secret("lin_refresh_bg")),
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::seconds(30)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+    *state.oauth_delay.lock().unwrap() = Some(Duration::from_millis(250));
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_bg_refreshed",
+        "refresh_token": "lin_refresh_bg_rotated",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+    let fast_evt = NormalizedLinearEvent {
+        dedupe_key: "agent_session:sess-fast-leeway:created:1".into(),
+        resource: ResourceKind::AgentSession,
+        action: "created".into(),
+        entity_id: "sess-fast-leeway".into(),
+        created_at: Some(Utc::now()),
+        updated_at: Utc::now(),
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into()],
+        issue: None,
+        comment: None,
+        agent_session: Some(LinearAgentSessionEventSnapshot {
+            issue_id: Some("lin-issue-1".into()),
+            app_user_id: Some("lin-actor-planner".into()),
+            actor_id: None,
+            status: Some("pending".into()),
+            prompt_body: None,
+            assignee_id: None,
+            delegate_id: None,
+        }),
+    };
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &fast_evt).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "unexpired leeway token must ack immediately without waiting for slow proactive refresh"
+    );
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert_eq!(
+        token_store
+            .get_token(&org, &agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "lin_oauth_bg_refreshed"
+    );
+}
+
+struct FlakyIdentityStore {
+    inner: Arc<InMemoryLinearIdentityStore>,
+    fail_next_actor_lookup: AtomicBool,
+}
+
+#[async_trait]
+impl LinearIdentityStore for FlakyIdentityStore {
+    async fn upsert_identity(
+        &self,
+        identity: &LinearAgentIdentity,
+    ) -> Result<LinearAgentIdentity, LinearIdentityError> {
+        self.inner.upsert_identity(identity).await
+    }
+
+    async fn get_by_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<LinearAgentIdentity>, LinearIdentityError> {
+        self.inner.get_by_agent(org_id, agent_id).await
+    }
+
+    async fn get_by_actor(
+        &self,
+        org_id: &OrgId,
+        linear_actor_id: &str,
+    ) -> Result<Option<LinearAgentIdentity>, LinearIdentityError> {
+        if self.fail_next_actor_lookup.swap(false, Ordering::AcqRel) {
+            return Err(LinearIdentityError::Http("transient registry error".into()));
+        }
+        self.inner.get_by_actor(org_id, linear_actor_id).await
+    }
+
+    async fn get_by_mention_handle(
+        &self,
+        org_id: &OrgId,
+        mention_handle: &str,
+    ) -> Result<Option<LinearAgentIdentity>, LinearIdentityError> {
+        self.inner
+            .get_by_mention_handle(org_id, mention_handle)
+            .await
+    }
+
+    async fn list_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<LinearAgentIdentity>, LinearIdentityError> {
+        self.inner.list_for_org(org_id).await
+    }
+
+    async fn set_enabled(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        enabled: bool,
+    ) -> Result<bool, LinearIdentityError> {
+        self.inner.set_enabled(org_id, agent_id, enabled).await
+    }
+
+    async fn delete_by_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<bool, LinearIdentityError> {
+        self.inner.delete_by_agent(org_id, agent_id).await
+    }
+}
+
+#[tokio::test]
+async fn round2_routing_envelope_prompt_priority_and_ack_prompt_coalescing() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let inner_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let flaky_store = Arc::new(FlakyIdentityStore {
+        inner: Arc::clone(&inner_store),
+        fail_next_actor_lookup: AtomicBool::new(false),
+    });
+    let registry = LinearIdentityRegistry::new(flaky_store.clone());
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let planner = AgentId::new("agent_planner").unwrap();
+    let builder = AgentId::new("agent_builder").unwrap();
+
+    for (agent_id, actor_id, handle) in [
+        (&planner, "lin-actor-planner", "planner"),
+        (&builder, "lin-actor-builder", "builder"),
+    ] {
+        registry
+            .register(RegisterLinearAgentIdentityRequest {
+                org_id: org.clone(),
+                agent_id: agent_id.clone(),
+                eligibility: AgentIdentityEligibility::addressable(),
+                linear_app_id: format!("app-{handle}"),
+                linear_actor_id: actor_id.into(),
+                oauth_client_id: format!("client-{handle}"),
+                mention_handle: handle.into(),
+                oauth_scopes: vec!["read".into(), "write".into()],
+                enabled: true,
+            })
+            .await
+            .unwrap();
+    }
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_planner_token"),
+                None,
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::hours(1)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1. Envelope prompt priority: envelope-level `promptContext` / `agentActivity.content.body`
+    //    beats persisted `data.comment.body`, and whitespace-only prompts are ignored.
+    let now = Utc::now();
+    let shadowed_envelope = json!({
+        "data": {
+            "agentSessionEvent": {
+                "action": "prompted",
+                "type": "AgentSession",
+                "promptContext": "Follow-up prompt for @builder",
+                "data": {
+                    "id": "as-shadow-1",
+                    "createdAt": now.to_rfc3339(),
+                    "updatedAt": now.to_rfc3339(),
+                    "status": "active",
+                    "prompt": "   ",
+                    "appUser": { "id": "lin-actor-planner" },
+                    "comment": { "body": "Initial persisted comment body" }
+                }
+            }
+        }
+    });
+    let extracted = extract_subscription_events("sub-shadow", &shadowed_envelope, now);
+    assert_eq!(
+        extracted[0]
+            .agent_session
+            .as_ref()
+            .and_then(|s| s.prompt_body.as_deref()),
+        Some("Follow-up prompt for @builder")
+    );
+
+    let router = LinearEventRouter::new(registry.clone());
+
+    // 2. Transient registry failure during `route_issue` does NOT poison `issue_states`; retry succeeds.
+    let issue_evt = NormalizedLinearEvent {
+        dedupe_key: "issue:lin-issue-flaky:1".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-issue-flaky".into(),
+        created_at: Some(now),
+        updated_at: now,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: now,
+        source: EventSource::Subscription,
+        field_shape: vec!["delegate".into(), "id".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            delegate_id: Some("lin-actor-builder".into()),
+            has_delegate_field: true,
+            ..LinearIssueEventSnapshot::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    flaky_store
+        .fail_next_actor_lookup
+        .store(true, Ordering::Release);
+    assert!(router.route_event(&org, &issue_evt).await.is_err());
+    let retried = router.route_event(&org, &issue_evt).await.unwrap();
+    assert_eq!(retried.len(), 1);
+
+    // 3. `route_comment` deduplicates unchanged mentions on `commentUpdated` and routes only new ones.
+    let comment_create = NormalizedLinearEvent {
+        dedupe_key: "comment:c1:1".into(),
+        resource: ResourceKind::Comment,
+        action: "create".into(),
+        entity_id: "c1".into(),
+        created_at: Some(now),
+        updated_at: now,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: now,
+        source: EventSource::Subscription,
+        field_shape: vec!["body".into(), "id".into()],
+        issue: None,
+        comment: Some(LinearCommentEventSnapshot {
+            issue_id: Some("lin-issue-1".into()),
+            body: Some("Initial ping @planner".into()),
+            author_id: Some("lin-human-1".into()),
+            issue_assignee_id: None,
+            issue_delegate_id: None,
+        }),
+        agent_session: None,
+    };
+    assert_eq!(
+        router
+            .route_event(&org, &comment_create)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut comment_typo_edit = comment_create.clone();
+    comment_typo_edit.action = "update".into();
+    comment_typo_edit.comment.as_mut().unwrap().body =
+        Some("Initial ping @planner (typo fix)".into());
+    assert!(
+        router
+            .route_event(&org, &comment_typo_edit)
+            .await
+            .unwrap()
+            .is_empty(),
+        "typo edit with unchanged @planner must not re-dispatch"
+    );
+
+    let mut comment_add_builder = comment_typo_edit.clone();
+    comment_add_builder.comment.as_mut().unwrap().body =
+        Some("Initial ping @planner and also @builder".into());
+    let added_actions = router
+        .route_event(&org, &comment_add_builder)
+        .await
+        .unwrap();
+    assert_eq!(added_actions.len(), 1);
+    assert!(matches!(
+        &added_actions[0],
+        AgentRoutingAction::AgentMentioned { agent_id, .. } if agent_id == &builder
+    ));
+
+    // 4. `route_agent_session` suppresses unchanged-prompt `agentSessionUpdated` echoes while
+    //    routing genuinely changed prompts (`A -> B -> A`).
+    let make_session_evt = |dedupe: &str, action: &str, prompt: &str| NormalizedLinearEvent {
+        dedupe_key: dedupe.into(),
+        resource: ResourceKind::AgentSession,
+        action: action.into(),
+        entity_id: "as-echo-1".into(),
+        created_at: Some(Utc::now()),
+        updated_at: Utc::now(),
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into()],
+        issue: None,
+        comment: None,
+        agent_session: Some(LinearAgentSessionEventSnapshot {
+            issue_id: Some("lin-issue-1".into()),
+            app_user_id: Some("lin-actor-planner".into()),
+            actor_id: None,
+            status: Some("active".into()),
+            prompt_body: Some(prompt.into()),
+            assignee_id: None,
+            delegate_id: None,
+        }),
+    };
+    let s_create = make_session_evt("d1", "create", "retry");
+    assert_eq!(router.route_event(&org, &s_create).await.unwrap().len(), 1);
+    let s_echo = make_session_evt("d2", "update", "retry");
+    assert!(router.route_event(&org, &s_echo).await.unwrap().is_empty());
+    let s_b = make_session_evt("d3", "update", "continue");
+    assert_eq!(router.route_event(&org, &s_b).await.unwrap().len(), 1);
+    let s_a_again = make_session_evt("d4", "update", "retry");
+    assert_eq!(router.route_event(&org, &s_a_again).await.unwrap().len(), 1);
+
+    // 5. Ack service: `A -> B -> A` prompt sequence acks all three, and an in-flight
+    //    `agentSessionUpdated` echo (different event_key, same prompt) coalesces on the in-flight
+    //    `created` leader so only ONE `agentActivityCreate` RPC is sent.
+    let ack_svc = AgentSessionAckService::new(
+        cfg,
+        registry,
+        token_store,
+        oauth_client,
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let inflight_create = make_session_evt("d-inflight-1", "create", "retry");
+    let inflight_echo = make_session_evt("d-inflight-2", "update", "retry");
+    let svc_1 = ack_svc.clone();
+    let svc_2 = ack_svc.clone();
+    let org_1 = org.clone();
+    let org_2 = org.clone();
+    let (res_1, res_2) = tokio::join!(
+        async move { svc_1.handle_event(&org_1, &inflight_create).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            svc_2.handle_event(&org_2, &inflight_echo).await
+        }
+    );
+    assert!(matches!(res_1.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(
+        matches!(
+            res_2.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "in-flight echo with same prompt must coalesce and suppress"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 1);
+
+    // Now B then A again on `update` fallback: both MUST ack!
+    let ack_b = make_session_evt("d-aba-2", "update", "continue");
+    assert!(matches!(
+        ack_svc.handle_event(&org, &ack_b).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    let ack_a_again = make_session_evt("d-aba-3", "update", "retry");
+    assert!(matches!(
+        ack_svc.handle_event(&org, &ack_a_again).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
 }

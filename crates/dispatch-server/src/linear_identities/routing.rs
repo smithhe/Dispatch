@@ -5,17 +5,27 @@
 //! emitting bogus routes, and avoids false-positive mentions inside emails or Markdown code blocks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use dispatch_core::{AgentId, OrgId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
-use crate::linear_subscriptions::{NormalizedLinearEvent, ResourceKind, is_create_action};
+use crate::linear_subscriptions::{
+    NormalizedLinearEvent, ResourceKind, is_create_action, is_prompted_action,
+};
 
 use super::LinearIdentityError;
 use super::registry::{LinearIdentityRegistry, normalize_mention_handle};
 
-const MAX_TRACKED_ISSUE_STATES: usize = 4_096;
+const MAX_TRACKED_ENTITY_STATES: usize = 4_096;
+const LOCK_MAP_PRUNE_THRESHOLD: usize = 1_024;
+
+pub(crate) fn sha256_bytes(input: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hasher.finalize().into()
+}
 
 /// Returns `true` when an event action indicates entity deletion/removal.
 pub(crate) fn is_delete_or_remove_action(action: &str) -> bool {
@@ -243,20 +253,29 @@ struct ObservedIssueState {
     last_description_mentions: HashSet<String>,
 }
 
-#[derive(Debug, Default)]
-struct IssueRouteStateCache {
-    entries: HashMap<(OrgId, String), ObservedIssueState>,
+#[derive(Debug)]
+struct BoundedStateCache<V> {
+    entries: HashMap<(OrgId, String), V>,
     order: VecDeque<(OrgId, String)>,
 }
 
-impl IssueRouteStateCache {
-    fn get(&self, key: &(OrgId, String)) -> Option<&ObservedIssueState> {
-        self.entries.get(key)
+impl<V> Default for BoundedStateCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<V: Clone> BoundedStateCache<V> {
+    fn get(&self, key: &(OrgId, String)) -> Option<V> {
+        self.entries.get(key).cloned()
     }
 
-    fn upsert(&mut self, key: (OrgId, String), value: ObservedIssueState) {
+    fn upsert(&mut self, key: (OrgId, String), value: V) {
         if !self.entries.contains_key(&key) {
-            while self.entries.len() >= MAX_TRACKED_ISSUE_STATES {
+            while self.entries.len() >= MAX_TRACKED_ENTITY_STATES {
                 let Some(oldest) = self.order.pop_front() else {
                     break;
                 };
@@ -268,27 +287,59 @@ impl IssueRouteStateCache {
     }
 }
 
+type WeakLockMap = Mutex<HashMap<(OrgId, String), Weak<tokio::sync::Mutex<()>>>>;
+
+#[derive(Clone, Default)]
+struct KeyedAsyncLocks {
+    locks: Arc<WeakLockMap>,
+}
+
+impl KeyedAsyncLocks {
+    fn get_lock(&self, key: (OrgId, String)) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.locks.lock().expect("lock poisoned");
+        if map.len() >= LOCK_MAP_PRUNE_THRESHOLD {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key, Arc::downgrade(&created));
+        created
+    }
+}
+
 /// Routes inbound Linear `NormalizedLinearEvent`s (`AgentSession`, `Comment`, `Issue`) to
 /// registered, enabled addressable organizational agents in an organization.
 #[derive(Clone)]
 pub struct LinearEventRouter {
     registry: LinearIdentityRegistry,
-    issue_states: Arc<Mutex<IssueRouteStateCache>>,
+    issue_states: Arc<Mutex<BoundedStateCache<ObservedIssueState>>>,
+    issue_locks: KeyedAsyncLocks,
+    comment_states: Arc<Mutex<BoundedStateCache<HashSet<String>>>>,
+    comment_locks: KeyedAsyncLocks,
+    session_states: Arc<Mutex<BoundedStateCache<Option<[u8; 32]>>>>,
+    session_locks: KeyedAsyncLocks,
 }
 
 impl LinearEventRouter {
     pub fn new(registry: LinearIdentityRegistry) -> Self {
         Self {
             registry,
-            issue_states: Arc::new(Mutex::new(IssueRouteStateCache::default())),
+            issue_states: Arc::new(Mutex::new(BoundedStateCache::default())),
+            issue_locks: KeyedAsyncLocks::default(),
+            comment_states: Arc::new(Mutex::new(BoundedStateCache::default())),
+            comment_locks: KeyedAsyncLocks::default(),
+            session_states: Arc::new(Mutex::new(BoundedStateCache::default())),
+            session_locks: KeyedAsyncLocks::default(),
         }
     }
 
     /// Resolves all routing actions for `event` within `org_id`.
     ///
     /// Unknown handles, disabled identities, deletion events, terminal `AgentSession` states,
-    /// unchanged issue updates, and internal reviewer seats are silently ignored without emitting
-    /// bogus routes.
+    /// unchanged issue/comment/session updates, and internal reviewer seats are silently ignored
+    /// without emitting bogus routes.
     pub async fn route_event(
         &self,
         org_id: &OrgId,
@@ -318,6 +369,38 @@ impl LinearEventRouter {
         if is_terminal_agent_session_status(snapshot.status.as_deref()) {
             return Ok(Vec::new());
         }
+
+        let state_key = (org_id.clone(), event.entity_id.clone());
+        let lock = self.session_locks.get_lock(state_key.clone());
+        let _guard = lock.lock().await;
+
+        let is_create_or_prompted =
+            is_create_action(&event.action) || is_prompted_action(&event.action);
+        let prompt_hash = snapshot
+            .prompt_body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sha256_bytes);
+
+        let prev_prompt_hash = self
+            .session_states
+            .lock()
+            .expect("lock poisoned")
+            .get(&state_key)
+            .flatten();
+
+        // For `agentSessionUpdated` echoes (e.g. triggered by Dispatch's own `agentActivityCreate`
+        // bumping `updatedAt`), skip routing unless a newly changed prompt body is present.
+        if !is_create_or_prompted {
+            let Some(hash) = prompt_hash else {
+                return Ok(Vec::new());
+            };
+            if prev_prompt_hash == Some(hash) {
+                return Ok(Vec::new());
+            }
+        }
+
         let mut actions = Vec::new();
         let mut primary_agent_id: Option<AgentId> = None;
 
@@ -381,6 +464,14 @@ impl LinearEventRouter {
             }
         }
 
+        // Commit session prompt state ONLY after all fallible registry lookups succeed.
+        if primary_agent_id.is_some() {
+            self.session_states
+                .lock()
+                .expect("lock poisoned")
+                .upsert(state_key, prompt_hash);
+        }
+
         Ok(actions)
     }
 
@@ -396,8 +487,32 @@ impl LinearEventRouter {
             return Ok(Vec::new());
         };
 
+        let state_key = (org_id.clone(), event.entity_id.clone());
+        let lock = self.comment_locks.get_lock(state_key.clone());
+        let _guard = lock.lock().await;
+
+        let is_create = is_create_action(&event.action);
+        let prev_mentions = self
+            .comment_states
+            .lock()
+            .expect("lock poisoned")
+            .get(&state_key);
+        let current_handles = extract_mention_handles(body);
+        let handles_to_emit: Vec<String> = if is_create {
+            current_handles.clone()
+        } else {
+            match prev_mentions.as_ref() {
+                Some(prev) => current_handles
+                    .iter()
+                    .filter(|h| !prev.contains(h.as_str()))
+                    .cloned()
+                    .collect(),
+                None => current_handles.clone(),
+            }
+        };
+
         let mut actions = Vec::new();
-        for handle in extract_mention_handles(body) {
+        for handle in handles_to_emit {
             let Some(identity) = self.registry.get_by_mention_handle(org_id, &handle).await? else {
                 continue;
             };
@@ -421,6 +536,12 @@ impl LinearEventRouter {
             });
         }
 
+        // Commit comment mention state ONLY after all fallible registry lookups succeed.
+        self.comment_states
+            .lock()
+            .expect("lock poisoned")
+            .upsert(state_key, current_handles.into_iter().collect());
+
         Ok(actions)
     }
 
@@ -433,14 +554,16 @@ impl LinearEventRouter {
             return Ok(Vec::new());
         };
 
-        let is_create = is_create_action(&event.action);
         let state_key = (org_id.clone(), event.entity_id.clone());
+        let lock = self.issue_locks.get_lock(state_key.clone());
+        let _guard = lock.lock().await;
+
+        let is_create = is_create_action(&event.action);
         let prev_state = self
             .issue_states
             .lock()
             .expect("lock poisoned")
-            .get(&state_key)
-            .cloned();
+            .get(&state_key);
 
         let current_mentions: Vec<String> = issue
             .description
@@ -476,22 +599,10 @@ impl LinearEventRouter {
             }
         };
 
-        // Update tracked issue state so subsequent unrelated edits never re-fire unchanged routes.
-        let mut next_state = prev_state.unwrap_or_default();
-        if issue.has_delegate_field || issue.delegate_id.is_some() {
-            next_state.last_delegate_id = issue.delegate_id.clone();
-        }
-        if issue.has_description_field || issue.description.is_some() {
-            next_state.last_description_mentions = current_mentions.into_iter().collect();
-        }
-        self.issue_states
-            .lock()
-            .expect("lock poisoned")
-            .upsert(state_key, next_state);
-
         let mut actions = Vec::new();
 
-        // Agent delegation is resolved STRICTLY from `delegate_id`, never `assignee_id`.
+        // Execute all fallible registry lookups BEFORE committing `next_state` so a transient
+        // registry/database failure never poisons the cache and silently drops retries.
         if should_route_delegate
             && let Some(delegate_actor_id) = issue.delegate_id.as_deref()
             && let Some(identity) = self
@@ -527,6 +638,18 @@ impl LinearEventRouter {
                 });
             }
         }
+
+        let mut next_state = prev_state.unwrap_or_default();
+        if issue.has_delegate_field || issue.delegate_id.is_some() {
+            next_state.last_delegate_id = issue.delegate_id.clone();
+        }
+        if issue.has_description_field || issue.description.is_some() {
+            next_state.last_description_mentions = current_mentions.into_iter().collect();
+        }
+        self.issue_states
+            .lock()
+            .expect("lock poisoned")
+            .upsert(state_key, next_state);
 
         Ok(actions)
     }

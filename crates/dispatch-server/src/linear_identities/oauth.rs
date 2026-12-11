@@ -628,6 +628,40 @@ impl LinearOAuthClient {
         })?
     }
 
+    /// Fast-path token resolution for latency-critical operations (such as `<2s` `AgentSession`
+    /// acks): if the cached token is inside `token_refresh_leeway` but still unexpired, kicks off
+    /// a detached singleflight refresh in the background and immediately returns the unexpired
+    /// cached token so a slow OAuth endpoint cannot exhaust the ack SLA budget. If the cached
+    /// token is already expired, awaits the detached singleflight refresh.
+    pub async fn get_valid_access_token_for_fast_path(
+        &self,
+        store: Arc<dyn LinearAgentTokenStore>,
+        org_id: OrgId,
+        agent_id: AgentId,
+        now: DateTime<Utc>,
+    ) -> Result<LinearAgentToken, LinearIdentityError> {
+        let Some(token) = store.get_token(&org_id, &agent_id).await? else {
+            return Err(LinearIdentityError::TokenNotFound { org_id, agent_id });
+        };
+
+        if !token.needs_refresh_at(now, self.config.token_refresh_leeway) {
+            return Ok(token);
+        }
+
+        if !token.is_expired_at(now) {
+            let client = self.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .get_valid_access_token(store.as_ref(), &org_id, &agent_id, now)
+                    .await;
+            });
+            return Ok(token);
+        }
+
+        self.get_valid_access_token_detached(store, org_id, agent_id, now)
+            .await
+    }
+
     /// Forces a cancellation-safe singleflight refresh after Linear rejects a cached token with HTTP
     /// `401` (e.g., revoked `client_credentials` or rotated token). If another concurrent caller has
     /// already replaced `failed_token` in `store`, returns the fresh token without issuing a duplicate
@@ -735,7 +769,7 @@ impl LinearOAuthClient {
                     );
                     return Ok(current);
                 }
-                if force {
+                if force && is_permanent_oauth_rejection(&err) {
                     let _ = store.delete_token(org_id, agent_id).await;
                 }
                 Err(err)
@@ -848,6 +882,26 @@ impl LinearOAuthClient {
             actor_mode: "app".to_string(),
             obtained_at,
         })
+    }
+}
+
+fn is_permanent_oauth_rejection(err: &LinearIdentityError) -> bool {
+    match err {
+        LinearIdentityError::OAuthExchange {
+            status: Some(401 | 403),
+            ..
+        } => true,
+        LinearIdentityError::OAuthExchange {
+            status: Some(400),
+            reason,
+        } => {
+            let lower = reason.to_ascii_lowercase();
+            lower.contains("invalid_grant")
+                || lower.contains("invalid_client")
+                || lower.contains("unauthorized_client")
+                || lower.contains("invalid_token")
+        }
+        _ => false,
     }
 }
 

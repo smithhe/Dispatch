@@ -715,20 +715,22 @@ pub(crate) fn extract_agent_session_event_snapshot_with_envelope(
                 .or_else(|| non_empty(issue.get(&format!("{key}Id"))))
         })
     };
-    let extract_prompt = |val: &Value| -> Option<String> {
+    let extract_direct_prompt = |val: &Value| -> Option<String> {
         let map = val.as_object()?;
-        map.get("prompt")
-            .and_then(Value::as_str)
-            .or_else(|| map.get("promptContext").and_then(Value::as_str))
-            .or_else(|| map.get("body").and_then(Value::as_str))
-            .or_else(|| val.pointer("/comment/body").and_then(Value::as_str))
-            .or_else(|| {
-                val.pointer("/agentActivity/content/body")
-                    .and_then(Value::as_str)
-            })
-            .map(str::to_string)
+        non_empty(val.pointer("/agentActivity/content/body"))
+            .or_else(|| non_empty(map.get("prompt")))
+            .or_else(|| non_empty(map.get("promptContext")))
+            .or_else(|| non_empty(map.get("body")))
     };
-    let prompt_body = extract_prompt(node).or_else(|| envelope.and_then(extract_prompt));
+    let extract_comment_prompt =
+        |val: &Value| -> Option<String> { non_empty(val.pointer("/comment/body")) };
+    // Prioritize explicit event-level prompts (envelope then entity) over persisted `/comment/body`
+    // so follow-up `prompted` envelopes are never shadowed by the session's initial comment body.
+    let prompt_body = envelope
+        .and_then(extract_direct_prompt)
+        .or_else(|| extract_direct_prompt(node))
+        .or_else(|| envelope.and_then(extract_comment_prompt))
+        .or_else(|| extract_comment_prompt(node));
 
     Some(LinearAgentSessionEventSnapshot {
         issue_id: issue_obj

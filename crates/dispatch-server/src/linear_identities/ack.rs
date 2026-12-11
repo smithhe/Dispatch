@@ -11,14 +11,14 @@
 //! in-flight deliveries coalesce on the leader's outcome so a transient failure never silently drops
 //! a retry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{AgentId, OrgId};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use tokio::time::{Instant as TokioInstant, timeout_at};
 
@@ -32,7 +32,7 @@ use super::config::LinearIdentitiesConfig;
 use super::graphql::{AgentActivityKind, CreateAgentActivityInput, LinearAgentGraphqlClient};
 use super::oauth::{LinearAgentTokenStore, LinearOAuthClient};
 use super::registry::LinearIdentityRegistry;
-use super::routing::{is_delete_or_remove_action, is_terminal_agent_session_status};
+use super::routing::{is_delete_or_remove_action, is_terminal_agent_session_status, sha256_bytes};
 
 /// Real-time execution availability state of an addressable organizational agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,16 +132,104 @@ pub enum AgentSessionAckOutcome {
     },
 }
 
+/// Bounded cache storing ONLY the most recently acknowledged prompt hash per `(org_id, session_id)`
+/// so unchanged persisted prompts on `agentSessionUpdated` echoes are suppressed while legitimate
+/// `A -> B -> A` prompt sequences within the TTL still ack normally.
+struct LatestSessionPromptCache {
+    max_entries: usize,
+    ttl: Duration,
+    entries: HashMap<String, ([u8; 32], Instant, u64)>,
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
+}
+
+impl LatestSessionPromptCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries,
+            ttl,
+            entries: HashMap::with_capacity(max_entries.min(4_096)),
+            order: VecDeque::with_capacity(max_entries.min(4_096)),
+            next_seq: 0,
+        }
+    }
+
+    fn matches(&mut self, session_key: &str, prompt_hash: [u8; 32], now: Instant) -> bool {
+        self.evict_expired(now);
+        self.entries
+            .get(session_key)
+            .is_some_and(|&(stored_hash, seen_at, _)| {
+                stored_hash == prompt_hash && now.saturating_duration_since(seen_at) < self.ttl
+            })
+    }
+
+    fn set_latest(&mut self, session_key: String, prompt_hash: [u8; 32], now: Instant) {
+        self.evict_expired(now);
+        if self.max_entries == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&session_key) {
+            while self.entries.len() >= self.max_entries {
+                let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&oldest_key)
+                    .is_some_and(|(_, _, cur_seq)| *cur_seq == oldest_seq)
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.entries
+            .insert(session_key.clone(), (prompt_hash, now, seq));
+        self.order.push_back((session_key, seq));
+        if self.order.len() > self.max_entries.saturating_mul(4).max(16) {
+            self.order.retain(|(k, s)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(_, _, cur_seq)| *cur_seq == *s)
+            });
+        }
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some((front_key, front_seq)) = self.order.front() {
+            match self.entries.get(front_key) {
+                Some(&(_, seen_at, cur_seq)) if cur_seq == *front_seq => {
+                    if now.saturating_duration_since(seen_at) < self.ttl {
+                        break;
+                    }
+                    let (expired_key, _) = self.order.pop_front().expect("checked front");
+                    self.entries.remove(&expired_key);
+                }
+                _ => {
+                    self.order.pop_front();
+                }
+            }
+        }
+    }
+}
+
+type InFlightPromptMap = HashMap<(String, [u8; 32]), (u64, watch::Receiver<Option<bool>>)>;
+
 struct AckDedupeState {
     completed: DedupeCache,
-    completed_prompts: DedupeCache,
+    latest_prompts: LatestSessionPromptCache,
     in_flight: HashMap<String, watch::Receiver<Option<bool>>>,
+    in_flight_prompts: InFlightPromptMap,
+    next_leader_id: u64,
 }
 
 struct InFlightGuard {
     state: Arc<Mutex<AckDedupeState>>,
     event_key: String,
-    prompt_key: Option<String>,
+    session_key: String,
+    prompt_hash: Option<[u8; 32]>,
+    leader_id: u64,
     tx: Option<watch::Sender<Option<bool>>>,
     committed: bool,
 }
@@ -151,10 +239,20 @@ impl InFlightGuard {
         {
             let mut guard = self.state.lock().expect("lock poisoned");
             guard.in_flight.remove(&self.event_key);
-            guard.completed.record(self.event_key.clone());
-            if let Some(ref prompt_key) = self.prompt_key {
-                guard.completed_prompts.record(prompt_key.clone());
+            if let Some(hash) = self.prompt_hash {
+                let pkey = (self.session_key.clone(), hash);
+                if guard
+                    .in_flight_prompts
+                    .get(&pkey)
+                    .is_some_and(|(id, _)| *id == self.leader_id)
+                {
+                    guard.in_flight_prompts.remove(&pkey);
+                }
+                guard
+                    .latest_prompts
+                    .set_latest(self.session_key.clone(), hash, Instant::now());
             }
+            guard.completed.record(self.event_key.clone());
         }
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(true));
@@ -168,6 +266,16 @@ impl Drop for InFlightGuard {
         if !self.committed {
             if let Ok(mut guard) = self.state.lock() {
                 guard.in_flight.remove(&self.event_key);
+                if let Some(hash) = self.prompt_hash {
+                    let pkey = (self.session_key.clone(), hash);
+                    if guard
+                        .in_flight_prompts
+                        .get(&pkey)
+                        .is_some_and(|(id, _)| *id == self.leader_id)
+                    {
+                        guard.in_flight_prompts.remove(&pkey);
+                    }
+                }
             }
             if let Some(tx) = self.tx.take() {
                 let _ = tx.send(Some(false));
@@ -206,8 +314,13 @@ impl AgentSessionAckService {
         config.validate()?;
         let dedupe = Arc::new(Mutex::new(AckDedupeState {
             completed: DedupeCache::new(config.ack_dedupe_capacity, config.ack_dedupe_ttl),
-            completed_prompts: DedupeCache::new(config.ack_dedupe_capacity, config.ack_dedupe_ttl),
+            latest_prompts: LatestSessionPromptCache::new(
+                config.ack_dedupe_capacity,
+                config.ack_dedupe_ttl,
+            ),
             in_flight: HashMap::new(),
+            in_flight_prompts: HashMap::new(),
+            next_leader_id: 0,
         }));
         Ok(Self {
             config,
@@ -321,18 +434,20 @@ impl AgentSessionAckService {
 
         let is_update_fallback =
             !is_create_action(&event.action) && !is_prompted_action(&event.action);
-        let prompt_key = snapshot
+        let session_key = format!("{org_id}:{session_id}");
+        let prompt_hash = snapshot
             .prompt_body
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
-            .map(|prompt| prompt_dedupe_key(org_id, session_id, prompt));
+            .map(sha256_bytes);
         let composite_dedupe_key = format!("{org_id}:{session_id}:{}", event.dedupe_key);
 
         let in_flight_guard = loop {
             match self.try_acquire_leadership(
                 &composite_dedupe_key,
-                prompt_key.as_deref(),
+                &session_key,
+                prompt_hash,
                 is_update_fallback,
             ) {
                 LeadershipAcquisition::Acquired(guard) => break guard,
@@ -367,11 +482,12 @@ impl AgentSessionAckService {
         let availability = self.availability.availability(org_id, &agent_id).await?;
         let (activity_kind, ephemeral, ack_body) = format_availability_ack(&availability);
 
-        // Use detached singleflight token refresh so an outer ack timeout never strands a newly
-        // rotated OAuth refresh token before `store.put_token` completes.
+        // Use non-blocking proactive refresh on the `<2s` ack fast path so a slow OAuth refresh
+        // during the proactive leeway window never stalls an unexpired token into `AckTimeout`,
+        // while still running detached singleflight refresh when expired.
         let token = self
             .oauth_client
-            .get_valid_access_token_detached(
+            .get_valid_access_token_for_fast_path(
                 Arc::clone(&self.token_store),
                 org_id.clone(),
                 agent_id.clone(),
@@ -450,48 +566,56 @@ impl AgentSessionAckService {
     fn try_acquire_leadership(
         &self,
         event_key: &str,
-        prompt_key: Option<&str>,
+        session_key: &str,
+        prompt_hash: Option<[u8; 32]>,
         is_update_fallback: bool,
     ) -> LeadershipAcquisition {
         let mut guard = self.dedupe.lock().expect("lock poisoned");
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         if guard.completed.contains_at(event_key, now) {
             return LeadershipAcquisition::AlreadyCompleted;
         }
-        // For `update`/`updated` fallback events, suppress re-acks when the session's persisted
-        // prompt has already been acknowledged (e.g. after a status transition or `updatedAt` bump
-        // caused by Dispatch's own `agentActivityCreate`).
+        // For `update`/`updated` fallback events, suppress re-acks when the session's most
+        // recently acknowledged prompt matches this event's prompt (allowing `A -> B -> A` while
+        // suppressing `updatedAt` echoes carrying the unchanged persisted prompt).
         if is_update_fallback
-            && let Some(pkey) = prompt_key
-            && guard.completed_prompts.contains_at(pkey, now)
+            && let Some(hash) = prompt_hash
+            && guard.latest_prompts.matches(session_key, hash, now)
         {
             return LeadershipAcquisition::AlreadyCompleted;
         }
         if let Some(rx) = guard.in_flight.get(event_key) {
             return LeadershipAcquisition::WaitForLeader(rx.clone());
         }
+        // Also coalesce `update`/`updated` echoes arriving while an earlier `created`/`prompted`
+        // ack for the exact same `(org_id, session_id, prompt_hash)` is still in flight.
+        if is_update_fallback
+            && let Some(hash) = prompt_hash
+            && let Some((_, rx)) = guard
+                .in_flight_prompts
+                .get(&(session_key.to_string(), hash))
+        {
+            return LeadershipAcquisition::WaitForLeader(rx.clone());
+        }
+        guard.next_leader_id = guard.next_leader_id.saturating_add(1);
+        let leader_id = guard.next_leader_id;
         let (tx, rx) = watch::channel(None);
-        guard.in_flight.insert(event_key.to_string(), rx);
+        guard.in_flight.insert(event_key.to_string(), rx.clone());
+        if let Some(hash) = prompt_hash {
+            guard
+                .in_flight_prompts
+                .insert((session_key.to_string(), hash), (leader_id, rx));
+        }
         LeadershipAcquisition::Acquired(InFlightGuard {
             state: Arc::clone(&self.dedupe),
             event_key: event_key.to_string(),
-            prompt_key: prompt_key.map(str::to_string),
+            session_key: session_key.to_string(),
+            prompt_hash,
+            leader_id,
             tx: Some(tx),
             committed: false,
         })
     }
-}
-
-fn prompt_dedupe_key(org_id: &OrgId, session_id: &str, prompt: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(prompt.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    format!("{org_id}:{session_id}:prompt:{hex}")
 }
 
 /// Returns `true` when a live `AgentSession` subscription event requires an immediate Dispatch
