@@ -994,16 +994,18 @@ where
             .outage_queue
             .find_by_linear_issue_id(&event.entity_id)
             .cloned();
-        // Factor consistently with `reconcile.rs`: require `InProgress` with an active execution
-        // locally, OR a buffered outage mutation whose pre-outage Linear baseline was already
-        // `InProgress` with an active execution (avoiding false conflicts on coalesced `Ready ->
-        // InProgress -> *` outage mutations where Linear's `Ready` issue had `delegate_id: None`).
-        let enforce_default_actor = (current_stage == TicketStage::InProgress
-            && has_active_execution)
-            || buffered_outage.as_ref().is_some_and(|m| {
+        // Branch on `buffered_outage` so the predicate matches `reconcile.rs` identically: when an
+        // outage mutation is buffered, only enforce `config.dispatch_actor_id` if the pre-outage
+        // Linear baseline was already `InProgress` (so buffered `Ready -> InProgress` transitions
+        // on unassigned `Ready` issues with `delegate_id: None` never falsely anchor
+        // `expected_assignments` or trigger false `DelegateReassigned` stops).
+        let enforce_default_actor = match buffered_outage.as_ref() {
+            Some(m) => {
                 m.expected_prior_stage == Some(TicketStage::InProgress)
                     && (has_active_execution || m.had_active_execution)
-            });
+            }
+            None => current_stage == TicketStage::InProgress && has_active_execution,
+        };
         let reassignment_reason =
             self.detect_assignment_change(&event.entity_id, &snapshot, enforce_default_actor);
         let defer_assignment_update =

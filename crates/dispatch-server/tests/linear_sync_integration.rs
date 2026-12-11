@@ -4067,6 +4067,91 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             .get_ticket_stop(&org, &tkt_live_untracked.id)
             .is_some()
     );
+
+    // 6. Buffered `Ready -> InProgress` outage transition (with active execution, `delegate_id:
+    //    None`, and `config.dispatch_actor_id` set) MUST NOT anchor `expected_assignments` or
+    //    falsely trigger `DelegateReassigned` on a live inbound event or reconnect conflict!
+    let tkt_ready_inprog = make_ticket(
+        &org,
+        "tkt_r8_ready_ip",
+        Some("lin-r8-ready-ip"),
+        TicketStage::Ready,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_ready_inprog.clone());
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r8-ready-ip".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-ready".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Ready to IP".into()),
+        description: None,
+        updated_at: t5,
+    });
+    engine.mark_degraded("outage for ready->inprogress");
+    engine
+        .push_stage_transition(&org, &team, &tkt_ready_inprog.id, TicketStage::InProgress)
+        .await
+        .expect("buffer Ready -> InProgress");
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r8_ready_ip",
+        "tkt_r8_ready_ip",
+    ));
+
+    // Live inbound event with `state = InProgress` and `delegate_id: None` while buffered MUST NOT
+    // trigger a false `DelegateReassigned` Stop Ticket or poison `expected_assignments`!
+    let t6 = t5 + ChronoDuration::seconds(2);
+    let live_ip_no_delegate = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r8-ready-ip",
+            t6,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r8-ready-ip".into(),
+        created_at: None,
+        updated_at: t6,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec![
+            "id".into(),
+            "state".into(),
+            "team".into(),
+            "delegate".into(),
+        ],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r3b".into()),
+            state_id: Some("st-in-progress".into()),
+            delegate_id: None,
+            has_delegate_field: true,
+            ..Default::default()
+        }),
+    };
+    let live_ip_out = engine
+        .handle_inbound_event(&live_ip_no_delegate)
+        .await
+        .expect("live inbound on buffered Ready->InProgress");
+    assert!(matches!(
+        live_ip_out,
+        InboundSyncOutcome::Applied {
+            external_stop: None,
+            ..
+        }
+    ));
+    assert!(
+        mem_store
+            .get_ticket_stop(&org, &tkt_ready_inprog.id)
+            .is_none(),
+        "buffered Ready -> InProgress with delegate: None must NOT falsely stop"
+    );
 }
 
 #[tokio::test]
