@@ -115,6 +115,10 @@ impl WorkRepository {
         Self { pool }
     }
 
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn create_goal(&self, goal: &GoalRecord) -> Result<(), DbError> {
         sqlx::query(
             r#"
@@ -460,6 +464,64 @@ impl WorkRepository {
         row.as_ref().map(map_ticket_row).transpose()
     }
 
+    pub async fn get_ticket_by_linear_issue_id(
+        &self,
+        org_id: &OrgId,
+        linear_issue_id: &str,
+    ) -> Result<Option<TicketRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1 AND linear_issue_id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(linear_issue_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(map_ticket_row).transpose()
+    }
+
+    pub async fn update_ticket_metadata(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<bool, DbError> {
+        if let Some(title) = title
+            && title.trim().is_empty()
+        {
+            return Err(DbError::Conflict(
+                "ticket title must not be empty".to_string(),
+            ));
+        }
+        let res = sqlx::query(
+            r#"
+            UPDATE tickets
+            SET
+                title = COALESCE($3, title),
+                description = COALESCE($4, description),
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .bind(title)
+        .bind(description)
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn list_tickets_for_goal(
         &self,
         org_id: &OrgId,
@@ -494,8 +556,37 @@ impl WorkRepository {
         ticket_id: &TicketId,
         workflow: &TicketWorkflow,
     ) -> Result<bool, DbError> {
-        let mut tx = self.pool.begin().await?;
+        self.apply_ticket_workflow_steps(org_id, ticket_id, std::slice::from_ref(workflow))
+            .await
+    }
 
+    /// Atomically validates and applies a sequence of [`TicketWorkflow`] transitions inside a
+    /// single `FOR UPDATE` transaction so multi-stage moves never commit observable intermediate
+    /// stages or leave a ticket partially transitioned on failure.
+    pub async fn apply_ticket_workflow_steps(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+    ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let applied =
+            Self::apply_ticket_workflow_steps_in_tx(&mut tx, org_id, ticket_id, steps).await?;
+        if applied {
+            tx.commit().await?;
+        }
+        Ok(applied)
+    }
+
+    /// Validates and updates a ticket's workflow inside a caller-managed PostgreSQL transaction so
+    /// related durability records (such as durable outbox rows) can commit atomically with the
+    /// workflow change.
+    pub(crate) async fn apply_ticket_workflow_steps_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        steps: &[TicketWorkflow],
+    ) -> Result<bool, DbError> {
         let existing_row = sqlx::query(
             r#"
             SELECT
@@ -510,16 +601,23 @@ impl WorkRepository {
         )
         .bind(org_id.as_str())
         .bind(ticket_id.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
 
         let Some(existing_row) = existing_row else {
             return Ok(false);
         };
-        let existing = map_ticket_row(&existing_row)?.workflow;
-        validate_ticket_workflow_transition(ticket_id, &existing, workflow)?;
+        let Some(final_workflow) = steps.last() else {
+            return Ok(true);
+        };
 
-        let (b_reason, b_owner, b_next, b_prior) = split_blocker(workflow.blocker());
+        let mut cursor = map_ticket_row(&existing_row)?.workflow;
+        for step in steps {
+            validate_ticket_workflow_transition(ticket_id, &cursor, step)?;
+            cursor = step.clone();
+        }
+
+        let (b_reason, b_owner, b_next, b_prior) = split_blocker(final_workflow.blocker());
         sqlx::query(
             r#"
             UPDATE tickets
@@ -535,16 +633,15 @@ impl WorkRepository {
         )
         .bind(org_id.as_str())
         .bind(ticket_id.as_str())
-        .bind(workflow.stage().as_str())
+        .bind(final_workflow.stage().as_str())
         .bind(b_reason)
         .bind(b_owner)
         .bind(b_next)
         .bind(b_prior)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_write_error)?;
 
-        tx.commit().await?;
         Ok(true)
     }
 
@@ -938,6 +1035,46 @@ impl WorkRepository {
         .await?;
 
         rows.iter().map(map_execution_row).collect()
+    }
+
+    /// Returns `true` when any active or held execution (`running`, `cancelling`, or
+    /// `unknown_hold`) exists on `ticket_id`, any durable descendant ticket under
+    /// `tickets.parent_ticket_id`, or any run recording `ticket_id` in `ancestor_ticket_ids`.
+    pub async fn has_active_execution_in_subtree(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            WITH RECURSIVE subtree(id, goal_id) AS (
+                SELECT id, goal_id
+                FROM tickets
+                WHERE org_id = $1 AND id = $2
+                UNION
+                SELECT t.id, t.goal_id
+                FROM tickets t
+                INNER JOIN subtree s ON t.parent_ticket_id = s.id AND t.goal_id = s.goal_id
+                WHERE t.org_id = $1
+            )
+            SELECT EXISTS (
+                SELECT 1
+                FROM execution_runs er
+                WHERE er.org_id = $1
+                  AND er.outcome IN ('running', 'cancelling', 'unknown_hold')
+                  AND (
+                      er.ticket_id IN (SELECT id FROM subtree)
+                      OR $2 = ANY(er.ancestor_ticket_ids)
+                  )
+            ) AS has_active
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(row.try_get::<bool, _>("has_active")?)
     }
 
     /// Atomically persists a `Stop Goal` control and propagates it to all active executions under

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod db;
 pub mod github_poller;
 pub mod linear_subscriptions;
+pub mod linear_sync;
 pub mod openapi;
 pub mod storage;
 

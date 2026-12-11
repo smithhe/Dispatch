@@ -520,6 +520,76 @@ pub enum EventSource {
     CatchUpQuery,
 }
 
+/// Typed snapshot of workflow-relevant fields extracted from a Linear `Issue` event payload.
+///
+/// Kept off [`RedactedEventSummary`] so diagnostic reports remain free of issue metadata while
+/// allowing bidirectional sync to consume [`NormalizedLinearEvent`] streams directly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearIssueEventSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_id: Option<String>,
+    /// True when the payload explicitly included an `assignee` key (distinguishing `null` from omitted).
+    #[serde(default)]
+    pub has_assignee_field: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_id: Option<String>,
+    /// True when the payload explicitly included a `delegate` key (distinguishing `null` from omitted).
+    #[serde(default)]
+    pub has_delegate_field: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// True when the payload explicitly included a `description` key (distinguishing `null` from omitted).
+    #[serde(default)]
+    pub has_description_field: bool,
+}
+
+/// Extracts typed workflow-relevant fields from a Linear `Issue` JSON node.
+pub(crate) fn extract_issue_event_snapshot(node: &Value) -> Option<LinearIssueEventSnapshot> {
+    let obj = node.as_object()?;
+    let state = obj.get("state").and_then(Value::as_object);
+    let non_empty = |value: Option<&Value>| -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let nested_id =
+        |key: &str| -> Option<String> { non_empty(obj.get(key).and_then(|v| v.get("id"))) };
+
+    Some(LinearIssueEventSnapshot {
+        team_id: nested_id("team").or_else(|| non_empty(obj.get("teamId"))),
+        project_id: nested_id("project").or_else(|| non_empty(obj.get("projectId"))),
+        state_id: state
+            .and_then(|s| non_empty(s.get("id")))
+            .or_else(|| non_empty(obj.get("stateId"))),
+        state_name: state.and_then(|s| non_empty(s.get("name"))),
+        state_type: state.and_then(|s| non_empty(s.get("type"))),
+        assignee_id: nested_id("assignee").or_else(|| non_empty(obj.get("assigneeId"))),
+        has_assignee_field: obj.contains_key("assignee") || obj.contains_key("assigneeId"),
+        delegate_id: nested_id("delegate").or_else(|| non_empty(obj.get("delegateId"))),
+        has_delegate_field: obj.contains_key("delegate") || obj.contains_key("delegateId"),
+        title: non_empty(obj.get("title")),
+        description: obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        has_description_field: obj.contains_key("description"),
+    })
+}
+
 /// Normalized event produced from either a live GraphQL subscription frame or a catch-up query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedLinearEvent {
@@ -532,10 +602,17 @@ pub struct NormalizedLinearEvent {
     pub updated_at: DateTime<Utc>,
     #[serde(default = "default_true")]
     pub has_server_timestamp: bool,
+    /// True only when an explicit `updatedAt` timestamp was parsed (distinct from `createdAt`
+    /// fallback used for dedupe/watermarks).
+    #[serde(default = "default_true")]
+    pub has_updated_at: bool,
     pub observed_at: DateTime<Utc>,
     pub source: EventSource,
     /// Sorted top-level JSON field names captured for schema coverage verification without PII.
     pub field_shape: Vec<String>,
+    /// Workflow-relevant fields extracted when `resource == ResourceKind::Issue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<LinearIssueEventSnapshot>,
 }
 
 /// Redacted view of a [`NormalizedLinearEvent`] safe for diagnostic reports and ticket comments.
@@ -1069,7 +1146,10 @@ impl AgentSessionLatencyMeasurement {
                 None => (event.updated_at, false),
             }
         } else {
-            (event.updated_at, event.has_server_timestamp)
+            (
+                event.updated_at,
+                event.has_server_timestamp && event.has_updated_at,
+            )
         };
         let delivery_latency_ms = (event.observed_at - event_timestamp).num_milliseconds();
         let delivery_clock_skew_negative = delivery_latency_ms < 0;
@@ -1780,9 +1860,11 @@ mod tests {
             created_at: Some(created),
             updated_at: updated,
             has_server_timestamp: true,
+            has_updated_at: true,
             observed_at: observed,
             source: EventSource::Subscription,
             field_shape: vec!["createdAt".into(), "id".into(), "status".into()],
+            issue: None,
         };
         let mut measurement = AgentSessionLatencyMeasurement::from_event(&event);
         // Creation SLA measures elapsed time from `created_at` even when `updated_at` is later.

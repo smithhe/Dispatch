@@ -98,6 +98,18 @@ impl LinearStatusMappingRepository {
         team_id: &TeamId,
         mappings: &[LinearTeamStatusMapping],
     ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        Self::replace_team_mappings_in_tx(&mut tx, org_id, team_id, mappings).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn replace_team_mappings_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        mappings: &[LinearTeamStatusMapping],
+    ) -> Result<(), DbError> {
         for mapping in mappings {
             if &mapping.org_id != org_id || &mapping.team_id != team_id {
                 return Err(DbError::Conflict(format!(
@@ -105,8 +117,6 @@ impl LinearStatusMappingRepository {
                 )));
             }
         }
-
-        let mut tx = self.pool.begin().await?;
 
         // Lock parent team row `FOR UPDATE` so concurrent replacements serialize cleanly instead
         // of interleaving DELETE + INSERT under `READ COMMITTED`.
@@ -120,7 +130,7 @@ impl LinearStatusMappingRepository {
         )
         .bind(org_id.as_str())
         .bind(team_id.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if team_exists.is_none() {
             return Err(DbError::NotFound {
@@ -137,7 +147,7 @@ impl LinearStatusMappingRepository {
         )
         .bind(org_id.as_str())
         .bind(team_id.as_str())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         for mapping in mappings {
@@ -160,12 +170,11 @@ impl LinearStatusMappingRepository {
             .bind(&mapping.linear_state_id)
             .bind(&mapping.linear_state_name)
             .bind(&mapping.linear_state_type)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(map_write_error)?;
         }
 
-        tx.commit().await?;
         Ok(())
     }
 
