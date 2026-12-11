@@ -24,9 +24,9 @@ use super::{
     AgentSessionSchemaReport, BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache,
     EventSource, GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig,
     LinearSyncError, NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage,
-    SubscribePayload, extract_agent_session_event_snapshot, extract_comment_event_snapshot,
-    extract_issue_event_snapshot, is_create_action, is_prompted_action, json_field_shape,
-    redact_secret_occurrences,
+    SubscribePayload, extract_agent_session_event_snapshot_with_envelope,
+    extract_comment_event_snapshot, extract_issue_event_snapshot_with_envelope, is_create_action,
+    is_prompted_action, json_field_shape, redact_secret_occurrences,
 };
 
 const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
@@ -60,22 +60,22 @@ const DEFAULT_LINEAR_SUBSCRIPTION_SPECS: &[(&str, &str, &str)] = &[
     (
         "issueCreated",
         "issue-created",
-        "subscription DispatchIssueCreated { issueCreated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
+        "subscription DispatchIssueCreated { issueCreated { id createdAt updatedAt description state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
     ),
     (
         "issueUpdated",
         "issue-updated",
-        "subscription DispatchIssueUpdated { issueUpdated { id createdAt updatedAt state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
+        "subscription DispatchIssueUpdated { issueUpdated { id createdAt updatedAt description state { id name type } assignee { id } delegate { id } project { id } team { id } } }",
     ),
     (
         "commentCreated",
         "comment-created",
-        "subscription DispatchCommentCreated { commentCreated { id createdAt updatedAt issue { id } } }",
+        "subscription DispatchCommentCreated { commentCreated { id createdAt updatedAt body user { id } issue { id assignee { id } delegate { id } } } }",
     ),
     (
         "commentUpdated",
         "comment-updated",
-        "subscription DispatchCommentUpdated { commentUpdated { id createdAt updatedAt issue { id } } }",
+        "subscription DispatchCommentUpdated { commentUpdated { id createdAt updatedAt body user { id } issue { id assignee { id } delegate { id } } } }",
     ),
     (
         "projectCreated",
@@ -114,12 +114,12 @@ const DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS: &[(&str, &str, &str)] = &[
     (
         "agentSessionCreated",
         "agent-session-created",
-        "subscription DispatchAgentSessionCreated { agentSessionCreated { id createdAt updatedAt status issue { id } } }",
+        "subscription DispatchAgentSessionCreated { agentSessionCreated { id createdAt updatedAt status appUser { id } comment { body } issue { id assignee { id } delegate { id } } } }",
     ),
     (
         "agentSessionUpdated",
         "agent-session-updated",
-        "subscription DispatchAgentSessionUpdated { agentSessionUpdated { id createdAt updatedAt status issue { id } } }",
+        "subscription DispatchAgentSessionUpdated { agentSessionUpdated { id createdAt updatedAt status appUser { id } comment { body } issue { id assignee { id } delegate { id } } } }",
     ),
     (
         "agentActivityCreated",
@@ -153,7 +153,7 @@ pub fn default_agent_session_subscription_for_field(
     if root_field_name == "agentSessionPrompted" {
         return Some(SubscriptionOperation::new(
             "agent-session-prompted",
-            "subscription DispatchAgentSessionPrompted { agentSessionPrompted { id createdAt updatedAt status issue { id } } }",
+            "subscription DispatchAgentSessionPrompted { agentSessionPrompted { id createdAt updatedAt status appUser { id } comment { body } issue { id assignee { id } delegate { id } } } }",
         ));
     }
     DEFAULT_AGENT_SESSION_SUBSCRIPTION_SPECS
@@ -168,7 +168,7 @@ fn unwrap_graphql_type_name(raw: &str) -> &str {
 
 fn validated_field_selection(
     preferred_scalars: &[&str],
-    preferred_id_objects: &[&str],
+    preferred_objects: &[(&str, &str)],
     available: &[String],
 ) -> String {
     let mut selected: Vec<String> = preferred_scalars
@@ -177,9 +177,9 @@ fn validated_field_selection(
         .filter(|field| available.iter().any(|candidate| candidate == field))
         .map(str::to_string)
         .collect();
-    for obj_field in preferred_id_objects {
+    for (obj_field, sub_selection) in preferred_objects {
         if available.iter().any(|candidate| candidate == obj_field) {
-            selected.push(format!("{obj_field} {{ id }}"));
+            selected.push(format!("{obj_field} {{ {sub_selection} }}"));
         }
     }
     if selected.is_empty() {
@@ -190,7 +190,7 @@ fn validated_field_selection(
 }
 
 /// Shared schema-aware builder for both `probe` and `watch` `AgentSession` / `AgentActivity`
-/// subscription operations. Validates scalar and `{ id }` object selections against the
+/// subscription operations. Validates scalar and nested object selections against the
 /// introspected object fields and falls back to `{ id }` for envelope or unknown return types.
 pub fn build_agent_subscription_probe_operations(
     agent_schema: &AgentSessionSchemaReport,
@@ -209,15 +209,29 @@ pub fn build_agent_subscription_probe_operations(
             let selection = match unwrap_graphql_type_name(&field.return_type) {
                 "AgentSession" if !agent_schema.agent_session_type_fields.is_empty() => {
                     validated_field_selection(
-                        &["id", "createdAt", "updatedAt", "status"],
-                        &["issue"],
+                        &[
+                            "id",
+                            "createdAt",
+                            "updatedAt",
+                            "status",
+                            "promptContext",
+                            "prompt",
+                            "appUserId",
+                            "actorId",
+                        ],
+                        &[
+                            ("appUser", "id"),
+                            ("actor", "id"),
+                            ("comment", "body"),
+                            ("issue", "id assignee { id } delegate { id }"),
+                        ],
                         &agent_schema.agent_session_type_fields,
                     )
                 }
                 "AgentActivity" if !agent_schema.agent_activity_type_fields.is_empty() => {
                     validated_field_selection(
                         &["id", "createdAt", "ephemeral", "updatedAt"],
-                        &["agentSession"],
+                        &[("agentSession", "id")],
                         &agent_schema.agent_activity_type_fields,
                     )
                 }
@@ -2588,14 +2602,17 @@ fn extract_subscription_events_detailed(
             shape_value = value.clone();
         }
         let entity_value = Value::Object(entity.clone());
+        let envelope_ref = envelope_data.is_some().then_some(value);
         let issue = (resource == ResourceKind::Issue)
-            .then(|| extract_issue_event_snapshot(&entity_value))
+            .then(|| extract_issue_event_snapshot_with_envelope(&entity_value, envelope_ref))
             .flatten();
         let comment = (resource == ResourceKind::Comment)
             .then(|| extract_comment_event_snapshot(&entity_value))
             .flatten();
         let agent_session = (resource == ResourceKind::AgentSession)
-            .then(|| extract_agent_session_event_snapshot(&entity_value))
+            .then(|| {
+                extract_agent_session_event_snapshot_with_envelope(&entity_value, envelope_ref)
+            })
             .flatten();
 
         events.push(ExtractedEvent {
@@ -4112,7 +4129,7 @@ mod tests {
                 .1
                 .payload
                 .query
-                .contains("{ id createdAt status issue { id } }")
+                .contains("{ id createdAt status issue { id assignee { id } delegate { id } } }")
         );
         assert!(!probe_ops[0].1.payload.query.contains("updatedAt"));
         assert!(

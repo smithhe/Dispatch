@@ -621,21 +621,43 @@ impl AgentIdentityGraphqlService {
         };
         let token = self
             .oauth_client
-            .get_valid_access_token(
-                self.token_store.as_ref(),
-                org_id,
-                acting_agent_id,
+            .get_valid_access_token_detached(
+                Arc::clone(&self.token_store),
+                org_id.clone(),
+                acting_agent_id.clone(),
                 Utc::now(),
             )
             .await?;
 
-        self.graphql_client
+        match self
+            .graphql_client
             .assign_agent_delegate_raw(
                 &token.access_token,
                 linear_issue_id,
                 delegate_actor_id.as_deref(),
             )
             .await
+        {
+            Err(LinearIdentityError::AuthRejected { status: 401, .. }) => {
+                let refreshed = self
+                    .oauth_client
+                    .force_refresh_access_token_detached(
+                        Arc::clone(&self.token_store),
+                        org_id.clone(),
+                        acting_agent_id.clone(),
+                        token.access_token,
+                    )
+                    .await?;
+                self.graphql_client
+                    .assign_agent_delegate_raw(
+                        &refreshed.access_token,
+                        linear_issue_id,
+                        delegate_actor_id.as_deref(),
+                    )
+                    .await
+            }
+            other => other,
+        }
     }
 
     /// Posts a Linear comment using `agent_id`'s own `actor=app` OAuth bearer token so Linear
@@ -653,13 +675,35 @@ impl AgentIdentityGraphqlService {
             .await?;
         let token = self
             .oauth_client
-            .get_valid_access_token(self.token_store.as_ref(), org_id, agent_id, Utc::now())
+            .get_valid_access_token_detached(
+                Arc::clone(&self.token_store),
+                org_id.clone(),
+                agent_id.clone(),
+                Utc::now(),
+            )
             .await?;
 
-        let raw = self
+        let raw = match self
             .graphql_client
             .post_attributed_comment_raw(&token.access_token, linear_issue_id, body)
-            .await?;
+            .await
+        {
+            Err(LinearIdentityError::AuthRejected { status: 401, .. }) => {
+                let refreshed = self
+                    .oauth_client
+                    .force_refresh_access_token_detached(
+                        Arc::clone(&self.token_store),
+                        org_id.clone(),
+                        agent_id.clone(),
+                        token.access_token,
+                    )
+                    .await?;
+                self.graphql_client
+                    .post_attributed_comment_raw(&refreshed.access_token, linear_issue_id, body)
+                    .await?
+            }
+            other => other?,
+        };
 
         Ok(AttributedCommentResult {
             success: raw.success,

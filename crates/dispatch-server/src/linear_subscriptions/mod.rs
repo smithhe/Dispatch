@@ -553,10 +553,22 @@ pub struct LinearIssueEventSnapshot {
     /// True when the payload explicitly included a `description` key (distinguishing `null` from omitted).
     #[serde(default)]
     pub has_description_field: bool,
+    /// True when the event envelope carried a `updatedFrom` change map.
+    #[serde(default)]
+    pub has_updated_from: bool,
+    /// True when `updatedFrom` indicates `delegate` / `delegateId` changed in this update.
+    #[serde(default)]
+    pub updated_from_delegate: bool,
+    /// True when `updatedFrom` indicates `description` changed in this update.
+    #[serde(default)]
+    pub updated_from_description: bool,
 }
 
-/// Extracts typed workflow-relevant fields from a Linear `Issue` JSON node.
-pub(crate) fn extract_issue_event_snapshot(node: &Value) -> Option<LinearIssueEventSnapshot> {
+/// Extracts typed workflow-relevant fields from a Linear `Issue` JSON node and optional envelope.
+pub(crate) fn extract_issue_event_snapshot_with_envelope(
+    node: &Value,
+    envelope: Option<&Value>,
+) -> Option<LinearIssueEventSnapshot> {
     let obj = node.as_object()?;
     let state = obj.get("state").and_then(Value::as_object);
     let non_empty = |value: Option<&Value>| -> Option<String> {
@@ -568,6 +580,10 @@ pub(crate) fn extract_issue_event_snapshot(node: &Value) -> Option<LinearIssueEv
     };
     let nested_id =
         |key: &str| -> Option<String> { non_empty(obj.get(key).and_then(|v| v.get("id"))) };
+    let updated_from = envelope
+        .and_then(|env| env.get("updatedFrom"))
+        .or_else(|| obj.get("updatedFrom"))
+        .and_then(Value::as_object);
 
     Some(LinearIssueEventSnapshot {
         team_id: nested_id("team").or_else(|| non_empty(obj.get("teamId"))),
@@ -587,7 +603,16 @@ pub(crate) fn extract_issue_event_snapshot(node: &Value) -> Option<LinearIssueEv
             .and_then(Value::as_str)
             .map(str::to_string),
         has_description_field: obj.contains_key("description"),
+        has_updated_from: updated_from.is_some(),
+        updated_from_delegate: updated_from
+            .is_some_and(|u| u.contains_key("delegate") || u.contains_key("delegateId")),
+        updated_from_description: updated_from.is_some_and(|u| u.contains_key("description")),
     })
+}
+
+/// Extracts typed workflow-relevant fields from a Linear `Issue` JSON node.
+pub(crate) fn extract_issue_event_snapshot(node: &Value) -> Option<LinearIssueEventSnapshot> {
+    extract_issue_event_snapshot_with_envelope(node, None)
 }
 
 /// Typed snapshot of routing-relevant fields extracted from a Linear `Comment` event payload.
@@ -664,11 +689,15 @@ pub(crate) fn extract_comment_event_snapshot(node: &Value) -> Option<LinearComme
     })
 }
 
-/// Extracts typed routing and prompt fields from a Linear `AgentSession` JSON node.
-pub(crate) fn extract_agent_session_event_snapshot(
+/// Extracts typed routing and prompt fields from a Linear `AgentSession` JSON node and optional
+/// outer event envelope (preserving envelope-level `promptContext`, `agentActivity`, `appUser`,
+/// and `actor` fields when wrapped in `{ action, type, data: { ... } }`).
+pub(crate) fn extract_agent_session_event_snapshot_with_envelope(
     node: &Value,
+    envelope: Option<&Value>,
 ) -> Option<LinearAgentSessionEventSnapshot> {
     let obj = node.as_object()?;
+    let env_obj = envelope.and_then(Value::as_object);
     let non_empty = |value: Option<&Value>| -> Option<String> {
         value
             .and_then(Value::as_str)
@@ -676,43 +705,67 @@ pub(crate) fn extract_agent_session_event_snapshot(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let issue_obj = obj.get("issue").and_then(Value::as_object);
+    let issue_obj = obj
+        .get("issue")
+        .and_then(Value::as_object)
+        .or_else(|| env_obj.and_then(|env| env.get("issue").and_then(Value::as_object)));
     let issue_nested_id = |key: &str| -> Option<String> {
         issue_obj.and_then(|issue| {
             non_empty(issue.get(key).and_then(|v| v.get("id")))
                 .or_else(|| non_empty(issue.get(&format!("{key}Id"))))
         })
     };
-
-    let prompt_body = obj
-        .get("prompt")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("promptContext").and_then(Value::as_str))
-        .or_else(|| obj.get("body").and_then(Value::as_str))
-        .or_else(|| node.pointer("/comment/body").and_then(Value::as_str))
-        .or_else(|| {
-            node.pointer("/agentActivity/content/body")
-                .and_then(Value::as_str)
-        })
-        .map(str::to_string);
+    let extract_prompt = |val: &Value| -> Option<String> {
+        let map = val.as_object()?;
+        map.get("prompt")
+            .and_then(Value::as_str)
+            .or_else(|| map.get("promptContext").and_then(Value::as_str))
+            .or_else(|| map.get("body").and_then(Value::as_str))
+            .or_else(|| val.pointer("/comment/body").and_then(Value::as_str))
+            .or_else(|| {
+                val.pointer("/agentActivity/content/body")
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+    };
+    let prompt_body = extract_prompt(node).or_else(|| envelope.and_then(extract_prompt));
 
     Some(LinearAgentSessionEventSnapshot {
         issue_id: issue_obj
             .and_then(|issue| non_empty(issue.get("id")))
-            .or_else(|| non_empty(obj.get("issueId"))),
+            .or_else(|| non_empty(obj.get("issueId")))
+            .or_else(|| env_obj.and_then(|env| non_empty(env.get("issueId")))),
         app_user_id: non_empty(obj.get("appUser").and_then(|v| v.get("id")))
-            .or_else(|| non_empty(obj.get("appUserId"))),
+            .or_else(|| non_empty(obj.get("appUserId")))
+            .or_else(|| {
+                env_obj.and_then(|env| non_empty(env.get("appUser").and_then(|v| v.get("id"))))
+            })
+            .or_else(|| env_obj.and_then(|env| non_empty(env.get("appUserId")))),
         actor_id: non_empty(obj.get("actor").and_then(|v| v.get("id")))
-            .or_else(|| non_empty(obj.get("actorId"))),
-        status: non_empty(obj.get("status")),
+            .or_else(|| non_empty(obj.get("actorId")))
+            .or_else(|| {
+                env_obj.and_then(|env| non_empty(env.get("actor").and_then(|v| v.get("id"))))
+            })
+            .or_else(|| env_obj.and_then(|env| non_empty(env.get("actorId")))),
+        status: non_empty(obj.get("status"))
+            .or_else(|| env_obj.and_then(|env| non_empty(env.get("status")))),
         prompt_body,
         assignee_id: issue_nested_id("assignee")
             .or_else(|| non_empty(obj.get("assignee").and_then(|v| v.get("id"))))
-            .or_else(|| non_empty(obj.get("assigneeId"))),
+            .or_else(|| non_empty(obj.get("assigneeId")))
+            .or_else(|| env_obj.and_then(|env| non_empty(env.get("assigneeId")))),
         delegate_id: issue_nested_id("delegate")
             .or_else(|| non_empty(obj.get("delegate").and_then(|v| v.get("id"))))
-            .or_else(|| non_empty(obj.get("delegateId"))),
+            .or_else(|| non_empty(obj.get("delegateId")))
+            .or_else(|| env_obj.and_then(|env| non_empty(env.get("delegateId")))),
     })
+}
+
+/// Extracts typed routing and prompt fields from a Linear `AgentSession` JSON node.
+pub(crate) fn extract_agent_session_event_snapshot(
+    node: &Value,
+) -> Option<LinearAgentSessionEventSnapshot> {
+    extract_agent_session_event_snapshot_with_envelope(node, None)
 }
 
 /// Normalized event produced from either a live GraphQL subscription frame or a catch-up query.

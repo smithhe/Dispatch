@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -367,10 +367,13 @@ struct RawOAuthTokenResponse {
 ///
 /// Enforces HTTPS on all non-loopback endpoints (loopback HTTP allowed for mock tests),
 /// disables HTTP redirects, bounds response body sizes, and redacts every secret from errors.
+type RefreshLockMap = Mutex<HashMap<(OrgId, AgentId), Arc<tokio::sync::Mutex<()>>>>;
+
 #[derive(Clone)]
 pub struct LinearOAuthClient {
     config: LinearIdentitiesConfig,
     client: reqwest::Client,
+    refresh_locks: Arc<RefreshLockMap>,
 }
 
 impl fmt::Debug for LinearOAuthClient {
@@ -394,7 +397,24 @@ impl LinearOAuthClient {
             .build()
             .map_err(|err| LinearIdentityError::Http(err.to_string()))?;
 
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            client,
+            refresh_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn per_agent_refresh_lock(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.refresh_locks.lock().expect("lock poisoned");
+        Arc::clone(
+            locks
+                .entry((org_id.clone(), agent_id.clone()))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub fn config(&self) -> &LinearIdentitiesConfig {
@@ -537,8 +557,11 @@ impl LinearOAuthClient {
     }
 
     /// Resolves a valid `actor=app` access token for `(org_id, agent_id)`, proactively refreshing
-    /// tokens that are within `config.token_refresh_leeway` of expiry (or already expired) and
-    /// persisting refreshed credentials back into `store`.
+    /// tokens that are within `config.token_refresh_leeway` of expiry (or already expired) under a
+    /// per-`(org_id, agent_id)` singleflight lock and persisting refreshed credentials back into `store`.
+    ///
+    /// If a proactive refresh fails while the cached token is not yet expired, falls back to the
+    /// still-valid cached token so callers (such as `<2s` acks) stay resilient to transient OAuth blips.
     pub async fn get_valid_access_token(
         &self,
         store: &dyn LinearAgentTokenStore,
@@ -557,42 +580,167 @@ impl LinearOAuthClient {
             return Ok(token);
         }
 
-        let creds = store.get_app_credentials(org_id, agent_id).await?;
-        let refreshed = match (creds.as_ref(), token.refresh_token.as_ref()) {
-            (Some(app_creds), Some(refresh_tok)) => {
-                let mut next = self.refresh_access_token(app_creds, refresh_tok).await?;
-                if next.refresh_token.is_none() {
-                    next.refresh_token = Some(refresh_tok.clone());
-                }
-                if next.scopes.is_empty() {
-                    next.scopes = token.scopes.clone();
-                }
-                Some(next)
-            }
-            (Some(app_creds), None) => {
-                let next = self
-                    .exchange_client_credentials(app_creds, &token.scopes)
-                    .await?;
-                Some(next)
-            }
-            (None, _) => None,
-        };
+        let lock = self.per_agent_refresh_lock(org_id, agent_id);
+        let _guard = lock.lock().await;
 
-        if let Some(next_token) = refreshed {
-            store
-                .put_token(org_id, agent_id, next_token.clone())
-                .await?;
-            return Ok(next_token);
-        }
-
-        if token.is_expired_at(now) {
-            return Err(LinearIdentityError::TokenExpired {
+        // Re-read after acquiring the per-agent lock in case a concurrent caller already refreshed.
+        let Some(current) = store.get_token(org_id, agent_id).await? else {
+            return Err(LinearIdentityError::TokenNotFound {
                 org_id: org_id.clone(),
                 agent_id: agent_id.clone(),
             });
+        };
+        if !current.needs_refresh_at(now, self.config.token_refresh_leeway) {
+            return Ok(current);
         }
 
-        Ok(token)
+        self.refresh_locked(store, org_id, agent_id, current, now, false)
+            .await
+    }
+
+    /// Cancellation-safe variant of [`Self::get_valid_access_token`]: runs the singleflight token
+    /// refresh and `store.put_token` in a detached Tokio task so dropping the caller's future on a
+    /// deadline (such as the `<2s` `AgentSession` ack timeout) never strands a newly rotated refresh
+    /// token before it is persisted.
+    pub async fn get_valid_access_token_detached(
+        &self,
+        store: Arc<dyn LinearAgentTokenStore>,
+        org_id: OrgId,
+        agent_id: AgentId,
+        now: DateTime<Utc>,
+    ) -> Result<LinearAgentToken, LinearIdentityError> {
+        let Some(token) = store.get_token(&org_id, &agent_id).await? else {
+            return Err(LinearIdentityError::TokenNotFound { org_id, agent_id });
+        };
+
+        if !token.needs_refresh_at(now, self.config.token_refresh_leeway) {
+            return Ok(token);
+        }
+
+        let client = self.clone();
+        let handle = tokio::spawn(async move {
+            client
+                .get_valid_access_token(store.as_ref(), &org_id, &agent_id, now)
+                .await
+        });
+        handle.await.map_err(|err| {
+            LinearIdentityError::Http(format!("OAuth refresh background task failed: {err}"))
+        })?
+    }
+
+    /// Forces a cancellation-safe singleflight refresh after Linear rejects a cached token with HTTP
+    /// `401` (e.g., revoked `client_credentials` or rotated token). If another concurrent caller has
+    /// already replaced `failed_token` in `store`, returns the fresh token without issuing a duplicate
+    /// exchange.
+    pub async fn force_refresh_access_token_detached(
+        &self,
+        store: Arc<dyn LinearAgentTokenStore>,
+        org_id: OrgId,
+        agent_id: AgentId,
+        failed_token: OAuthSecret,
+    ) -> Result<LinearAgentToken, LinearIdentityError> {
+        let client = self.clone();
+        let handle = tokio::spawn(async move {
+            let lock = client.per_agent_refresh_lock(&org_id, &agent_id);
+            let _guard = lock.lock().await;
+
+            let Some(current) = store.get_token(&org_id, &agent_id).await? else {
+                return Err(LinearIdentityError::TokenNotFound { org_id, agent_id });
+            };
+            if current.access_token != failed_token {
+                return Ok(current);
+            }
+
+            client
+                .refresh_locked(
+                    store.as_ref(),
+                    &org_id,
+                    &agent_id,
+                    current,
+                    Utc::now(),
+                    true,
+                )
+                .await
+        });
+        handle.await.map_err(|err| {
+            LinearIdentityError::Http(format!("OAuth force-refresh background task failed: {err}"))
+        })?
+    }
+
+    async fn refresh_locked(
+        &self,
+        store: &dyn LinearAgentTokenStore,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        current: LinearAgentToken,
+        now: DateTime<Utc>,
+        force: bool,
+    ) -> Result<LinearAgentToken, LinearIdentityError> {
+        let creds = store.get_app_credentials(org_id, agent_id).await?;
+        let refresh_result = match (creds.as_ref(), current.refresh_token.as_ref()) {
+            (Some(app_creds), Some(refresh_tok)) => self
+                .refresh_access_token(app_creds, refresh_tok)
+                .await
+                .map(|mut next| {
+                    if next.refresh_token.is_none() {
+                        next.refresh_token = Some(refresh_tok.clone());
+                    }
+                    if next.scopes.is_empty() {
+                        next.scopes = current.scopes.clone();
+                    }
+                    Some(next)
+                }),
+            (Some(app_creds), None) => self
+                .exchange_client_credentials(app_creds, &current.scopes)
+                .await
+                .map(|mut next| {
+                    if next.scopes.is_empty() {
+                        next.scopes = current.scopes.clone();
+                    }
+                    Some(next)
+                }),
+            (None, _) => Ok(None),
+        };
+
+        match refresh_result {
+            Ok(Some(next_token)) => {
+                store
+                    .put_token(org_id, agent_id, next_token.clone())
+                    .await?;
+                Ok(next_token)
+            }
+            Ok(None) => {
+                if force {
+                    let _ = store.delete_token(org_id, agent_id).await;
+                    return Err(LinearIdentityError::TokenExpired {
+                        org_id: org_id.clone(),
+                        agent_id: agent_id.clone(),
+                    });
+                }
+                if current.is_expired_at(now) {
+                    return Err(LinearIdentityError::TokenExpired {
+                        org_id: org_id.clone(),
+                        agent_id: agent_id.clone(),
+                    });
+                }
+                Ok(current)
+            }
+            Err(err) => {
+                if !force && !current.is_expired_at(now) {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        agent_id = %agent_id,
+                        error = %err,
+                        "proactive Linear OAuth token refresh failed; falling back to still-valid cached token"
+                    );
+                    return Ok(current);
+                }
+                if force {
+                    let _ = store.delete_token(org_id, agent_id).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn post_token_form(
@@ -654,10 +802,27 @@ impl LinearOAuthClient {
         }
 
         let obtained_at = Utc::now();
-        let expires_at = raw
-            .expires_in
-            .filter(|&secs| secs > 0)
-            .map(|secs| obtained_at + ChronoDuration::seconds(secs));
+        let expires_at = match raw.expires_in {
+            Some(secs) if secs <= 0 => {
+                return Err(LinearIdentityError::Decode(
+                    "OAuth token response contained non-positive `expires_in`".to_string(),
+                ));
+            }
+            Some(secs) => {
+                let delta = ChronoDuration::try_seconds(secs).ok_or_else(|| {
+                    LinearIdentityError::Decode(
+                        "OAuth token response `expires_in` exceeded duration bounds".to_string(),
+                    )
+                })?;
+                let computed = obtained_at.checked_add_signed(delta).ok_or_else(|| {
+                    LinearIdentityError::Decode(
+                        "OAuth token response `expires_in` overflowed timestamp range".to_string(),
+                    )
+                })?;
+                Some(computed)
+            }
+            None => None,
+        };
         let scopes = raw
             .scope
             .map(|s| {

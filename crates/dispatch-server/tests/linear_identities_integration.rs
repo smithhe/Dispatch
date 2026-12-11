@@ -23,8 +23,10 @@ use dispatch_server::linear_identities::{
 };
 use dispatch_server::linear_subscriptions::client::extract_subscription_events;
 use dispatch_server::linear_subscriptions::{
-    EventSource, LinearAgentSessionEventSnapshot, LinearCommentEventSnapshot,
-    LinearIssueEventSnapshot, NormalizedLinearEvent, ResourceKind,
+    AgentSessionSchemaReport, EventSource, IntrospectedField, LinearAgentSessionEventSnapshot,
+    LinearCommentEventSnapshot, LinearIssueEventSnapshot, NormalizedLinearEvent, ResourceKind,
+    build_agent_subscription_probe_operations, default_agent_session_subscription_for_field,
+    default_agent_session_subscriptions, default_linear_subscriptions,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -43,6 +45,8 @@ struct MockLinearState {
     issue_delegate_id: Mutex<Option<String>>,
     fail_next_oauth_with: Mutex<Option<(StatusCode, String)>>,
     fail_next_graphql_with: Mutex<Option<(StatusCode, String)>>,
+    oauth_delay: Mutex<Option<Duration>>,
+    oauth_custom_response: Mutex<Option<Value>>,
     graphql_delay: Mutex<Option<Duration>>,
     oauth_redirect_location: Mutex<Option<String>>,
     activity_counter: Mutex<u64>,
@@ -72,6 +76,11 @@ async fn handle_mock_oauth_token(
 ) -> axum::response::Response {
     state.oauth_forms.lock().unwrap().push(form.clone());
 
+    let delay = state.oauth_delay.lock().unwrap().take();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+
     if let Some(location) = state.oauth_redirect_location.lock().unwrap().take() {
         return (
             StatusCode::FOUND,
@@ -83,6 +92,10 @@ async fn handle_mock_oauth_token(
 
     if let Some((status, body)) = state.fail_next_oauth_with.lock().unwrap().take() {
         return (status, body).into_response();
+    }
+
+    if let Some(custom) = state.oauth_custom_response.lock().unwrap().take() {
+        return (StatusCode::OK, Json(custom)).into_response();
     }
 
     let grant_type = form.get("grant_type").map(String::as_str).unwrap_or("");
@@ -892,7 +905,7 @@ async fn mention_and_agent_session_routing_preserves_human_assignee_vs_agent_del
             app_user_id: Some("lin-actor-internal-reviewer".into()),
             actor_id: None,
             status: Some("pending".into()),
-            prompt_body: None,
+            prompt_body: Some("Foreign session mentioning @builder should not route".into()),
             assignee_id: Some("lin-human-owner-7".into()),
             delegate_id: Some("lin-actor-builder".into()),
         }),
@@ -904,6 +917,91 @@ async fn mention_and_agent_session_routing_preserves_human_assignee_vs_agent_del
             .unwrap()
             .is_empty()
     );
+
+    // 5. Delete/remove events and terminal AgentSession states emit zero routes.
+    let mut deleted_comment = comment_events[0].clone();
+    deleted_comment.action = "remove".into();
+    assert!(
+        router
+            .route_event(&org, &deleted_comment)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut completed_session = session_events[0].clone();
+    if let Some(ref mut snap) = completed_session.agent_session {
+        snap.status = Some("complete".into());
+    }
+    assert!(
+        router
+            .route_event(&org, &completed_session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 6. Routine Issue updates with unchanged delegate/description do NOT re-fire AgentDelegated
+    //    or AgentMentioned, while explicit delegation transitions DO emit AgentDelegated.
+    assert!(
+        router
+            .route_event(&org, &issue_event)
+            .await
+            .unwrap()
+            .is_empty(),
+        "second update with unchanged delegate_id must not re-fire AgentDelegated"
+    );
+
+    let title_only_update = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-issue-updatedfrom",
+            now,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-issue-updatedfrom".into(),
+        created_at: Some(now),
+        updated_at: now,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: now,
+        source: EventSource::Subscription,
+        field_shape: vec!["delegate".into(), "id".into(), "title".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            assignee_id: Some("lin-human-owner-7".into()),
+            has_assignee_field: true,
+            delegate_id: Some("lin-actor-builder".into()),
+            has_delegate_field: true,
+            description: Some("Ping @planner".into()),
+            has_description_field: true,
+            has_updated_from: true,
+            updated_from_delegate: false,
+            updated_from_description: false,
+            ..LinearIssueEventSnapshot::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    assert!(
+        router
+            .route_event(&org, &title_only_update)
+            .await
+            .unwrap()
+            .is_empty(),
+        "updatedFrom without delegate/description changes must not re-dispatch agents"
+    );
+
+    let mut reassigned_issue = issue_event.clone();
+    if let Some(ref mut snap) = reassigned_issue.issue {
+        snap.delegate_id = Some("lin-actor-planner".into());
+    }
+    let reassigned_actions = router.route_event(&org, &reassigned_issue).await.unwrap();
+    assert_eq!(reassigned_actions.len(), 1);
+    assert!(matches!(
+        &reassigned_actions[0],
+        AgentRoutingAction::AgentDelegated { agent_id, .. } if agent_id == &planner
+    ));
 }
 
 #[tokio::test]
@@ -1017,7 +1115,7 @@ async fn agent_session_ack_service_acks_all_availability_states_under_2s_and_ded
             AgentAvailability::Paused {
                 reason: Some("budget checkpoint".into()),
             },
-            AgentActivityKind::Response,
+            AgentActivityKind::Thought,
             "paused",
         ),
         (
@@ -1025,7 +1123,7 @@ async fn agent_session_ack_service_acks_all_availability_states_under_2s_and_ded
             "created",
             None,
             AgentAvailability::Offline,
-            AgentActivityKind::Response,
+            AgentActivityKind::Thought,
             "offline",
         ),
     ];
@@ -1058,32 +1156,433 @@ async fn agent_session_ack_service_acks_all_availability_states_under_2s_and_ded
     }
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 4);
 
-    // 2. `updated` event without a new prompt is ignored cleanly without sending spam.
+    // 2. Subsequent `updated` event with a newer `updatedAt` (different dedupe_key) carrying the
+    //    exact same persisted prompt as `sess-paused` MUST be suppressed (no self-ack loop).
+    let mut unchanged_prompt_update =
+        make_session_event("sess-paused", "updated", Some("New follow-up prompt"));
+    unchanged_prompt_update.dedupe_key = "agent_session:sess-paused:updated:later-ts".into();
+    assert!(matches!(
+        ack_svc
+            .handle_event(&org, &unchanged_prompt_update)
+            .await
+            .unwrap(),
+        AgentSessionAckOutcome::DuplicateSuppressed { .. }
+    ));
+
+    // A genuinely new prompt on `sess-paused` IS acked.
+    let mut fresh_prompt_update =
+        make_session_event("sess-paused", "updated", Some("Second distinct follow-up"));
+    fresh_prompt_update.dedupe_key = "agent_session:sess-paused:updated:fresh-prompt".into();
+    assert!(matches!(
+        ack_svc
+            .handle_event(&org, &fresh_prompt_update)
+            .await
+            .unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+
+    // 3. Catch-up replays, terminal session states, and promptless `updated` events are ignored.
+    let mut catchup_event = make_session_event("sess-catchup", "created", None);
+    catchup_event.source = EventSource::CatchUpQuery;
+    assert!(matches!(
+        ack_svc.handle_event(&org, &catchup_event).await.unwrap(),
+        AgentSessionAckOutcome::Ignored { .. }
+    ));
+
+    let mut terminal_event = make_session_event("sess-done", "updated", Some("Persisted prompt"));
+    if let Some(ref mut snap) = terminal_event.agent_session {
+        snap.status = Some("complete".into());
+    }
+    assert!(matches!(
+        ack_svc.handle_event(&org, &terminal_event).await.unwrap(),
+        AgentSessionAckOutcome::Ignored { .. }
+    ));
+
     let no_prompt_update = make_session_event("sess-noprompt", "updated", None);
     assert!(matches!(
         ack_svc.handle_event(&org, &no_prompt_update).await.unwrap(),
         AgentSessionAckOutcome::Ignored { .. }
     ));
 
-    // 3. Transient failure does NOT poison dedupe cache; retry succeeds.
+    // 4. Concurrent duplicate delivery coalesces on leader outcome: when leader fails, follower
+    //    takes over and succeeds instead of being silently dropped.
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
     *state.fail_next_graphql_with.lock().unwrap() =
         Some((StatusCode::INTERNAL_SERVER_ERROR, "transient 500".into()));
-    let retry_event = make_session_event("sess-retry", "created", None);
-    assert!(ack_svc.handle_event(&org, &retry_event).await.is_err());
-    assert!(matches!(
-        ack_svc.handle_event(&org, &retry_event).await.unwrap(),
-        AgentSessionAckOutcome::Acked(_)
-    ));
+    let concurrent_event = make_session_event("sess-concurrent-retry", "created", None);
+    let svc_a = ack_svc.clone();
+    let svc_b = ack_svc.clone();
+    let org_a = org.clone();
+    let org_b = org.clone();
+    let evt_a = concurrent_event.clone();
+    let evt_b = concurrent_event.clone();
+    let (res_a, res_b) = tokio::join!(
+        async move { svc_a.handle_event(&org_a, &evt_a).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            svc_b.handle_event(&org_b, &evt_b).await
+        }
+    );
+    assert!(res_a.is_err(), "leader should see the transient 500");
+    assert!(
+        matches!(res_b.unwrap(), AgentSessionAckOutcome::Acked(_)),
+        "concurrent follower must retry and succeed after leader fails"
+    );
 
-    // 4. Slow endpoint exceeding `ack_http_timeout` surfaces `AckTimeout` well inside the 2s SLA.
+    // 5. Slow endpoint exceeding `ack_http_timeout` deterministically returns `AckTimeout`.
     *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(750));
     let slow_event = make_session_event("sess-slow", "created", None);
     let err = ack_svc
         .handle_event(&org, &slow_event)
         .await
         .expect_err("slow ack must time out inside SLA budget");
-    assert!(matches!(
-        err,
-        LinearIdentityError::AckTimeout { .. } | LinearIdentityError::Http(_)
+    assert!(
+        matches!(err, LinearIdentityError::AckTimeout { .. }),
+        "expected deterministic AckTimeout, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn subscription_queries_select_identity_fields_and_extract_envelope_prompts() {
+    let core_ops = default_linear_subscriptions();
+    let issue_created = core_ops
+        .iter()
+        .find(|op| op.id == "issue-created")
+        .expect("issue-created op");
+    assert!(issue_created.payload.query.contains("description"));
+    assert!(issue_created.payload.query.contains("assignee { id }"));
+    assert!(issue_created.payload.query.contains("delegate { id }"));
+
+    let comment_created = core_ops
+        .iter()
+        .find(|op| op.id == "comment-created")
+        .expect("comment-created op");
+    assert!(comment_created.payload.query.contains("body"));
+    assert!(comment_created.payload.query.contains("user { id }"));
+    assert!(comment_created.payload.query.contains("assignee { id }"));
+    assert!(comment_created.payload.query.contains("delegate { id }"));
+
+    for op in default_agent_session_subscriptions()
+        .into_iter()
+        .filter(|op| op.id.starts_with("agent-session-"))
+        .chain(default_agent_session_subscription_for_field(
+            "agentSessionPrompted",
+        ))
+    {
+        assert!(op.payload.query.contains("appUser { id }"));
+        assert!(op.payload.query.contains("comment { body }"));
+        assert!(op.payload.query.contains("assignee { id }"));
+        assert!(op.payload.query.contains("delegate { id }"));
+    }
+
+    let schema = AgentSessionSchemaReport {
+        viewer_is_app: Some(true),
+        agent_subscription_fields: vec![IntrospectedField {
+            name: "agentSessionCreated".into(),
+            description: None,
+            return_type: "AgentSession!".into(),
+            arg_names: vec![],
+        }],
+        agent_query_fields: vec![],
+        agent_mutation_fields: vec![],
+        agent_session_type_fields: vec![
+            "id".into(),
+            "createdAt".into(),
+            "updatedAt".into(),
+            "status".into(),
+            "promptContext".into(),
+            "appUser".into(),
+            "comment".into(),
+            "issue".into(),
+        ],
+        agent_activity_type_fields: vec![],
+        graphql_errors: vec![],
+    };
+    let probe_ops = build_agent_subscription_probe_operations(&schema);
+    let q = &probe_ops[0].1.payload.query;
+    assert!(q.contains("appUser { id }"));
+    assert!(q.contains("promptContext"));
+    assert!(q.contains("comment { body }"));
+    assert!(q.contains("issue { id assignee { id } delegate { id } }"));
+
+    // Envelope-wrapped AgentSession preserves envelope-level `promptContext` / `agentActivity`.
+    let now = Utc::now();
+    let envelope_frame = json!({
+        "data": {
+            "agentSessionEvent": {
+                "action": "prompted",
+                "type": "AgentSession",
+                "promptContext": "Envelope prompt context @builder",
+                "data": {
+                    "id": "as-env-99",
+                    "createdAt": now.to_rfc3339(),
+                    "updatedAt": now.to_rfc3339(),
+                    "status": "active",
+                    "appUser": { "id": "lin-actor-planner" },
+                    "issue": {
+                        "id": "lin-issue-88",
+                        "assignee": { "id": "lin-human-1" },
+                        "delegate": { "id": "lin-actor-planner" }
+                    }
+                }
+            }
+        }
+    });
+    let events = extract_subscription_events("sub-env", &envelope_frame, now);
+    assert_eq!(events.len(), 1);
+    let snap = events[0]
+        .agent_session
+        .as_ref()
+        .expect("agent_session snapshot");
+    assert_eq!(snap.app_user_id.as_deref(), Some("lin-actor-planner"));
+    assert_eq!(
+        snap.prompt_body.as_deref(),
+        Some("Envelope prompt context @builder")
+    );
+    assert_eq!(snap.assignee_id.as_deref(), Some("lin-human-1"));
+    assert_eq!(snap.delegate_id.as_deref(), Some("lin-actor-planner"));
+}
+
+#[tokio::test]
+async fn oauth_singleflight_leeway_fallback_expires_in_bounds_401_retry_and_cancel_safety() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let mut cfg = mock_config(&base_url);
+    cfg.ack_http_timeout = Duration::from_millis(120);
+
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let agent = AgentId::new("agent_planner").unwrap();
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: agent.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-planner".into(),
+            linear_actor_id: "lin-actor-planner".into(),
+            oauth_client_id: "client-planner".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let creds = LinearOAuthAppCredentials {
+        client_id: "client-planner".into(),
+        client_secret: OAuthSecret::new_secret("client_secret_sf_1"),
+        redirect_uri: None,
+    };
+    token_store
+        .put_app_credentials(&org, &agent, creds.clone())
+        .await
+        .unwrap();
+
+    // 1. Non-positive and overflowing `expires_in` fail closed with Decode instead of panicking.
+    for bad_expires in [0_i64, -10_i64, i64::MAX] {
+        *state.oauth_custom_response.lock().unwrap() = Some(json!({
+            "access_token": "lin_oauth_bad_exp",
+            "token_type": "Bearer",
+            "expires_in": bad_expires
+        }));
+        let err = oauth_client
+            .exchange_client_credentials(&creds, &["read".into()])
+            .await
+            .expect_err("invalid expires_in must fail decode");
+        assert!(matches!(err, LinearIdentityError::Decode(_)));
+    }
+    state.oauth_forms.lock().unwrap().clear();
+
+    // 2. Concurrent proactive refreshes for the same `(org_id, agent_id)` serialize via singleflight
+    //    so only ONE `grant_type=refresh_token` request is sent.
+    token_store
+        .put_token(
+            &org,
+            &agent,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_near_exp"),
+                Some(OAuthSecret::new_secret("lin_refresh_initial")),
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::seconds(30)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+    *state.oauth_delay.lock().unwrap() = Some(Duration::from_millis(60));
+    let (r1, r2) = tokio::join!(
+        oauth_client.get_valid_access_token(token_store.as_ref(), &org, &agent, Utc::now()),
+        oauth_client.get_valid_access_token(token_store.as_ref(), &org, &agent, Utc::now()),
+    );
+    assert_eq!(
+        r1.unwrap().access_token.expose(),
+        "lin_oauth_refreshed_token_02"
+    );
+    assert_eq!(
+        r2.unwrap().access_token.expose(),
+        "lin_oauth_refreshed_token_02"
+    );
+    assert_eq!(
+        state.oauth_forms.lock().unwrap().len(),
+        1,
+        "singleflight lock must collapse concurrent refresh_token exchanges to 1 HTTP request"
+    );
+
+    // 3. Transient proactive refresh error while token is still unexpired falls back to cached token.
+    token_store
+        .put_token(
+            &org,
+            &agent,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_still_valid_in_leeway"),
+                Some(OAuthSecret::new_secret("lin_refresh_leeway")),
+                vec!["read".into()],
+                Some(Utc::now() + ChronoDuration::seconds(45)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+    *state.fail_next_oauth_with.lock().unwrap() = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "oauth temporarily down".into(),
     ));
+    let fallback = oauth_client
+        .get_valid_access_token(token_store.as_ref(), &org, &agent, Utc::now())
+        .await
+        .expect("still-valid token must fall back during proactive leeway failure");
+    assert_eq!(
+        fallback.access_token.expose(),
+        "lin_oauth_still_valid_in_leeway"
+    );
+
+    // 4. `client_credentials` refresh preserves scopes when server omits `scope`.
+    token_store
+        .put_token(
+            &org,
+            &agent,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_cc_near_exp"),
+                None,
+                vec!["read".into(), "app:assignable".into()],
+                Some(Utc::now() + ChronoDuration::seconds(10)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_cc_fresh",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+    let cc_refreshed = oauth_client
+        .get_valid_access_token(token_store.as_ref(), &org, &agent, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(cc_refreshed.scopes, vec!["read", "app:assignable"]);
+
+    // 5. HTTP 401 on GraphQL mutation forces a single token refresh and retries cleanly.
+    *state.fail_next_graphql_with.lock().unwrap() =
+        Some((StatusCode::UNAUTHORIZED, "revoked token".into()));
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_planner_token",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+    let gql_svc = AgentIdentityGraphqlService::new(
+        registry.clone(),
+        token_store.clone(),
+        oauth_client.clone(),
+        graphql_client.clone(),
+    );
+    let comment = gql_svc
+        .post_attributed_comment(&org, &agent, "lin-issue-401", "Retried after 401")
+        .await
+        .expect("401 should force refresh and succeed on single retry");
+    assert_eq!(comment.author_id.as_deref(), Some("lin-actor-planner"));
+
+    // 6. Cancellation safety: if an ack times out during a slow rotating OAuth refresh, the
+    //    detached background refresh still persists the rotated refresh token into `token_store`.
+    token_store
+        .put_token(
+            &org,
+            &agent,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_expired_old"),
+                Some(OAuthSecret::new_secret("lin_refresh_old_single_use")),
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() - ChronoDuration::seconds(10)),
+                Utc::now() - ChronoDuration::hours(1),
+            ),
+        )
+        .await
+        .unwrap();
+    *state.oauth_delay.lock().unwrap() = Some(Duration::from_millis(200));
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_rotated_access",
+        "refresh_token": "lin_refresh_rotated_new",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+    let ack_svc = AgentSessionAckService::new(
+        cfg,
+        registry,
+        token_store.clone(),
+        oauth_client,
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+    let now = Utc::now();
+    let timeout_evt = NormalizedLinearEvent {
+        dedupe_key: "agent_session:sess-cancel-safe:created:1".into(),
+        resource: ResourceKind::AgentSession,
+        action: "created".into(),
+        entity_id: "sess-cancel-safe".into(),
+        created_at: Some(now),
+        updated_at: now,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: now,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into()],
+        issue: None,
+        comment: None,
+        agent_session: Some(LinearAgentSessionEventSnapshot {
+            issue_id: Some("lin-issue-1".into()),
+            app_user_id: Some("lin-actor-planner".into()),
+            actor_id: None,
+            status: Some("pending".into()),
+            prompt_body: None,
+            assignee_id: None,
+            delegate_id: None,
+        }),
+    };
+    let timeout_err = ack_svc
+        .handle_event(&org, &timeout_evt)
+        .await
+        .expect_err("ack must time out while slow refresh is running");
+    assert!(matches!(
+        timeout_err,
+        LinearIdentityError::AckTimeout { .. }
+    ));
+
+    // Wait briefly for the detached refresh task to complete and assert rotated credentials persisted.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let persisted = token_store
+        .get_token(&org, &agent)
+        .await
+        .unwrap()
+        .expect("rotated token must be persisted even after caller timed out");
+    assert_eq!(persisted.access_token.expose(), "lin_oauth_rotated_access");
+    assert_eq!(
+        persisted.refresh_token.as_ref().map(OAuthSecret::expose),
+        Some("lin_refresh_rotated_new")
+    );
 }

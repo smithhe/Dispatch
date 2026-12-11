@@ -98,6 +98,7 @@ query DispatchCatchUpIssues($since: DateTimeOrDuration!, $first: Int!, $after: S
       id
       createdAt
       updatedAt
+      description
       state {
         id
         name
@@ -136,8 +137,18 @@ query DispatchCatchUpComments($since: DateTimeOrDuration!, $first: Int!, $after:
       id
       createdAt
       updatedAt
+      body
+      user {
+        id
+      }
       issue {
         id
+        assignee {
+          id
+        }
+        delegate {
+          id
+        }
       }
     }
   }
@@ -207,8 +218,20 @@ query DispatchCatchUpAgentSessions($first: Int!, $after: String) {
       createdAt
       updatedAt
       status
+      appUser {
+        id
+      }
+      comment {
+        body
+      }
       issue {
         id
+        assignee {
+          id
+        }
+        delegate {
+          id
+        }
       }
     }
   }

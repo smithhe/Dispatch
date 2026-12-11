@@ -180,6 +180,7 @@ impl LinearIssueSnapshot {
             title: self.title.clone(),
             description: self.description.clone(),
             has_description_field: true,
+            ..LinearIssueEventSnapshot::default()
         }
     }
 }

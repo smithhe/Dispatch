@@ -195,6 +195,12 @@ impl LinearIdentitiesConfig {
                 reason: format!("must be at least {MIN_MAX_RESPONSE_BYTES} bytes"),
             });
         }
+        if self.ack_dedupe_capacity == 0 {
+            return Err(LinearIdentityError::InvalidConfig {
+                field: "ack_dedupe_capacity",
+                reason: "must be at least 1".to_string(),
+            });
+        }
         if self.ack_dedupe_ttl.is_zero() {
             return Err(LinearIdentityError::InvalidConfig {
                 field: "ack_dedupe_ttl",
@@ -294,16 +300,21 @@ fn parse_u64(field: &'static str, raw: &str) -> Result<u64, LinearIdentityError>
         })
 }
 
-/// Scrubs all supplied secret slices plus standard Linear / Bearer token patterns from `input`.
+/// Scrubs all supplied secret slices (longest-first) before running standard Linear / Bearer
+/// pattern redaction so dotted/suffixed explicit secrets are never partially leaked.
 pub(crate) fn redact_secrets(input: &str, secrets: &[&str]) -> String {
-    let mut scrubbed = redact_secret_occurrences(input, "");
-    for secret in secrets {
-        let trimmed = secret.trim();
-        if !trimmed.is_empty() {
-            scrubbed = scrubbed.replace(trimmed, "[REDACTED]");
-        }
+    let mut explicit: Vec<&str> = secrets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    explicit.sort_by_key(|s| std::cmp::Reverse(s.len()));
+
+    let mut scrubbed = input.to_string();
+    for secret in explicit {
+        scrubbed = scrubbed.replace(secret, "[REDACTED]");
     }
-    scrubbed
+    redact_secret_occurrences(&scrubbed, "")
 }
 
 pub(crate) async fn read_bounded_strict(
@@ -424,11 +435,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_zero_ack_dedupe_capacity() {
+        let cfg = LinearIdentitiesConfig {
+            ack_dedupe_capacity: 0,
+            ..LinearIdentitiesConfig::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(LinearIdentityError::InvalidConfig {
+                field: "ack_dedupe_capacity",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn redact_secrets_scrubs_all_explicit_and_prefixed_secrets() {
-        let raw = "err client_secret=cs_12345 token=Bearer tok_abc lin_oauth_secret_99";
-        let scrubbed = redact_secrets(raw, &["cs_12345", "tok_abc"]);
+        let raw = "err client_secret=cs_12345 token=Bearer tok_abc dotted=lin_oauth_abc.tail.sig lin_oauth_secret_99";
+        let scrubbed = redact_secrets(raw, &["cs_12345", "tok_abc", "lin_oauth_abc.tail.sig"]);
         assert!(!scrubbed.contains("cs_12345"));
         assert!(!scrubbed.contains("tok_abc"));
+        assert!(!scrubbed.contains("lin_oauth_abc"));
+        assert!(!scrubbed.contains("tail.sig"));
         assert!(!scrubbed.contains("lin_oauth_secret_99"));
         assert!(scrubbed.contains("[REDACTED]"));
     }

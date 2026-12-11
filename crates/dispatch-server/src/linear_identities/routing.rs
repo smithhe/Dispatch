@@ -4,15 +4,40 @@
 //! emitted [`AgentRoutingAction`], ignores unknown handles and internal reviewer seats without
 //! emitting bogus routes, and avoids false-positive mentions inside emails or Markdown code blocks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use dispatch_core::{AgentId, OrgId};
 use serde::{Deserialize, Serialize};
 
-use crate::linear_subscriptions::{NormalizedLinearEvent, ResourceKind};
+use crate::linear_subscriptions::{NormalizedLinearEvent, ResourceKind, is_create_action};
 
 use super::LinearIdentityError;
 use super::registry::{LinearIdentityRegistry, normalize_mention_handle};
+
+const MAX_TRACKED_ISSUE_STATES: usize = 4_096;
+
+/// Returns `true` when an event action indicates entity deletion/removal.
+pub(crate) fn is_delete_or_remove_action(action: &str) -> bool {
+    action.eq_ignore_ascii_case("remove")
+        || action.eq_ignore_ascii_case("removed")
+        || action.eq_ignore_ascii_case("delete")
+        || action.eq_ignore_ascii_case("deleted")
+}
+
+/// Returns `true` when a Linear `AgentSession.status` value represents a terminal session state.
+pub(crate) fn is_terminal_agent_session_status(status: Option<&str>) -> bool {
+    let Some(raw) = status.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("complete")
+        || raw.eq_ignore_ascii_case("completed")
+        || raw.eq_ignore_ascii_case("error")
+        || raw.eq_ignore_ascii_case("failed")
+        || raw.eq_ignore_ascii_case("canceled")
+        || raw.eq_ignore_ascii_case("cancelled")
+        || raw.eq_ignore_ascii_case("stale")
+}
 
 /// Routed Dispatch action produced from an inbound Linear `AgentSession`, `Comment`, or `Issue` event.
 ///
@@ -212,27 +237,66 @@ fn is_closing_fence(trimmed: &str, fence_byte: u8, min_len: usize) -> bool {
     trimmed[count..].trim().is_empty()
 }
 
+#[derive(Debug, Default, Clone)]
+struct ObservedIssueState {
+    last_delegate_id: Option<String>,
+    last_description_mentions: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct IssueRouteStateCache {
+    entries: HashMap<(OrgId, String), ObservedIssueState>,
+    order: VecDeque<(OrgId, String)>,
+}
+
+impl IssueRouteStateCache {
+    fn get(&self, key: &(OrgId, String)) -> Option<&ObservedIssueState> {
+        self.entries.get(key)
+    }
+
+    fn upsert(&mut self, key: (OrgId, String), value: ObservedIssueState) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_TRACKED_ISSUE_STATES {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, value);
+    }
+}
+
 /// Routes inbound Linear `NormalizedLinearEvent`s (`AgentSession`, `Comment`, `Issue`) to
 /// registered, enabled addressable organizational agents in an organization.
 #[derive(Clone)]
 pub struct LinearEventRouter {
     registry: LinearIdentityRegistry,
+    issue_states: Arc<Mutex<IssueRouteStateCache>>,
 }
 
 impl LinearEventRouter {
     pub fn new(registry: LinearIdentityRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            issue_states: Arc::new(Mutex::new(IssueRouteStateCache::default())),
+        }
     }
 
     /// Resolves all routing actions for `event` within `org_id`.
     ///
-    /// Unknown handles, disabled identities, and internal reviewer seats (which cannot register
-    /// Linear OAuth apps) are silently ignored without emitting bogus routes.
+    /// Unknown handles, disabled identities, deletion events, terminal `AgentSession` states,
+    /// unchanged issue updates, and internal reviewer seats are silently ignored without emitting
+    /// bogus routes.
     pub async fn route_event(
         &self,
         org_id: &OrgId,
         event: &NormalizedLinearEvent,
     ) -> Result<Vec<AgentRoutingAction>, LinearIdentityError> {
+        if is_delete_or_remove_action(&event.action) {
+            return Ok(Vec::new());
+        }
         match event.resource {
             ResourceKind::AgentSession => self.route_agent_session(org_id, event).await,
             ResourceKind::Comment => self.route_comment(org_id, event).await,
@@ -251,6 +315,9 @@ impl LinearEventRouter {
         let Some(snapshot) = event.agent_session.as_ref() else {
             return Ok(Vec::new());
         };
+        if is_terminal_agent_session_status(snapshot.status.as_deref()) {
+            return Ok(Vec::new());
+        }
         let mut actions = Vec::new();
         let mut primary_agent_id: Option<AgentId> = None;
 
@@ -289,12 +356,15 @@ impl LinearEventRouter {
             }
         }
 
-        // Route any secondary `@mentions` inside the session prompt to distinct registered agents.
-        if let Some(prompt) = snapshot.prompt_body.as_deref() {
+        // Only route secondary `@mentions` inside the session prompt when the session itself
+        // targets a registered, enabled Dispatch agent (never from foreign/disabled sessions).
+        if let Some(ref primary) = primary_agent_id
+            && let Some(prompt) = snapshot.prompt_body.as_deref()
+        {
             for handle in extract_mention_handles(prompt) {
                 if let Some(identity) = self.registry.get_by_mention_handle(org_id, &handle).await?
                     && identity.enabled
-                    && primary_agent_id.as_ref() != Some(&identity.agent_id)
+                    && &identity.agent_id != primary
                 {
                     actions.push(AgentRoutingAction::AgentMentioned {
                         org_id: org_id.clone(),
@@ -363,10 +433,67 @@ impl LinearEventRouter {
             return Ok(Vec::new());
         };
 
+        let is_create = is_create_action(&event.action);
+        let state_key = (org_id.clone(), event.entity_id.clone());
+        let prev_state = self
+            .issue_states
+            .lock()
+            .expect("lock poisoned")
+            .get(&state_key)
+            .cloned();
+
+        let current_mentions: Vec<String> = issue
+            .description
+            .as_deref()
+            .map(extract_mention_handles)
+            .unwrap_or_default();
+
+        // Only emit `AgentDelegated` on issue creation, when `updatedFrom` confirms a delegate
+        // transition, or when `delegate_id` changed relative to this router's last observed state.
+        let should_route_delegate = if is_create {
+            issue.delegate_id.is_some()
+        } else if issue.has_updated_from {
+            issue.updated_from_delegate && issue.delegate_id.is_some()
+        } else {
+            issue.delegate_id.is_some()
+                && prev_state
+                    .as_ref()
+                    .is_none_or(|prev| prev.last_delegate_id != issue.delegate_id)
+        };
+
+        let mentions_to_emit: Vec<String> = if is_create {
+            current_mentions.clone()
+        } else if issue.has_updated_from && !issue.updated_from_description {
+            Vec::new()
+        } else {
+            match prev_state.as_ref() {
+                Some(prev) => current_mentions
+                    .iter()
+                    .filter(|h| !prev.last_description_mentions.contains(h.as_str()))
+                    .cloned()
+                    .collect(),
+                None => current_mentions.clone(),
+            }
+        };
+
+        // Update tracked issue state so subsequent unrelated edits never re-fire unchanged routes.
+        let mut next_state = prev_state.unwrap_or_default();
+        if issue.has_delegate_field || issue.delegate_id.is_some() {
+            next_state.last_delegate_id = issue.delegate_id.clone();
+        }
+        if issue.has_description_field || issue.description.is_some() {
+            next_state.last_description_mentions = current_mentions.into_iter().collect();
+        }
+        self.issue_states
+            .lock()
+            .expect("lock poisoned")
+            .upsert(state_key, next_state);
+
         let mut actions = Vec::new();
 
         // Agent delegation is resolved STRICTLY from `delegate_id`, never `assignee_id`.
-        if let Some(delegate_actor_id) = issue.delegate_id.as_deref()
+        if should_route_delegate
+            && let Some(delegate_actor_id) = issue.delegate_id.as_deref()
             && let Some(identity) = self
                 .registry
                 .get_by_actor(org_id, delegate_actor_id)
@@ -383,23 +510,21 @@ impl LinearEventRouter {
             });
         }
 
-        if let Some(description) = issue.description.as_deref() {
-            for handle in extract_mention_handles(description) {
-                if let Some(identity) = self.registry.get_by_mention_handle(org_id, &handle).await?
-                    && identity.enabled
-                {
-                    actions.push(AgentRoutingAction::AgentMentioned {
-                        org_id: org_id.clone(),
-                        agent_id: identity.agent_id,
-                        mention_handle: identity.mention_handle,
-                        source_resource: ResourceKind::Issue,
-                        source_entity_id: event.entity_id.clone(),
-                        issue_id: Some(event.entity_id.clone()),
-                        author_id: None,
-                        human_assignee_id: issue.assignee_id.clone(),
-                        agent_delegate_id: issue.delegate_id.clone(),
-                    });
-                }
+        for handle in mentions_to_emit {
+            if let Some(identity) = self.registry.get_by_mention_handle(org_id, &handle).await?
+                && identity.enabled
+            {
+                actions.push(AgentRoutingAction::AgentMentioned {
+                    org_id: org_id.clone(),
+                    agent_id: identity.agent_id,
+                    mention_handle: identity.mention_handle,
+                    source_resource: ResourceKind::Issue,
+                    source_entity_id: event.entity_id.clone(),
+                    issue_id: Some(event.entity_id.clone()),
+                    author_id: None,
+                    human_assignee_id: issue.assignee_id.clone(),
+                    agent_delegate_id: issue.delegate_id.clone(),
+                });
             }
         }
 

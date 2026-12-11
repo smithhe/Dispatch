@@ -1,25 +1,30 @@
 //! Immediate `<2s` Dispatch-side `AgentSession` acknowledgement service.
 //!
-//! Consumes inbound `AgentSession` events (`created`, `prompted`, or `updated` with a new prompt),
-//! queries the agent's current availability (`Available`, `Busy`, `Paused`, `Offline`), and
-//! dispatches a truthful `agentActivityCreate` mutation using the target agent's own `actor=app`
-//! OAuth token within a strict `<1500ms` default HTTP timeout (inside the `<2s` SLA budget).
+//! Consumes live inbound `AgentSession` subscription events (`created`, `prompted`, or `updated`
+//! with a newly changed prompt), queries the agent's current availability (`Available`, `Busy`,
+//! `Paused`, `Offline`), and dispatches a truthful `agentActivityCreate` mutation using the target
+//! agent's own `actor=app` OAuth token within a strict `<1500ms` default deadline (inside the `<2s`
+//! SLA budget).
 //!
-//! Duplicate deliveries (e.g., WebSocket reconnect replays) are suppressed idempotently by
-//! `(session_id, event_dedupe_key)` in a bounded [`DedupeCache`].
+//! Duplicate deliveries (e.g., WebSocket reconnect replays or unchanged persisted prompts on status
+//! transitions) are suppressed idempotently in bounded [`DedupeCache`] instances, while concurrent
+//! in-flight deliveries coalesce on the leader's outcome so a transient failure never silently drops
+//! a retry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{AgentId, OrgId};
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::watch;
+use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use crate::linear_subscriptions::{
-    AgentActivityAckResult, AgentSessionLatencyMeasurement, DedupeCache, NormalizedLinearEvent,
-    ResourceKind, is_create_action, is_prompted_action,
+    AgentActivityAckResult, AgentSessionLatencyMeasurement, DedupeCache, EventSource,
+    NormalizedLinearEvent, ResourceKind, is_create_action, is_prompted_action,
 };
 
 use super::LinearIdentityError;
@@ -27,6 +32,7 @@ use super::config::LinearIdentitiesConfig;
 use super::graphql::{AgentActivityKind, CreateAgentActivityInput, LinearAgentGraphqlClient};
 use super::oauth::{LinearAgentTokenStore, LinearOAuthClient};
 use super::registry::LinearIdentityRegistry;
+use super::routing::{is_delete_or_remove_action, is_terminal_agent_session_status};
 
 /// Real-time execution availability state of an addressable organizational agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,32 +134,52 @@ pub enum AgentSessionAckOutcome {
 
 struct AckDedupeState {
     completed: DedupeCache,
-    in_flight: HashSet<String>,
+    completed_prompts: DedupeCache,
+    in_flight: HashMap<String, watch::Receiver<Option<bool>>>,
 }
 
 struct InFlightGuard {
     state: Arc<Mutex<AckDedupeState>>,
-    key: String,
+    event_key: String,
+    prompt_key: Option<String>,
+    tx: Option<watch::Sender<Option<bool>>>,
     committed: bool,
 }
 
 impl InFlightGuard {
     fn commit(mut self) {
-        let mut guard = self.state.lock().expect("lock poisoned");
-        guard.in_flight.remove(&self.key);
-        guard.completed.record(self.key.clone());
+        {
+            let mut guard = self.state.lock().expect("lock poisoned");
+            guard.in_flight.remove(&self.event_key);
+            guard.completed.record(self.event_key.clone());
+            if let Some(ref prompt_key) = self.prompt_key {
+                guard.completed_prompts.record(prompt_key.clone());
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(true));
+        }
         self.committed = true;
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if !self.committed
-            && let Ok(mut guard) = self.state.lock()
-        {
-            guard.in_flight.remove(&self.key);
+        if !self.committed {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.in_flight.remove(&self.event_key);
+            }
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(Some(false));
+            }
         }
     }
+}
+
+enum LeadershipAcquisition {
+    Acquired(InFlightGuard),
+    AlreadyCompleted,
+    WaitForLeader(watch::Receiver<Option<bool>>),
 }
 
 /// Immediate `<2s` Dispatch-side `AgentSession` acknowledgement coordinator.
@@ -180,7 +206,8 @@ impl AgentSessionAckService {
         config.validate()?;
         let dedupe = Arc::new(Mutex::new(AckDedupeState {
             completed: DedupeCache::new(config.ack_dedupe_capacity, config.ack_dedupe_ttl),
-            in_flight: HashSet::new(),
+            completed_prompts: DedupeCache::new(config.ack_dedupe_capacity, config.ack_dedupe_ttl),
+            in_flight: HashMap::new(),
         }));
         Ok(Self {
             config,
@@ -193,14 +220,18 @@ impl AgentSessionAckService {
         })
     }
 
-    /// Processes an inbound [`NormalizedLinearEvent`] and, if it is a newly created, prompted, or
-    /// prompt-bearing updated `AgentSession` for a registered enabled agent, immediately sends an
-    /// `agentActivityCreate` acknowledgement within the configured `<2s` SLA budget.
+    /// Processes an inbound [`NormalizedLinearEvent`] and, if it is a live `AgentSession`
+    /// subscription event (`created`, `prompted`, or `updated` with a newly changed prompt) for a
+    /// registered enabled agent, immediately sends an `agentActivityCreate` acknowledgement within
+    /// the configured `<2s` SLA budget.
     pub async fn handle_event(
         &self,
         org_id: &OrgId,
         event: &NormalizedLinearEvent,
     ) -> Result<AgentSessionAckOutcome, LinearIdentityError> {
+        let ack_timeout = self.config.ack_http_timeout;
+        let deadline = TokioInstant::now() + ack_timeout;
+
         if event.resource != ResourceKind::AgentSession {
             return Ok(AgentSessionAckOutcome::Ignored {
                 reason: format!(
@@ -209,10 +240,15 @@ impl AgentSessionAckService {
                 ),
             });
         }
+        if event.source != EventSource::Subscription {
+            return Ok(AgentSessionAckOutcome::Ignored {
+                reason: "historical catch-up AgentSession events are not acknowledged".to_string(),
+            });
+        }
         if !should_ack_agent_session_event(event) {
             return Ok(AgentSessionAckOutcome::Ignored {
                 reason: format!(
-                    "AgentSession action `{}` without a new prompt does not require an ack",
+                    "AgentSession action `{}` does not require an immediate ack",
                     event.action
                 ),
             });
@@ -224,6 +260,33 @@ impl AgentSessionAckService {
             });
         };
 
+        let session_id = event.entity_id.trim().to_string();
+        if session_id.is_empty() {
+            return Err(LinearIdentityError::InvalidField {
+                field: "session_id",
+                reason: "AgentSession entity_id must not be empty".to_string(),
+            });
+        }
+
+        // Bound identity lookup, in-flight coalescing, availability lookup, token resolution,
+        // and GraphQL ack RPC under a single end-to-end `deadline`.
+        let work = self.execute_ack_within_deadline(org_id, event, snapshot, &session_id);
+        match timeout_at(deadline, work).await {
+            Ok(result) => result,
+            Err(_) => Err(LinearIdentityError::AckTimeout {
+                session_id,
+                timeout: ack_timeout,
+            }),
+        }
+    }
+
+    async fn execute_ack_within_deadline(
+        &self,
+        org_id: &OrgId,
+        event: &NormalizedLinearEvent,
+        snapshot: &crate::linear_subscriptions::LinearAgentSessionEventSnapshot,
+        session_id: &str,
+    ) -> Result<AgentSessionAckOutcome, LinearIdentityError> {
         // Resolve target agent from explicit `appUserId` / `actorId`; only fall back to
         // `delegateId` when neither explicit session target field is present.
         let candidate_actors: Vec<&str> =
@@ -256,73 +319,99 @@ impl AgentSessionAckService {
             });
         };
 
-        let session_id = event.entity_id.trim().to_string();
-        if session_id.is_empty() {
-            return Err(LinearIdentityError::InvalidField {
-                field: "session_id",
-                reason: "AgentSession entity_id must not be empty".to_string(),
-            });
-        }
+        let is_update_fallback =
+            !is_create_action(&event.action) && !is_prompted_action(&event.action);
+        let prompt_key = snapshot
+            .prompt_body
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|prompt| prompt_dedupe_key(org_id, session_id, prompt));
+        let composite_dedupe_key = format!("{org_id}:{session_id}:{}", event.dedupe_key);
 
-        let composite_dedupe_key = format!("{session_id}:{}", event.dedupe_key);
-        let in_flight_guard = {
-            let mut guard = self.dedupe.lock().expect("lock poisoned");
-            let now = std::time::Instant::now();
-            if guard.completed.contains_at(&composite_dedupe_key, now)
-                || guard.in_flight.contains(&composite_dedupe_key)
-            {
-                return Ok(AgentSessionAckOutcome::DuplicateSuppressed {
-                    session_id,
-                    event_dedupe_key: event.dedupe_key.clone(),
-                });
-            }
-            guard.in_flight.insert(composite_dedupe_key.clone());
-            InFlightGuard {
-                state: Arc::clone(&self.dedupe),
-                key: composite_dedupe_key,
-                committed: false,
-            }
-        };
-
-        let ack_timeout = self.config.ack_http_timeout;
-        let agent_id = identity.agent_id.clone();
-
-        // Bound availability lookup, token resolution/refresh, and GraphQL ack RPC within `ack_http_timeout`.
-        let execution = async {
-            let availability = self.availability.availability(org_id, &agent_id).await?;
-            let (activity_kind, ephemeral, ack_body) = format_availability_ack(&availability);
-            let token = self
-                .oauth_client
-                .get_valid_access_token(self.token_store.as_ref(), org_id, &agent_id, Utc::now())
-                .await?;
-            let created = self
-                .graphql_client
-                .create_agent_activity_raw(
-                    &token.access_token,
-                    &CreateAgentActivityInput {
-                        agent_session_id: session_id.clone(),
-                        kind: activity_kind,
-                        body: ack_body.clone(),
-                        ephemeral,
-                    },
-                    Some(ack_timeout),
-                )
-                .await?;
-            Ok::<_, LinearIdentityError>((availability, activity_kind, ack_body, created))
-        };
-
-        let (availability, activity_kind, ack_body, created) =
-            match timeout(ack_timeout, execution).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    return Err(LinearIdentityError::AckTimeout {
-                        session_id,
-                        timeout: ack_timeout,
+        let in_flight_guard = loop {
+            match self.try_acquire_leadership(
+                &composite_dedupe_key,
+                prompt_key.as_deref(),
+                is_update_fallback,
+            ) {
+                LeadershipAcquisition::Acquired(guard) => break guard,
+                LeadershipAcquisition::AlreadyCompleted => {
+                    return Ok(AgentSessionAckOutcome::DuplicateSuppressed {
+                        session_id: session_id.to_string(),
+                        event_dedupe_key: event.dedupe_key.clone(),
                     });
                 }
-            };
+                LeadershipAcquisition::WaitForLeader(mut rx) => {
+                    // Wait for the concurrent leader to finish. If the leader succeeds, suppress
+                    // this duplicate; if it fails or drops, loop and take over cleanly.
+                    loop {
+                        if let Some(succeeded) = *rx.borrow() {
+                            if succeeded {
+                                return Ok(AgentSessionAckOutcome::DuplicateSuppressed {
+                                    session_id: session_id.to_string(),
+                                    event_dedupe_key: event.dedupe_key.clone(),
+                                });
+                            }
+                            break;
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
 
-        // Mark completed in the bounded dedupe cache only after Linear accepts the ack.
+        let agent_id = identity.agent_id.clone();
+        let availability = self.availability.availability(org_id, &agent_id).await?;
+        let (activity_kind, ephemeral, ack_body) = format_availability_ack(&availability);
+
+        // Use detached singleflight token refresh so an outer ack timeout never strands a newly
+        // rotated OAuth refresh token before `store.put_token` completes.
+        let token = self
+            .oauth_client
+            .get_valid_access_token_detached(
+                Arc::clone(&self.token_store),
+                org_id.clone(),
+                agent_id.clone(),
+                Utc::now(),
+            )
+            .await?;
+
+        let activity_input = CreateAgentActivityInput {
+            agent_session_id: session_id.to_string(),
+            kind: activity_kind,
+            body: ack_body.clone(),
+            ephemeral,
+        };
+
+        // Rely on the outer `timeout_at(deadline, ...)` rather than racing an identical inner
+        // reqwest timeout, and perform a bounded single 401 refresh-and-retry if a cached token
+        // was revoked or invalidated early by Linear.
+        let created = match self
+            .graphql_client
+            .create_agent_activity_raw(&token.access_token, &activity_input, None)
+            .await
+        {
+            Err(LinearIdentityError::AuthRejected { status: 401, .. }) => {
+                let refreshed = self
+                    .oauth_client
+                    .force_refresh_access_token_detached(
+                        Arc::clone(&self.token_store),
+                        org_id.clone(),
+                        agent_id.clone(),
+                        token.access_token,
+                    )
+                    .await?;
+                self.graphql_client
+                    .create_agent_activity_raw(&refreshed.access_token, &activity_input, None)
+                    .await?
+            }
+            other => other?,
+        };
+
+        // Mark completed in the bounded dedupe caches only after Linear accepts the ack.
         in_flight_guard.commit();
 
         let mut measurement = AgentSessionLatencyMeasurement::from_event(event);
@@ -342,7 +431,7 @@ impl AgentSessionAckService {
 
         Ok(AgentSessionAckOutcome::Acked(Box::new(
             AgentSessionAckReceipt {
-                session_id,
+                session_id: session_id.to_string(),
                 agent_id,
                 availability,
                 activity_id: created.activity_id,
@@ -357,14 +446,69 @@ impl AgentSessionAckService {
             },
         )))
     }
+
+    fn try_acquire_leadership(
+        &self,
+        event_key: &str,
+        prompt_key: Option<&str>,
+        is_update_fallback: bool,
+    ) -> LeadershipAcquisition {
+        let mut guard = self.dedupe.lock().expect("lock poisoned");
+        let now = std::time::Instant::now();
+        if guard.completed.contains_at(event_key, now) {
+            return LeadershipAcquisition::AlreadyCompleted;
+        }
+        // For `update`/`updated` fallback events, suppress re-acks when the session's persisted
+        // prompt has already been acknowledged (e.g. after a status transition or `updatedAt` bump
+        // caused by Dispatch's own `agentActivityCreate`).
+        if is_update_fallback
+            && let Some(pkey) = prompt_key
+            && guard.completed_prompts.contains_at(pkey, now)
+        {
+            return LeadershipAcquisition::AlreadyCompleted;
+        }
+        if let Some(rx) = guard.in_flight.get(event_key) {
+            return LeadershipAcquisition::WaitForLeader(rx.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        guard.in_flight.insert(event_key.to_string(), rx);
+        LeadershipAcquisition::Acquired(InFlightGuard {
+            state: Arc::clone(&self.dedupe),
+            event_key: event_key.to_string(),
+            prompt_key: prompt_key.map(str::to_string),
+            tx: Some(tx),
+            committed: false,
+        })
+    }
 }
 
-/// Returns `true` when an `AgentSession` event requires an immediate Dispatch acknowledgement:
-/// - `created` / `create`
-/// - `prompted`
-/// - `updated` / `update` carrying a non-empty prompt body
+fn prompt_dedupe_key(org_id: &OrgId, session_id: &str, prompt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prompt.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("{org_id}:{session_id}:prompt:{hex}")
+}
+
+/// Returns `true` when a live `AgentSession` subscription event requires an immediate Dispatch
+/// acknowledgement:
+/// - `source == EventSource::Subscription` (excludes catch-up replays)
+/// - non-terminal session status (`complete`, `error`, `canceled`, `stale` are excluded)
+/// - `created`/`create`, `prompted`, or `updated`/`update` carrying a non-empty prompt body
 pub fn should_ack_agent_session_event(event: &NormalizedLinearEvent) -> bool {
-    if event.resource != ResourceKind::AgentSession {
+    if event.resource != ResourceKind::AgentSession || event.source != EventSource::Subscription {
+        return false;
+    }
+    if is_delete_or_remove_action(&event.action) {
+        return false;
+    }
+    if let Some(snapshot) = event.agent_session.as_ref()
+        && is_terminal_agent_session_status(snapshot.status.as_deref())
+    {
         return false;
     }
     if is_create_action(&event.action) || is_prompted_action(&event.action) {
@@ -384,6 +528,10 @@ pub fn should_ack_agent_session_event(event: &NormalizedLinearEvent) -> bool {
 
 /// Formats a truthful, concise Linear `AgentActivity` payload reflecting the agent's current
 /// availability so Linear never marks busy, paused, or offline agents unresponsive.
+///
+/// Uses `AgentActivityKind::Thought` (ephemeral when immediately starting, non-ephemeral when
+/// queued/paused/offline) rather than `Response`, because Linear's Agent API treats `response` as
+/// completing the session turn.
 pub fn format_availability_ack(
     availability: &AgentAvailability,
 ) -> (AgentActivityKind, bool, String) {
@@ -415,10 +563,10 @@ pub fn format_availability_ack(
                 ),
                 None => "Request received, but this agent is currently paused. Your request has been queued until the agent resumes.".to_string(),
             };
-            (AgentActivityKind::Response, false, msg)
+            (AgentActivityKind::Thought, false, msg)
         }
         AgentAvailability::Offline => (
-            AgentActivityKind::Response,
+            AgentActivityKind::Thought,
             false,
             "Request received, but this agent is currently offline. Your request has been recorded and will be handled once the agent reconnects.".to_string(),
         ),
@@ -430,7 +578,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn availability_ack_messages_are_truthful_and_concise() {
+    fn availability_ack_messages_are_truthful_and_keep_session_open() {
         let (kind, ephemeral, body) = format_availability_ack(&AgentAvailability::Available);
         assert_eq!(kind, AgentActivityKind::Thought);
         assert!(ephemeral);
@@ -445,15 +593,17 @@ mod tests {
         assert!(body.contains("TCK-42"));
         assert!(body.contains("queue position 3"));
 
-        let (kind, _, body) = format_availability_ack(&AgentAvailability::Paused {
+        let (kind, ephemeral, body) = format_availability_ack(&AgentAvailability::Paused {
             reason: Some("maintenance window".into()),
         });
-        assert_eq!(kind, AgentActivityKind::Response);
+        assert_eq!(kind, AgentActivityKind::Thought);
+        assert!(!ephemeral);
         assert!(body.contains("paused"));
         assert!(body.contains("maintenance window"));
 
-        let (kind, _, body) = format_availability_ack(&AgentAvailability::Offline);
-        assert_eq!(kind, AgentActivityKind::Response);
+        let (kind, ephemeral, body) = format_availability_ack(&AgentAvailability::Offline);
+        assert_eq!(kind, AgentActivityKind::Thought);
+        assert!(!ephemeral);
         assert!(body.contains("offline"));
     }
 }
