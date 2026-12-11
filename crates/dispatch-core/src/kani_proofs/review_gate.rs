@@ -31,6 +31,7 @@ struct GenReview {
     head_generation: u8,
     submitted_seq: u8,
     verdict: ReviewVerdict,
+    dismissed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,21 @@ impl GenReviewGate {
         true
     }
 
+    fn dismiss_at(&mut self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        if let Some(mut r) = self.reviews[idx] {
+            if r.dismissed {
+                return false;
+            }
+            r.dismissed = true;
+            self.reviews[idx] = Some(r);
+            return true;
+        }
+        false
+    }
+
     fn is_active_head_approval(&self, rev: GenReview) -> bool {
         rev.verdict == ReviewVerdict::Approve
             && rev.head_generation == self.head_generation
@@ -130,6 +146,8 @@ impl GenReviewGate {
             return ReviewerStanding::None;
         }
 
+        let mut has_dismissed = false;
+        let mut max_dismissed_seq: u8 = 0;
         let mut has_rc = false;
         let mut max_rc_gen: u8 = 0;
         let mut max_rc_seq: u8 = 0;
@@ -137,14 +155,21 @@ impl GenReviewGate {
         let mut i = 0;
         while i < self.len {
             if let Some(r) = self.reviews[i] {
-                if r.reviewer_id == reviewer_id && r.verdict == ReviewVerdict::RequestChanges {
-                    if !has_rc || r.head_generation > max_rc_gen {
-                        max_rc_gen = r.head_generation;
+                if r.reviewer_id == reviewer_id {
+                    if r.dismissed {
+                        if !has_dismissed || r.submitted_seq > max_dismissed_seq {
+                            max_dismissed_seq = r.submitted_seq;
+                        }
+                        has_dismissed = true;
+                    } else if r.verdict == ReviewVerdict::RequestChanges {
+                        if !has_rc || r.head_generation > max_rc_gen {
+                            max_rc_gen = r.head_generation;
+                        }
+                        if !has_rc || r.submitted_seq > max_rc_seq {
+                            max_rc_seq = r.submitted_seq;
+                        }
+                        has_rc = true;
                     }
-                    if !has_rc || r.submitted_seq > max_rc_seq {
-                        max_rc_seq = r.submitted_seq;
-                    }
-                    has_rc = true;
                 }
             }
             i += 1;
@@ -158,7 +183,11 @@ impl GenReviewGate {
         let mut i = 0;
         while i < self.len {
             if let Some(r) = self.reviews[i] {
-                if r.reviewer_id == reviewer_id && r.verdict == ReviewVerdict::Approve {
+                if r.reviewer_id == reviewer_id
+                    && !r.dismissed
+                    && r.verdict == ReviewVerdict::Approve
+                    && !(has_dismissed && r.submitted_seq <= max_dismissed_seq)
+                {
                     has_any_approve = true;
                     let active = self.is_active_head_approval(r);
                     if active {
@@ -269,6 +298,7 @@ fn verify_missing_stale_comment_and_sticky_rc_lock_gate() {
         head_generation: 0,
         submitted_seq: 1,
         verdict: ReviewVerdict::Comment,
+        dismissed: false,
     }));
     assert!(!gate.is_unlocked());
 
@@ -279,6 +309,7 @@ fn verify_missing_stale_comment_and_sticky_rc_lock_gate() {
         head_generation: 0,
         submitted_seq: 1,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     assert!(!gate.is_unlocked());
 
@@ -289,6 +320,7 @@ fn verify_missing_stale_comment_and_sticky_rc_lock_gate() {
         head_generation: 0,
         submitted_seq: 2,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     assert!(!gate.is_unlocked());
 
@@ -301,6 +333,7 @@ fn verify_missing_stale_comment_and_sticky_rc_lock_gate() {
         head_generation: 0,
         submitted_seq: 1,
         verdict: ReviewVerdict::RequestChanges,
+        dismissed: false,
     }));
     assert!(gate2.advance_head(head_b));
     assert!(gate2.record_review(GenReview {
@@ -309,6 +342,7 @@ fn verify_missing_stale_comment_and_sticky_rc_lock_gate() {
         head_generation: 1,
         submitted_seq: 2,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     let (blocking_rc, approvals) = gate2.evaluate_counts();
     assert!(blocking_rc);
@@ -332,6 +366,7 @@ fn verify_per_reviewer_quorum_deduplication() {
         head_generation: 0,
         submitted_seq: 1,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     assert!(gate.record_review(GenReview {
         reviewer_id: reviewer,
@@ -339,6 +374,7 @@ fn verify_per_reviewer_quorum_deduplication() {
         head_generation: 0,
         submitted_seq: 2,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     let (blocking_rc, approvals) = gate.evaluate_counts();
     assert!(!blocking_rc);
@@ -352,6 +388,7 @@ fn verify_per_reviewer_quorum_deduplication() {
         head_generation: 0,
         submitted_seq: 2,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
 
     // Adding a second distinct non-author reviewer satisfies the 2-approval quorum.
@@ -363,6 +400,7 @@ fn verify_per_reviewer_quorum_deduplication() {
         head_generation: 0,
         submitted_seq: 1,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     let (blocking_rc, approvals) = gate.evaluate_counts();
     assert!(!blocking_rc);
@@ -390,6 +428,7 @@ fn verify_same_sha_revert_stays_locked() {
         head_generation: 0,
         submitted_seq: 1,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     assert!(gate.is_unlocked());
 
@@ -411,6 +450,7 @@ fn verify_same_sha_revert_stays_locked() {
         head_generation: 0,
         submitted_seq: 1,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     assert!(!gate.record_review(GenReview {
         reviewer_id: 2,
@@ -418,6 +458,7 @@ fn verify_same_sha_revert_stays_locked() {
         head_generation: 3,
         submitted_seq: 2,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     assert!(!gate.is_unlocked());
 
@@ -428,6 +469,7 @@ fn verify_same_sha_revert_stays_locked() {
         head_generation: 2,
         submitted_seq: 2,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     assert!(gate.is_unlocked());
 }
@@ -451,6 +493,7 @@ fn verify_rc_on_b_revert_to_a_recovers_without_deadlock() {
         head_generation: 1,
         submitted_seq: 1,
         verdict: ReviewVerdict::RequestChanges,
+        dismissed: false,
     }));
 
     // Head reverts to sha_a (gen 2): sticky RequestChanges keeps gate locked.
@@ -469,6 +512,7 @@ fn verify_rc_on_b_revert_to_a_recovers_without_deadlock() {
         head_generation: 2,
         submitted_seq: 2,
         verdict: ReviewVerdict::Approve,
+        dismissed: false,
     }));
     let (blocking_rc, approvals) = gate.evaluate_counts();
     assert!(!blocking_rc);
@@ -500,12 +544,21 @@ fn spec_standing_for(gate: &GenReviewGate, reviewer_id: u8) -> ReviewerStanding 
     if reviewer_id == gate.author_id {
         return ReviewerStanding::None;
     }
+    let mut has_dismissed = false;
+    let mut max_dismissed_seq: u8 = 0;
     let mut has_rc = false;
     let mut i = 0;
     while i < gate.len {
         if let Some(r) = gate.reviews[i] {
-            if r.reviewer_id == reviewer_id && r.verdict == ReviewVerdict::RequestChanges {
-                has_rc = true;
+            if r.reviewer_id == reviewer_id {
+                if r.dismissed {
+                    if !has_dismissed || r.submitted_seq > max_dismissed_seq {
+                        max_dismissed_seq = r.submitted_seq;
+                    }
+                    has_dismissed = true;
+                } else if r.verdict == ReviewVerdict::RequestChanges {
+                    has_rc = true;
+                }
             }
         }
         i += 1;
@@ -519,7 +572,11 @@ fn spec_standing_for(gate: &GenReviewGate, reviewer_id: u8) -> ReviewerStanding 
     let mut i = 0;
     while i < gate.len {
         if let Some(r) = gate.reviews[i] {
-            if r.reviewer_id == reviewer_id && r.verdict == ReviewVerdict::Approve {
+            if r.reviewer_id == reviewer_id
+                && !r.dismissed
+                && r.verdict == ReviewVerdict::Approve
+                && !(has_dismissed && r.submitted_seq <= max_dismissed_seq)
+            {
                 has_any_approve = true;
                 let idx = r.head_generation as usize;
                 let targeted = idx < gate.history_len && gate.head_history[idx] == r.commit_sha;
@@ -535,6 +592,7 @@ fn spec_standing_for(gate: &GenReviewGate, reviewer_id: u8) -> ReviewerStanding 
                     while j < gate.len {
                         if let Some(rc) = gate.reviews[j] {
                             if rc.reviewer_id == reviewer_id
+                                && !rc.dismissed
                                 && rc.verdict == ReviewVerdict::RequestChanges
                                 && !(r.head_generation >= rc.head_generation
                                     && r.submitted_seq > rc.submitted_seq)
@@ -601,6 +659,7 @@ fn verify_symbolic_sticky_rc_clearing_and_policy_equivalence() {
                 head_generation: kani::any::<u8>() & 0b11,
                 submitted_seq: kani::any::<u8>() & 0b11,
                 verdict: any_verdict(),
+                dismissed: kani::any::<bool>(),
             };
             gate.record_review(rev);
         }
@@ -630,4 +689,49 @@ fn verify_symbolic_sticky_rc_clearing_and_policy_equivalence() {
     assert!(actual_blocking_rc == expected_blocking_rc);
     assert!(actual_approvals == expected_approvals);
     assert!(gate.is_unlocked() == (expected_approvals >= req && !expected_blocking_rc));
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn verify_dismissed_review_never_resurrects_superseded_approval() {
+    let head: u8 = kani::any();
+    let reviewer: u8 = kani::any();
+    kani::assume(reviewer != 0);
+    let second_verdict = any_verdict();
+
+    let mut gate = GenReviewGate::new(0, head, ok_policy(1, true));
+    assert!(gate.record_review(GenReview {
+        reviewer_id: reviewer,
+        commit_sha: head,
+        head_generation: 0,
+        submitted_seq: 1,
+        verdict: ReviewVerdict::Approve,
+        dismissed: false,
+    }));
+    assert!(gate.is_unlocked());
+
+    // A later review by the same reviewer (Approve, RequestChanges, or Comment) is dismissed:
+    // the older superseded Approve (seq 1 <= 2) must NEVER resurrect to unlock the gate.
+    assert!(gate.record_review(GenReview {
+        reviewer_id: reviewer,
+        commit_sha: head,
+        head_generation: 0,
+        submitted_seq: 2,
+        verdict: second_verdict,
+        dismissed: false,
+    }));
+    assert!(gate.dismiss_at(1));
+    assert!(!gate.is_unlocked());
+    assert!(gate.standing_for(reviewer) == ReviewerStanding::None);
+
+    // A fresh subsequent Approve (seq 3 > 2) unlocks cleanly.
+    assert!(gate.record_review(GenReview {
+        reviewer_id: reviewer,
+        commit_sha: head,
+        head_generation: 0,
+        submitted_seq: 3,
+        verdict: ReviewVerdict::Approve,
+        dismissed: false,
+    }));
+    assert!(gate.is_unlocked());
 }

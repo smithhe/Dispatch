@@ -24,6 +24,8 @@ pub enum ReviewGateError {
     InvalidIdentity { field: &'static str },
     #[error("duplicate review ID: {0}")]
     DuplicateReviewId(ReviewId),
+    #[error("review ID not found: {0}")]
+    ReviewNotFound(ReviewId),
     #[error("duplicate submission sequence {submitted_seq} for reviewer {reviewer}")]
     DuplicateSubmissionSequence {
         reviewer: String,
@@ -283,6 +285,8 @@ impl ReviewRecord {
 struct RawRecordedReview {
     review: ReviewRecord,
     head_generation: i64,
+    #[serde(default)]
+    dismissed: bool,
 }
 
 /// A [`ReviewRecord`] bound to the submission-time `head_generation` of its [`ReviewGate`].
@@ -294,6 +298,8 @@ struct RawRecordedReview {
 pub struct RecordedReview {
     review: ReviewRecord,
     head_generation: i64,
+    #[serde(default)]
+    dismissed: bool,
 }
 
 impl TryFrom<RawRecordedReview> for RecordedReview {
@@ -306,6 +312,7 @@ impl TryFrom<RawRecordedReview> for RecordedReview {
         Ok(Self {
             review: raw.review,
             head_generation: raw.head_generation,
+            dismissed: raw.dismissed,
         })
     }
 }
@@ -317,6 +324,11 @@ impl RecordedReview {
 
     pub const fn head_generation(&self) -> i64 {
         self.head_generation
+    }
+
+    /// Returns `true` when this review has been explicitly dismissed/revoked.
+    pub const fn is_dismissed(&self) -> bool {
+        self.dismissed
     }
 }
 
@@ -561,8 +573,31 @@ impl ReviewGate {
         self.reviews.push(RecordedReview {
             review,
             head_generation: submitted_head_generation,
+            dismissed: false,
         });
         Ok(())
+    }
+
+    /// Explicitly revokes/dismisses a previously recorded review by [`ReviewId`].
+    ///
+    /// Dismissed reviews remain in the immutable audit log (`self.reviews()`) with
+    /// `is_dismissed() == true`, but are excluded from reviewer standings so dismissing an
+    /// `Approve` revokes its approval and dismissing a `RequestChanges` clears its block.
+    /// Returns `Ok(true)` if the review transitioned to dismissed, `Ok(false)` if it was already
+    /// dismissed, or `Err(ReviewGateError::ReviewNotFound)` if no matching review exists.
+    pub fn dismiss_review(&mut self, review_id: &ReviewId) -> Result<bool, ReviewGateError> {
+        let Some(recorded) = self
+            .reviews
+            .iter_mut()
+            .find(|existing| existing.review.id == *review_id)
+        else {
+            return Err(ReviewGateError::ReviewNotFound(review_id.clone()));
+        };
+        if recorded.dismissed {
+            return Ok(false);
+        }
+        recorded.dismissed = true;
+        Ok(true)
     }
 
     /// Convenience wrapper for strictly in-order review ingestion at the current
@@ -702,10 +737,32 @@ impl ReviewGate {
     }
 
     fn reviewer_standings(&self) -> BTreeMap<&str, ReviewerStanding<'_>> {
+        let mut max_dismissed_seq: BTreeMap<&str, i64> = BTreeMap::new();
+        for recorded in &self.reviews {
+            if recorded.dismissed {
+                max_dismissed_seq
+                    .entry(recorded.review.reviewer.as_str())
+                    .and_modify(|max_seq| {
+                        if recorded.review.submitted_seq > *max_seq {
+                            *max_seq = recorded.review.submitted_seq;
+                        }
+                    })
+                    .or_insert(recorded.review.submitted_seq);
+            }
+        }
+
         let mut by_reviewer: BTreeMap<&str, Vec<&RecordedReview>> = BTreeMap::new();
         for recorded in &self.reviews {
-            if recorded.review.reviewer == self.author
+            if recorded.dismissed
+                || recorded.review.reviewer == self.author
                 || recorded.review.verdict == ReviewVerdict::Comment
+            {
+                continue;
+            }
+            if recorded.review.verdict == ReviewVerdict::Approve
+                && max_dismissed_seq
+                    .get(recorded.review.reviewer.as_str())
+                    .is_some_and(|&dismissed_seq| recorded.review.submitted_seq <= dismissed_seq)
             {
                 continue;
             }
@@ -1631,5 +1688,187 @@ mod tests {
         let serialized = serde_json::to_string(&gate).expect("serialize gate");
         let roundtripped: ReviewGate = serde_json::from_str(&serialized).expect("roundtrip gate");
         assert_eq!(roundtripped, gate);
+    }
+
+    #[test]
+    fn dismiss_review_revokes_approvals_and_clears_request_changes_idempotently() {
+        let sha1 = sha('a');
+        let mut gate = sample_gate(sha1.clone(), 1);
+
+        let approve_id = ReviewId::new("rev-approve").unwrap();
+        gate.record_review_for_current_generation(review(
+            approve_id.as_str(),
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            1,
+        ))
+        .unwrap();
+        assert!(matches!(
+            gate.evaluate(),
+            ReviewGateDecision::Unlocked {
+                valid_approvals: 1,
+                ..
+            }
+        ));
+
+        // Dismissing approval relocks the gate and is idempotent on repeat.
+        assert!(gate.dismiss_review(&approve_id).unwrap());
+        assert!(!gate.dismiss_review(&approve_id).unwrap());
+        assert!(gate.reviews()[0].is_dismissed());
+        assert!(matches!(
+            gate.evaluate(),
+            ReviewGateDecision::Locked { ref reasons, .. }
+                if reasons == &vec![ReviewGateBlockReason::InsufficientApprovals {
+                    current: 0,
+                    required: 1,
+                }]
+        ));
+
+        // Dismissing a RequestChanges unblocks the reviewer cleanly.
+        let rc_id = ReviewId::new("rev-rc").unwrap();
+        gate.record_review_for_current_generation(review(
+            rc_id.as_str(),
+            42,
+            "bob",
+            sha1.clone(),
+            ReviewVerdict::RequestChanges,
+            2,
+        ))
+        .unwrap();
+        assert!(matches!(
+            gate.evaluate(),
+            ReviewGateDecision::Locked { ref reasons, .. }
+                if reasons.contains(&ReviewGateBlockReason::ChangesRequested {
+                    reviewers: vec!["bob".to_string()]
+                })
+        ));
+        assert!(gate.dismiss_review(&rc_id).unwrap());
+        assert!(matches!(
+            gate.evaluate(),
+            ReviewGateDecision::Locked { ref reasons, .. }
+                if !reasons.iter().any(|r| matches!(r, ReviewGateBlockReason::ChangesRequested { .. }))
+        ));
+
+        // Unknown review ID fails cleanly.
+        let missing = ReviewId::new("rev-missing").unwrap();
+        assert_eq!(
+            gate.dismiss_review(&missing),
+            Err(ReviewGateError::ReviewNotFound(missing))
+        );
+
+        // Dismissed flag survives JSON serialization roundtrip.
+        let json = serde_json::to_string(&gate).expect("serialize");
+        let roundtripped: ReviewGate = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtripped, gate);
+    }
+
+    #[test]
+    fn dismissing_later_review_does_not_resurrect_older_superseded_approval() {
+        let sha1 = sha('a');
+        let mut gate = sample_gate(sha1.clone(), 1);
+
+        // Alice approves (seq 100), then submits RequestChanges (seq 200), then seq 200 is dismissed.
+        gate.record_review_for_current_generation(review(
+            "rev-100",
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            100,
+        ))
+        .unwrap();
+        gate.record_review_for_current_generation(review(
+            "rev-200",
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::RequestChanges,
+            200,
+        ))
+        .unwrap();
+        assert!(
+            gate.dismiss_review(&ReviewId::new("rev-200").unwrap())
+                .unwrap()
+        );
+
+        // Older approval (seq 100 <= 200) MUST NOT be resurrected.
+        assert!(matches!(
+            gate.evaluate(),
+            ReviewGateDecision::Locked { ref reasons, .. }
+                if reasons == &vec![ReviewGateBlockReason::InsufficientApprovals {
+                    current: 0,
+                    required: 1,
+                }]
+        ));
+
+        // Same when a reviewer submits two approvals and the newer one is dismissed.
+        gate.record_review_for_current_generation(review(
+            "rev-300",
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            300,
+        ))
+        .unwrap();
+        gate.record_review_for_current_generation(review(
+            "rev-400",
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            400,
+        ))
+        .unwrap();
+        assert!(
+            gate.dismiss_review(&ReviewId::new("rev-400").unwrap())
+                .unwrap()
+        );
+        assert!(matches!(gate.evaluate(), ReviewGateDecision::Locked { .. }));
+
+        // Even an already-dismissed Comment entry (seq 500) suppresses earlier approvals,
+        // while a fresh subsequent approval (seq 600 > 500) unlocks cleanly.
+        gate.record_review_for_current_generation(review(
+            "rev-450",
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::Approve,
+            450,
+        ))
+        .unwrap();
+        gate.record_review_for_current_generation(review(
+            "rev-500",
+            42,
+            "alice",
+            sha1.clone(),
+            ReviewVerdict::Comment,
+            500,
+        ))
+        .unwrap();
+        assert!(
+            gate.dismiss_review(&ReviewId::new("rev-500").unwrap())
+                .unwrap()
+        );
+        assert!(matches!(gate.evaluate(), ReviewGateDecision::Locked { .. }));
+
+        gate.record_review_for_current_generation(review(
+            "rev-600",
+            42,
+            "alice",
+            sha1,
+            ReviewVerdict::Approve,
+            600,
+        ))
+        .unwrap();
+        assert!(matches!(
+            gate.evaluate(),
+            ReviewGateDecision::Unlocked {
+                valid_approvals: 1,
+                ..
+            }
+        ));
     }
 }

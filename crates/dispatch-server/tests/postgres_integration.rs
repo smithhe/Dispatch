@@ -2170,6 +2170,34 @@ async fn review_gate_repository_persists_monotonic_head_generation_and_reviews()
         }
     ));
 
+    // Dismissing the active approval persists and relocks the gate across reload.
+    let (after_dismiss, dismissed_changed) = repos
+        .review_gates()
+        .dismiss_review(&org_id, &pr, &ReviewId::new("rev_2").unwrap())
+        .await
+        .unwrap();
+    assert!(dismissed_changed);
+    assert!(matches!(
+        after_dismiss.evaluate(),
+        ReviewGateDecision::Locked { .. }
+    ));
+    let reloaded_dismissed = repos
+        .review_gates()
+        .get_gate(&org_id, &pr)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reloaded_dismissed.evaluate(),
+        ReviewGateDecision::Locked { .. }
+    ));
+    assert!(
+        reloaded_dismissed
+            .reviews()
+            .iter()
+            .any(|r| r.review().id().as_str() == "rev_2" && r.is_dismissed())
+    );
+
     // Empty head_history array must be rejected by DB CHECK constraint (cardinality check).
     let empty_history_res = sqlx::query(
         r#"
