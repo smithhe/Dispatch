@@ -994,15 +994,16 @@ where
             .outage_queue
             .find_by_linear_issue_id(&event.entity_id)
             .cloned();
-        let in_progress_context = current_stage == TicketStage::InProgress
-            || buffered_outage
-                .as_ref()
-                .is_some_and(|m| m.expected_prior_stage == Some(TicketStage::InProgress));
-        let enforce_default_actor = in_progress_context
-            && (has_active_execution
-                || buffered_outage
-                    .as_ref()
-                    .is_some_and(|m| m.had_active_execution));
+        // Factor consistently with `reconcile.rs`: require `InProgress` with an active execution
+        // locally, OR a buffered outage mutation whose pre-outage Linear baseline was already
+        // `InProgress` with an active execution (avoiding false conflicts on coalesced `Ready ->
+        // InProgress -> *` outage mutations where Linear's `Ready` issue had `delegate_id: None`).
+        let enforce_default_actor = (current_stage == TicketStage::InProgress
+            && has_active_execution)
+            || buffered_outage.as_ref().is_some_and(|m| {
+                m.expected_prior_stage == Some(TicketStage::InProgress)
+                    && (has_active_execution || m.had_active_execution)
+            });
         let reassignment_reason =
             self.detect_assignment_change(&event.entity_id, &snapshot, enforce_default_actor);
         let defer_assignment_update =
@@ -1132,6 +1133,10 @@ where
                         return Err(db_err.into());
                     }
                     Err(db_err) => {
+                        // Remote still holds Dispatch's own pushed state: drop the unrecoverable
+                        // repair but preserve the confirmed echo marker (consistent with
+                        // `reconcile_pending_local_repairs`) so Dispatch's own push does not
+                        // trigger a false `Stop Ticket`.
                         tracing::warn!(
                             ticket_id = %repair.ticket_id,
                             linear_issue_id = %event.entity_id,

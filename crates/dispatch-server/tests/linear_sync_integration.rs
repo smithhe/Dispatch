@@ -4382,8 +4382,10 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             .is_err()
     );
     *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+    let rec_inv_t1 = graphql.get_issue_sync("lin-r6-rec-inv").unwrap().updated_at;
 
-    // Human moves remote back to `st-in-progress` during disconnect before reconcile runs.
+    // Human moves remote back to `st-in-progress` at T2 > T1 during disconnect before reconcile runs.
+    let rec_inv_t2 = rec_inv_t1 + ChronoDuration::seconds(10);
     graphql.upsert_issue(LinearIssueSnapshot {
         id: "lin-r6-rec-inv".into(),
         team_id: Some("lin-team-r4".into()),
@@ -4395,13 +4397,43 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
         delegate_id: None,
         title: Some("Rec Inv".into()),
         description: None,
-        updated_at: Utc::now() + ChronoDuration::seconds(10),
+        updated_at: rec_inv_t2,
     });
     engine.mark_degraded("disconnect before repair drop");
     engine
         .reconcile_after_reconnect(None)
         .await
         .expect("reconcile drops superseded repair and invalidates echo");
+
+    // Delayed pre-divergence T1 echo (`st-in-review` at T1 < T2) MUST be ignored as stale without
+    // triggering a false `Stop Ticket`!
+    let delayed_t1_echo = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r6-rec-inv",
+            rec_inv_t1,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r6-rec-inv".into(),
+        created_at: None,
+        updated_at: rec_inv_t1,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r4".into()),
+            state_id: Some("st-in-review".into()),
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        engine.handle_inbound_event(&delayed_t1_echo).await.unwrap(),
+        InboundSyncOutcome::IgnoredStaleEvent { .. }
+    ));
+    assert!(mem_store.get_ticket_stop(&org, &tkt_rec_inv.id).is_none());
 
     let untimestamped_ext = NormalizedLinearEvent {
         dedupe_key: "untimestamped-rec-inv-r6".into(),

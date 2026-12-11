@@ -137,6 +137,11 @@ where
         &self,
         since_override: Option<DateTime<Utc>>,
     ) -> Result<ReconciliationReport, LinearBidirectionalError> {
+        // Reconcile pending local repairs BEFORE fetching catch-up issues so any diverged remote
+        // state advances `last_applied_updated_at` ahead of catch-up and pre-divergence snapshots
+        // cannot apply stale pushed states as external edits.
+        self.reconcile_pending_local_repairs().await?;
+
         let catchup_since = {
             let state = self.state.lock().expect("lock sync state");
             let base = since_override
@@ -160,11 +165,6 @@ where
             catchup_events_fetched: catchup_events.len(),
             ..Default::default()
         };
-
-        // Reconcile any pending local repairs BEFORE catch-up events so an expired echo marker
-        // or post-push metadata edit in catch-up never misclassifies Dispatch's own transition as
-        // an external move.
-        self.reconcile_pending_local_repairs().await?;
 
         for event in &catchup_events {
             self.reconcile_catchup_event(event, &mut report).await?;
@@ -255,10 +255,10 @@ where
                     continue;
                 }
             };
-            let mut healed_cleanly = false;
-            if remote.as_ref().and_then(|r| r.state_id.as_deref())
-                == Some(repair.linear_state_id.as_str())
-            {
+            let remote_matches_repair = remote.as_ref().and_then(|r| r.state_id.as_deref())
+                == Some(repair.linear_state_id.as_str());
+            let mut preserve_echo_marker = false;
+            if remote_matches_repair {
                 let current_stage = match self
                     .store
                     .get_ticket(&repair.org_id, &repair.ticket_id)
@@ -267,22 +267,30 @@ where
                     Ok(ticket) => ticket.map(|t| t.workflow.stage()),
                     Err(db_err) if is_retryable_db_error(&db_err) => return Err(db_err.into()),
                     Err(db_err) => {
+                        // Remote still holds Dispatch's own pushed state: drop the unrecoverable
+                        // repair but preserve the confirmed echo marker (matching the inbound
+                        // non-retryable repair drop path) so Dispatch's own push does not trigger
+                        // a false `Stop Ticket` during catch-up.
                         tracing::warn!(
                             ticket_id = %repair.ticket_id,
                             linear_issue_id = %issue_id,
                             error = %db_err,
                             "dropping unrecoverable pending local repair after non-retryable DB read error"
                         );
-                        let mut state = self.state.lock().expect("lock sync state");
-                        state.echo_cache.invalidate(&issue_id);
-                        state.pending_local_repairs.remove(&issue_id);
+                        self.state
+                            .lock()
+                            .expect("lock sync state")
+                            .pending_local_repairs
+                            .remove(&issue_id);
                         continue;
                     }
                 };
                 if let Some(stage) = current_stage {
-                    if stage == repair.target_stage {
-                        healed_cleanly = true;
-                    } else {
+                    // Local ticket exists and remote still matches our pushed state: preserve the
+                    // confirmed echo marker whether local apply succeeds or hits a non-retryable
+                    // DB error (consistent with `handle_inbound_event_locked`).
+                    preserve_echo_marker = true;
+                    if stage != repair.target_stage {
                         match self
                             .apply_ticket_workflow_steps_with_retry(
                                 &repair.org_id,
@@ -292,7 +300,6 @@ where
                             .await
                         {
                             Ok(true) => {
-                                healed_cleanly = true;
                                 self.notify(SyncNotification::TicketStageSynced {
                                     org_id: repair.org_id.clone(),
                                     ticket_id: repair.ticket_id.clone(),
@@ -302,7 +309,10 @@ where
                                     direction: SyncDirection::Outbound,
                                 });
                             }
-                            Ok(false) => {}
+                            Ok(false) => {
+                                // Local ticket was deleted concurrently; clear echo markers too.
+                                preserve_echo_marker = false;
+                            }
                             Err(db_err) if is_retryable_db_error(&db_err) => {
                                 return Err(db_err.into());
                             }
@@ -319,8 +329,18 @@ where
                 }
             }
             let mut state = self.state.lock().expect("lock sync state");
-            if !healed_cleanly {
+            if !preserve_echo_marker {
                 state.echo_cache.invalidate(&issue_id);
+                // If Linear diverged to a newer state, advance `last_applied_updated_at` to the
+                // remote issue's timestamp so delayed pre-divergence echoes remain `IgnoredStaleEvent`.
+                if !remote_matches_repair && let Some(ref remote_issue) = remote {
+                    record_applied_timestamp(
+                        &mut state.last_applied_updated_at,
+                        &issue_id,
+                        remote_issue.updated_at,
+                        self.config.echo_marker_capacity,
+                    );
+                }
             }
             state.pending_local_repairs.remove(&issue_id);
         }
@@ -428,8 +448,11 @@ where
             .store
             .has_active_execution(&mutation.org_id, &mutation.ticket_id)
             .await?;
-        let enforce_default_actor = (has_active_execution || mutation.had_active_execution)
-            && mutation.expected_prior_stage == Some(TicketStage::InProgress);
+        // Only enforce `config.dispatch_actor_id` when the pre-outage Linear baseline was already
+        // `InProgress` (so coalesced `Ready -> InProgress -> InReview` transitions on unassigned
+        // `Ready` Linear issues with `delegate_id: None` do not false-conflict on reconnect).
+        let enforce_default_actor = mutation.expected_prior_stage == Some(TicketStage::InProgress)
+            && (has_active_execution || mutation.had_active_execution);
         let reassignment =
             self.detect_assignment_change(&remote.id, &remote_snapshot, enforce_default_actor);
         if enforce_default_actor && reassignment.is_some() {
@@ -703,8 +726,12 @@ where
                 .store
                 .has_active_execution(&buffered_mut.org_id, &buffered_mut.ticket_id)
                 .await?;
-            let enforce_default_actor = (has_active_execution || buffered_mut.had_active_execution)
-                && buffered_mut.expected_prior_stage == Some(TicketStage::InProgress);
+            // Match `flush_buffered_ticket` and `handle_inbound_event_locked` exactly: require
+            // `expected_prior_stage == Some(InProgress)` so unassigned `Ready` issues coalesced
+            // across an outage do not false-conflict on reconnect.
+            let enforce_default_actor = buffered_mut.expected_prior_stage
+                == Some(TicketStage::InProgress)
+                && (has_active_execution || buffered_mut.had_active_execution);
             let reassignment =
                 self.detect_assignment_change(&event.entity_id, snap, enforce_default_actor);
             if enforce_default_actor && reassignment.is_some() {
