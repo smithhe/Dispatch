@@ -3381,3 +3381,287 @@ async fn round6_symmetric_twins_admitted_watermark_and_missing_updated_at_guard(
     ));
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn round7_superseded_commit_clearing_fail_closed_eviction_and_stale_update_guard() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let planner = AgentId::new("agent_planner").unwrap();
+
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: planner.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-planner".into(),
+            linear_actor_id: "lin-actor-planner".into(),
+            oauth_client_id: "client-planner".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_planner_token"),
+                None,
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::hours(1)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let ack_svc = AgentSessionAckService::new(
+        cfg.clone(),
+        registry.clone(),
+        token_store.clone(),
+        oauth_client.clone(),
+        graphql_client.clone(),
+        availability.clone(),
+    )
+    .unwrap();
+
+    let make_session_evt =
+        |session_id: &str, dedupe: &str, action: &str, prompt: &str, ts| NormalizedLinearEvent {
+            dedupe_key: dedupe.into(),
+            resource: ResourceKind::AgentSession,
+            action: action.into(),
+            entity_id: session_id.into(),
+            created_at: Some(ts),
+            updated_at: ts,
+            has_server_timestamp: true,
+            has_updated_at: true,
+            observed_at: ts,
+            source: EventSource::Subscription,
+            field_shape: vec!["id".into()],
+            issue: None,
+            comment: None,
+            agent_session: Some(LinearAgentSessionEventSnapshot {
+                issue_id: Some("lin-issue-1".into()),
+                app_user_id: Some("lin-actor-planner".into()),
+                actor_id: None,
+                status: Some("active".into()),
+                prompt_body: Some(prompt.into()),
+                assignee_id: None,
+                delegate_id: None,
+            }),
+        };
+
+    // 1. Same-prompt Turn 2 twin/failure race: `P1("retry", t1)` commits, then `P2("retry", t2)`
+    //    is admitted in flight. Its dual-stream twin `U2("retry", t2)` MUST NOT be falsely
+    //    suppressed against stale `P1` in `matches_update_echo` — it must coalesce onto `P2` and
+    //    take over cleanly when `P2` fails.
+    let t1 = Utc::now();
+    let t2 = t1 + ChronoDuration::seconds(1);
+    let p1 = make_session_evt("as-r7-turn2", "k-r7-p1", "prompted", "retry", t1);
+    assert!(matches!(
+        ack_svc.handle_event(&org, &p1).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+
+    let (p2_entered, p2_release) = state.enqueue_graphql_gate();
+    let p2 = make_session_evt("as-r7-turn2", "k-r7-p2", "prompted", "retry", t2);
+    let u2 = make_session_evt("as-r7-turn2", "k-r7-u2", "update", "retry", t2);
+
+    let sp2 = ack_svc.clone();
+    let op2 = org.clone();
+    let p2_task = tokio::spawn(async move { sp2.handle_event(&op2, &p2).await });
+    p2_entered.await.unwrap();
+
+    // Launch `U2` while `P2` is in flight: it coalesces onto `P2` (no 3rd RPC yet).
+    let su2 = ack_svc.clone();
+    let ou2 = org.clone();
+    let u2_task = tokio::spawn(async move { su2.handle_event(&ou2, &u2).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+    assert!(!u2_task.is_finished());
+
+    // Fail `P2` — `U2` MUST wake up, NOT hit stale `P1`, and ack Turn 2!
+    p2_release
+        .send(Some((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "turn 2 transient failure".into(),
+        )))
+        .unwrap();
+    assert!(p2_task.await.unwrap().is_err());
+    assert!(
+        matches!(
+            u2_task.await.unwrap().unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "U2(t2) must take over and ack Turn 2 after P2 fails instead of hitting stale P1"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // 2. `A#1` committed -> `B#2` admitted & failed -> `A#3` (`update` fallback) MUST NOT be
+    //    suppressed against stale `A#1`. Also verify out-of-order `A#1` committing AFTER `B#2`
+    //    failed does not install stale `A#1` into `latest_committed`.
+    state.graphql_requests.lock().unwrap().clear();
+    let ta1 = Utc::now();
+    let tb2 = ta1 + ChronoDuration::seconds(1);
+    let ta3 = ta1 + ChronoDuration::seconds(2);
+    let (a1_entered, a1_release) = state.enqueue_graphql_gate();
+    let (b2_entered, b2_release) = state.enqueue_graphql_gate();
+    let evt_a1 = make_session_evt("as-r7-aba-fail", "k-r7-a1", "prompted", "retry", ta1);
+    let evt_b2 = make_session_evt("as-r7-aba-fail", "k-r7-b2", "prompted", "continue", tb2);
+    let evt_a3 = make_session_evt("as-r7-aba-fail", "k-r7-a3", "update", "retry", ta3);
+
+    let sa1 = ack_svc.clone();
+    let oa1 = org.clone();
+    let a1_task = tokio::spawn(async move { sa1.handle_event(&oa1, &evt_a1).await });
+    a1_entered.await.unwrap();
+
+    let sb2 = ack_svc.clone();
+    let ob2 = org.clone();
+    let b2_task = tokio::spawn(async move { sb2.handle_event(&ob2, &evt_b2).await });
+    b2_entered.await.unwrap();
+
+    b2_release
+        .send(Some((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "b2 failure".into(),
+        )))
+        .unwrap();
+    assert!(b2_task.await.unwrap().is_err());
+
+    // Now `A#1` commits AFTER `B#2` was admitted and failed; `A#1` must NOT install into
+    // `latest_committed`.
+    a1_release.send(None).unwrap();
+    assert!(matches!(
+        a1_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &evt_a3).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "A#3 update fallback must ack cleanly after out-of-order A#1 committed behind failed B#2"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // 3. Evicted watermark (`ack_dedupe_capacity = 1`) fails closed on non-exact fallback
+    //    coalescing: `A#1` pinned in flight on session A, session B evicts session A's watermark
+    //    from `latest_prompts`, and `A#3` (`update` fallback) MUST NOT collapse onto `A#1`.
+    state.graphql_requests.lock().unwrap().clear();
+    let mut small_cfg = cfg;
+    small_cfg.ack_dedupe_capacity = 1;
+    let small_ack_svc = AgentSessionAckService::new(
+        small_cfg,
+        registry,
+        token_store,
+        oauth_client,
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+
+    let (ev_a1_entered, ev_a1_release) = state.enqueue_graphql_gate();
+    let te1 = Utc::now();
+    let te2 = te1 + ChronoDuration::seconds(1);
+    let te3 = te1 + ChronoDuration::seconds(2);
+    let ev_a1 = make_session_evt("as-r7-evict-a", "k-ev-a1", "prompted", "retry", te1);
+    let ev_other = make_session_evt("as-r7-evict-b", "k-ev-other", "prompted", "other", te2);
+    let ev_a3 = make_session_evt("as-r7-evict-a", "k-ev-a3", "update", "retry", te3);
+
+    let sev_a1 = small_ack_svc.clone();
+    let oev_a1 = org.clone();
+    let ev_a1_task = tokio::spawn(async move { sev_a1.handle_event(&oev_a1, &ev_a1).await });
+    ev_a1_entered.await.unwrap();
+
+    // Completing another session evicts `as-r7-evict-a` from `latest_prompts` (capacity = 1).
+    assert!(matches!(
+        small_ack_svc.handle_event(&org, &ev_other).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+
+    // With session A's watermark evicted, non-exact `A#3` MUST fail closed and ack independently.
+    assert!(
+        matches!(
+            small_ack_svc.handle_event(&org, &ev_a3).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "missing/evicted watermark must fail closed instead of coalescing onto in-flight A#1"
+    );
+    ev_a1_release.send(None).unwrap();
+    assert!(matches!(
+        ev_a1_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // 4. Stale out-of-order `update` status echo (`T0 + 100ms < T0 + 200ms`): `A("retry", T0)`
+    //    is in flight, `B("continue", T0 + 200ms)` commits, then delayed status echo
+    //    `U_A_echo("retry", T0 + 100ms)` arrives. It MUST be suppressed as stale without sending a
+    //    duplicate ack or clobbering `latest_committed` (`B`).
+    state.graphql_requests.lock().unwrap().clear();
+    let (st_a_entered, st_a_release) = state.enqueue_graphql_gate();
+    let t_base = Utc::now();
+    let st_a = make_session_evt("as-r7-stale-echo", "k-st-a", "prompted", "retry", t_base);
+    let st_b = make_session_evt(
+        "as-r7-stale-echo",
+        "k-st-b",
+        "prompted",
+        "continue",
+        t_base + ChronoDuration::milliseconds(200),
+    );
+    let st_a_echo = make_session_evt(
+        "as-r7-stale-echo",
+        "k-st-a-echo",
+        "update",
+        "retry",
+        t_base + ChronoDuration::milliseconds(100),
+    );
+    let st_b_echo = make_session_evt(
+        "as-r7-stale-echo",
+        "k-st-b-echo",
+        "update",
+        "continue",
+        t_base + ChronoDuration::milliseconds(300),
+    );
+
+    let sst_a = ack_svc.clone();
+    let ost_a = org.clone();
+    let st_a_task = tokio::spawn(async move { sst_a.handle_event(&ost_a, &st_a).await });
+    st_a_entered.await.unwrap();
+
+    assert!(matches!(
+        ack_svc.handle_event(&org, &st_b).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &st_a_echo).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "delayed update status echo (T0+100ms < T0+200ms) must be suppressed as stale"
+    );
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &st_b_echo).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "latest_committed must stay on B after suppressing stale status echo of A"
+    );
+    st_a_release.send(None).unwrap();
+    assert!(matches!(
+        st_a_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+}
