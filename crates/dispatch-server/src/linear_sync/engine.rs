@@ -904,13 +904,18 @@ where
         }
 
         if event.has_server_timestamp {
-            let is_stale = self
-                .state
-                .lock()
-                .expect("lock sync state")
-                .last_applied_updated_at
-                .get(&event.entity_id)
-                .is_some_and(|&last| event.updated_at < last);
+            let is_stale = {
+                let state = self.state.lock().expect("lock sync state");
+                state
+                    .last_applied_updated_at
+                    .get(&event.entity_id)
+                    .is_some_and(|&last| event.updated_at < last)
+                    || state
+                        .pending_local_repairs
+                        .get(&event.entity_id)
+                        .and_then(|r| r.pushed_updated_at)
+                        .is_some_and(|ts| event.updated_at < ts)
+            };
             if is_stale {
                 return Ok(InboundSyncOutcome::IgnoredStaleEvent {
                     linear_issue_id: event.entity_id.clone(),
@@ -968,6 +973,18 @@ where
             has_active_execution && current_stage == TicketStage::InProgress;
         let reassignment_reason =
             self.detect_assignment_change(&event.entity_id, &snapshot, enforce_default_actor);
+        let has_buffered_outage_mutation = self
+            .state
+            .lock()
+            .expect("lock sync state")
+            .outage_queue
+            .find_by_linear_issue_id(&event.entity_id)
+            .is_some();
+        let defer_assignment_update =
+            defer_assignment_expectation_update || has_buffered_outage_mutation;
+        if defer_assignment_update && enforce_default_actor && reassignment_reason.is_some() {
+            self.anchor_default_actor_expectation(&event.entity_id);
+        }
 
         let echo_match = self
             .state
@@ -1007,7 +1024,7 @@ where
                         .await?,
                 );
             }
-            if !defer_assignment_expectation_update && reassignment_reason.is_some() {
+            if !defer_assignment_update && reassignment_reason.is_some() {
                 self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
             }
             {
@@ -1143,14 +1160,15 @@ where
         } else if echo_match == EchoMatchResult::External && !matched_local_repair {
             // A non-stale external move back to the unhealed local stage (`observed_stage ==
             // current_stage`) supersedes any armed `PendingLocalRepair` for a different state so
-            // a later genuine external move cannot match a stale repair and bypass `Stop Ticket`
-            // or completion gates.
+            // a later genuine external move cannot match a stale repair or a still-live echo
+            // marker and bypass `Stop Ticket` or completion gates.
             let mut state = self.state.lock().expect("lock sync state");
             if state
                 .pending_local_repairs
                 .get(&event.entity_id)
                 .is_some_and(|r| r.linear_state_id != *linear_state_id)
             {
+                state.echo_cache.invalidate(&event.entity_id);
                 state.pending_local_repairs.remove(&event.entity_id);
             }
         }
@@ -1214,7 +1232,7 @@ where
             }
         }
 
-        if !defer_assignment_expectation_update && reassignment_reason.is_some() {
+        if !defer_assignment_update && reassignment_reason.is_some() {
             self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
         }
 
@@ -1338,6 +1356,20 @@ where
         }
 
         None
+    }
+
+    pub(crate) fn anchor_default_actor_expectation(&self, linear_issue_id: &str) {
+        if let Some(ref actor_id) = self.config.dispatch_actor_id {
+            self.state
+                .lock()
+                .expect("lock sync state")
+                .expected_assignments
+                .entry(linear_issue_id.to_string())
+                .or_insert_with(|| TicketAssignmentExpectation {
+                    expected_delegate_id: Some(actor_id.clone()),
+                    expected_assignee_id: None,
+                });
+        }
     }
 
     pub(crate) fn update_assignment_expectation_from_snapshot(

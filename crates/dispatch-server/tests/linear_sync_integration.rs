@@ -3792,6 +3792,42 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
         TicketStage::Done
     );
 
+    // Intervening live inbound event arriving while the outage mutation is still buffered MUST
+    // NOT overwrite `expected_assignments` with the human delegate!
+    let intervening_live = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r4-done-del",
+            t2,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r4-done-del".into(),
+        created_at: None,
+        updated_at: t2,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec![
+            "id".into(),
+            "state".into(),
+            "team".into(),
+            "delegate".into(),
+        ],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r3b".into()),
+            state_id: Some("st-in-progress".into()),
+            delegate_id: Some("human-delegate-77".into()),
+            has_delegate_field: true,
+            ..Default::default()
+        }),
+    };
+    engine
+        .handle_inbound_event(&intervening_live)
+        .await
+        .expect("intervening live event");
+
     let done_retry = engine
         .reconcile_after_reconnect(None)
         .await
@@ -3811,6 +3847,50 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
         Some("st-in-progress"),
         "retry must NEVER push Done onto a human-reassigned Linear issue"
     );
+
+    // 3. Untracked NON-EXECUTING ticket (`has_active_execution == false`) moved out of InProgress
+    //    during an outage while `config.dispatch_actor_id` is configured and Linear has
+    //    `delegate_id: None` MUST flush cleanly without a false `AssignmentReassigned` conflict!
+    let tkt_idle = make_ticket(
+        &org,
+        "tkt_r5_idle_inprog",
+        Some("lin-r5-idle-inprog"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_idle.clone());
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r5-idle-inprog".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Idle InProgress".into()),
+        description: None,
+        updated_at: t2,
+    });
+    engine.mark_degraded("outage for idle non-executing ticket");
+    engine
+        .push_stage_transition(&org, &team, &tkt_idle.id, TicketStage::InReview)
+        .await
+        .expect("buffer idle transition");
+    let idle_rec = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("reconcile idle ticket");
+    assert_eq!(idle_rec.conflicts.len(), 0);
+    assert_eq!(idle_rec.outbound_flushed, 1);
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-r5-idle-inprog")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-in-review")
+    );
 }
 
 #[tokio::test]
@@ -3822,7 +3902,10 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
 
     let engine = LinearSyncEngine::new(
         LinearSyncConfig {
-            echo_marker_ttl: Duration::from_millis(15),
+            // Keep default 60s echo TTL so we also verify that disarming the repair invalidates
+            // live echo markers (preventing a subsequent untimestamped external move within TTL
+            // from being falsely suppressed as `Echo`).
+            echo_marker_ttl: Duration::from_secs(60),
             ..LinearSyncConfig::default()
         },
         Arc::clone(&graphql),
@@ -3944,7 +4027,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
         }
     ));
 
-    // 3. Later genuine external move to `st-in-review` MUST NOT match the disarmed repair: it
+    // 3. Later genuine external move to `st-in-review` (even without a server timestamp and well
+    //    within the 60s echo TTL!) MUST NOT match the disarmed repair or a stale echo marker: it
     //    MUST apply as an external edit and trigger `Stop Ticket`!
     let ext_ts = pushed_ts + ChronoDuration::seconds(10);
     let ext_review_event = NormalizedLinearEvent {
@@ -3958,8 +4042,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
         entity_id: "lin-r4-disarm".into(),
         created_at: None,
         updated_at: ext_ts,
-        has_server_timestamp: true,
-        has_updated_at: true,
+        has_server_timestamp: false,
+        has_updated_at: false,
         observed_at: Utc::now(),
         source: EventSource::Subscription,
         field_shape: vec!["id".into(), "state".into(), "team".into()],

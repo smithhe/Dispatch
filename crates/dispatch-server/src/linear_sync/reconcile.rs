@@ -428,11 +428,16 @@ where
             .store
             .has_active_execution(&mutation.org_id, &mutation.ticket_id)
             .await?;
-        // Keep enforcing `config.dispatch_actor_id` whenever the buffered outage mutation left
-        // `InProgress` so conflict retries after stopping an active run still detect reassignment.
-        let enforce_default_actor = mutation.expected_prior_stage == Some(TicketStage::InProgress);
+        let enforce_default_actor =
+            has_active_execution && mutation.expected_prior_stage == Some(TicketStage::InProgress);
         let reassignment =
             self.detect_assignment_change(&remote.id, &remote_snapshot, enforce_default_actor);
+        if enforce_default_actor && reassignment.is_some() {
+            // Anchor the default actor expectation before stopping any active execution so a
+            // retry after `complete_buffered_ticket` fails still detects the reassignment even if
+            // the stopped run has already transitioned to a terminal outcome.
+            self.anchor_default_actor_expectation(&remote.id);
+        }
 
         // Resolve remote Linear state mapping.
         let remote_mapping = match remote.state_id.as_deref() {
@@ -698,10 +703,13 @@ where
                 .store
                 .has_active_execution(&buffered_mut.org_id, &buffered_mut.ticket_id)
                 .await?;
-            let enforce_default_actor =
-                buffered_mut.expected_prior_stage == Some(TicketStage::InProgress);
+            let enforce_default_actor = has_active_execution
+                && buffered_mut.expected_prior_stage == Some(TicketStage::InProgress);
             let reassignment =
                 self.detect_assignment_change(&event.entity_id, snap, enforce_default_actor);
+            if enforce_default_actor && reassignment.is_some() {
+                self.anchor_default_actor_expectation(&event.entity_id);
+            }
             let mapped_stage = self
                 .store
                 .find_mapping_by_linear_state(&buffered_mut.org_id, &buffered_mut.team_id, state_id)
