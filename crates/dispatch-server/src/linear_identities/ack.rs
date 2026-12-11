@@ -430,6 +430,86 @@ impl LatestSessionPromptCache {
     }
 }
 
+/// Bounded TTL cache for tracking unacknowledged authoritative dual-stream twins that failed
+/// transiently, so sequential retries or trailing twins arriving right after a leader drops are
+/// not falsely suppressed as stale when a newer turn has already advanced the session watermark.
+struct FailedTwinCache {
+    max_entries: usize,
+    ttl: Duration,
+    entries: HashMap<String, (Instant, u64)>,
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
+}
+
+impl FailedTwinCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries,
+            ttl,
+            entries: HashMap::with_capacity(max_entries.min(4_096)),
+            order: VecDeque::with_capacity(max_entries.min(4_096)),
+            next_seq: 0,
+        }
+    }
+
+    fn record(&mut self, key: String, now: Instant) {
+        self.evict_expired(now);
+        if self.max_entries == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= self.max_entries {
+                let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&oldest_key)
+                    .is_some_and(|&(_, cur_seq)| cur_seq == oldest_seq)
+                {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key.clone(), (now, seq));
+        self.order.push_back((key, seq));
+        if self.order.len() > self.max_entries.saturating_mul(4).max(16) {
+            self.order
+                .retain(|(k, s)| self.entries.get(k).is_some_and(|&(_, cur)| cur == *s));
+        }
+    }
+
+    fn contains_at(&mut self, key: &str, now: Instant) -> bool {
+        self.evict_expired(now);
+        self.entries
+            .get(key)
+            .is_some_and(|&(seen_at, _)| now.saturating_duration_since(seen_at) < self.ttl)
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some((front_key, front_seq)) = self.order.front() {
+            match self.entries.get(front_key) {
+                Some(&(seen_at, cur_seq)) if cur_seq == *front_seq => {
+                    if now.saturating_duration_since(seen_at) < self.ttl {
+                        break;
+                    }
+                    let (expired_key, _) = self.order.pop_front().expect("checked front");
+                    self.entries.remove(&expired_key);
+                }
+                _ => {
+                    self.order.pop_front();
+                }
+            }
+        }
+    }
+}
+
 struct InFlightPromptLeader {
     leader_id: u64,
     updated_at: DateTime<Utc>,
@@ -444,10 +524,30 @@ struct AckDedupeState {
     completed: DedupeCache,
     completed_update_twins: DedupeCache,
     completed_prompt_twins: DedupeCache,
+    failed_authoritative_twins: FailedTwinCache,
     latest_prompts: LatestSessionPromptCache,
     in_flight: HashMap<String, watch::Receiver<Option<bool>>>,
     in_flight_prompts: InFlightPromptMap,
+    in_flight_waiters: HashMap<String, usize>,
     next_leader_id: u64,
+}
+
+struct WaiterGuard {
+    state: Arc<Mutex<AckDedupeState>>,
+    session_key: String,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(count) = guard.in_flight_waiters.get_mut(&self.session_key)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.in_flight_waiters.remove(&self.session_key);
+            }
+        }
+    }
 }
 
 fn dual_stream_twin_key(
@@ -505,6 +605,7 @@ impl InFlightGuard {
                 if self.has_authoritative_updated_at {
                     let twin_key =
                         dual_stream_twin_key(&self.session_key, hash, self.event_updated_at);
+                    guard.failed_authoritative_twins.remove(&twin_key);
                     if self.from_update_fallback {
                         guard.completed_update_twins.record(twin_key);
                     } else {
@@ -534,6 +635,13 @@ impl Drop for InFlightGuard {
                             guard.in_flight_prompts.remove(&pkey);
                         }
                     }
+                    if self.has_authoritative_updated_at {
+                        let twin_key =
+                            dual_stream_twin_key(&self.session_key, hash, self.event_updated_at);
+                        guard
+                            .failed_authoritative_twins
+                            .record(twin_key, Instant::now());
+                    }
                 }
             }
             if let Some(tx) = self.tx.take() {
@@ -548,7 +656,8 @@ enum LeadershipAcquisition {
     AlreadyCompleted,
     WaitForLeader {
         rx: watch::Receiver<Option<bool>>,
-        from_exact_twin: bool,
+        allow_stale_takeover: bool,
+        _waiter_guard: WaiterGuard,
     },
 }
 
@@ -584,12 +693,17 @@ impl AgentSessionAckService {
                 config.ack_dedupe_capacity,
                 config.ack_dedupe_ttl,
             ),
+            failed_authoritative_twins: FailedTwinCache::new(
+                config.ack_dedupe_capacity,
+                config.ack_dedupe_ttl,
+            ),
             latest_prompts: LatestSessionPromptCache::new(
                 config.ack_dedupe_capacity,
                 config.ack_dedupe_ttl,
             ),
             in_flight: HashMap::new(),
             in_flight_prompts: HashMap::new(),
+            in_flight_waiters: HashMap::new(),
             next_leader_id: 0,
         }));
         Ok(Self {
@@ -601,6 +715,19 @@ impl AgentSessionAckService {
             availability,
             dedupe,
         })
+    }
+
+    /// Returns the number of concurrent callers currently waiting on an in-flight acknowledgement
+    /// leader for `(org_id, session_id)`.
+    pub fn in_flight_waiter_count(&self, org_id: &OrgId, session_id: &str) -> usize {
+        let session_key = format!("{org_id}:{session_id}");
+        self.dedupe
+            .lock()
+            .expect("lock poisoned")
+            .in_flight_waiters
+            .get(&session_key)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Processes an inbound [`NormalizedLinearEvent`] and, if it is a live `AgentSession`
@@ -740,13 +867,15 @@ impl AgentSessionAckService {
                 }
                 LeadershipAcquisition::WaitForLeader {
                     mut rx,
-                    from_exact_twin,
+                    allow_stale_takeover,
+                    _waiter_guard,
                 } => {
                     // Wait for the concurrent leader to finish. If the leader succeeds, record
                     // this follower's own `composite_dedupe_key` in `completed` (so later replays
                     // of a coalesced `prompted` key stay suppressed) and return DuplicateSuppressed;
-                    // if an exact-twin leader fails or drops, preserve `exact_twin_takeover` so
-                    // the waking twin takes over cleanly instead of being suppressed as stale.
+                    // if an exact-event or exact-twin leader fails or drops, preserve
+                    // `exact_twin_takeover` so the waking caller takes over cleanly instead of
+                    // being suppressed as stale.
                     loop {
                         if let Some(succeeded) = *rx.borrow() {
                             if succeeded {
@@ -760,13 +889,13 @@ impl AgentSessionAckService {
                                     event_dedupe_key: event.dedupe_key.clone(),
                                 });
                             }
-                            if from_exact_twin {
+                            if allow_stale_takeover {
                                 exact_twin_takeover = true;
                             }
                             break;
                         }
                         if rx.changed().await.is_err() {
-                            if from_exact_twin {
+                            if allow_stale_takeover {
                                 exact_twin_takeover = true;
                             }
                             break;
@@ -886,6 +1015,7 @@ impl AgentSessionAckService {
             let twin_key = dual_stream_twin_key(session_key, hash, event_updated_at);
             let matched_committed_twin = if is_update_fallback {
                 guard.completed_prompt_twins.contains_at(&twin_key, now)
+                    || guard.completed_update_twins.contains_at(&twin_key, now)
             } else {
                 guard.completed_update_twins.contains_at(&twin_key, now)
             };
@@ -894,79 +1024,118 @@ impl AgentSessionAckService {
                 return LeadershipAcquisition::AlreadyCompleted;
             }
         }
-        // 2. Exact same-event in-flight coalescing.
-        if let Some(rx) = guard.in_flight.get(event_key) {
+        // 2. Exact same-event in-flight coalescing. Every entry in `guard.in_flight` is an
+        //    already-admitted leader for this exact `event_key` (including `created` + `update`
+        //    twins sharing a canonical `dedupe_key` and same-event `update` replays), so preserve
+        //    `allow_stale_takeover: true` on leader failure.
+        if let Some(rx) = guard.in_flight.get(event_key).cloned() {
+            *guard
+                .in_flight_waiters
+                .entry(session_key.to_string())
+                .or_insert(0) += 1;
             return LeadershipAcquisition::WaitForLeader {
-                rx: rx.clone(),
-                from_exact_twin: false,
+                rx,
+                allow_stale_takeover: true,
+                _waiter_guard: WaiterGuard {
+                    state: Arc::clone(&self.dedupe),
+                    session_key: session_key.to_string(),
+                },
             };
         }
         // 3. In-flight exact dual-stream twin coalescing MUST run before stale-timestamp
-        //    suppression so a delayed `U1(A, t1)` arriving while `P1(A, t1)` is still in flight
-        //    (after `P2(B, t2)` advanced `highest_authoritative_updated_at`) waits on `P1` and
-        //    cleanly takes over if `P1` fails transiently.
+        //    suppression so a delayed `U1(A, t1)` arriving while `P1(A, t1)` (or another `U1`
+        //    key for `(A, t1)`) is still in flight waits on that leader and cleanly takes over if
+        //    it fails transiently.
         if let Some(hash) = prompt_hash
             && has_authoritative_updated_at
-            && let Some(leaders) = guard
+            && let Some(rx) = guard
                 .in_flight_prompts
                 .get(&(session_key.to_string(), hash))
-            && let Some(leader) = leaders.iter().rev().find(|leader| {
-                leader.from_update_fallback != is_update_fallback
-                    && leader.has_authoritative_updated_at
-                    && leader.updated_at == event_updated_at
-            })
+                .and_then(|leaders| {
+                    leaders.iter().rev().find(|leader| {
+                        (is_update_fallback || leader.from_update_fallback)
+                            && leader.has_authoritative_updated_at
+                            && leader.updated_at == event_updated_at
+                    })
+                })
+                .map(|leader| leader.rx.clone())
         {
+            *guard
+                .in_flight_waiters
+                .entry(session_key.to_string())
+                .or_insert(0) += 1;
             return LeadershipAcquisition::WaitForLeader {
-                rx: leader.rx.clone(),
-                from_exact_twin: true,
+                rx,
+                allow_stale_takeover: true,
+                _waiter_guard: WaiterGuard {
+                    state: Arc::clone(&self.dedupe),
+                    session_key: session_key.to_string(),
+                },
             };
         }
-        // 4. For `update`/`updated` fallback events (when NOT waking from a failed exact-twin
-        //    takeover): suppress delayed status echoes whose authoritative `updated_at` is
-        //    strictly older than the session's highest observed authoritative `updated_at`, or
-        //    unchanged prompts matching the session's non-superseded `latest_committed` entry.
+        // 4. For `update`/`updated` fallback events (when NOT waking from a failed exact-event /
+        //    exact-twin takeover AND NOT retrying a recently failed authoritative twin): suppress
+        //    delayed status echoes whose authoritative `updated_at` is strictly older than the
+        //    session's highest observed authoritative `updated_at`, or unchanged prompts matching
+        //    the session's non-superseded `latest_committed` entry.
         if let Some(hash) = prompt_hash
             && is_update_fallback
-            && !exact_twin_takeover
         {
-            let is_stale_update = guard.latest_prompts.is_stale_update_timestamp(
-                session_key,
-                authoritative_updated_at,
-                now,
-            );
-            if is_stale_update
-                || guard
+            let is_failed_twin_retry = has_authoritative_updated_at && {
+                let twin_key = dual_stream_twin_key(session_key, hash, event_updated_at);
+                guard.failed_authoritative_twins.contains_at(&twin_key, now)
+            };
+            if !exact_twin_takeover && !is_failed_twin_retry {
+                let is_stale_update = guard.latest_prompts.is_stale_update_timestamp(
+                    session_key,
+                    authoritative_updated_at,
+                    now,
+                );
+                if is_stale_update
+                    || guard
+                        .latest_prompts
+                        .matches_update_echo(session_key, hash, now)
+                {
+                    guard.completed.record(event_key.to_string());
+                    return LeadershipAcquisition::AlreadyCompleted;
+                }
+                // 5. Non-exact in-flight fallback coalescing: require the session watermark to
+                //    exist (failing closed on capacity eviction or short TTL), match
+                //    `leader.leader_id == highest_id` exactly (preventing an out-of-order older
+                //    in-flight leader with a higher `leader_id` from swallowing newer turns), and
+                //    ensure the leader itself is not strictly older than `highest_ts`.
+                if let Some((highest_id, highest_ts)) = guard
                     .latest_prompts
-                    .matches_update_echo(session_key, hash, now)
-            {
-                guard.completed.record(event_key.to_string());
-                return LeadershipAcquisition::AlreadyCompleted;
-            }
-            // 5. Non-exact in-flight fallback coalescing: require the session watermark to exist
-            //    (failing closed on capacity eviction or short TTL), match `leader.leader_id ==
-            //    highest_id` exactly (preventing an out-of-order older in-flight leader with a
-            //    higher `leader_id` from swallowing newer turns), and ensure the leader itself is
-            //    not strictly older than `highest_ts`.
-            if let Some((highest_id, highest_ts)) = guard
-                .latest_prompts
-                .active_session_watermarks(session_key, now)
-                && let Some(leaders) = guard
-                    .in_flight_prompts
-                    .get(&(session_key.to_string(), hash))
-                && let Some(leader) = leaders.iter().rev().find(|leader| {
-                    leader.leader_id == highest_id
-                        && !is_strictly_older_timestamp(
-                            leader
-                                .has_authoritative_updated_at
-                                .then_some(leader.updated_at),
-                            highest_ts,
-                        )
-                })
-            {
-                return LeadershipAcquisition::WaitForLeader {
-                    rx: leader.rx.clone(),
-                    from_exact_twin: false,
-                };
+                    .active_session_watermarks(session_key, now)
+                    && let Some(rx) = guard
+                        .in_flight_prompts
+                        .get(&(session_key.to_string(), hash))
+                        .and_then(|leaders| {
+                            leaders.iter().rev().find(|leader| {
+                                leader.leader_id == highest_id
+                                    && !is_strictly_older_timestamp(
+                                        leader
+                                            .has_authoritative_updated_at
+                                            .then_some(leader.updated_at),
+                                        highest_ts,
+                                    )
+                            })
+                        })
+                        .map(|leader| leader.rx.clone())
+                {
+                    *guard
+                        .in_flight_waiters
+                        .entry(session_key.to_string())
+                        .or_insert(0) += 1;
+                    return LeadershipAcquisition::WaitForLeader {
+                        rx,
+                        allow_stale_takeover: false,
+                        _waiter_guard: WaiterGuard {
+                            state: Arc::clone(&self.dedupe),
+                            session_key: session_key.to_string(),
+                        },
+                    };
+                }
             }
         }
         guard.next_leader_id = guard.next_leader_id.saturating_add(1);

@@ -79,6 +79,21 @@ impl MockLinearState {
     }
 }
 
+async fn wait_until_waiter_registered(
+    ack_svc: &AgentSessionAckService,
+    org: &OrgId,
+    session_id: &str,
+    expected: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while ack_svc.in_flight_waiter_count(org, session_id) < expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("follower task did not enter WaitForLeader in time");
+}
+
 async fn spawn_mock_linear_server() -> (String, Arc<MockLinearState>) {
     let state = Arc::new(MockLinearState::default());
     let app = Router::new()
@@ -2848,8 +2863,8 @@ async fn round5_multi_leader_coalescing_superseded_guard_and_envelope_precedence
     let sp1 = ack_svc.clone();
     let op1 = org.clone();
     let p1_task = tokio::spawn(async move { sp1.handle_event(&op1, &p1).await });
-    // Let `P1` enter `WaitForLeader` while both leaders are still in flight.
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    // Deterministically wait until `P1` has entered `WaitForLeader` while both leaders are in flight.
+    wait_until_waiter_registered(&ack_svc, &org, "as-multi-leader", 1).await;
     assert_eq!(
         state.graphql_requests.lock().unwrap().len(),
         2,
@@ -2862,6 +2877,7 @@ async fn round5_multi_leader_coalescing_superseded_guard_and_envelope_precedence
         p2_task.await.unwrap().unwrap(),
         AgentSessionAckOutcome::Acked(_)
     ));
+    assert_eq!(ack_svc.in_flight_waiter_count(&org, "as-multi-leader"), 1);
     assert!(!p1_task.is_finished());
 
     // Now release `U1` and assert `U1` acked while `P1` suppressed cleanly.
@@ -3226,7 +3242,7 @@ async fn round6_symmetric_twins_admitted_watermark_and_missing_updated_at_guard(
     let sua = ack_svc.clone();
     let oua = org.clone();
     let ua_task = tokio::spawn(async move { sua.handle_event(&oua, &ua_twin).await });
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    wait_until_waiter_registered(&ack_svc, &org, "as-r6-exact-twin", 1).await;
     assert_eq!(
         state.graphql_requests.lock().unwrap().len(),
         2,
@@ -3490,7 +3506,7 @@ async fn round7_superseded_commit_clearing_fail_closed_eviction_and_stale_update
     let su2 = ack_svc.clone();
     let ou2 = org.clone();
     let u2_task = tokio::spawn(async move { su2.handle_event(&ou2, &u2).await });
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    wait_until_waiter_registered(&ack_svc, &org, "as-r7-turn2", 1).await;
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
     assert!(!u2_task.is_finished());
 
@@ -3776,7 +3792,7 @@ async fn round8_exact_twin_failure_takeover_and_out_of_order_leader_isolation() 
     let su1 = ack_svc.clone();
     let ou1 = org.clone();
     let u1_task = tokio::spawn(async move { su1.handle_event(&ou1, &u1).await });
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    wait_until_waiter_registered(&ack_svc, &org, "as-r8-takeover", 1).await;
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
     assert!(
         !u1_task.is_finished(),
@@ -3871,7 +3887,7 @@ async fn round8_exact_twin_failure_takeover_and_out_of_order_leader_isolation() 
     let su_echo = ack_svc.clone();
     let ou_echo = org.clone();
     let u_echo_task = tokio::spawn(async move { su_echo.handle_event(&ou_echo, &u_echo).await });
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    wait_until_waiter_registered(&ack_svc, &org, "as-r8-dual-ooo", 1).await;
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
 
     // Release `P_old` first: `U_echo` MUST still be waiting on `P_new`, NOT finished with `P_old`.
@@ -3880,7 +3896,8 @@ async fn round8_exact_twin_failure_takeover_and_out_of_order_leader_isolation() 
         p_old_task.await.unwrap().unwrap(),
         AgentSessionAckOutcome::Acked(_)
     ));
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(ack_svc.in_flight_waiter_count(&org, "as-r8-dual-ooo"), 1);
     assert!(
         !u_echo_task.is_finished(),
         "U_echo(t2+50ms) must coalesce onto P_new(t2), not out-of-order P_old(t1)"
@@ -3896,4 +3913,204 @@ async fn round8_exact_twin_failure_takeover_and_out_of_order_leader_isolation() 
         AgentSessionAckOutcome::DuplicateSuppressed { .. }
     ));
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn round9_shared_dedupe_key_and_sequential_failed_twin_retry() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let planner = AgentId::new("agent_planner").unwrap();
+
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: planner.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-planner".into(),
+            linear_actor_id: "lin-actor-planner".into(),
+            oauth_client_id: "client-planner".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_planner_token"),
+                None,
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::hours(1)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let ack_svc = AgentSessionAckService::new(
+        cfg,
+        registry,
+        token_store,
+        oauth_client,
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+
+    let make_session_evt =
+        |session_id: &str, dedupe: &str, action: &str, prompt: &str, ts| NormalizedLinearEvent {
+            dedupe_key: dedupe.into(),
+            resource: ResourceKind::AgentSession,
+            action: action.into(),
+            entity_id: session_id.into(),
+            created_at: Some(ts),
+            updated_at: ts,
+            has_server_timestamp: true,
+            has_updated_at: true,
+            observed_at: ts,
+            source: EventSource::Subscription,
+            field_shape: vec!["id".into()],
+            issue: None,
+            comment: None,
+            agent_session: Some(LinearAgentSessionEventSnapshot {
+                issue_id: Some("lin-issue-1".into()),
+                app_user_id: Some("lin-actor-planner".into()),
+                actor_id: None,
+                status: Some("active".into()),
+                prompt_body: Some(prompt.into()),
+                assignee_id: None,
+                delegate_id: None,
+            }),
+        };
+
+    // 1. `created` + `update` exact twins sharing the same canonical `dedupe_key` (`Step 2`):
+    //    `C1("retry", t1)` is pinned in flight, `P2("continue", t2)` commits, `U1("retry", t1)`
+    //    (same `dedupe_key`) hits Step 2 (`guard.in_flight.get(event_key)`). When `C1` fails
+    //    transiently, `U1` MUST preserve `allow_stale_takeover: true`, take over, and ack Turn 1
+    //    without clobbering `latest_committed` (`P2`).
+    let (c1_entered, c1_release) = state.enqueue_graphql_gate();
+    let t1 = Utc::now();
+    let t2 = t1 + ChronoDuration::seconds(1);
+    let t3 = t1 + ChronoDuration::seconds(2);
+    let shared_key = format!("agent_session:as-r9-shared:{}", t1.to_rfc3339());
+    let c1 = make_session_evt("as-r9-shared", &shared_key, "created", "retry", t1);
+    let p2 = make_session_evt("as-r9-shared", "k-r9-p2", "prompted", "continue", t2);
+    let u1 = make_session_evt("as-r9-shared", &shared_key, "update", "retry", t1);
+    let echo_p2 = make_session_evt("as-r9-shared", "k-r9-echo-p2", "update", "continue", t3);
+
+    let sc1 = ack_svc.clone();
+    let oc1 = org.clone();
+    let c1_task = tokio::spawn(async move { sc1.handle_event(&oc1, &c1).await });
+    c1_entered.await.unwrap();
+
+    assert!(matches!(
+        ack_svc.handle_event(&org, &p2).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+
+    let su1 = ack_svc.clone();
+    let ou1 = org.clone();
+    let u1_task = tokio::spawn(async move { su1.handle_event(&ou1, &u1).await });
+    wait_until_waiter_registered(&ack_svc, &org, "as-r9-shared", 1).await;
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+
+    c1_release
+        .send(Some((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "c1 transient failure".into(),
+        )))
+        .unwrap();
+    assert!(c1_task.await.unwrap().is_err());
+    assert!(
+        matches!(
+            u1_task.await.unwrap().unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "shared-dedupe_key U1(t1) waking from failed C1(t1) must take over instead of suppressing as stale"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+    assert!(matches!(
+        ack_svc.handle_event(&org, &echo_p2).await.unwrap(),
+        AgentSessionAckOutcome::DuplicateSuppressed { .. }
+    ));
+
+    // 2. Sequential retry after failed leader (`failed_authoritative_twins`): `P1("retry", t1)`
+    //    fails transiently AFTER `P2("continue", t2)` has already committed. A fresh sequential
+    //    `handle_event` delivery of `U1("retry", t1)` (arriving after `P1` dropped) MUST bypass
+    //    stale suppression and ack Turn 1, while a delayed status echo with a DIFFERENT timestamp
+    //    (`t1 + 100ms < t2`) is STILL suppressed as stale, and a replay of `U1` AFTER it commits
+    //    is suppressed cleanly.
+    state.graphql_requests.lock().unwrap().clear();
+    let (seq_p1_entered, seq_p1_release) = state.enqueue_graphql_gate();
+    let ts1 = Utc::now();
+    let ts_echo = ts1 + ChronoDuration::milliseconds(100);
+    let ts2 = ts1 + ChronoDuration::milliseconds(500);
+    let seq_p1 = make_session_evt("as-r9-seq-retry", "k-r9-sp1", "prompted", "retry", ts1);
+    let seq_p2 = make_session_evt("as-r9-seq-retry", "k-r9-sp2", "prompted", "continue", ts2);
+    let seq_stale_echo =
+        make_session_evt("as-r9-seq-retry", "k-r9-stale", "update", "retry", ts_echo);
+    let seq_u1 = make_session_evt("as-r9-seq-retry", "k-r9-su1", "update", "retry", ts1);
+    let seq_u1_replay = make_session_evt(
+        "as-r9-seq-retry",
+        "k-r9-su1-diff-key",
+        "update",
+        "retry",
+        ts1,
+    );
+
+    let ssp1 = ack_svc.clone();
+    let osp1 = org.clone();
+    let seq_p1_task = tokio::spawn(async move { ssp1.handle_event(&osp1, &seq_p1).await });
+    seq_p1_entered.await.unwrap();
+
+    assert!(matches!(
+        ack_svc.handle_event(&org, &seq_p2).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+
+    // Fail `P1` completely BEFORE `U1` arrives so `U1` starts a fresh sequential call.
+    seq_p1_release
+        .send(Some((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "seq p1 failure".into(),
+        )))
+        .unwrap();
+    assert!(seq_p1_task.await.unwrap().is_err());
+
+    // Delayed status echo with DIFFERENT `updated_at` (`ts1 + 100ms`) is STILL rejected as stale!
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &seq_stale_echo).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "failed twin marker for ts1 must not allow delayed status echo at ts1+100ms"
+    );
+
+    // Exact failed twin `U1(ts1)` arriving sequentially succeeds and clears the failed marker!
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &seq_u1).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "sequential retry of exact failed twin U1(ts1) must ack cleanly via failed_authoritative_twins"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // After `U1(ts1)` commits, another delivery for `(retry, ts1)` is suppressed!
+    assert!(matches!(
+        ack_svc.handle_event(&org, &seq_u1_replay).await.unwrap(),
+        AgentSessionAckOutcome::DuplicateSuppressed { .. }
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
 }
