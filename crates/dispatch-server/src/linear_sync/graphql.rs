@@ -630,6 +630,14 @@ fn is_linear_entity_not_found_error(err: &Value) -> bool {
         .is_some_and(|msg| msg.to_ascii_lowercase().contains("entity not found"))
 }
 
+fn is_root_issue_error_path(err: &Value) -> bool {
+    match err.get("path") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(path)) => path.len() == 1 && path[0].as_str() == Some("issue"),
+        Some(_) => false,
+    }
+}
+
 fn parse_get_issue_response(
     body: &Value,
     linear_issue_id: &str,
@@ -638,7 +646,12 @@ fn parse_get_issue_response(
     if let Some(errs) = body.get("errors").and_then(Value::as_array)
         && !errs.is_empty()
     {
-        if errs.iter().all(is_linear_entity_not_found_error) {
+        let root_issue_absent = body.pointer("/data/issue").is_none_or(Value::is_null);
+        if root_issue_absent
+            && errs
+                .iter()
+                .all(|err| is_linear_entity_not_found_error(err) && is_root_issue_error_path(err))
+        {
             return Ok(None);
         }
         let messages = extract_graphql_errors(body, secret);
@@ -773,7 +786,8 @@ mod tests {
             }),
             json!({
                 "errors": [{
-                    "message": "Entity not found"
+                    "message": "Entity not found",
+                    "path": ["issue"]
                 }],
                 "data": { "issue": null }
             }),
@@ -783,6 +797,58 @@ mod tests {
             let parsed =
                 parse_get_issue_response(&body, "lin-1", "secret").expect("not-found maps to None");
             assert!(parsed.is_none(), "expected None for {body}");
+        }
+    }
+
+    #[test]
+    fn parse_get_issue_response_rejects_nested_entity_not_found_errors_on_live_or_null_data() {
+        let payloads = [
+            json!({
+                "errors": [{
+                    "message": "Entity not found: User",
+                    "path": ["issue", "assignee"],
+                    "extensions": { "type": "EntityNotFound" }
+                }],
+                "data": {
+                    "issue": {
+                        "id": "lin-1",
+                        "updatedAt": "2026-01-01T00:00:00Z",
+                        "assignee": null
+                    }
+                }
+            }),
+            json!({
+                "errors": [{
+                    "message": "Entity not found: Project",
+                    "path": ["issue", "project"],
+                    "extensions": { "code": "ENTITY_NOT_FOUND" }
+                }],
+                "data": null
+            }),
+            json!({
+                "errors": [{
+                    "message": "Entity not found",
+                    "extensions": { "type": "EntityNotFound" }
+                }],
+                "data": {
+                    "issue": {
+                        "id": "lin-1",
+                        "updatedAt": "2026-01-01T00:00:00Z"
+                    }
+                }
+            }),
+        ];
+
+        for body in payloads {
+            let err = parse_get_issue_response(&body, "lin-1", "secret")
+                .expect_err("nested or non-null-issue EntityNotFound must fail as GraphQl");
+            assert!(
+                matches!(
+                    err,
+                    LinearBidirectionalError::Transport(LinearSyncError::GraphQl(_))
+                ),
+                "expected GraphQl error for {body}, got {err:?}"
+            );
         }
     }
 

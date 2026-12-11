@@ -5354,9 +5354,25 @@ async fn reqwest_get_issue_entity_not_found_triggers_remote_deleted_and_malforme
                     Json(json!({
                         "errors": [{
                             "message": "Entity not found: Issue",
+                            "path": ["issue"],
                             "extensions": { "type": "EntityNotFound" }
                         }],
                         "data": null
+                    }))
+                } else if id == "lin-nested-not-found" {
+                    Json(json!({
+                        "errors": [{
+                            "message": "Entity not found: User",
+                            "path": ["issue", "assignee"],
+                            "extensions": { "type": "EntityNotFound" }
+                        }],
+                        "data": {
+                            "issue": {
+                                "id": "lin-nested-not-found",
+                                "updatedAt": "2026-01-01T00:00:00Z",
+                                "assignee": null
+                            }
+                        }
                     }))
                 } else {
                     Json(json!({ "data": {} }))
@@ -5394,6 +5410,17 @@ async fn reqwest_get_issue_entity_not_found_triggers_remote_deleted_and_malforme
     assert!(matches!(
         err,
         LinearBidirectionalError::Transport(LinearSyncError::Decode(_))
+    ));
+
+    // Nested `EntityNotFound` on `path: ["issue", "assignee"]` MUST remain a GraphQL error and
+    // never be misclassified as `Ok(None)` / `RemoteIssueDeleted`.
+    let nested_err = client
+        .get_issue("lin-nested-not-found")
+        .await
+        .expect_err("nested EntityNotFound must remain GraphQl error");
+    assert!(matches!(
+        nested_err,
+        LinearBidirectionalError::Transport(LinearSyncError::GraphQl(_))
     ));
 
     // Real Linear `EntityNotFound` error during outage flush MUST map to `Ok(None)`, triggering
@@ -5525,5 +5552,354 @@ async fn re_enrolling_team_prunes_stale_linear_team_reverse_binding() {
         InboundSyncOutcome::IgnoredUnenrolledTeam {
             linear_team_id: Some(ref id),
         } if id == "lin-team-old"
+    ));
+}
+
+#[tokio::test]
+async fn tracked_assignment_provenance_rearms_default_actor_without_mutating_explicit_registrations()
+ {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::default());
+    graphql.set_team_states("lin-team-prov", standard_five_states());
+    let store = Arc::new(InMemorySyncStore::default());
+    let cfg = LinearSyncConfig {
+        dispatch_actor_id: Some("actor-dispatch-bot".into()),
+        ..LinearSyncConfig::default()
+    };
+    let engine = LinearSyncEngine::new(cfg, Arc::clone(&graphql), Arc::clone(&store)).expect("eng");
+
+    let org = OrgId::new("org_prov").unwrap();
+    let team = TeamId::new("team_prov").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-prov", None)
+        .await
+        .expect("enroll");
+
+    let make_event = |entity_id: &str,
+                      ts: chrono::DateTime<Utc>,
+                      state_id: &str,
+                      delegate_id: Option<&str>,
+                      assignee_id: Option<&str>| NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(ResourceKind::Issue, entity_id, ts),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: entity_id.into(),
+        created_at: None,
+        updated_at: ts,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-prov".into()),
+            state_id: Some(state_id.into()),
+            delegate_id: delegate_id.map(str::to_string),
+            has_delegate_field: true,
+            assignee_id: assignee_id.map(str::to_string),
+            has_assignee_field: true,
+            ..Default::default()
+        }),
+    };
+
+    // (a) Untracked ticket reassigned to a foreign delegate (`"other-agent"`), then re-entering
+    // `InProgress` via `push_stage_transition` MUST re-arm `dispatch_actor_id` (even though
+    // `expected_delegate_id` was `Some("other-agent")`, not `None`).
+    let tkt_a = make_ticket(
+        &org,
+        "tkt_prov_a",
+        Some("lin-prov-a"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt_a.clone());
+    store.insert_execution(make_running_execution(&org, "exec_prov_a", "tkt_prov_a"));
+    let mut ts_a = Utc::now() - ChronoDuration::seconds(30);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-prov-a".into(),
+        team_id: Some("lin-team-prov".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("actor-dispatch-bot".into()),
+        title: Some("Prov A".into()),
+        description: None,
+        updated_at: ts_a,
+    });
+
+    ts_a += ChronoDuration::seconds(2);
+    let out_a1 = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-a",
+            ts_a,
+            "st-in-progress",
+            Some("other-agent"),
+            None,
+        ))
+        .await
+        .expect("foreign delegate stops");
+    assert!(matches!(
+        out_a1,
+        InboundSyncOutcome::Applied {
+            external_stop: Some(ref stop),
+            ..
+        } if matches!(
+            stop.reason,
+            ExternalStopReason::DelegateReassigned {
+                expected_delegate: Some(ref exp),
+                observed_delegate: Some(ref obs),
+            } if exp == "actor-dispatch-bot" && obs == "other-agent"
+        )
+    ));
+
+    // Move to Ready while still on `"other-agent"`, then push Ready -> InProgress.
+    ts_a += ChronoDuration::seconds(2);
+    let _ = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-a",
+            ts_a,
+            "st-ready",
+            Some("other-agent"),
+            None,
+        ))
+        .await
+        .expect("move to Ready");
+    engine
+        .push_stage_transition(&org, &team, &tkt_a.id, TicketStage::InProgress)
+        .await
+        .expect("re-enter InProgress re-arms default actor");
+
+    // Subsequent inbound event still carrying `"other-agent"` MUST now trigger `DelegateReassigned`
+    // expecting `Some("actor-dispatch-bot")` (proving `"other-agent"` was cleared on re-entry).
+    ts_a = Utc::now() + ChronoDuration::seconds(5);
+    let out_a2 = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-a",
+            ts_a,
+            "st-in-progress",
+            Some("other-agent"),
+            None,
+        ))
+        .await
+        .expect("re-armed default actor catches foreign delegate");
+    assert!(matches!(
+        out_a2,
+        InboundSyncOutcome::Applied {
+            external_stop: Some(ref stop),
+            ..
+        } if matches!(
+            stop.reason,
+            ExternalStopReason::DelegateReassigned {
+                expected_delegate: Some(ref exp),
+                observed_delegate: Some(ref obs),
+            } if exp == "actor-dispatch-bot" && obs == "other-agent"
+        )
+    ));
+
+    // (b) Explicit assignee-only `register_ticket_assignment` (`expected_delegate_id: None`,
+    // `expected_assignee_id: Some("human-alice")`) MUST NEVER be mutated to enforce `actor_id`
+    // even on entering `InProgress` or receiving `delegate_id: Some("actor-dispatch-bot")`.
+    let tkt_b = make_ticket(
+        &org,
+        "tkt_prov_b",
+        Some("lin-prov-b"),
+        TicketStage::Ready,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt_b.clone());
+    store.insert_execution(make_running_execution(&org, "exec_prov_b", "tkt_prov_b"));
+    let mut ts_b = Utc::now() - ChronoDuration::seconds(30);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-prov-b".into(),
+        team_id: Some("lin-team-prov".into()),
+        project_id: None,
+        state_id: Some("st-ready".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: Some("human-alice".into()),
+        delegate_id: None,
+        title: Some("Prov B".into()),
+        description: None,
+        updated_at: ts_b,
+    });
+    engine.register_ticket_assignment(
+        "lin-prov-b",
+        TicketAssignmentExpectation {
+            expected_delegate_id: None,
+            expected_assignee_id: Some("human-alice".into()),
+        },
+    );
+
+    engine
+        .push_stage_transition(&org, &team, &tkt_b.id, TicketStage::InProgress)
+        .await
+        .expect("push InProgress");
+
+    // Inbound event with `delegate_id: Some("actor-dispatch-bot")` and same assignee MUST NOT
+    // promote `expected_delegate_id` on an explicit assignee-only registration.
+    ts_b = Utc::now() + ChronoDuration::seconds(5);
+    let out_b1 = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-b",
+            ts_b,
+            "st-in-progress",
+            Some("actor-dispatch-bot"),
+            Some("human-alice"),
+        ))
+        .await
+        .expect("same assignee ok");
+    assert!(matches!(
+        out_b1,
+        InboundSyncOutcome::Applied {
+            external_stop: None,
+            ..
+        }
+    ));
+
+    // Later delegate change to `"someone-else"` (with `"human-alice"` unchanged) MUST NOT trigger
+    // `DelegateReassigned` because `expected_delegate_id` remained `None`.
+    ts_b += ChronoDuration::seconds(2);
+    let out_b2 = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-b",
+            ts_b,
+            "st-in-progress",
+            Some("someone-else"),
+            Some("human-alice"),
+        ))
+        .await
+        .expect("delegate still untracked");
+    assert!(matches!(
+        out_b2,
+        InboundSyncOutcome::Applied {
+            external_stop: None,
+            ..
+        }
+    ));
+
+    // Changing assignee `"human-alice"` -> `"human-bob"` MUST still trigger `AssigneeReassigned`.
+    ts_b += ChronoDuration::seconds(2);
+    let out_b3 = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-b",
+            ts_b,
+            "st-in-progress",
+            Some("someone-else"),
+            Some("human-bob"),
+        ))
+        .await
+        .expect("explicit assignee still enforced");
+    assert!(matches!(
+        out_b3,
+        InboundSyncOutcome::Applied {
+            external_stop: Some(ref stop),
+            ..
+        } if matches!(stop.reason, ExternalStopReason::AssigneeReassigned { .. })
+    ));
+
+    // (c) Simultaneous delegate restore (`delegate_id == Some("actor-dispatch-bot")`) on a
+    // default-actor-tracked ticket that was previously reassigned to `"other-agent"` (where
+    // `reassignment_reason.is_some()` is true on the restoring event AND `assignee_id` also
+    // changes) MUST cleanly re-arm back to default-actor tracking (removing the pinned entry so
+    // non-`InProgress` `delegate_id: None` does not false-stop, while `InProgress` enforces
+    // `actor-dispatch-bot`).
+    let tkt_c = make_ticket(
+        &org,
+        "tkt_prov_c",
+        Some("lin-prov-c"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt_c.clone());
+    store.insert_execution(make_running_execution(&org, "exec_prov_c", "tkt_prov_c"));
+    let mut ts_c = Utc::now() - ChronoDuration::seconds(30);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-prov-c".into(),
+        team_id: Some("lin-team-prov".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: Some("human-alice".into()),
+        delegate_id: Some("actor-dispatch-bot".into()),
+        title: Some("Prov C".into()),
+        description: None,
+        updated_at: ts_c,
+    });
+
+    // Reassign to `"other-agent"` first.
+    ts_c += ChronoDuration::seconds(2);
+    let _ = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-c",
+            ts_c,
+            "st-in-progress",
+            Some("other-agent"),
+            Some("human-alice"),
+        ))
+        .await
+        .expect("reassign to other-agent");
+
+    // Simultaneously restore delegate back to `"actor-dispatch-bot"` and change human assignee
+    // to `"human-bob"`: `reassignment_reason` is `Some(DelegateReassigned)` here, and unconditional
+    // `rearm_default_actor_from_snapshot` MUST still re-arm cleanly!
+    ts_c += ChronoDuration::seconds(2);
+    let _ = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-c",
+            ts_c,
+            "st-in-progress",
+            Some("actor-dispatch-bot"),
+            Some("human-bob"),
+        ))
+        .await
+        .expect("restore dispatch actor + assignee change");
+
+    // Subsequent external reassignment to `"third-agent"` MUST fire `DelegateReassigned` expecting
+    // `Some("actor-dispatch-bot")`, and human assignee change to `"human-carol"` with
+    // `actor-dispatch-bot` still delegated MUST NOT false-stop.
+    ts_c += ChronoDuration::seconds(2);
+    let out_c_assignee = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-c",
+            ts_c,
+            "st-in-progress",
+            Some("actor-dispatch-bot"),
+            Some("human-carol"),
+        ))
+        .await
+        .expect("human assignee remains untracked");
+    assert!(matches!(
+        out_c_assignee,
+        InboundSyncOutcome::Applied {
+            external_stop: None,
+            ..
+        }
+    ));
+
+    ts_c += ChronoDuration::seconds(2);
+    let out_c_third = engine
+        .handle_inbound_event(&make_event(
+            "lin-prov-c",
+            ts_c,
+            "st-in-progress",
+            Some("third-agent"),
+            Some("human-carol"),
+        ))
+        .await
+        .expect("re-armed default actor catches third-agent");
+    assert!(matches!(
+        out_c_third,
+        InboundSyncOutcome::Applied {
+            external_stop: Some(ref stop),
+            ..
+        } if matches!(
+            stop.reason,
+            ExternalStopReason::DelegateReassigned {
+                expected_delegate: Some(ref exp),
+                observed_delegate: Some(ref obs),
+            } if exp == "actor-dispatch-bot" && obs == "third-agent"
+        )
     ));
 }

@@ -127,6 +127,12 @@ pub(crate) struct PendingLocalRepair {
     pub(crate) pushed_updated_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrackedAssignment {
+    pub(crate) expectation: TicketAssignmentExpectation,
+    pub(crate) delegate_from_default_actor: bool,
+}
+
 pub(crate) struct EngineRuntimeState {
     pub(crate) health: SyncHealth,
     pub(crate) degraded_epoch: u64,
@@ -136,7 +142,7 @@ pub(crate) struct EngineRuntimeState {
     pub(crate) last_issue_watermark: Option<DateTime<Utc>>,
     pub(crate) last_applied_updated_at: HashMap<String, DateTime<Utc>>,
     pub(crate) team_by_linear_team: HashMap<String, (OrgId, TeamId)>,
-    pub(crate) expected_assignments: HashMap<String, TicketAssignmentExpectation>,
+    pub(crate) expected_assignments: HashMap<String, TrackedAssignment>,
 }
 
 /// Production bidirectional Linear synchronization coordinator.
@@ -410,7 +416,13 @@ where
             .lock()
             .expect("lock sync state")
             .expected_assignments
-            .insert(linear_issue_id.into(), expectation);
+            .insert(
+                linear_issue_id.into(),
+                TrackedAssignment {
+                    expectation,
+                    delegate_from_default_actor: false,
+                },
+            );
     }
 
     /// Transitions sync health to [`SyncHealth::Degraded`] on transport disconnect/outage.
@@ -741,6 +753,9 @@ where
                                 },
                             );
                         }
+                        if target_stage == TicketStage::InProgress {
+                            self.rearm_default_actor_on_enter_in_progress(linear_issue_id);
+                        }
                         Err(db_err.into())
                     }
                     Err(db_err) => {
@@ -1060,8 +1075,11 @@ where
                         .await?,
                 );
             }
-            if !defer_assignment_update && reassignment_reason.is_some() {
-                self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
+            if !defer_assignment_update {
+                if reassignment_reason.is_some() {
+                    self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
+                }
+                self.rearm_default_actor_from_snapshot(&event.entity_id, &snapshot);
             }
             {
                 let mut state = self.state.lock().expect("lock sync state");
@@ -1121,6 +1139,9 @@ where
                             .expect("lock sync state")
                             .pending_local_repairs
                             .remove(&event.entity_id);
+                        if repair.target_stage == TicketStage::InProgress {
+                            self.rearm_default_actor_on_enter_in_progress(&event.entity_id);
+                        }
                         self.notify(SyncNotification::TicketStageSynced {
                             org_id: repair.org_id.clone(),
                             ticket_id: repair.ticket_id.clone(),
@@ -1290,9 +1311,8 @@ where
         if !defer_assignment_update {
             if reassignment_reason.is_some() {
                 self.update_assignment_expectation_from_snapshot(&event.entity_id, &snapshot);
-            } else {
-                self.rearm_default_actor_from_snapshot(&event.entity_id, &snapshot);
             }
+            self.rearm_default_actor_from_snapshot(&event.entity_id, &snapshot);
         }
 
         if event.has_server_timestamp {
@@ -1384,11 +1404,11 @@ where
             .get(linear_issue_id)
             .cloned();
 
-        // Distinguish an explicitly tracked ticket (whose `expected_delegate_id` may intentionally
-        // be `None` after an external unassign) from an untracked ticket (which only falls back to
-        // `config.dispatch_actor_id` while actively executing in `InProgress`).
+        // Distinguish a tracked ticket (explicitly registered or previously derived from the
+        // default actor) from an untracked ticket (which falls back to `config.dispatch_actor_id`
+        // while actively executing in `InProgress`).
         let expected_delegate = match tracked.as_ref() {
-            Some(exp) => exp.expected_delegate_id.clone(),
+            Some(t) => t.expectation.expected_delegate_id.clone(),
             None if enforce_default_actor => self.config.dispatch_actor_id.clone(),
             None => None,
         };
@@ -1403,13 +1423,13 @@ where
             });
         }
 
-        if let Some(ref exp) = tracked
+        if let Some(ref t) = tracked
             && snapshot.has_assignee_field
-            && exp.expected_assignee_id.is_some()
-            && snapshot.assignee_id != exp.expected_assignee_id
+            && t.expectation.expected_assignee_id.is_some()
+            && snapshot.assignee_id != t.expectation.expected_assignee_id
         {
             return Some(ExternalStopReason::AssigneeReassigned {
-                expected_assignee: exp.expected_assignee_id.clone(),
+                expected_assignee: t.expectation.expected_assignee_id.clone(),
                 observed_assignee: snapshot.assignee_id.clone(),
             });
         }
@@ -1424,9 +1444,12 @@ where
                 .expect("lock sync state")
                 .expected_assignments
                 .entry(linear_issue_id.to_string())
-                .or_insert_with(|| TicketAssignmentExpectation {
-                    expected_delegate_id: Some(actor_id.clone()),
-                    expected_assignee_id: None,
+                .or_insert_with(|| TrackedAssignment {
+                    expectation: TicketAssignmentExpectation {
+                        expected_delegate_id: Some(actor_id.clone()),
+                        expected_assignee_id: None,
+                    },
+                    delegate_from_default_actor: true,
                 });
         }
     }
@@ -1457,24 +1480,31 @@ where
     ) {
         let mut state = self.state.lock().expect("lock sync state");
         let existing = state.expected_assignments.get(linear_issue_id);
-        let delegate_enforced = existing.map_or(self.config.dispatch_actor_id.is_some(), |exp| {
-            exp.expected_delegate_id.is_some()
+        let delegate_enforced = existing.map_or(self.config.dispatch_actor_id.is_some(), |t| {
+            t.expectation.expected_delegate_id.is_some()
         });
-        let assignee_enforced = existing.is_some_and(|exp| exp.expected_assignee_id.is_some());
+        let assignee_enforced =
+            existing.is_some_and(|t| t.expectation.expected_assignee_id.is_some());
 
         if !delegate_enforced && !assignee_enforced {
             return;
         }
 
+        let from_default_actor = existing.map_or(self.config.dispatch_actor_id.is_some(), |t| {
+            t.delegate_from_default_actor
+        });
         let entry = state
             .expected_assignments
             .entry(linear_issue_id.to_string())
-            .or_default();
+            .or_insert_with(|| TrackedAssignment {
+                expectation: TicketAssignmentExpectation::default(),
+                delegate_from_default_actor: from_default_actor,
+            });
         if snapshot.has_delegate_field && delegate_enforced {
-            entry.expected_delegate_id = snapshot.delegate_id.clone();
+            entry.expectation.expected_delegate_id = snapshot.delegate_id.clone();
         }
         if snapshot.has_assignee_field && assignee_enforced {
-            entry.expected_assignee_id = snapshot.assignee_id.clone();
+            entry.expectation.expected_assignee_id = snapshot.assignee_id.clone();
         }
     }
 
@@ -1484,11 +1514,11 @@ where
         };
         let mut state = self.state.lock().expect("lock sync state");
         let should_remove = match state.expected_assignments.get_mut(linear_issue_id) {
-            Some(exp) if exp.expected_delegate_id.is_none() => {
-                if exp.expected_assignee_id.is_none() {
+            Some(tracked) if tracked.delegate_from_default_actor => {
+                if tracked.expectation.expected_assignee_id.is_none() {
                     true
                 } else {
-                    exp.expected_delegate_id = Some(actor_id.clone());
+                    tracked.expectation.expected_delegate_id = Some(actor_id.clone());
                     false
                 }
             }
@@ -1514,11 +1544,11 @@ where
         }
         let mut state = self.state.lock().expect("lock sync state");
         let should_remove = match state.expected_assignments.get_mut(linear_issue_id) {
-            Some(exp) if exp.expected_delegate_id.is_none() => {
-                if exp.expected_assignee_id.is_none() {
+            Some(tracked) if tracked.delegate_from_default_actor => {
+                if tracked.expectation.expected_assignee_id.is_none() {
                     true
                 } else {
-                    exp.expected_delegate_id = Some(actor_id.clone());
+                    tracked.expectation.expected_delegate_id = Some(actor_id.clone());
                     false
                 }
             }

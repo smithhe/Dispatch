@@ -379,6 +379,9 @@ where
                             .await
                         {
                             Ok(true) => {
+                                if repair.target_stage == TicketStage::InProgress {
+                                    self.rearm_default_actor_on_enter_in_progress(&issue_id);
+                                }
                                 self.notify(SyncNotification::TicketStageSynced {
                                     org_id: repair.org_id.clone(),
                                     ticket_id: repair.ticket_id.clone(),
@@ -581,6 +584,7 @@ where
             if reassignment.is_some() {
                 self.update_assignment_expectation_from_snapshot(&remote.id, &remote_snapshot);
             }
+            self.rearm_default_actor_from_snapshot(&remote.id, &remote_snapshot);
             if let Some(ref s) = stop {
                 report.external_stops.push(s.clone());
             }
@@ -617,6 +621,7 @@ where
             self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
                 .await?;
             self.update_assignment_expectation_from_snapshot(&remote.id, &remote_snapshot);
+            self.rearm_default_actor_from_snapshot(&remote.id, &remote_snapshot);
             if let Some(ref s) = stop {
                 report.external_stops.push(s.clone());
             }
@@ -672,6 +677,7 @@ where
             }
             self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
                 .await?;
+            self.rearm_default_actor_from_snapshot(&remote.id, &remote_snapshot);
             if let Some(ref s) = stop {
                 report.external_stops.push(s.clone());
             }
@@ -700,6 +706,7 @@ where
         if local_stage != Some(mutation.target_stage) {
             self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
                 .await?;
+            self.rearm_default_actor_from_snapshot(&remote.id, &remote_snapshot);
             report.outbound_already_converged = report.outbound_already_converged.saturating_add(1);
             return Ok(());
         }
@@ -740,6 +747,10 @@ where
                 }
                 self.complete_buffered_ticket(&mutation.org_id, &mutation.ticket_id)
                     .await?;
+                if mutation.target_stage == TicketStage::InProgress {
+                    self.rearm_default_actor_on_enter_in_progress(&mutation.linear_issue_id);
+                }
+                self.rearm_default_actor_from_snapshot(&remote.id, &remote_snapshot);
                 report.outbound_flushed = report.outbound_flushed.saturating_add(1);
                 Ok(())
             }
@@ -928,6 +939,7 @@ where
             if reassignment.is_some() {
                 self.update_assignment_expectation_from_snapshot(&event.entity_id, snap);
             }
+            self.rearm_default_actor_from_snapshot(&event.entity_id, snap);
             if let Some(ref triggered) = stop {
                 report.external_stops.push(triggered.clone());
             }
