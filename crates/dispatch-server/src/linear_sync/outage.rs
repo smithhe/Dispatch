@@ -36,6 +36,11 @@ pub struct BufferedOutboundMutation {
     /// The canonical Dispatch stage Linear was believed to hold before this local outage write,
     /// used on reconnect to detect external edits made in Linear while Dispatch was disconnected.
     pub expected_prior_stage: Option<TicketStage>,
+    /// Whether the ticket (or its descendant subtree) had an active execution when this outage
+    /// mutation was buffered while leaving `InProgress`, preserving `dispatch_actor_id`
+    /// reassignment detection across run completion and restarts until reconciliation resolves.
+    #[serde(default)]
+    pub had_active_execution: bool,
     pub enqueued_at: DateTime<Utc>,
     /// Number of subsequent local transitions coalesced onto this ticket entry.
     pub coalesced_count: u32,
@@ -224,6 +229,7 @@ impl OutageMutationQueue {
             if existing.mutation.expected_prior_stage.is_none() {
                 existing.mutation.expected_prior_stage = mutation.expected_prior_stage;
             }
+            existing.mutation.had_active_execution |= mutation.had_active_execution;
             return Ok(EnqueueOutcome {
                 coalesced: true,
                 evicted: Vec::new(),
@@ -343,6 +349,7 @@ impl OutageMutationQueue {
                 if mutation.expected_prior_stage.is_some() {
                     newer.mutation.expected_prior_stage = mutation.expected_prior_stage;
                 }
+                newer.mutation.had_active_execution |= mutation.had_active_execution;
                 continue;
             }
             self.next_seq = self.next_seq.saturating_add(1);
@@ -518,6 +525,23 @@ impl EchoSuppressionCache {
         }
     }
 
+    /// Prunes any cached echo markers for `linear_issue_id` targeting a state other than
+    /// `keep_state_id` (e.g. when arming a `PendingLocalRepair`, so older in-TTL markers for
+    /// earlier stages cannot falsely suppress an untimestamped external revert).
+    pub fn retain_only_state(&mut self, linear_issue_id: &str, keep_state_id: &str) {
+        let mut remove_key = false;
+        if let Some(markers) = self.by_issue.get_mut(linear_issue_id) {
+            let before = markers.len();
+            markers.retain(|m| m.target_linear_state_id == keep_state_id);
+            let removed = before.saturating_sub(markers.len());
+            self.total_markers = self.total_markers.saturating_sub(removed);
+            remove_key = markers.is_empty();
+        }
+        if remove_key {
+            self.by_issue.remove(linear_issue_id);
+        }
+    }
+
     /// Checks whether an inbound issue state event matches a recent Dispatch outbound write,
     /// represents a stale pre-write event, or is an external edit.
     pub fn check_echo(
@@ -645,6 +669,7 @@ mod tests {
             target_stage: stage,
             target_linear_state_id: state_id.to_string(),
             expected_prior_stage: Some(prior),
+            had_active_execution: false,
             enqueued_at: Utc::now(),
             coalesced_count: 0,
         }

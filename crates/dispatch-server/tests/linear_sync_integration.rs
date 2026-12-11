@@ -2853,6 +2853,7 @@ async fn reconcile_waits_for_in_flight_reservations_preserves_outbox_on_db_error
                 target_stage: TicketStage::Ready,
                 target_linear_state_id: "st-ready".into(),
                 expected_prior_stage: Some(TicketStage::Backlog),
+                had_active_execution: false,
                 enqueued_at: Utc::now(),
                 coalesced_count: 0,
             })
@@ -3891,6 +3892,181 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             .as_deref(),
         Some("st-in-review")
     );
+
+    // 4. Untracked executing InProgress ticket (NO `register_ticket_assignment`, relying solely
+    //    on `config.dispatch_actor_id`) buffers `InProgress -> Done`, then its execution finishes
+    //    (becomes terminal `Succeeded` -> `has_active_execution == false`) BEFORE reconnect while
+    //    a human reassigns Linear: `had_active_execution` persisted on the outage mutation MUST
+    //    still detect `AssignmentReassigned` and NEVER push `Done`!
+    let tkt_untracked_term = make_ticket(
+        &org,
+        "tkt_r6_untracked_term",
+        Some("lin-r6-untracked-term"),
+        TicketStage::InProgress,
+        TicketKind::NonCode,
+    );
+    mem_store.insert_ticket(tkt_untracked_term.clone());
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r6_untracked_term",
+        "tkt_r6_untracked_term",
+    ));
+    let t3 = t2 + ChronoDuration::seconds(5);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-untracked-term".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("actor-dispatch-bot".into()),
+        title: Some("Untracked Terminal".into()),
+        description: None,
+        updated_at: t3,
+    });
+    engine.mark_degraded("outage for untracked terminal run");
+    engine
+        .push_complete_non_code_ticket(&org, &team, &tkt_untracked_term.id, true)
+        .await
+        .expect("buffer untracked Done");
+
+    // Execution finishes (`Completed` -> `has_active_execution == false`) before reconcile runs.
+    let terminal_exec = ExecutionRecord::from_persisted(
+        ExecutionId::new("exec_r6_untracked_term").unwrap(),
+        org.clone(),
+        GoalId::new("goal_1").unwrap(),
+        tkt_untracked_term.id.clone(),
+        vec![],
+        AgentId::new("agent_1").unwrap(),
+        None,
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    mem_store.replace_execution(terminal_exec);
+
+    // Human reassigns delegate in Linear while keeping Linear state InProgress.
+    let t4 = t3 + ChronoDuration::seconds(5);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-untracked-term".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("human-delegate-88".into()),
+        title: Some("Untracked Terminal".into()),
+        description: None,
+        updated_at: t4,
+    });
+
+    // Fail `delete_outage_mutation` once to exercise the full retry path for untracked tickets too!
+    *store.fail_delete_outbox_remaining.lock().unwrap() = 1;
+    assert!(engine.reconcile_after_reconnect(None).await.is_err());
+    let term_retry = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("untracked terminal retry detects reassignment");
+    assert_eq!(term_retry.outbound_flushed, 0);
+    assert_eq!(term_retry.conflicts.len(), 1);
+    assert!(matches!(
+        term_retry.conflicts[0].reason,
+        OutageConflictReason::AssignmentReassigned { .. }
+    ));
+    assert_eq!(
+        graphql
+            .get_issue_sync("lin-r6-untracked-term")
+            .unwrap()
+            .state_id
+            .as_deref(),
+        Some("st-in-progress")
+    );
+
+    // 5. Untracked executing ticket buffered `InProgress -> InReview` during outage receives an
+    //    intervening live inbound reassignment event BEFORE reconcile: MUST trigger Stop Ticket
+    //    immediately even though local stage is already `InReview`!
+    let tkt_live_untracked = make_ticket(
+        &org,
+        "tkt_r6_live_untracked",
+        Some("lin-r6-live-untracked"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_live_untracked.clone());
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r6_live_untracked",
+        "tkt_r6_live_untracked",
+    ));
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-live-untracked".into(),
+        team_id: Some("lin-team-r3b".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: Some("actor-dispatch-bot".into()),
+        title: Some("Live Untracked".into()),
+        description: None,
+        updated_at: t4,
+    });
+    engine.mark_degraded("outage for live untracked reassignment");
+    engine
+        .push_stage_transition(&org, &team, &tkt_live_untracked.id, TicketStage::InReview)
+        .await
+        .expect("buffer live untracked InReview");
+
+    let t5 = t4 + ChronoDuration::seconds(2);
+    let live_reassign = NormalizedLinearEvent {
+        dedupe_key: NormalizedLinearEvent::build_dedupe_key(
+            ResourceKind::Issue,
+            "lin-r6-live-untracked",
+            t5,
+        ),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r6-live-untracked".into(),
+        created_at: None,
+        updated_at: t5,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec![
+            "id".into(),
+            "state".into(),
+            "team".into(),
+            "delegate".into(),
+        ],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r3b".into()),
+            state_id: Some("st-in-progress".into()),
+            delegate_id: Some("human-delegate-91".into()),
+            has_delegate_field: true,
+            ..Default::default()
+        }),
+    };
+    let live_out = engine
+        .handle_inbound_event(&live_reassign)
+        .await
+        .expect("live untracked reassignment");
+    assert!(matches!(
+        live_out,
+        InboundSyncOutcome::Applied {
+            external_stop: Some(_),
+            ..
+        }
+    ));
+    assert!(
+        mem_store
+            .get_ticket_stop(&org, &tkt_live_untracked.id)
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -4066,4 +4242,194 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
         } if matches!(stop.reason, ExternalStopReason::StageMovedOutOfInProgress { .. })
     ));
     assert!(mem_store.get_ticket_stop(&org, &tkt.id).is_some());
+
+    // 4. Rapid `Ready -> InProgress` then `InProgress -> InReview` (arming PendingLocalRepair):
+    //    older in-TTL `InProgress` echo marker MUST NOT suppress an untimestamped external revert
+    //    back to `InProgress`, and a subsequent external move to `InReview` MUST trigger Stop!
+    let tkt_rapid = make_ticket(
+        &org,
+        "tkt_r6_rapid",
+        Some("lin-r6-rapid"),
+        TicketStage::Ready,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_rapid.clone());
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r6_rapid",
+        "tkt_r6_rapid",
+    ));
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-rapid".into(),
+        team_id: Some("lin-team-r4".into()),
+        project_id: None,
+        state_id: Some("st-ready".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Rapid".into()),
+        description: None,
+        updated_at: ext_ts,
+    });
+    engine
+        .push_stage_transition(&org, &team, &tkt_rapid.id, TicketStage::InProgress)
+        .await
+        .expect("push Ready -> InProgress");
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_stage_transition(&org, &team, &tkt_rapid.id, TicketStage::InReview)
+            .await
+            .is_err()
+    );
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+
+    // Untimestamped external revert back to `st-in-progress` within 60s TTL MUST NOT return
+    // `SuppressedEcho` and MUST disarm the `st-in-review` repair + invalidate echo cache.
+    let untimestamped_revert = NormalizedLinearEvent {
+        dedupe_key: "untimestamped-revert-r6".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r6-rapid".into(),
+        created_at: None,
+        updated_at: Utc::now(),
+        has_server_timestamp: false,
+        has_updated_at: false,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r4".into()),
+            state_id: Some("st-in-progress".into()),
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        engine
+            .handle_inbound_event(&untimestamped_revert)
+            .await
+            .unwrap(),
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::InProgress,
+            external_stop: None,
+            ..
+        }
+    ));
+
+    // Subsequent external move to `st-in-review` MUST apply and trigger `Stop Ticket`!
+    let later_review = NormalizedLinearEvent {
+        dedupe_key: "later-review-r6".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r6-rapid".into(),
+        created_at: None,
+        updated_at: Utc::now() + ChronoDuration::seconds(5),
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r4".into()),
+            state_id: Some("st-in-review".into()),
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        engine.handle_inbound_event(&later_review).await.unwrap(),
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::InReview,
+            external_stop: Some(_),
+            ..
+        }
+    ));
+
+    // 5. Reconnect `reconcile_pending_local_repairs` dropping a superseded repair (remote moved
+    //    back to `st-in-progress` during disconnect) MUST ALSO invalidate `echo_cache` so a later
+    //    untimestamped external move to `st-in-review` within 60s TTL triggers `Stop Ticket`!
+    let tkt_rec_inv = make_ticket(
+        &org,
+        "tkt_r6_rec_inv",
+        Some("lin-r6-rec-inv"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_rec_inv.clone());
+    mem_store.insert_execution(make_running_execution(
+        &org,
+        "exec_r6_rec_inv",
+        "tkt_r6_rec_inv",
+    ));
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-rec-inv".into(),
+        team_id: Some("lin-team-r4".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Rec Inv".into()),
+        description: None,
+        updated_at: ext_ts,
+    });
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_stage_transition(&org, &team, &tkt_rec_inv.id, TicketStage::InReview)
+            .await
+            .is_err()
+    );
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+
+    // Human moves remote back to `st-in-progress` during disconnect before reconcile runs.
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-rec-inv".into(),
+        team_id: Some("lin-team-r4".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Rec Inv".into()),
+        description: None,
+        updated_at: Utc::now() + ChronoDuration::seconds(10),
+    });
+    engine.mark_degraded("disconnect before repair drop");
+    engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("reconcile drops superseded repair and invalidates echo");
+
+    let untimestamped_ext = NormalizedLinearEvent {
+        dedupe_key: "untimestamped-rec-inv-r6".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-r6-rec-inv".into(),
+        created_at: None,
+        updated_at: Utc::now() + ChronoDuration::seconds(15),
+        has_server_timestamp: false,
+        has_updated_at: false,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-r4".into()),
+            state_id: Some("st-in-review".into()),
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        engine
+            .handle_inbound_event(&untimestamped_ext)
+            .await
+            .unwrap(),
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::InReview,
+            external_stop: Some(_),
+            ..
+        }
+    ));
 }

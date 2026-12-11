@@ -249,14 +249,13 @@ where
                         error = %err,
                         "dropping unrecoverable pending local repair after permanent GraphQL error"
                     );
-                    self.state
-                        .lock()
-                        .expect("lock sync state")
-                        .pending_local_repairs
-                        .remove(&issue_id);
+                    let mut state = self.state.lock().expect("lock sync state");
+                    state.echo_cache.invalidate(&issue_id);
+                    state.pending_local_repairs.remove(&issue_id);
                     continue;
                 }
             };
+            let mut healed_cleanly = false;
             if remote.as_ref().and_then(|r| r.state_id.as_deref())
                 == Some(repair.linear_state_id.as_str())
             {
@@ -274,55 +273,56 @@ where
                             error = %db_err,
                             "dropping unrecoverable pending local repair after non-retryable DB read error"
                         );
-                        self.state
-                            .lock()
-                            .expect("lock sync state")
-                            .pending_local_repairs
-                            .remove(&issue_id);
+                        let mut state = self.state.lock().expect("lock sync state");
+                        state.echo_cache.invalidate(&issue_id);
+                        state.pending_local_repairs.remove(&issue_id);
                         continue;
                     }
                 };
-                if let Some(stage) = current_stage
-                    && stage != repair.target_stage
-                {
-                    match self
-                        .apply_ticket_workflow_steps_with_retry(
-                            &repair.org_id,
-                            &repair.ticket_id,
-                            &repair.steps,
-                        )
-                        .await
-                    {
-                        Ok(true) => {
-                            self.notify(SyncNotification::TicketStageSynced {
-                                org_id: repair.org_id.clone(),
-                                ticket_id: repair.ticket_id.clone(),
-                                linear_issue_id: issue_id.clone(),
-                                from: repair.previous_stage,
-                                to: repair.target_stage,
-                                direction: SyncDirection::Outbound,
-                            });
-                        }
-                        Ok(false) => {}
-                        Err(db_err) if is_retryable_db_error(&db_err) => {
-                            return Err(db_err.into());
-                        }
-                        Err(db_err) => {
-                            tracing::warn!(
-                                ticket_id = %repair.ticket_id,
-                                linear_issue_id = %issue_id,
-                                error = %db_err,
-                                "dropping unrecoverable pending local repair after non-retryable DB write error"
-                            );
+                if let Some(stage) = current_stage {
+                    if stage == repair.target_stage {
+                        healed_cleanly = true;
+                    } else {
+                        match self
+                            .apply_ticket_workflow_steps_with_retry(
+                                &repair.org_id,
+                                &repair.ticket_id,
+                                &repair.steps,
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                healed_cleanly = true;
+                                self.notify(SyncNotification::TicketStageSynced {
+                                    org_id: repair.org_id.clone(),
+                                    ticket_id: repair.ticket_id.clone(),
+                                    linear_issue_id: issue_id.clone(),
+                                    from: repair.previous_stage,
+                                    to: repair.target_stage,
+                                    direction: SyncDirection::Outbound,
+                                });
+                            }
+                            Ok(false) => {}
+                            Err(db_err) if is_retryable_db_error(&db_err) => {
+                                return Err(db_err.into());
+                            }
+                            Err(db_err) => {
+                                tracing::warn!(
+                                    ticket_id = %repair.ticket_id,
+                                    linear_issue_id = %issue_id,
+                                    error = %db_err,
+                                    "dropping unrecoverable pending local repair after non-retryable DB write error"
+                                );
+                            }
                         }
                     }
                 }
             }
-            self.state
-                .lock()
-                .expect("lock sync state")
-                .pending_local_repairs
-                .remove(&issue_id);
+            let mut state = self.state.lock().expect("lock sync state");
+            if !healed_cleanly {
+                state.echo_cache.invalidate(&issue_id);
+            }
+            state.pending_local_repairs.remove(&issue_id);
         }
         Ok(())
     }
@@ -428,8 +428,8 @@ where
             .store
             .has_active_execution(&mutation.org_id, &mutation.ticket_id)
             .await?;
-        let enforce_default_actor =
-            has_active_execution && mutation.expected_prior_stage == Some(TicketStage::InProgress);
+        let enforce_default_actor = (has_active_execution || mutation.had_active_execution)
+            && mutation.expected_prior_stage == Some(TicketStage::InProgress);
         let reassignment =
             self.detect_assignment_change(&remote.id, &remote_snapshot, enforce_default_actor);
         if enforce_default_actor && reassignment.is_some() {
@@ -703,7 +703,7 @@ where
                 .store
                 .has_active_execution(&buffered_mut.org_id, &buffered_mut.ticket_id)
                 .await?;
-            let enforce_default_actor = has_active_execution
+            let enforce_default_actor = (has_active_execution || buffered_mut.had_active_execution)
                 && buffered_mut.expected_prior_stage == Some(TicketStage::InProgress);
             let reassignment =
                 self.detect_assignment_change(&event.entity_id, snap, enforce_default_actor);

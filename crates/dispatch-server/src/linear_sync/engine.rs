@@ -589,6 +589,11 @@ where
                 org_id.clone(),
                 ticket_id.clone(),
             );
+            let had_active_execution = if previous_stage == TicketStage::InProgress {
+                self.store.has_active_execution(org_id, ticket_id).await?
+            } else {
+                false
+            };
             let outcome = self
                 .commit_outage_workflow_and_mutation(
                     org_id,
@@ -602,6 +607,7 @@ where
                         target_stage,
                         target_linear_state_id: mapping.linear_state_id.clone(),
                         expected_prior_stage: Some(previous_stage),
+                        had_active_execution,
                         enqueued_at: Utc::now(),
                         coalesced_count: 0,
                     },
@@ -690,6 +696,12 @@ where
                             state
                                 .echo_cache
                                 .confirm(linear_issue_id, echo_seq, result.updated_at);
+                            // Prune older in-TTL echo markers targeting earlier stages so an
+                            // untimestamped external revert cannot be falsely suppressed as Echo
+                            // while this repair is armed.
+                            state
+                                .echo_cache
+                                .retain_only_state(linear_issue_id, &mapping.linear_state_id);
                             if let Some(ts) = result.updated_at {
                                 record_applied_timestamp(
                                     &mut state.last_applied_updated_at,
@@ -751,6 +763,11 @@ where
                     org_id.clone(),
                     ticket_id.clone(),
                 );
+                let had_active_execution = if previous_stage == TicketStage::InProgress {
+                    self.store.has_active_execution(org_id, ticket_id).await?
+                } else {
+                    false
+                };
 
                 let outcome = self
                     .commit_outage_workflow_and_mutation(
@@ -765,6 +782,7 @@ where
                             target_stage,
                             target_linear_state_id: mapping.linear_state_id.clone(),
                             expected_prior_stage: Some(previous_stage),
+                            had_active_execution,
                             enqueued_at: Utc::now(),
                             coalesced_count: 0,
                         },
@@ -969,22 +987,26 @@ where
 
         let current_stage = ticket.workflow.stage();
         let has_active_execution = self.store.has_active_execution(&org_id, &ticket.id).await?;
-        let enforce_default_actor =
-            has_active_execution && current_stage == TicketStage::InProgress;
-        let reassignment_reason =
-            self.detect_assignment_change(&event.entity_id, &snapshot, enforce_default_actor);
-        let has_buffered_outage_mutation = self
+        let buffered_outage = self
             .state
             .lock()
             .expect("lock sync state")
             .outage_queue
             .find_by_linear_issue_id(&event.entity_id)
-            .is_some();
+            .cloned();
+        let in_progress_context = current_stage == TicketStage::InProgress
+            || buffered_outage
+                .as_ref()
+                .is_some_and(|m| m.expected_prior_stage == Some(TicketStage::InProgress));
+        let enforce_default_actor = in_progress_context
+            && (has_active_execution
+                || buffered_outage
+                    .as_ref()
+                    .is_some_and(|m| m.had_active_execution));
+        let reassignment_reason =
+            self.detect_assignment_change(&event.entity_id, &snapshot, enforce_default_actor);
         let defer_assignment_update =
-            defer_assignment_expectation_update || has_buffered_outage_mutation;
-        if defer_assignment_update && enforce_default_actor && reassignment_reason.is_some() {
-            self.anchor_default_actor_expectation(&event.entity_id);
-        }
+            defer_assignment_expectation_update || buffered_outage.is_some();
 
         let echo_match = self
             .state
@@ -1002,6 +1024,9 @@ where
                 linear_issue_id: event.entity_id.clone(),
                 event_updated_at: event.updated_at,
             });
+        }
+        if defer_assignment_update && enforce_default_actor && reassignment_reason.is_some() {
+            self.anchor_default_actor_expectation(&event.entity_id);
         }
 
         // Unmapped Linear state (e.g. `Canceled` / `Duplicate`): stop any active execution on the
@@ -1130,8 +1155,18 @@ where
             }
         }
 
+        let has_conflicting_pending_repair = !matched_local_repair
+            && self
+                .state
+                .lock()
+                .expect("lock sync state")
+                .pending_local_repairs
+                .get(&event.entity_id)
+                .is_some_and(|r| r.linear_state_id != *linear_state_id);
+
         if reassignment_reason.is_none()
-            && (echo_match == EchoMatchResult::Echo || matched_local_repair)
+            && (matched_local_repair
+                || (echo_match == EchoMatchResult::Echo && !has_conflicting_pending_repair))
         {
             let _ = self
                 .apply_metadata_updates(&org_id, &ticket.id, &ticket, &snapshot)
@@ -1157,7 +1192,9 @@ where
             let mut state = self.state.lock().expect("lock sync state");
             state.echo_cache.invalidate(&event.entity_id);
             state.pending_local_repairs.remove(&event.entity_id);
-        } else if echo_match == EchoMatchResult::External && !matched_local_repair {
+        } else if !matched_local_repair
+            && (echo_match == EchoMatchResult::External || has_conflicting_pending_repair)
+        {
             // A non-stale external move back to the unhealed local stage (`observed_stage ==
             // current_stage`) supersedes any armed `PendingLocalRepair` for a different state so
             // a later genuine external move cannot match a stale repair or a still-live echo

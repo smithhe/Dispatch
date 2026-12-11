@@ -31,6 +31,7 @@ CREATE TABLE linear_sync_outbox (
         expected_prior_stage IS NULL
         OR expected_prior_stage IN ('backlog', 'ready', 'in_progress', 'blocked', 'in_review', 'done')
     ),
+    had_active_execution BOOLEAN NOT NULL DEFAULT FALSE,
     enqueued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     coalesced_count INTEGER NOT NULL DEFAULT 0 CHECK (coalesced_count >= 0),
     seq BIGSERIAL NOT NULL,

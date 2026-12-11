@@ -299,6 +299,19 @@ impl InMemorySyncStore {
             .push(record);
     }
 
+    pub fn replace_execution(&self, record: ExecutionRecord) {
+        let mut state = self.inner.write().expect("lock in-memory sync store");
+        if let Some(existing) = state
+            .executions
+            .iter_mut()
+            .find(|r| r.execution_id() == record.execution_id() && r.org_id() == record.org_id())
+        {
+            *existing = record;
+        } else {
+            state.executions.push(record);
+        }
+    }
+
     pub fn get_ticket_sync(&self, org_id: &OrgId, ticket_id: &TicketId) -> Option<TicketRecord> {
         self.inner
             .read()
@@ -501,6 +514,7 @@ impl SyncStore for InMemorySyncStore {
             if existing.expected_prior_stage.is_none() {
                 existing.expected_prior_stage = mutation.expected_prior_stage;
             }
+            existing.had_active_execution |= mutation.had_active_execution;
             existing.enqueued_at = mutation.enqueued_at;
             existing.coalesced_count = existing
                 .coalesced_count
@@ -624,6 +638,7 @@ impl SyncStore for InMemorySyncStore {
             if existing.expected_prior_stage.is_none() {
                 existing.expected_prior_stage = mutation.expected_prior_stage;
             }
+            existing.had_active_execution |= mutation.had_active_execution;
             existing.enqueued_at = mutation.enqueued_at;
             existing.coalesced_count = existing
                 .coalesced_count

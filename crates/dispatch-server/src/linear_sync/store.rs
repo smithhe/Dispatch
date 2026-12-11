@@ -325,6 +325,7 @@ impl SyncStore for PostgresSyncStore {
                 target_stage,
                 target_linear_state_id,
                 expected_prior_stage,
+                had_active_execution,
                 enqueued_at,
                 coalesced_count
             FROM linear_sync_outbox
@@ -349,6 +350,7 @@ impl SyncStore for PostgresSyncStore {
                     .as_deref()
                     .map(ticket_stage_from_str)
                     .transpose()?,
+                had_active_execution: row.try_get("had_active_execution")?,
                 enqueued_at: row.try_get("enqueued_at")?,
                 coalesced_count: u32::try_from(coalesced_raw).unwrap_or(0),
             });
@@ -476,10 +478,11 @@ where
             target_stage,
             target_linear_state_id,
             expected_prior_stage,
+            had_active_execution,
             enqueued_at,
             coalesced_count
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT (org_id, ticket_id) DO UPDATE SET
             team_id = EXCLUDED.team_id,
             linear_issue_id = EXCLUDED.linear_issue_id,
@@ -489,6 +492,8 @@ where
                 linear_sync_outbox.expected_prior_stage,
                 EXCLUDED.expected_prior_stage
             ),
+            had_active_execution = linear_sync_outbox.had_active_execution
+                OR EXCLUDED.had_active_execution,
             enqueued_at = EXCLUDED.enqueued_at,
             coalesced_count = GREATEST(
                 linear_sync_outbox.coalesced_count + 1,
@@ -503,6 +508,7 @@ where
     .bind(mutation.target_stage.as_str())
     .bind(&mutation.target_linear_state_id)
     .bind(mutation.expected_prior_stage.map(TicketStage::as_str))
+    .bind(mutation.had_active_execution)
     .bind(mutation.enqueued_at)
     .bind(coalesced)
     .execute(executor)

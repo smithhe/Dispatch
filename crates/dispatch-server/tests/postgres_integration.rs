@@ -2732,6 +2732,7 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
         target_stage: TicketStage::InReview,
         target_linear_state_id: "st-review".into(),
         expected_prior_stage: Some(TicketStage::InProgress),
+        had_active_execution: true,
         enqueued_at: wm1,
         coalesced_count: 0,
     };
