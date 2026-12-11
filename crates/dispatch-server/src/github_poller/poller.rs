@@ -764,16 +764,17 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         if !self.sync_active_registration(pr, reg_id, state).await {
             return Ok(None);
         }
-        // Refresh `reviews_filter_version` before reconciling the full `items` list under the
-        // latest synced `state.tracked.reviewer_filter`, so committing `pages` reflects this pass.
-        {
+        // Capture the live filter version under `registration_lock`, but only advance
+        // `state.reviews_filter_version` when this pass actually commits `pages` so a deferred
+        // Pass 1 can never overwrite a concurrent `reviewer_filter` cache invalidation.
+        let synced_filter_version = {
             let guard = self.shared.lock().await;
-            if let Some(slot) = guard.tracked.get(pr)
-                && slot.registration_id == reg_id
-            {
-                state.reviews_filter_version = slot.reviews_filter_version;
-            }
-        }
+            guard
+                .tracked
+                .get(pr)
+                .filter(|slot| slot.registration_id == reg_id)
+                .map(|slot| slot.reviews_filter_version)
+        };
         let gate = match known_gate {
             Some(g) => g,
             None => match self
@@ -796,6 +797,9 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
         .await?;
         if !outcome.deferred_unknown_sha || allow_pretracking_fallback {
             state.etags.set_reviews_pages(pages.to_vec());
+            if let Some(version) = synced_filter_version {
+                state.reviews_filter_version = version;
+            }
         }
         if !self.commit_state_if_matching(pr, reg_id, state).await {
             return Ok(None);

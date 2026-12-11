@@ -2778,6 +2778,7 @@ async fn deferred_unknown_sha_still_applies_lock_inducing_updates_when_rate_limi
             ..
         }
     )));
+    let etags_after_p1 = handle.cached_etag_snapshot(&pr_ref(44)).await.unwrap();
 
     // Poll 2: lock-inducing dismissal & known-SHA RC MUST lock the gate immediately even though
     // unknown-SHA review 4403 is deferred and rate-limit backoff skips Pass 2!
@@ -2809,9 +2810,8 @@ async fn deferred_unknown_sha_still_applies_lock_inducing_updates_when_rate_limi
             .cached_etag_snapshot(&pr_ref(44))
             .await
             .unwrap()
-            .reviews_pages()
-            .len(),
-        1
+            .reviews_pages(),
+        etags_after_p1.reviews_pages()
     );
 }
 

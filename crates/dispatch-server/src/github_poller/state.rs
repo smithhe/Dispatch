@@ -615,18 +615,21 @@ pub(crate) async fn reconcile_reviews<S: ReviewGateStore>(
             }
             Err(ReviewGateStoreError::ReviewGate(ReviewGateError::DuplicateReviewId(_))) => {
                 if is_dismissed_now {
-                    let should_dismiss = !lock_only_pass
-                        || store
-                            .get_gate(&org_id, &pr)
-                            .await?
-                            .and_then(|g| {
-                                g.reviews()
-                                    .iter()
-                                    .find(|r| r.review().id() == &review_id)
-                                    .map(|r| r.review().verdict() != ReviewVerdict::RequestChanges)
-                            })
-                            .unwrap_or(false);
-                    if should_dismiss {
+                    if lock_only_pass {
+                        if let Some(refreshed) = store.get_gate(&org_id, &pr).await? {
+                            gate = refreshed;
+                        }
+                        let should_dismiss = gate
+                            .reviews()
+                            .iter()
+                            .find(|r| r.review().id() == &review_id)
+                            .is_some_and(|r| r.review().verdict() != ReviewVerdict::RequestChanges);
+                        if should_dismiss {
+                            let (dismissed_gate, _) =
+                                store.dismiss_review(&org_id, &pr, &review_id).await?;
+                            gate = dismissed_gate;
+                        }
+                    } else {
                         let (dismissed_gate, _) =
                             store.dismiss_review(&org_id, &pr, &review_id).await?;
                         gate = dismissed_gate;
