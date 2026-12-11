@@ -59,21 +59,19 @@ impl BlockerContext {
     }
 }
 
-/// Queries a Linear team's workflow states, provisions a dedicated `Blocked` state when missing,
-/// maps all 6 canonical [`TicketStage`] values without duplicate state IDs, and persists the
-/// result atomically via [`SyncStore::replace_team_mappings`].
-pub async fn provision_team_mappings<G, S>(
+/// Queries a Linear team's workflow states, validates overrides and the other 5 canonical stages
+/// BEFORE creating a remote `Blocked` state, provisions `Blocked` when missing, and resolves all
+/// 6 canonical [`TicketStage`] mappings without persisting them yet.
+pub(crate) async fn prepare_team_mappings<G>(
     org_id: &OrgId,
     team_id: &TeamId,
     linear_team_id: &str,
     graphql: &G,
-    store: &S,
     config: &LinearSyncConfig,
     overrides: Option<&TeamMappingOverrides>,
 ) -> Result<TeamMappingSummary, LinearBidirectionalError>
 where
     G: LinearGraphqlClient + ?Sized,
-    S: SyncStore + ?Sized,
 {
     let mut states = graphql.list_team_workflow_states(linear_team_id).await?;
 
@@ -86,6 +84,24 @@ where
 
     let mut created_blocked_state = false;
     if !has_blocked_override && !has_blocked_state {
+        // Pre-validate explicit overrides and the remaining 5 stages using a placeholder `Blocked`
+        // state BEFORE calling `workflowStateCreate` so invalid overrides or incomplete teams
+        // never create an orphaned remote `Blocked` state in Linear.
+        let mut preview_states = states.clone();
+        preview_states.push(LinearWorkflowState {
+            id: "__dispatch_pending_blocked__".to_string(),
+            name: "Blocked".to_string(),
+            state_type: config.blocked_state_type.clone(),
+            position: f64::INFINITY,
+        });
+        let _ = resolve_six_stage_mappings(
+            org_id,
+            team_id,
+            linear_team_id,
+            &preview_states,
+            overrides,
+        )?;
+
         let created = graphql
             .create_workflow_state(CreateWorkflowStateInput {
                 team_id: linear_team_id.to_string(),
@@ -102,9 +118,6 @@ where
     }
 
     let mappings = resolve_six_stage_mappings(org_id, team_id, linear_team_id, &states, overrides)?;
-    store
-        .replace_team_mappings(org_id, team_id, &mappings)
-        .await?;
 
     Ok(TeamMappingSummary {
         org_id: org_id.clone(),
@@ -113,6 +126,30 @@ where
         created_blocked_state,
         mappings,
     })
+}
+
+/// Queries a Linear team's workflow states, provisions a dedicated `Blocked` state when missing,
+/// maps all 6 canonical [`TicketStage`] values without duplicate state IDs, and persists the
+/// result atomically via [`SyncStore::replace_team_mappings`].
+pub async fn provision_team_mappings<G, S>(
+    org_id: &OrgId,
+    team_id: &TeamId,
+    linear_team_id: &str,
+    graphql: &G,
+    store: &S,
+    config: &LinearSyncConfig,
+    overrides: Option<&TeamMappingOverrides>,
+) -> Result<TeamMappingSummary, LinearBidirectionalError>
+where
+    G: LinearGraphqlClient + ?Sized,
+    S: SyncStore + ?Sized,
+{
+    let summary =
+        prepare_team_mappings(org_id, team_id, linear_team_id, graphql, config, overrides).await?;
+    store
+        .replace_team_mappings(org_id, team_id, &summary.mappings)
+        .await?;
+    Ok(summary)
 }
 
 /// Upserts a single stage mapping for an enrolled team via [`SyncStore::upsert_mapping`].

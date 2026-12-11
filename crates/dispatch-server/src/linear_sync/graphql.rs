@@ -681,7 +681,36 @@ fn extract_graphql_errors(body: &Value, secret: &str) -> Vec<String> {
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .unwrap_or_else(|| err.to_string());
-                    redact_secret_occurrences(&msg, secret)
+                    let mut tags = Vec::new();
+                    if let Some(code) = err
+                        .pointer("/extensions/code")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        tags.push(format!("code={code}"));
+                    }
+                    if let Some(ext_type) = err
+                        .pointer("/extensions/type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        tags.push(format!("type={ext_type}"));
+                    }
+                    if let Some(status) = err
+                        .pointer("/extensions/statusCode")
+                        .or_else(|| err.pointer("/extensions/http/status"))
+                        .and_then(Value::as_u64)
+                    {
+                        tags.push(format!("status={status}"));
+                    }
+                    let formatted = if tags.is_empty() {
+                        msg
+                    } else {
+                        format!("[{}] {msg}", tags.join(", "))
+                    };
+                    redact_secret_occurrences(&formatted, secret)
                 })
                 .collect()
         })

@@ -59,6 +59,15 @@ pub trait SyncStore: Send + Sync {
 
     async fn save_team_binding(&self, binding: &TeamBindingRecord) -> Result<(), DbError>;
 
+    /// Atomically replaces all status mappings for `(binding.org_id, binding.team_id)` AND saves
+    /// the team's Linear binding in a single transaction so a `UNIQUE (linear_team_id)` conflict
+    /// rolls back both cleanly.
+    async fn save_team_enrollment(
+        &self,
+        binding: &TeamBindingRecord,
+        mappings: &[LinearTeamStatusMapping],
+    ) -> Result<(), DbError>;
+
     async fn list_team_bindings(&self) -> Result<Vec<TeamBindingRecord>, DbError>;
 
     async fn save_issue_watermark(&self, watermark: DateTime<Utc>) -> Result<(), DbError>;
@@ -211,21 +220,24 @@ impl SyncStore for PostgresSyncStore {
     }
 
     async fn save_team_binding(&self, binding: &TeamBindingRecord) -> Result<(), DbError> {
-        sqlx::query(
-            r#"
-            INSERT INTO linear_team_bindings (org_id, team_id, linear_team_id)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (org_id, team_id) DO UPDATE SET
-                linear_team_id = EXCLUDED.linear_team_id,
-                updated_at = NOW()
-            "#,
+        upsert_team_binding_on(self.work.pool(), binding).await
+    }
+
+    async fn save_team_enrollment(
+        &self,
+        binding: &TeamBindingRecord,
+        mappings: &[LinearTeamStatusMapping],
+    ) -> Result<(), DbError> {
+        let mut tx = self.work.pool().begin().await?;
+        LinearStatusMappingRepository::replace_team_mappings_in_tx(
+            &mut tx,
+            &binding.org_id,
+            &binding.team_id,
+            mappings,
         )
-        .bind(binding.org_id.as_str())
-        .bind(binding.team_id.as_str())
-        .bind(&binding.linear_team_id)
-        .execute(self.work.pool())
-        .await
-        .map_err(map_write_error)?;
+        .await?;
+        upsert_team_binding_on(&mut *tx, binding).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -458,6 +470,31 @@ impl SyncStore for PostgresSyncStore {
     ) -> Result<u64, DbError> {
         self.work.set_ticket_stop(org_id, ticket_id, control).await
     }
+}
+
+async fn upsert_team_binding_on<'e, E>(
+    executor: E,
+    binding: &TeamBindingRecord,
+) -> Result<(), DbError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query(
+        r#"
+        INSERT INTO linear_team_bindings (org_id, team_id, linear_team_id)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (org_id, team_id) DO UPDATE SET
+            linear_team_id = EXCLUDED.linear_team_id,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(binding.org_id.as_str())
+    .bind(binding.team_id.as_str())
+    .bind(&binding.linear_team_id)
+    .execute(executor)
+    .await
+    .map_err(map_write_error)?;
+    Ok(())
 }
 
 async fn upsert_outage_mutation_on<'e, E>(

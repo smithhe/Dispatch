@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::linear_subscriptions::{EventSource, NormalizedLinearEvent, ResourceKind};
 
 use super::engine::{
-    EngineRuntimeState, InboundSyncOutcome, LinearSyncEngine, advance_watermark,
+    EngineRuntimeState, InboundSyncOutcome, LinearSyncEngine, advance_watermark, is_delete_action,
     is_retryable_db_error, record_applied_timestamp,
 };
 use super::graphql::{LinearGraphqlClient, UpdateLinearIssueInput};
@@ -210,11 +210,9 @@ where
         since_override: Option<DateTime<Utc>>,
         start_epoch: u64,
     ) -> Result<ReconciliationReport, LinearBidirectionalError> {
-        // Reconcile pending local repairs BEFORE fetching catch-up issues so any diverged remote
-        // state advances `last_applied_updated_at` ahead of catch-up and pre-divergence snapshots
-        // cannot apply stale pushed states as external edits.
-        self.reconcile_pending_local_repairs().await?;
-
+        // Compute `catchup_since` BEFORE applying pending local repairs so a repaired issue's
+        // newer `updatedAt` cannot jump `last_issue_watermark` past unrelated issues updated
+        // during the disconnect.
         let catchup_since = {
             let state = self.state.lock().expect("lock sync state");
             let base = since_override
@@ -225,6 +223,13 @@ where
             base - overlap
         };
 
+        let mut report = ReconciliationReport::default();
+
+        // Reconcile pending local repairs BEFORE fetching catch-up issues so any diverged remote
+        // state is applied immediately (even when outside `catchup_since`) and advances
+        // `last_applied_updated_at` ahead of catch-up so pre-divergence snapshots cannot replay.
+        self.reconcile_pending_local_repairs(&mut report).await?;
+
         let catchup_events = self
             .graphql
             .fetch_catchup_issues(
@@ -234,10 +239,7 @@ where
             )
             .await?;
 
-        let mut report = ReconciliationReport {
-            catchup_events_fetched: catchup_events.len(),
-            ..Default::default()
-        };
+        report.catchup_events_fetched = catchup_events.len();
 
         for event in &catchup_events {
             self.reconcile_catchup_event(event, &mut report).await?;
@@ -296,7 +298,10 @@ where
         Ok(report)
     }
 
-    async fn reconcile_pending_local_repairs(&self) -> Result<(), LinearBidirectionalError> {
+    async fn reconcile_pending_local_repairs(
+        &self,
+        report: &mut ReconciliationReport,
+    ) -> Result<(), LinearBidirectionalError> {
         let issue_ids: Vec<String> = self
             .state
             .lock()
@@ -409,12 +414,80 @@ where
                         }
                     }
                 }
+            } else if let Some(ref remote_issue) = remote {
+                // Linear diverged away from our unhealed pushed state: apply the remote issue
+                // directly so external edits (and active-run stops) are never dropped even if
+                // `remote_issue.updated_at < catchup_since`.
+                let synthetic = build_synthetic_issue_event(remote_issue);
+                match self.handle_inbound_event_locked(&synthetic, false).await? {
+                    InboundSyncOutcome::SuppressedEcho { .. } => {
+                        report.inbound_echoes_suppressed =
+                            report.inbound_echoes_suppressed.saturating_add(1);
+                    }
+                    InboundSyncOutcome::Applied { external_stop, .. } => {
+                        report.inbound_applied = report.inbound_applied.saturating_add(1);
+                        if let Some(stop) = external_stop {
+                            report.external_stops.push(stop);
+                        }
+                    }
+                    InboundSyncOutcome::IgnoredUnmappedState {
+                        external_stop: Some(stop),
+                        ..
+                    }
+                    | InboundSyncOutcome::RemoteIssueDeleted {
+                        external_stop: Some(stop),
+                        ..
+                    } => {
+                        report.external_stops.push(stop);
+                    }
+                    _ => {}
+                }
+            } else {
+                // Remote issue was deleted in Linear while local repair was pending: stop any
+                // active execution on the ticket or its subtree before clearing repair state.
+                if self
+                    .store
+                    .has_active_execution(&repair.org_id, &repair.ticket_id)
+                    .await?
+                {
+                    let previous = self
+                        .store
+                        .get_ticket(&repair.org_id, &repair.ticket_id)
+                        .await?
+                        .map(|t| t.workflow.stage())
+                        .unwrap_or(repair.previous_stage);
+                    let stop = self
+                        .trigger_ticket_stop(
+                            &repair.org_id,
+                            &repair.ticket_id,
+                            &issue_id,
+                            ExternalStopReason::RemoteIssueDeleted { previous },
+                        )
+                        .await?;
+                    report.external_stops.push(stop);
+                }
+                let has_buffered = self
+                    .state
+                    .lock()
+                    .expect("lock sync state")
+                    .outage_queue
+                    .get(&repair.org_id, &repair.ticket_id)
+                    .is_some();
+                if has_buffered {
+                    self.complete_buffered_ticket(&repair.org_id, &repair.ticket_id)
+                        .await?;
+                }
+                self.state
+                    .lock()
+                    .expect("lock sync state")
+                    .expected_assignments
+                    .remove(&issue_id);
             }
             let mut state = self.state.lock().expect("lock sync state");
             if !preserve_echo_marker {
                 state.echo_cache.invalidate(&issue_id);
-                // If Linear diverged to a newer state, advance `last_applied_updated_at` to the
-                // remote issue's timestamp so delayed pre-divergence echoes remain `IgnoredStaleEvent`.
+                // If Linear diverged to a newer state, ensure `last_applied_updated_at` advances
+                // to the remote issue's timestamp so delayed pre-divergence echoes stay stale.
                 if !remote_matches_repair && let Some(ref remote_issue) = remote {
                     record_applied_timestamp(
                         &mut state.last_applied_updated_at,
@@ -813,6 +886,27 @@ where
         };
 
         if let Some((ref buffered_mut, ref _pin_guard)) = buffered_match
+            && is_delete_action(&event.action)
+        {
+            let stop = match self.handle_inbound_event_locked(event, false).await? {
+                InboundSyncOutcome::RemoteIssueDeleted { external_stop, .. } => external_stop,
+                _ => None,
+            };
+            if let Some(ref triggered) = stop {
+                report.external_stops.push(triggered.clone());
+            }
+            self.record_conflict(
+                report,
+                buffered_mut,
+                None,
+                OutageConflictReason::RemoteIssueMissing,
+                stop,
+                "linked Linear issue was deleted".to_string(),
+            );
+            return Ok(());
+        }
+
+        if let Some((ref buffered_mut, ref _pin_guard)) = buffered_match
             && let Some(ref snap) = event.issue
             && let Some(ref state_id) = snap.state_id
         {
@@ -959,6 +1053,10 @@ where
                 }
             }
             InboundSyncOutcome::IgnoredUnmappedState {
+                external_stop: Some(stop),
+                ..
+            }
+            | InboundSyncOutcome::RemoteIssueDeleted {
                 external_stop: Some(stop),
                 ..
             } => {

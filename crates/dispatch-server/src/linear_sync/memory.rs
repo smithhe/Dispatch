@@ -468,6 +468,54 @@ impl SyncStore for InMemorySyncStore {
         Ok(())
     }
 
+    async fn save_team_enrollment(
+        &self,
+        binding: &TeamBindingRecord,
+        mappings: &[LinearTeamStatusMapping],
+    ) -> Result<(), DbError> {
+        let mut seen_stages = HashSet::new();
+        let mut seen_linear_ids = HashSet::new();
+        for mapping in mappings {
+            if mapping.org_id != binding.org_id || mapping.team_id != binding.team_id {
+                return Err(DbError::Conflict(format!(
+                    "mapping team/org mismatch for team `{}`",
+                    binding.team_id
+                )));
+            }
+            if !seen_stages.insert(mapping.stage) {
+                return Err(DbError::Conflict(format!(
+                    "duplicate mapping for stage `{:?}`",
+                    mapping.stage
+                )));
+            }
+            if !seen_linear_ids.insert(mapping.linear_state_id.as_str()) {
+                return Err(DbError::Conflict(format!(
+                    "duplicate linear_state_id `{}` for team `{}`",
+                    mapping.linear_state_id, binding.team_id
+                )));
+            }
+        }
+        let mut state = self.inner.write().expect("lock in-memory sync store");
+        if state.team_bindings.values().any(|existing| {
+            existing.linear_team_id == binding.linear_team_id
+                && (existing.org_id != binding.org_id || existing.team_id != binding.team_id)
+        }) {
+            return Err(DbError::Conflict(format!(
+                "linear_team_id `{}` already bound to another team",
+                binding.linear_team_id
+            )));
+        }
+        state.mappings.insert(
+            (binding.org_id.clone(), binding.team_id.clone()),
+            mappings.to_vec(),
+        );
+        state.team_bindings.insert(
+            (binding.org_id.clone(), binding.team_id.clone()),
+            binding.clone(),
+        );
+        Ok(())
+    }
+
     async fn list_team_bindings(&self) -> Result<Vec<TeamBindingRecord>, DbError> {
         let state = self.inner.read().expect("lock in-memory sync store");
         let mut bindings: Vec<TeamBindingRecord> = state.team_bindings.values().cloned().collect();

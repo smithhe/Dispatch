@@ -2850,5 +2850,42 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
         .unwrap();
     assert!(sync_store.list_outage_mutations().await.unwrap().is_empty());
 
+    // 4. Atomic `save_team_enrollment`: binding conflict on `UNIQUE (linear_team_id)` MUST roll
+    //    back both `linear_team_status_mappings` AND `linear_team_bindings` for the second team.
+    let team_b = TeamId::new("team_lin_sync_b").unwrap();
+    roster
+        .create_team(&Team::new(team_b.clone(), org.clone(), "Sync Team B", "SYNCB").unwrap())
+        .await
+        .unwrap();
+    let conflicting_mappings = vec![LinearTeamStatusMapping {
+        org_id: org.clone(),
+        team_id: team_b.clone(),
+        stage: TicketStage::Ready,
+        linear_state_id: "st-ready-b".into(),
+        linear_state_name: "Ready".into(),
+        linear_state_type: "unstarted".into(),
+    }];
+    let conflict_err = sync_store
+        .save_team_enrollment(
+            &TeamBindingRecord {
+                org_id: org.clone(),
+                team_id: team_b.clone(),
+                linear_team_id: "lin-team-pg".into(),
+            },
+            &conflicting_mappings,
+        )
+        .await
+        .expect_err("duplicate linear_team_id must fail with Conflict");
+    assert!(matches!(conflict_err, DbError::Conflict(_)));
+    assert!(
+        sync_store
+            .list_team_mappings(&org, &team_b)
+            .await
+            .unwrap()
+            .is_empty(),
+        "failed save_team_enrollment must roll back team mappings atomically"
+    );
+    assert_eq!(sync_store.list_team_bindings().await.unwrap().len(), 1);
+
     db.cleanup().await;
 }

@@ -20,7 +20,7 @@ use crate::linear_subscriptions::{LinearIssueEventSnapshot, NormalizedLinearEven
 use super::graphql::{LinearGraphqlClient, UpdateLinearIssueInput};
 use super::mapping::{
     BlockerContext, TeamMappingOverrides, TeamMappingSummary, plan_stage_transition_steps,
-    provision_team_mappings,
+    prepare_team_mappings,
 };
 use super::outage::{
     BufferedOutboundMutation, EchoMatchResult, EchoSuppressionCache, OutageMutationQueue,
@@ -93,6 +93,13 @@ pub enum InboundSyncOutcome {
     /// `Duplicate`). Any active execution on the ticket or its subtree is still stopped.
     IgnoredUnmappedState {
         linear_state_id: String,
+        external_stop: Option<ExternalStopTriggered>,
+    },
+    /// Linked Linear issue was deleted/removed remotely. Any active execution on the ticket or
+    /// its subtree was stopped with [`ExternalStopReason::RemoteIssueDeleted`].
+    RemoteIssueDeleted {
+        ticket_id: TicketId,
+        linear_issue_id: String,
         external_stop: Option<ExternalStopTriggered>,
     },
     /// Inbound event matched Dispatch's own recent outbound write and was suppressed as an echo.
@@ -355,9 +362,10 @@ where
             .last_issue_watermark
     }
 
-    /// Enrolls a Linear team by provisioning (or detecting) its dedicated `Blocked` state,
-    /// mapping all 6 canonical stages, persisting mappings and team binding via [`SyncStore`],
-    /// and binding `linear_team_id -> (org_id, team_id)` for inbound event routing.
+    /// Enrolls a Linear team by validating binding uniqueness and mapping overrides, provisioning
+    /// (or detecting) its dedicated `Blocked` state, mapping all 6 canonical stages, atomically
+    /// persisting mappings and team binding via [`SyncStore::save_team_enrollment`], and binding
+    /// `linear_team_id -> (org_id, team_id)` for inbound event routing.
     pub async fn enroll_team(
         &self,
         org_id: OrgId,
@@ -366,22 +374,36 @@ where
         overrides: Option<&TeamMappingOverrides>,
     ) -> Result<TeamMappingSummary, LinearBidirectionalError> {
         let linear_team_id = linear_team_id.into();
-        let summary = provision_team_mappings(
+
+        // Fail fast BEFORE making any remote Linear state-creation call if another team already
+        // owns `linear_team_id`.
+        let existing_bindings = self.store.list_team_bindings().await?;
+        if existing_bindings.iter().any(|existing| {
+            existing.linear_team_id == linear_team_id
+                && (existing.org_id != org_id || existing.team_id != team_id)
+        }) {
+            return Err(DbError::Conflict(format!(
+                "linear_team_id `{linear_team_id}` already bound to another team"
+            ))
+            .into());
+        }
+
+        let summary = prepare_team_mappings(
             &org_id,
             &team_id,
             &linear_team_id,
             self.graphql.as_ref(),
-            self.store.as_ref(),
             &self.config,
             overrides,
         )
         .await?;
+        let binding = TeamBindingRecord {
+            org_id: org_id.clone(),
+            team_id: team_id.clone(),
+            linear_team_id: linear_team_id.clone(),
+        };
         self.store
-            .save_team_binding(&TeamBindingRecord {
-                org_id: org_id.clone(),
-                team_id: team_id.clone(),
-                linear_team_id: linear_team_id.clone(),
-            })
+            .save_team_enrollment(&binding, &summary.mappings)
             .await?;
         self.register_team_binding(org_id, team_id, linear_team_id);
         Ok(summary)
@@ -958,22 +980,63 @@ where
             return Ok(InboundSyncOutcome::IgnoredNonIssue);
         }
 
-        if self.is_event_stale(event) {
+        let mut effective_updated_at = event.updated_at;
+        let mut has_authoritative_ts = has_authoritative_update_timestamp(event);
+
+        if self.is_timestamp_stale(&event.entity_id, effective_updated_at, has_authoritative_ts) {
             return Ok(InboundSyncOutcome::IgnoredStaleEvent {
                 linear_issue_id: event.entity_id.clone(),
-                event_updated_at: event.updated_at,
+                event_updated_at: effective_updated_at,
             });
         }
 
         let mut snapshot = event.issue.clone();
+        if is_delete_action(&event.action) {
+            return self
+                .handle_remote_issue_deleted_locked(
+                    event,
+                    snapshot.as_ref(),
+                    effective_updated_at,
+                    has_authoritative_ts,
+                )
+                .await;
+        }
+
         let needs_hydration = snapshot
             .as_ref()
             .is_none_or(|s| s.state_id.is_none() || s.team_id.is_none());
-        if needs_hydration
-            && self.config.fetch_missing_inbound_fields
-            && let Some(fetched) = self.graphql.get_issue(&event.entity_id).await?
-        {
-            snapshot = Some(fetched.to_event_snapshot());
+        if needs_hydration && self.config.fetch_missing_inbound_fields {
+            match self.graphql.get_issue(&event.entity_id).await? {
+                Some(fetched) => {
+                    snapshot = Some(fetched.to_event_snapshot());
+                    effective_updated_at = if has_authoritative_ts {
+                        fetched.updated_at.max(effective_updated_at)
+                    } else {
+                        fetched.updated_at
+                    };
+                    has_authoritative_ts = true;
+                    if self.is_timestamp_stale(
+                        &event.entity_id,
+                        effective_updated_at,
+                        has_authoritative_ts,
+                    ) {
+                        return Ok(InboundSyncOutcome::IgnoredStaleEvent {
+                            linear_issue_id: event.entity_id.clone(),
+                            event_updated_at: effective_updated_at,
+                        });
+                    }
+                }
+                None => {
+                    return self
+                        .handle_remote_issue_deleted_locked(
+                            event,
+                            snapshot.as_ref(),
+                            effective_updated_at,
+                            has_authoritative_ts,
+                        )
+                        .await;
+                }
+            }
         }
 
         let Some(snapshot) = snapshot else {
@@ -1002,7 +1065,8 @@ where
             .get_ticket_by_linear_issue_id(&org_id, &event.entity_id)
             .await?
         else {
-            self.commit_issue_watermark(event).await;
+            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                .await;
             return Ok(InboundSyncOutcome::IgnoredUnlinkedIssue {
                 linear_issue_id: event.entity_id.clone(),
             });
@@ -1042,13 +1106,13 @@ where
             .check_echo(
                 &event.entity_id,
                 linear_state_id,
-                event.updated_at,
-                event.has_server_timestamp,
+                effective_updated_at,
+                has_authoritative_ts,
             );
         if echo_match == EchoMatchResult::Stale {
             return Ok(InboundSyncOutcome::IgnoredStaleEvent {
                 linear_issue_id: event.entity_id.clone(),
-                event_updated_at: event.updated_at,
+                event_updated_at: effective_updated_at,
             });
         }
         if defer_assignment_update && enforce_default_actor && reassignment_reason.is_some() {
@@ -1085,16 +1149,17 @@ where
                 let mut state = self.state.lock().expect("lock sync state");
                 state.echo_cache.invalidate(&event.entity_id);
                 state.pending_local_repairs.remove(&event.entity_id);
-                if event.has_server_timestamp {
+                if has_authoritative_ts {
                     record_applied_timestamp(
                         &mut state.last_applied_updated_at,
                         &event.entity_id,
-                        event.updated_at,
+                        effective_updated_at,
                         self.config.echo_marker_capacity,
                     );
                 }
             }
-            self.commit_issue_watermark(event).await;
+            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                .await;
             return Ok(InboundSyncOutcome::IgnoredUnmappedState {
                 linear_state_id: linear_state_id.clone(),
                 external_stop,
@@ -1116,8 +1181,9 @@ where
             .get(&event.entity_id)
             .filter(|r| {
                 r.linear_state_id == *linear_state_id
-                    && (!event.has_server_timestamp
-                        || r.pushed_updated_at.is_none_or(|ts| event.updated_at >= ts))
+                    && (!has_authoritative_ts
+                        || r.pushed_updated_at
+                            .is_none_or(|ts| effective_updated_at >= ts))
             })
             .cloned();
         let mut matched_local_repair = false;
@@ -1210,20 +1276,55 @@ where
             if !defer_assignment_update {
                 self.rearm_default_actor_from_snapshot(&event.entity_id, &snapshot);
             }
-            if event.has_server_timestamp {
+            if has_authoritative_ts {
                 let mut state = self.state.lock().expect("lock sync state");
                 record_applied_timestamp(
                     &mut state.last_applied_updated_at,
                     &event.entity_id,
-                    event.updated_at,
+                    effective_updated_at,
                     self.config.echo_marker_capacity,
                 );
             }
-            self.commit_issue_watermark(event).await;
+            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                .await;
             return Ok(InboundSyncOutcome::SuppressedEcho {
                 ticket_id: ticket.id,
                 linear_issue_id: event.entity_id.clone(),
                 stage: observed_stage,
+            });
+        }
+
+        // Preserve buffered outage transitions when a live non-stage edit arrives while Linear
+        // still reflects `expected_prior_stage`: apply metadata and advance timestamps/watermarks
+        // without reverting local stage or firing a false `StageMovedOutOfInProgress` stop.
+        if !defer_assignment_expectation_update
+            && reassignment_reason.is_none()
+            && buffered_outage
+                .as_ref()
+                .is_some_and(|m| m.expected_prior_stage == Some(observed_stage))
+        {
+            let metadata_updated = self
+                .apply_metadata_updates(&org_id, &ticket.id, &ticket, &snapshot)
+                .await?;
+            if has_authoritative_ts {
+                let mut state = self.state.lock().expect("lock sync state");
+                record_applied_timestamp(
+                    &mut state.last_applied_updated_at,
+                    &event.entity_id,
+                    effective_updated_at,
+                    self.config.echo_marker_capacity,
+                );
+            }
+            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                .await;
+            return Ok(InboundSyncOutcome::Applied {
+                ticket_id: ticket.id,
+                linear_issue_id: event.entity_id.clone(),
+                previous_stage: current_stage,
+                current_stage,
+                metadata_updated,
+                external_stop: None,
+                stage_update_rejected: None,
             });
         }
 
@@ -1315,16 +1416,17 @@ where
             self.rearm_default_actor_from_snapshot(&event.entity_id, &snapshot);
         }
 
-        if event.has_server_timestamp {
+        if has_authoritative_ts {
             let mut state = self.state.lock().expect("lock sync state");
             record_applied_timestamp(
                 &mut state.last_applied_updated_at,
                 &event.entity_id,
-                event.updated_at,
+                effective_updated_at,
                 self.config.echo_marker_capacity,
             );
         }
-        self.commit_issue_watermark(event).await;
+        self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+            .await;
 
         Ok(InboundSyncOutcome::Applied {
             ticket_id: ticket.id,
@@ -1334,6 +1436,145 @@ where
             metadata_updated,
             external_stop,
             stage_update_rejected,
+        })
+    }
+
+    async fn resolve_ticket_for_deleted_issue(
+        &self,
+        linear_issue_id: &str,
+        snapshot: Option<&LinearIssueEventSnapshot>,
+    ) -> Result<Option<(OrgId, crate::db::TicketRecord)>, LinearBidirectionalError> {
+        let mut candidate_orgs: Vec<OrgId> = Vec::new();
+        {
+            let state = self.state.lock().expect("lock sync state");
+            if let Some(team_id) = snapshot.and_then(|s| s.team_id.as_ref())
+                && let Some((org_id, _)) = state.team_by_linear_team.get(team_id)
+            {
+                candidate_orgs.push(org_id.clone());
+            }
+            if let Some(buffered) = state.outage_queue.find_by_linear_issue_id(linear_issue_id)
+                && !candidate_orgs.contains(&buffered.org_id)
+            {
+                candidate_orgs.push(buffered.org_id.clone());
+            }
+            if let Some(repair) = state.pending_local_repairs.get(linear_issue_id)
+                && !candidate_orgs.contains(&repair.org_id)
+            {
+                candidate_orgs.push(repair.org_id.clone());
+            }
+            let mut enrolled_orgs: Vec<OrgId> = state
+                .team_by_linear_team
+                .values()
+                .map(|(org_id, _)| org_id.clone())
+                .collect();
+            enrolled_orgs.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            for org_id in enrolled_orgs {
+                if !candidate_orgs.contains(&org_id) {
+                    candidate_orgs.push(org_id);
+                }
+            }
+        }
+
+        for org_id in &candidate_orgs {
+            if let Some(ticket) = self
+                .store
+                .get_ticket_by_linear_issue_id(org_id, linear_issue_id)
+                .await?
+            {
+                return Ok(Some((org_id.clone(), ticket)));
+            }
+        }
+
+        let persisted_bindings = self.store.list_team_bindings().await?;
+        for binding in persisted_bindings {
+            if candidate_orgs.contains(&binding.org_id) {
+                continue;
+            }
+            candidate_orgs.push(binding.org_id.clone());
+            if let Some(ticket) = self
+                .store
+                .get_ticket_by_linear_issue_id(&binding.org_id, linear_issue_id)
+                .await?
+            {
+                return Ok(Some((binding.org_id, ticket)));
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn handle_remote_issue_deleted_locked(
+        &self,
+        event: &NormalizedLinearEvent,
+        snapshot: Option<&LinearIssueEventSnapshot>,
+        effective_updated_at: DateTime<Utc>,
+        has_authoritative_ts: bool,
+    ) -> Result<InboundSyncOutcome, LinearBidirectionalError> {
+        let Some((org_id, ticket)) = self
+            .resolve_ticket_for_deleted_issue(&event.entity_id, snapshot)
+            .await?
+        else {
+            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                .await;
+            return Ok(InboundSyncOutcome::IgnoredUnlinkedIssue {
+                linear_issue_id: event.entity_id.clone(),
+            });
+        };
+
+        let buffered_outage = self
+            .state
+            .lock()
+            .expect("lock sync state")
+            .outage_queue
+            .get(&org_id, &ticket.id)
+            .cloned();
+        let previous = buffered_outage
+            .as_ref()
+            .and_then(|m| m.expected_prior_stage)
+            .unwrap_or_else(|| ticket.workflow.stage());
+
+        let has_active_execution = self.store.has_active_execution(&org_id, &ticket.id).await?;
+        let external_stop = if has_active_execution {
+            Some(
+                self.trigger_ticket_stop(
+                    &org_id,
+                    &ticket.id,
+                    &event.entity_id,
+                    ExternalStopReason::RemoteIssueDeleted { previous },
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        if buffered_outage.is_some() {
+            self.store
+                .delete_outage_mutation(&org_id, &ticket.id)
+                .await?;
+        }
+        {
+            let mut state = self.state.lock().expect("lock sync state");
+            state.outage_queue.remove(&org_id, &ticket.id);
+            state.echo_cache.invalidate(&event.entity_id);
+            state.pending_local_repairs.remove(&event.entity_id);
+            state.expected_assignments.remove(&event.entity_id);
+            if has_authoritative_ts {
+                record_applied_timestamp(
+                    &mut state.last_applied_updated_at,
+                    &event.entity_id,
+                    effective_updated_at,
+                    self.config.echo_marker_capacity,
+                );
+            }
+        }
+        self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+            .await;
+
+        Ok(InboundSyncOutcome::RemoteIssueDeleted {
+            ticket_id: ticket.id,
+            linear_issue_id: event.entity_id.clone(),
+            external_stop,
         })
     }
 
@@ -1455,22 +1696,35 @@ where
     }
 
     pub(crate) fn is_event_stale(&self, event: &NormalizedLinearEvent) -> bool {
-        if !event.has_server_timestamp {
+        self.is_timestamp_stale(
+            &event.entity_id,
+            event.updated_at,
+            has_authoritative_update_timestamp(event),
+        )
+    }
+
+    pub(crate) fn is_timestamp_stale(
+        &self,
+        linear_issue_id: &str,
+        ts: DateTime<Utc>,
+        has_authoritative_ts: bool,
+    ) -> bool {
+        if !has_authoritative_ts {
             return false;
         }
         let state = self.state.lock().expect("lock sync state");
         state
             .last_applied_updated_at
-            .get(&event.entity_id)
-            .is_some_and(|&last| event.updated_at < last)
+            .get(linear_issue_id)
+            .is_some_and(|&last| ts < last)
             || state
                 .pending_local_repairs
-                .get(&event.entity_id)
+                .get(linear_issue_id)
                 .and_then(|r| r.pushed_updated_at)
-                .is_some_and(|ts| event.updated_at < ts)
+                .is_some_and(|pushed_ts| ts < pushed_ts)
             || state
                 .echo_cache
-                .is_older_than_confirmed(&event.entity_id, event.updated_at)
+                .is_older_than_confirmed(linear_issue_id, ts)
     }
 
     pub(crate) fn update_assignment_expectation_from_snapshot(
@@ -1606,15 +1860,15 @@ where
         }
     }
 
-    async fn commit_issue_watermark(&self, event: &NormalizedLinearEvent) {
-        if !event.has_server_timestamp {
+    async fn commit_issue_watermark_ts(&self, ts: DateTime<Utc>, has_authoritative_ts: bool) {
+        if !has_authoritative_ts {
             return;
         }
         {
             let mut state = self.state.lock().expect("lock sync state");
-            advance_watermark(&mut state.last_issue_watermark, event.updated_at);
+            advance_watermark(&mut state.last_issue_watermark, ts);
         }
-        let _ = self.store.save_issue_watermark(event.updated_at).await;
+        let _ = self.store.save_issue_watermark(ts).await;
     }
 
     pub(crate) fn notify(&self, event: SyncNotification) {
@@ -1624,6 +1878,21 @@ where
             tracing::warn!(error = %err, "dropping Linear sync notification (channel full or closed)");
         }
     }
+}
+
+pub(crate) fn is_create_action(action: &str) -> bool {
+    action.trim().eq_ignore_ascii_case("create")
+}
+
+pub(crate) fn is_delete_action(action: &str) -> bool {
+    let trimmed = action.trim();
+    trimmed.eq_ignore_ascii_case("delete") || trimmed.eq_ignore_ascii_case("remove")
+}
+
+/// Returns `true` only when `event.updated_at` is an authoritative server modification timestamp
+/// for this action (never treating `createdAt`-fallback `update` payloads as authoritative).
+pub(crate) fn has_authoritative_update_timestamp(event: &NormalizedLinearEvent) -> bool {
+    event.has_server_timestamp && (event.has_updated_at || is_create_action(&event.action))
 }
 
 pub(crate) fn is_transient_pg_sqlstate(code: &str) -> bool {

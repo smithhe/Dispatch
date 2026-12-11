@@ -324,7 +324,8 @@ pub enum LinearBidirectionalError {
 
 impl LinearBidirectionalError {
     /// Returns `true` when the error reflects a transient Linear connectivity/server outage
-    /// rather than a permanent auth, schema, or local domain failure.
+    /// (including transient HTTP-200 GraphQL rate-limit or server-side errors) rather than a
+    /// confirmed permanent auth, schema, validation, or local domain failure.
     pub fn is_transient_transport_error(&self) -> bool {
         match self {
             Self::Transport(err) => match err {
@@ -333,9 +334,99 @@ impl LinearBidirectionalError {
                 | LinearSyncError::HandshakeTimeout(_)
                 | LinearSyncError::KeepaliveTimeout(_) => true,
                 LinearSyncError::HttpStatus { status, .. } => *status == 429 || *status >= 500,
+                LinearSyncError::GraphQl(msg) => is_transient_graphql_error_message(msg),
                 _ => false,
             },
             _ => false,
         }
     }
+}
+
+/// Classifies an HTTP-200 GraphQL error message (enriched with any structured `extensions.code`,
+/// `extensions.type`, or `extensions.statusCode` tags by `extract_graphql_errors`) as transient vs.
+/// permanent. Fails closed (`true`, transient) on unrecognized errors so durable outbox rows are
+/// never silently dropped during an unfamiliar server-side incident.
+pub(crate) fn is_transient_graphql_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+
+    // Known transient rate-limit, timeout, or server-side errors always retry.
+    const TRANSIENT_MARKERS: &[&str] = &[
+        "ratelimited",
+        "rate_limited",
+        "rate limit",
+        "too_many_requests",
+        "too many requests",
+        "internal_server_error",
+        "internal server error",
+        "internal_error",
+        "service_unavailable",
+        "service unavailable",
+        "temporarily unavailable",
+        "temporarily_unavailable",
+        "bad_gateway",
+        "bad gateway",
+        "gateway_timeout",
+        "gateway timeout",
+        "request_timeout",
+        "timeout",
+        "timed out",
+        "overloaded",
+        "unavailable",
+        "try again later",
+        "status=429",
+        "status=500",
+        "status=502",
+        "status=503",
+        "status=504",
+    ];
+    if TRANSIENT_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+
+    // Confirmed permanent client/domain/schema/auth errors do not retry.
+    const PERMANENT_MARKERS: &[&str] = &[
+        "authentication",
+        "unauthenticated",
+        "unauthorized",
+        "forbidden",
+        "permission",
+        "graphql_validation_failed",
+        "graphql_parse_failed",
+        "bad_user_input",
+        "invalid_input",
+        "invalid input",
+        "input_error",
+        "validation",
+        "syntax error",
+        "parse error",
+        "schema",
+        "unknown field",
+        "cannot query field",
+        "argument",
+        "entity_not_found",
+        "entitynotfound",
+        "entity not found",
+        "not_found",
+        "not found",
+        "complexity",
+        "usage_limit",
+        "feature_not_enabled",
+        "issueupdate returned success=false",
+        "conflict",
+        "invalid_argument",
+        "invalid state",
+        "unsupported",
+        "status=400",
+        "status=401",
+        "status=403",
+        "status=404",
+        "status=409",
+        "status=422",
+    ];
+    if PERMANENT_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    // Fail closed: treat unrecognized GraphQL errors as transient so outbox rows stay durable.
+    true
 }
