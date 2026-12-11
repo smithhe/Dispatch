@@ -657,7 +657,7 @@ impl LinearOAuthClient {
                 let client = self.clone();
                 tokio::spawn(async move {
                     let _guard = owned_guard;
-                    let refresh_now = Utc::now();
+                    let refresh_now = now.max(Utc::now());
                     if let Ok(Some(current)) = store.get_token(&org_id, &agent_id).await
                         && current.needs_refresh_at(refresh_now, client.config.token_refresh_leeway)
                     {

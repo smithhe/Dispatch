@@ -715,33 +715,33 @@ pub(crate) fn extract_agent_session_event_snapshot_with_envelope(
                 .or_else(|| non_empty(issue.get(&format!("{key}Id"))))
         })
     };
-    let extract_activity_prompt = |val: &Value| -> Option<String> {
-        // Only treat `/agentActivity/content/body` as a user prompt when `content.type` is
-        // `"prompt"` or absent — never misclassify agent-authored activities (`thought`,
-        // `response`, `action`, `error`, `elicitation`) as new user prompts.
-        if let Some(kind) = non_empty(val.pointer("/agentActivity/content/type"))
-            && !kind.eq_ignore_ascii_case("prompt")
-        {
-            return None;
-        }
-        non_empty(val.pointer("/agentActivity/content/body"))
+    let is_non_prompt_activity = |val: &Value| -> bool {
+        non_empty(val.pointer("/agentActivity/content/type"))
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("prompt"))
     };
     let extract_direct_prompt = |val: &Value| -> Option<String> {
         let map = val.as_object()?;
-        extract_activity_prompt(val)
+        non_empty(val.pointer("/agentActivity/content/body"))
             .or_else(|| non_empty(map.get("prompt")))
             .or_else(|| non_empty(map.get("promptContext")))
             .or_else(|| non_empty(map.get("body")))
     };
     let extract_comment_prompt =
         |val: &Value| -> Option<String> { non_empty(val.pointer("/comment/body")) };
-    // Prioritize explicit event-level prompts (envelope then entity) over persisted `/comment/body`
-    // so follow-up `prompted` envelopes are never shadowed by the session's initial comment body.
-    let prompt_body = envelope
-        .and_then(extract_direct_prompt)
-        .or_else(|| extract_direct_prompt(node))
-        .or_else(|| envelope.and_then(extract_comment_prompt))
-        .or_else(|| extract_comment_prompt(node));
+    // Short-circuit `prompt_body` to `None` whenever the envelope or entity explicitly carries a
+    // non-`prompt` `/agentActivity/content/type` (e.g. Dispatch's own `thought`/`response` ack) so
+    // it cannot fall through to the session's initial persisted `/comment/body`. Otherwise
+    // prioritize explicit event-level prompts ahead of `/comment/body`.
+    let prompt_body =
+        if envelope.is_some_and(is_non_prompt_activity) || is_non_prompt_activity(node) {
+            None
+        } else {
+            envelope
+                .and_then(extract_direct_prompt)
+                .or_else(|| extract_direct_prompt(node))
+                .or_else(|| envelope.and_then(extract_comment_prompt))
+                .or_else(|| extract_comment_prompt(node))
+        };
 
     Some(LinearAgentSessionEventSnapshot {
         issue_id: issue_obj

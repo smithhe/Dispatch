@@ -2133,8 +2133,9 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
         "non-OAuth HTTP 403 WAF response must not wipe stored credentials"
     );
 
-    // 3. `/agentActivity/content/type` filtering: agent-authored `thought` activity is NOT
-    //    extracted as `prompt_body`, while `prompt` activity IS extracted.
+    // 3. `/agentActivity/content/type` filtering: agent-authored `thought` activity short-circuits
+    //    `prompt_body` to `None` (never falling back to persisted `/comment/body`), while `prompt`
+    //    activity IS extracted.
     let thought_envelope = json!({
         "data": {
             "agentSessionEvent": {
@@ -2163,7 +2164,7 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
             .agent_session
             .as_ref()
             .and_then(|s| s.prompt_body.as_deref()),
-        Some("Original user prompt")
+        None
     );
 
     let prompt_envelope = json!({
@@ -2282,15 +2283,10 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
     state.graphql_requests.lock().unwrap().clear();
 
     *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
-    let upd_in_flight =
-        make_session_evt("as-2way", "k-u1", "update", Some("same prompt"), Utc::now());
-    let prompted_trailing = make_session_evt(
-        "as-2way",
-        "k-p1",
-        "prompted",
-        Some("same prompt"),
-        Utc::now(),
-    );
+    let ts_2way = Utc::now();
+    let upd_in_flight = make_session_evt("as-2way", "k-u1", "update", Some("same prompt"), ts_2way);
+    let prompted_trailing =
+        make_session_evt("as-2way", "k-p1", "prompted", Some("same prompt"), ts_2way);
     let s1 = ack_svc.clone();
     let s2 = ack_svc.clone();
     let o1 = org.clone();
@@ -2357,5 +2353,358 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
             AgentSessionAckOutcome::DuplicateSuppressed { .. }
         ),
         "older slow ack A must not overwrite newer ack B in latest_prompts"
+    );
+}
+
+#[tokio::test]
+async fn round4_non_prompt_short_circuit_ack_dual_stream_and_oauth_clock() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let planner = AgentId::new("agent_planner").unwrap();
+
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: planner.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-planner".into(),
+            linear_actor_id: "lin-actor-planner".into(),
+            oauth_client_id: "client-planner".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    token_store
+        .put_app_credentials(
+            &org,
+            &planner,
+            LinearOAuthAppCredentials {
+                client_id: "client-planner".into(),
+                client_secret: OAuthSecret::new_secret("client_secret_r4"),
+                redirect_uri: None,
+            },
+        )
+        .await
+        .unwrap();
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_planner_token"),
+                Some(OAuthSecret::new_secret("lin_refresh_r4")),
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::hours(1)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let ack_svc = AgentSessionAckService::new(
+        cfg,
+        registry.clone(),
+        token_store.clone(),
+        oauth_client.clone(),
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+    let router = LinearEventRouter::new(registry);
+
+    // 1. `A -> B -> thought-with-comment-A`: non-`prompt` agentActivity types short-circuit
+    //    `prompt_body` to `None` so neither `AgentSessionAckService` nor `LinearEventRouter`
+    //    re-triggers on the session's initial persisted `/comment/body`.
+    let now = Utc::now();
+    for activity_type in ["thought", "response", "action", "error", "elicitation"] {
+        let env = json!({
+            "data": {
+                "agentSessionEvent": {
+                    "action": "updated",
+                    "type": "AgentSession",
+                    "agentActivity": {
+                        "content": {
+                            "type": activity_type,
+                            "body": "Internal agent status update"
+                        }
+                    },
+                    "data": {
+                        "id": "as-aba-thought",
+                        "createdAt": now.to_rfc3339(),
+                        "updatedAt": now.to_rfc3339(),
+                        "status": "active",
+                        "appUser": { "id": "lin-actor-planner" },
+                        "comment": { "body": "Initial prompt A" }
+                    }
+                }
+            }
+        });
+        let extracted = extract_subscription_events("sub-non-prompt", &env, now);
+        assert_eq!(
+            extracted[0]
+                .agent_session
+                .as_ref()
+                .and_then(|s| s.prompt_body.as_deref()),
+            None,
+            "activity type `{activity_type}` must short-circuit prompt_body to None"
+        );
+        assert!(matches!(
+            ack_svc.handle_event(&org, &extracted[0]).await.unwrap(),
+            AgentSessionAckOutcome::Ignored { .. }
+        ));
+        assert!(
+            router
+                .route_event(&org, &extracted[0])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let make_session_evt =
+        |session_id: &str, dedupe: &str, action: &str, prompt: Option<&str>, ts| {
+            NormalizedLinearEvent {
+                dedupe_key: dedupe.into(),
+                resource: ResourceKind::AgentSession,
+                action: action.into(),
+                entity_id: session_id.into(),
+                created_at: Some(ts),
+                updated_at: ts,
+                has_server_timestamp: true,
+                has_updated_at: true,
+                observed_at: ts,
+                source: EventSource::Subscription,
+                field_shape: vec!["id".into()],
+                issue: None,
+                comment: None,
+                agent_session: Some(LinearAgentSessionEventSnapshot {
+                    issue_id: Some("lin-issue-1".into()),
+                    app_user_id: Some("lin-actor-planner".into()),
+                    actor_id: None,
+                    status: Some("active".into()),
+                    prompt_body: prompt.map(str::to_string),
+                    assignee_id: None,
+                    delegate_id: None,
+                }),
+            }
+        };
+
+    // 2. Sequential dual-stream suppression in `AgentSessionAckService`: completed `update`
+    //    fallback suppresses a trailing `prompted` for the exact same `(prompt_hash, updated_at)`,
+    //    while a later legitimate `prompted` turn at `t2` still acks.
+    let t1 = Utc::now();
+    let t2 = t1 + ChronoDuration::seconds(2);
+    let seq_upd = make_session_evt("as-seq-dual", "k-seq-u1", "update", Some("deploy"), t1);
+    assert!(matches!(
+        ack_svc.handle_event(&org, &seq_upd).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    let seq_prompted = make_session_evt("as-seq-dual", "k-seq-p1", "prompted", Some("deploy"), t1);
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &seq_prompted).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "trailing prompted after completed update fallback for same (prompt, updated_at) must suppress"
+    );
+    let seq_later = make_session_evt("as-seq-dual", "k-seq-p2", "prompted", Some("deploy"), t2);
+    assert!(matches!(
+        ack_svc.handle_event(&org, &seq_later).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+
+    // 3. Coalesced follower records its own `composite_dedupe_key` in `completed` on leader
+    //    success so a subsequent WebSocket reconnect replay of `k-coal-p1` stays suppressed even
+    //    after `latest_prompts` moves on to a newer prompt.
+    state.graphql_requests.lock().unwrap().clear();
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let t_coal = Utc::now();
+    let coal_upd = make_session_evt(
+        "as-coal-replay",
+        "k-coal-u1",
+        "update",
+        Some("status"),
+        t_coal,
+    );
+    let coal_p = make_session_evt(
+        "as-coal-replay",
+        "k-coal-p1",
+        "prompted",
+        Some("status"),
+        t_coal,
+    );
+    let s1 = ack_svc.clone();
+    let s2 = ack_svc.clone();
+    let o1 = org.clone();
+    let o2 = org.clone();
+    let (r_u, r_p) = tokio::join!(
+        async move { s1.handle_event(&o1, &coal_upd).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            s2.handle_event(&o2, &coal_p).await
+        }
+    );
+    assert!(matches!(r_u.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(matches!(
+        r_p.unwrap(),
+        AgentSessionAckOutcome::DuplicateSuppressed { .. }
+    ));
+    // Advance `latest_prompts` to a different prompt so suppression MUST rely on `completed`.
+    let next_turn = make_session_evt(
+        "as-coal-replay",
+        "k-coal-next",
+        "prompted",
+        Some("next task"),
+        t_coal + ChronoDuration::seconds(3),
+    );
+    assert!(matches!(
+        ack_svc.handle_event(&org, &next_turn).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    // Replaying `k-coal-p1` after reconnect MUST still be suppressed!
+    let replay_p = make_session_evt(
+        "as-coal-replay",
+        "k-coal-p1",
+        "prompted",
+        Some("status"),
+        t_coal,
+    );
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &replay_p).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "replaying coalesced follower key k-coal-p1 must be suppressed via completed cache"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+
+    // 4. Overlapping distinct `prompted` turns (`A#1 slow -> B#2 fast -> A#3`) must NOT collapse
+    //    `A#3` onto stale in-flight `A#1`: all three ack independently and `A#3` wins
+    //    `latest_prompts`.
+    state.graphql_requests.lock().unwrap().clear();
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(120));
+    let t_overlap = Utc::now();
+    let turn_a1 = make_session_evt(
+        "as-overlap",
+        "k-ov-a1",
+        "prompted",
+        Some("retry"),
+        t_overlap,
+    );
+    let turn_b2 = make_session_evt(
+        "as-overlap",
+        "k-ov-b2",
+        "prompted",
+        Some("continue"),
+        t_overlap + ChronoDuration::seconds(1),
+    );
+    let turn_a3 = make_session_evt(
+        "as-overlap",
+        "k-ov-a3",
+        "prompted",
+        Some("retry"),
+        t_overlap + ChronoDuration::seconds(2),
+    );
+    let sa1 = ack_svc.clone();
+    let sb2 = ack_svc.clone();
+    let sa3 = ack_svc.clone();
+    let oa1 = org.clone();
+    let ob2 = org.clone();
+    let oa3 = org.clone();
+    let (ra1, rb2, ra3) = tokio::join!(
+        async move { sa1.handle_event(&oa1, &turn_a1).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sb2.handle_event(&ob2, &turn_b2).await
+        },
+        async move {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            sa3.handle_event(&oa3, &turn_a3).await
+        },
+    );
+    assert!(matches!(ra1.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(matches!(rb2.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(
+        matches!(ra3.unwrap(), AgentSessionAckOutcome::Acked(_)),
+        "distinct overlapping prompted turn A#3 must NOT coalesce onto stale in-flight A#1"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // `A#3` has the highest `leader_id`, so a subsequent `update` echo of `retry` is suppressed.
+    let echo_a3 = make_session_evt(
+        "as-overlap",
+        "k-ov-echo-a3",
+        "update",
+        Some("retry"),
+        t_overlap + ChronoDuration::seconds(3),
+    );
+    assert!(matches!(
+        ack_svc.handle_event(&org, &echo_a3).await.unwrap(),
+        AgentSessionAckOutcome::DuplicateSuppressed { .. }
+    ));
+
+    // 5. Fast-path proactive refresh honors a caller-supplied simulated future `now` inside
+    //    `token_refresh_leeway` rather than ignoring `now` and falling back solely to `Utc::now()`.
+    state.oauth_forms.lock().unwrap().clear();
+    *state.oauth_delay.lock().unwrap() = None;
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_r4_future_clock_refreshed",
+        "refresh_token": "lin_refresh_r4_next",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+    let expires_at = Utc::now() + ChronoDuration::minutes(30);
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_r4_cached"),
+                Some(OAuthSecret::new_secret("lin_refresh_r4_clock")),
+                vec!["read".into(), "write".into()],
+                Some(expires_at),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+    // Simulate `now` 29m30s in the future (unexpired, yet inside the 120s leeway window).
+    let simulated_now = expires_at - ChronoDuration::seconds(30);
+    let fast_tok = oauth_client
+        .get_valid_access_token_for_fast_path(
+            token_store.clone(),
+            org.clone(),
+            planner.clone(),
+            simulated_now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fast_tok.access_token.expose(), "lin_oauth_r4_cached");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        state.oauth_forms.lock().unwrap().len(),
+        1,
+        "spawned proactive refresh must honor simulated future `now` inside leeway"
+    );
+    assert_eq!(
+        token_store
+            .get_token(&org, &planner)
+            .await
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "lin_oauth_r4_future_clock_refreshed"
     );
 }
