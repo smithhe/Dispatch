@@ -448,6 +448,8 @@ async fn outbound_and_inbound_block_unblock_preserves_and_restores_prior_stage()
             state_id: Some(blocked_state_id),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     engine
         .handle_inbound_event(&inbound_block)
@@ -482,6 +484,8 @@ async fn outbound_and_inbound_block_unblock_preserves_and_restores_prior_stage()
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     engine
         .handle_inbound_event(&inbound_unblock_to_ready)
@@ -1186,6 +1190,8 @@ async fn code_ticket_external_jump_to_done_still_triggers_stop_ticket_without_by
             state_id: Some("st-done".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
 
     let outcome = engine
@@ -1516,6 +1522,8 @@ async fn reqwest_graphql_client_hydrates_slim_inbound_events_and_reconciles_catc
         source: EventSource::Subscription,
         field_shape: vec!["id".into(), "updatedAt".into()],
         issue: None,
+        comment: None,
+        agent_session: None,
     };
     let outcome = engine
         .handle_inbound_event(&slim_event)
@@ -1870,6 +1878,8 @@ async fn outbound_prevalidation_prevents_local_divergence_and_stale_or_rapid_ech
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&stale_prewrite).await.unwrap(),
@@ -1894,6 +1904,8 @@ async fn outbound_prevalidation_prevents_local_divergence_and_stale_or_rapid_ech
             state_id: Some("st-in-progress".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine
@@ -1937,6 +1949,8 @@ async fn outbound_prevalidation_prevents_local_divergence_and_stale_or_rapid_ech
             has_description_field: true,
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&second_echo).await.unwrap(),
@@ -2053,6 +2067,8 @@ async fn unmapped_canceled_state_deleted_issue_delegate_null_and_child_subtask_s
             state_type: Some("canceled".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let cancel_out = engine
         .handle_inbound_event(&canceled_evt)
@@ -2107,6 +2123,8 @@ async fn unmapped_canceled_state_deleted_issue_delegate_null_and_child_subtask_s
             has_delegate_field: true,
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let first_unassign = engine
         .handle_inbound_event(&unassign_evt)
@@ -2348,6 +2366,8 @@ async fn completion_gates_are_enforced_and_restart_rehydration_recovers_bindings
             state_id: Some("st-done".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine1.handle_inbound_event(&ext_done).await.unwrap(),
@@ -3026,6 +3046,8 @@ async fn healthy_post_graphql_db_failure_repairs_without_false_stop_and_non_retr
             state_id: Some("st-in-review".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let echo_out = engine
         .handle_inbound_event(&echo_event)
@@ -3082,6 +3104,8 @@ async fn healthy_post_graphql_db_failure_repairs_without_false_stop_and_non_retr
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let converge_out = engine
         .handle_inbound_event(&inbound_converge)
@@ -3176,6 +3200,8 @@ async fn unmapped_state_stops_subtree_at_any_stage_outage_reassignment_refreshes
             state_id: Some("st-other".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine
@@ -3211,6 +3237,8 @@ async fn unmapped_state_stops_subtree_at_any_stage_outage_reassignment_refreshes
             state_name: Some("Canceled".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let cancel_out = engine
         .handle_inbound_event(&cancel_event)
@@ -3341,6 +3369,8 @@ async fn unmapped_state_stops_subtree_at_any_stage_outage_reassignment_refreshes
             title: Some("Outage Reassign Updated".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let followup_out = engine
         .handle_inbound_event(&followup_event)
@@ -3454,6 +3484,8 @@ async fn pending_local_repair_heals_after_echo_ttl_expiry_and_before_catchup_wit
             title: Some("Bumped Title".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let healed_out = engine
         .handle_inbound_event(&expired_echo_event)
@@ -3831,6 +3863,8 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             has_delegate_field: true,
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     engine
         .handle_inbound_event(&intervening_live)
@@ -4058,6 +4092,8 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             has_delegate_field: true,
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let live_out = engine
         .handle_inbound_event(&live_reassign)
@@ -4166,6 +4202,8 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
             has_delegate_field: true,
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let live_ip_out = engine
         .handle_inbound_event(&live_ip_no_delegate)
@@ -4301,6 +4339,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             state_id: Some("st-in-progress".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&stale_event).await.unwrap(),
@@ -4331,6 +4371,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             state_id: Some("st-in-progress".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&back_event).await.unwrap(),
@@ -4366,6 +4408,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             state_id: Some("st-in-review".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let ext_out = engine
         .handle_inbound_event(&ext_review_event)
@@ -4442,6 +4486,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             state_id: Some("st-in-progress".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine
@@ -4473,6 +4519,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             state_id: Some("st-in-review".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&later_review).await.unwrap(),
@@ -4566,6 +4614,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             state_id: Some("st-in-review".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&delayed_t1_echo).await.unwrap(),
@@ -4590,6 +4640,8 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
             state_id: Some("st-in-review".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine
@@ -4739,6 +4791,8 @@ async fn rapid_outbound_transitions_external_revert_without_or_with_timestamp_st
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let out_a = engine
         .handle_inbound_event(&untimestamped_revert)
@@ -4816,6 +4870,8 @@ async fn rapid_outbound_transitions_external_revert_without_or_with_timestamp_st
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let out_b = engine
         .handle_inbound_event(&timestamped_revert)
@@ -5124,6 +5180,8 @@ async fn stale_catchup_events_do_not_drop_buffered_outbox_or_fire_false_conflict
                 state_id: Some("st-in-review".into()),
                 ..Default::default()
             }),
+            comment: None,
+            agent_session: None,
         },
         NormalizedLinearEvent {
             dedupe_key: NormalizedLinearEvent::build_dedupe_key(
@@ -5146,6 +5204,8 @@ async fn stale_catchup_events_do_not_drop_buffered_outbox_or_fire_false_conflict
                 state_id: Some("st-backlog".into()),
                 ..Default::default()
             }),
+            comment: None,
+            agent_session: None,
         },
     ];
 
@@ -5252,6 +5312,8 @@ async fn assignment_expectation_does_not_promote_untracked_assignee_and_rearms_d
             has_assignee_field: true,
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
 
     // 1. External unassign of delegate (`delegate_id: None`) while human `assignee_id` is `"human-alice"`
@@ -5551,6 +5613,8 @@ async fn re_enrolling_team_prunes_stale_linear_team_reverse_binding() {
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine
@@ -5607,6 +5671,8 @@ async fn tracked_assignment_provenance_rearms_default_actor_without_mutating_exp
             has_assignee_field: true,
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
 
     // (a) Untracked ticket reassigned to a foreign delegate (`"other-agent"`), then re-entering
@@ -5972,6 +6038,8 @@ async fn live_inbound_delete_and_remove_events_trigger_remote_issue_deleted_stop
         source: EventSource::Subscription,
         field_shape: vec!["id".into()],
         issue: None,
+        comment: None,
+        agent_session: None,
     };
     let out_slim = engine
         .handle_inbound_event(&slim_remove)
@@ -6028,6 +6096,8 @@ async fn live_inbound_delete_and_remove_events_trigger_remote_issue_deleted_stop
             state_id: Some("st-in-progress".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let out_full = engine
         .handle_inbound_event(&full_delete)
@@ -6070,6 +6140,8 @@ async fn live_inbound_delete_and_remove_events_trigger_remote_issue_deleted_stop
         source: EventSource::Subscription,
         field_shape: vec!["id".into()],
         issue: None,
+        comment: None,
+        agent_session: None,
     };
     let out_hyd = engine
         .handle_inbound_event(&slim_update_missing)
@@ -6185,6 +6257,8 @@ async fn live_inbound_non_stage_edit_preserves_buffered_outage_transition_withou
             title: Some("Renamed during outage".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     let out = engine
         .handle_inbound_event(&live_meta_edit)
@@ -6585,6 +6659,8 @@ async fn slim_hydration_preserves_fetched_timestamp_and_created_at_fallback_upda
         source: EventSource::Subscription,
         field_shape: vec!["id".into()],
         issue: None,
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&slim_t1).await.unwrap(),
@@ -6613,6 +6689,8 @@ async fn slim_hydration_preserves_fetched_timestamp_and_created_at_fallback_upda
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine.handle_inbound_event(&delayed_t2).await.unwrap(),
@@ -6651,6 +6729,8 @@ async fn slim_hydration_preserves_fetched_timestamp_and_created_at_fallback_upda
             state_id: Some("st-ready".into()),
             ..Default::default()
         }),
+        comment: None,
+        agent_session: None,
     };
     assert!(matches!(
         engine

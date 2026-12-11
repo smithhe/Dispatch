@@ -590,6 +590,131 @@ pub(crate) fn extract_issue_event_snapshot(node: &Value) -> Option<LinearIssueEv
     })
 }
 
+/// Typed snapshot of routing-relevant fields extracted from a Linear `Comment` event payload.
+///
+/// Kept off [`RedactedEventSummary`] so diagnostic reports remain free of comment text while
+/// allowing agent mention routing to consume [`NormalizedLinearEvent`] streams directly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearCommentEventSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_assignee_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_delegate_id: Option<String>,
+}
+
+/// Typed snapshot of routing and acknowledgement fields extracted from a Linear `AgentSession`
+/// event payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearAgentSessionEventSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_id: Option<String>,
+}
+
+/// Extracts typed routing-relevant fields from a Linear `Comment` JSON node.
+pub(crate) fn extract_comment_event_snapshot(node: &Value) -> Option<LinearCommentEventSnapshot> {
+    let obj = node.as_object()?;
+    let non_empty = |value: Option<&Value>| -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let issue_obj = obj.get("issue").and_then(Value::as_object);
+    let issue_nested_id = |key: &str| -> Option<String> {
+        issue_obj.and_then(|issue| {
+            non_empty(issue.get(key).and_then(|v| v.get("id")))
+                .or_else(|| non_empty(issue.get(&format!("{key}Id"))))
+        })
+    };
+
+    Some(LinearCommentEventSnapshot {
+        issue_id: issue_obj
+            .and_then(|issue| non_empty(issue.get("id")))
+            .or_else(|| non_empty(obj.get("issueId"))),
+        body: obj.get("body").and_then(Value::as_str).map(str::to_string),
+        author_id: non_empty(obj.get("user").and_then(|v| v.get("id")))
+            .or_else(|| non_empty(obj.get("userId")))
+            .or_else(|| non_empty(obj.get("actor").and_then(|v| v.get("id"))))
+            .or_else(|| non_empty(obj.get("actorId"))),
+        issue_assignee_id: issue_nested_id("assignee")
+            .or_else(|| non_empty(obj.get("assignee").and_then(|v| v.get("id"))))
+            .or_else(|| non_empty(obj.get("assigneeId"))),
+        issue_delegate_id: issue_nested_id("delegate")
+            .or_else(|| non_empty(obj.get("delegate").and_then(|v| v.get("id"))))
+            .or_else(|| non_empty(obj.get("delegateId"))),
+    })
+}
+
+/// Extracts typed routing and prompt fields from a Linear `AgentSession` JSON node.
+pub(crate) fn extract_agent_session_event_snapshot(
+    node: &Value,
+) -> Option<LinearAgentSessionEventSnapshot> {
+    let obj = node.as_object()?;
+    let non_empty = |value: Option<&Value>| -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let issue_obj = obj.get("issue").and_then(Value::as_object);
+    let issue_nested_id = |key: &str| -> Option<String> {
+        issue_obj.and_then(|issue| {
+            non_empty(issue.get(key).and_then(|v| v.get("id")))
+                .or_else(|| non_empty(issue.get(&format!("{key}Id"))))
+        })
+    };
+
+    let prompt_body = obj
+        .get("prompt")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("promptContext").and_then(Value::as_str))
+        .or_else(|| obj.get("body").and_then(Value::as_str))
+        .or_else(|| node.pointer("/comment/body").and_then(Value::as_str))
+        .or_else(|| {
+            node.pointer("/agentActivity/content/body")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string);
+
+    Some(LinearAgentSessionEventSnapshot {
+        issue_id: issue_obj
+            .and_then(|issue| non_empty(issue.get("id")))
+            .or_else(|| non_empty(obj.get("issueId"))),
+        app_user_id: non_empty(obj.get("appUser").and_then(|v| v.get("id")))
+            .or_else(|| non_empty(obj.get("appUserId"))),
+        actor_id: non_empty(obj.get("actor").and_then(|v| v.get("id")))
+            .or_else(|| non_empty(obj.get("actorId"))),
+        status: non_empty(obj.get("status")),
+        prompt_body,
+        assignee_id: issue_nested_id("assignee")
+            .or_else(|| non_empty(obj.get("assignee").and_then(|v| v.get("id"))))
+            .or_else(|| non_empty(obj.get("assigneeId"))),
+        delegate_id: issue_nested_id("delegate")
+            .or_else(|| non_empty(obj.get("delegate").and_then(|v| v.get("id"))))
+            .or_else(|| non_empty(obj.get("delegateId"))),
+    })
+}
+
 /// Normalized event produced from either a live GraphQL subscription frame or a catch-up query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedLinearEvent {
@@ -613,6 +738,12 @@ pub struct NormalizedLinearEvent {
     /// Workflow-relevant fields extracted when `resource == ResourceKind::Issue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<LinearIssueEventSnapshot>,
+    /// Routing-relevant fields extracted when `resource == ResourceKind::Comment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<LinearCommentEventSnapshot>,
+    /// Routing and prompt fields extracted when `resource == ResourceKind::AgentSession`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<LinearAgentSessionEventSnapshot>,
 }
 
 /// Redacted view of a [`NormalizedLinearEvent`] safe for diagnostic reports and ticket comments.
@@ -1865,6 +1996,8 @@ mod tests {
             source: EventSource::Subscription,
             field_shape: vec!["createdAt".into(), "id".into(), "status".into()],
             issue: None,
+            comment: None,
+            agent_session: None,
         };
         let mut measurement = AgentSessionLatencyMeasurement::from_event(&event);
         // Creation SLA measures elapsed time from `created_at` even when `updated_at` is later.

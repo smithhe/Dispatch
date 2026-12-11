@@ -1145,5 +1145,7 @@ fn build_synthetic_issue_event(
         source: EventSource::CatchUpQuery,
         field_shape: vec!["id".into(), "state".into(), "team".into()],
         issue: Some(remote.to_event_snapshot()),
+        comment: None,
+        agent_session: None,
     }
 }

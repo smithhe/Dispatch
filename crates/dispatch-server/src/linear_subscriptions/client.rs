@@ -24,8 +24,9 @@ use super::{
     AgentSessionSchemaReport, BackoffState, CatchUpBatchOutcome, ClientMessage, DedupeCache,
     EventSource, GRAPHQL_TRANSPORT_WS_PROTOCOL, LinearHttpClient, LinearSubscriptionConfig,
     LinearSyncError, NormalizedLinearEvent, ResourceKind, ResourceWatermarks, ServerMessage,
-    SubscribePayload, extract_issue_event_snapshot, is_create_action, is_prompted_action,
-    json_field_shape, redact_secret_occurrences,
+    SubscribePayload, extract_agent_session_event_snapshot, extract_comment_event_snapshot,
+    extract_issue_event_snapshot, is_create_action, is_prompted_action, json_field_shape,
+    redact_secret_occurrences,
 };
 
 const MAX_RETAINED_SUBSCRIPTION_ERRORS: usize = 50;
@@ -2586,8 +2587,15 @@ fn extract_subscription_events_detailed(
         if shape_value.as_object().is_none_or(|m| m.is_empty()) {
             shape_value = value.clone();
         }
+        let entity_value = Value::Object(entity.clone());
         let issue = (resource == ResourceKind::Issue)
-            .then(|| extract_issue_event_snapshot(&Value::Object(entity.clone())))
+            .then(|| extract_issue_event_snapshot(&entity_value))
+            .flatten();
+        let comment = (resource == ResourceKind::Comment)
+            .then(|| extract_comment_event_snapshot(&entity_value))
+            .flatten();
+        let agent_session = (resource == ResourceKind::AgentSession)
+            .then(|| extract_agent_session_event_snapshot(&entity_value))
             .flatten();
 
         events.push(ExtractedEvent {
@@ -2604,6 +2612,8 @@ fn extract_subscription_events_detailed(
                 source: EventSource::Subscription,
                 field_shape: json_field_shape(&shape_value),
                 issue,
+                comment,
+                agent_session,
             },
             has_server_timestamp,
             secondary_dedupe_key,

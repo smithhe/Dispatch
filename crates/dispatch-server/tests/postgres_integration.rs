@@ -2889,3 +2889,248 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn linear_agent_identities_store_enforces_constraints_org_isolation_and_cascade_delete() {
+    use dispatch_server::linear_identities::{
+        AgentIdentityEligibility, LinearIdentityError, LinearIdentityRegistry, LinearIdentityStore,
+        PostgresLinearIdentityStore, RegisterLinearAgentIdentityRequest,
+    };
+
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let roster = db.repos().roster();
+    let store = Arc::new(PostgresLinearIdentityStore::new(db.pool.clone()));
+    let registry = LinearIdentityRegistry::new(store.clone());
+
+    let org_a = OrgId::new("org_id_alpha").unwrap();
+    let org_b = OrgId::new("org_id_beta").unwrap();
+    let team_a = TeamId::new("team_id_alpha").unwrap();
+    let team_b = TeamId::new("team_id_beta").unwrap();
+    let agent_a1 = AgentId::new("agent_id_a1").unwrap();
+    let agent_a2 = AgentId::new("agent_id_a2").unwrap();
+    let agent_b1 = AgentId::new("agent_id_b1").unwrap();
+    let agent_missing = AgentId::new("agent_id_missing").unwrap();
+
+    roster
+        .create_organization(&Organization::new(org_a.clone(), "Alpha Org", "id-alpha").unwrap())
+        .await
+        .unwrap();
+    roster
+        .create_organization(&Organization::new(org_b.clone(), "Beta Org", "id-beta").unwrap())
+        .await
+        .unwrap();
+    roster
+        .create_team(&Team::new(team_a.clone(), org_a.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    roster
+        .create_team(&Team::new(team_b.clone(), org_b.clone(), "Ops", "OPS").unwrap())
+        .await
+        .unwrap();
+
+    for (agent_id, org_id, team_id, name) in [
+        (&agent_a1, &org_a, &team_a, "Planner"),
+        (&agent_a2, &org_a, &team_a, "Builder"),
+        (&agent_b1, &org_b, &team_b, "Beta Planner"),
+    ] {
+        roster
+            .create_agent(
+                &Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    name,
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Internal reviewer seat fails closed before touching Postgres.
+    let reviewer_err = registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org_a.clone(),
+            agent_id: agent_a1.clone(),
+            eligibility: AgentIdentityEligibility::internal_reviewer(),
+            linear_app_id: "app-rev".into(),
+            linear_actor_id: "actor-rev".into(),
+            oauth_client_id: "client-rev".into(),
+            mention_handle: "reviewer".into(),
+            oauth_scopes: vec!["read".into()],
+            enabled: true,
+        })
+        .await
+        .expect_err("internal reviewer seat must fail");
+    assert!(matches!(
+        reviewer_err,
+        LinearIdentityError::InternalReviewerSeatNotAllowed { .. }
+    ));
+
+    // 2. Non-existent or cross-org agent fails with `AgentNotFound`.
+    let missing_err = registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org_a.clone(),
+            agent_id: agent_missing,
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-miss".into(),
+            linear_actor_id: "actor-miss".into(),
+            oauth_client_id: "client-miss".into(),
+            mention_handle: "missing".into(),
+            oauth_scopes: vec!["read".into()],
+            enabled: true,
+        })
+        .await
+        .expect_err("unknown agent must fail");
+    assert!(matches!(
+        missing_err,
+        LinearIdentityError::AgentNotFound { .. }
+    ));
+
+    let cross_org_err = registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org_a.clone(),
+            agent_id: agent_b1.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-cross".into(),
+            linear_actor_id: "actor-cross".into(),
+            oauth_client_id: "client-cross".into(),
+            mention_handle: "cross".into(),
+            oauth_scopes: vec!["read".into()],
+            enabled: true,
+        })
+        .await
+        .expect_err("cross-org agent must fail");
+    assert!(matches!(
+        cross_org_err,
+        LinearIdentityError::AgentNotFound { .. }
+    ));
+
+    // 3. Register addressable agent A1 and verify CRUD & case-insensitive handle lookup.
+    let created_a1 = registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org_a.clone(),
+            agent_id: agent_a1.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "lin-app-a1".into(),
+            linear_actor_id: "lin-actor-shared".into(),
+            oauth_client_id: "oauth-client-a1".into(),
+            mention_handle: "@Planner".into(),
+            oauth_scopes: vec!["write".into(), "read".into()],
+            enabled: true,
+        })
+        .await
+        .expect("register agent A1");
+    assert_eq!(created_a1.mention_handle, "planner");
+    assert_eq!(created_a1.oauth_scopes, vec!["read", "write"]);
+
+    assert_eq!(
+        store.get_by_agent(&org_a, &agent_a1).await.unwrap(),
+        Some(created_a1.clone())
+    );
+    assert_eq!(
+        store
+            .get_by_actor(&org_a, "lin-actor-shared")
+            .await
+            .unwrap(),
+        Some(created_a1.clone())
+    );
+    assert_eq!(
+        store
+            .get_by_mention_handle(&org_a, "PLANNER")
+            .await
+            .unwrap(),
+        Some(created_a1.clone())
+    );
+
+    // 4. Same-org `UNIQUE (org_id, linear_actor_id)` and case-insensitive `mention_handle` constraints.
+    let dup_actor_err = registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org_a.clone(),
+            agent_id: agent_a2.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "lin-app-a2".into(),
+            linear_actor_id: "lin-actor-shared".into(),
+            oauth_client_id: "oauth-client-a2".into(),
+            mention_handle: "builder".into(),
+            oauth_scopes: vec!["read".into()],
+            enabled: true,
+        })
+        .await
+        .expect_err("duplicate actor in same org must conflict");
+    assert!(matches!(dup_actor_err, LinearIdentityError::Conflict(_)));
+
+    let dup_handle_err = registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org_a.clone(),
+            agent_id: agent_a2.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "lin-app-a2".into(),
+            linear_actor_id: "lin-actor-a2".into(),
+            oauth_client_id: "oauth-client-a2".into(),
+            mention_handle: "PlAnNeR".into(),
+            oauth_scopes: vec!["read".into()],
+            enabled: true,
+        })
+        .await
+        .expect_err("case-insensitive duplicate mention handle in same org must conflict");
+    assert!(matches!(dup_handle_err, LinearIdentityError::Conflict(_)));
+
+    // 5. Cross-org isolation: org B can use the same actor ID and mention handle independently.
+    let created_b1 = registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org_b.clone(),
+            agent_id: agent_b1.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "lin-app-b1".into(),
+            linear_actor_id: "lin-actor-shared".into(),
+            oauth_client_id: "oauth-client-b1".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into()],
+            enabled: true,
+        })
+        .await
+        .expect("org B registration must succeed independently");
+    assert_eq!(store.list_for_org(&org_a).await.unwrap().len(), 1);
+    assert_eq!(store.list_for_org(&org_b).await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .get_by_actor(&org_b, "lin-actor-shared")
+            .await
+            .unwrap(),
+        Some(created_b1)
+    );
+
+    // 6. Toggle enabled flag and verify persistence.
+    assert!(store.set_enabled(&org_a, &agent_a1, false).await.unwrap());
+    assert!(
+        !store
+            .get_by_agent(&org_a, &agent_a1)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+
+    // 7. Deleting the agent row from `agents` cascades to `linear_agent_identities`.
+    sqlx::query("DELETE FROM agents WHERE org_id = $1 AND id = $2")
+        .bind(org_a.as_str())
+        .bind(agent_a1.as_str())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_by_agent(&org_a, &agent_a1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.list_for_org(&org_b).await.unwrap().len(), 1);
+
+    db.cleanup().await;
+}
