@@ -715,9 +715,20 @@ pub(crate) fn extract_agent_session_event_snapshot_with_envelope(
                 .or_else(|| non_empty(issue.get(&format!("{key}Id"))))
         })
     };
+    let extract_activity_prompt = |val: &Value| -> Option<String> {
+        // Only treat `/agentActivity/content/body` as a user prompt when `content.type` is
+        // `"prompt"` or absent — never misclassify agent-authored activities (`thought`,
+        // `response`, `action`, `error`, `elicitation`) as new user prompts.
+        if let Some(kind) = non_empty(val.pointer("/agentActivity/content/type"))
+            && !kind.eq_ignore_ascii_case("prompt")
+        {
+            return None;
+        }
+        non_empty(val.pointer("/agentActivity/content/body"))
+    };
     let extract_direct_prompt = |val: &Value| -> Option<String> {
         let map = val.as_object()?;
-        non_empty(val.pointer("/agentActivity/content/body"))
+        extract_activity_prompt(val)
             .or_else(|| non_empty(map.get("prompt")))
             .or_else(|| non_empty(map.get("promptContext")))
             .or_else(|| non_empty(map.get("body")))

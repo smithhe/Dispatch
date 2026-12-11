@@ -649,12 +649,31 @@ impl LinearOAuthClient {
         }
 
         if !token.is_expired_at(now) {
-            let client = self.clone();
-            tokio::spawn(async move {
-                let _ = client
-                    .get_valid_access_token(store.as_ref(), &org_id, &agent_id, now)
-                    .await;
-            });
+            // Only spawn a background proactive refresh if no refresh is already in flight for
+            // this `(org_id, agent_id)`, preventing FIFO mutex queue buildup behind slow/failing
+            // OAuth endpoints that could starve critical expired-token or 401 forced refreshes.
+            let lock = self.per_agent_refresh_lock(&org_id, &agent_id);
+            if let Ok(owned_guard) = lock.try_lock_owned() {
+                let client = self.clone();
+                tokio::spawn(async move {
+                    let _guard = owned_guard;
+                    let refresh_now = Utc::now();
+                    if let Ok(Some(current)) = store.get_token(&org_id, &agent_id).await
+                        && current.needs_refresh_at(refresh_now, client.config.token_refresh_leeway)
+                    {
+                        let _ = client
+                            .refresh_locked(
+                                store.as_ref(),
+                                &org_id,
+                                &agent_id,
+                                current,
+                                refresh_now,
+                                false,
+                            )
+                            .await;
+                    }
+                });
+            }
             return Ok(token);
         }
 
@@ -888,11 +907,10 @@ impl LinearOAuthClient {
 fn is_permanent_oauth_rejection(err: &LinearIdentityError) -> bool {
     match err {
         LinearIdentityError::OAuthExchange {
-            status: Some(401 | 403),
-            ..
+            status: Some(401), ..
         } => true,
         LinearIdentityError::OAuthExchange {
-            status: Some(400),
+            status: Some(400 | 403),
             reason,
         } => {
             let lower = reason.to_ascii_lowercase();

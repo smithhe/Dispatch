@@ -2020,3 +2020,342 @@ async fn round2_routing_envelope_prompt_priority_and_ack_prompt_coalescing() {
     ));
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let planner = AgentId::new("agent_planner").unwrap();
+
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: planner.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-planner".into(),
+            linear_actor_id: "lin-actor-planner".into(),
+            oauth_client_id: "client-planner".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    token_store
+        .put_app_credentials(
+            &org,
+            &planner,
+            LinearOAuthAppCredentials {
+                client_id: "client-planner".into(),
+                client_secret: OAuthSecret::new_secret("client_secret_r3"),
+                redirect_uri: None,
+            },
+        )
+        .await
+        .unwrap();
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_planner_token"),
+                Some(OAuthSecret::new_secret("lin_refresh_r3")),
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::seconds(30)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1. Multiple fast-path calls during leeway with a slow OAuth endpoint spawn ONLY ONE
+    //    background refresh task (no FIFO mutex queue buildup).
+    *state.oauth_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_r3_refreshed",
+        "refresh_token": "lin_refresh_r3_next",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+    let now = Utc::now();
+    for _ in 0..4 {
+        let tok = oauth_client
+            .get_valid_access_token_for_fast_path(
+                token_store.clone(),
+                org.clone(),
+                planner.clone(),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok.access_token.expose(), "lin_oauth_planner_token");
+    }
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(
+        state.oauth_forms.lock().unwrap().len(),
+        1,
+        "fast-path try_lock_owned must prevent duplicate queued background refreshes"
+    );
+
+    // 2. Transient HTTP 403 WAF/CDN block during forced 401 refresh preserves stored credentials.
+    let gql_svc = AgentIdentityGraphqlService::new(
+        registry.clone(),
+        token_store.clone(),
+        oauth_client.clone(),
+        graphql_client.clone(),
+    );
+    *state.fail_next_graphql_with.lock().unwrap() =
+        Some((StatusCode::UNAUTHORIZED, "revoked".into()));
+    *state.fail_next_oauth_with.lock().unwrap() = Some((
+        StatusCode::FORBIDDEN,
+        "<html>Edge WAF rate block</html>".into(),
+    ));
+    assert!(
+        gql_svc
+            .post_attributed_comment(&org, &planner, "lin-issue-403", "blocked by waf")
+            .await
+            .is_err()
+    );
+    assert!(
+        token_store
+            .get_token(&org, &planner)
+            .await
+            .unwrap()
+            .is_some(),
+        "non-OAuth HTTP 403 WAF response must not wipe stored credentials"
+    );
+
+    // 3. `/agentActivity/content/type` filtering: agent-authored `thought` activity is NOT
+    //    extracted as `prompt_body`, while `prompt` activity IS extracted.
+    let thought_envelope = json!({
+        "data": {
+            "agentSessionEvent": {
+                "action": "updated",
+                "type": "AgentSession",
+                "agentActivity": {
+                    "content": {
+                        "type": "thought",
+                        "body": "Request received — starting work now."
+                    }
+                },
+                "data": {
+                    "id": "as-thought-filter",
+                    "createdAt": now.to_rfc3339(),
+                    "updatedAt": now.to_rfc3339(),
+                    "status": "active",
+                    "appUser": { "id": "lin-actor-planner" },
+                    "comment": { "body": "Original user prompt" }
+                }
+            }
+        }
+    });
+    let thought_events = extract_subscription_events("sub-thought", &thought_envelope, now);
+    assert_eq!(
+        thought_events[0]
+            .agent_session
+            .as_ref()
+            .and_then(|s| s.prompt_body.as_deref()),
+        Some("Original user prompt")
+    );
+
+    let prompt_envelope = json!({
+        "data": {
+            "agentSessionEvent": {
+                "action": "prompted",
+                "type": "AgentSession",
+                "agentActivity": {
+                    "content": {
+                        "type": "prompt",
+                        "body": "Explicit user follow-up"
+                    }
+                },
+                "data": {
+                    "id": "as-thought-filter",
+                    "createdAt": now.to_rfc3339(),
+                    "updatedAt": now.to_rfc3339(),
+                    "status": "active",
+                    "appUser": { "id": "lin-actor-planner" },
+                    "comment": { "body": "Original user prompt" }
+                }
+            }
+        }
+    });
+    let prompt_events = extract_subscription_events("sub-prompt", &prompt_envelope, now);
+    assert_eq!(
+        prompt_events[0]
+            .agent_session
+            .as_ref()
+            .and_then(|s| s.prompt_body.as_deref()),
+        Some("Explicit user follow-up")
+    );
+
+    // 4. Router dual-stream `updated` -> trailing `prompted` duplicate suppression AND promptless
+    //    event preservation (does not erase prior prompt hash).
+    let router = LinearEventRouter::new(registry.clone());
+    let t1 = Utc::now();
+    let t2 = t1 + ChronoDuration::seconds(2);
+    let make_session_evt =
+        |session_id: &str, dedupe: &str, action: &str, prompt: Option<&str>, ts| {
+            NormalizedLinearEvent {
+                dedupe_key: dedupe.into(),
+                resource: ResourceKind::AgentSession,
+                action: action.into(),
+                entity_id: session_id.into(),
+                created_at: Some(ts),
+                updated_at: ts,
+                has_server_timestamp: true,
+                has_updated_at: true,
+                observed_at: ts,
+                source: EventSource::Subscription,
+                field_shape: vec!["id".into()],
+                issue: None,
+                comment: None,
+                agent_session: Some(LinearAgentSessionEventSnapshot {
+                    issue_id: Some("lin-issue-1".into()),
+                    app_user_id: Some("lin-actor-planner".into()),
+                    actor_id: None,
+                    status: Some("active".into()),
+                    prompt_body: prompt.map(str::to_string),
+                    assignee_id: None,
+                    delegate_id: None,
+                }),
+            }
+        };
+
+    let upd_first = make_session_evt("as-dual", "d-u1", "update", Some("check ci"), t1);
+    assert_eq!(router.route_event(&org, &upd_first).await.unwrap().len(), 1);
+    let trailing_prompted = make_session_evt("as-dual", "d-p1", "prompted", Some("check ci"), t1);
+    assert!(
+        router
+            .route_event(&org, &trailing_prompted)
+            .await
+            .unwrap()
+            .is_empty(),
+        "trailing prompted for same (prompt_hash, updated_at) after update fallback must suppress"
+    );
+    // Legitimate later identical prompted turn at t2 DOES route.
+    let later_prompted = make_session_evt("as-dual", "d-p2", "prompted", Some("check ci"), t2);
+    assert_eq!(
+        router
+            .route_event(&org, &later_prompted)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Promptless created/prompted event must NOT erase the recorded prompt hash.
+    let promptless = make_session_evt("as-dual", "d-empty", "prompted", None, t2);
+    assert_eq!(
+        router.route_event(&org, &promptless).await.unwrap().len(),
+        1
+    );
+    let stale_echo = make_session_evt("as-dual", "d-echo", "update", Some("check ci"), t2);
+    assert!(
+        router
+            .route_event(&org, &stale_echo)
+            .await
+            .unwrap()
+            .is_empty(),
+        "promptless event must not erase prior session_states prompt hash"
+    );
+
+    // 5. Ack service: two-way in-flight prompt coalescing (`update` arrives before `prompted`),
+    //    AND out-of-order concurrent commit ordering (`A` starts slow, `B` finishes first, then
+    //    `A` finishes — `latest_prompts` MUST retain `B`!).
+    let ack_svc = AgentSessionAckService::new(
+        cfg,
+        registry,
+        token_store,
+        oauth_client,
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+    state.graphql_requests.lock().unwrap().clear();
+
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let upd_in_flight =
+        make_session_evt("as-2way", "k-u1", "update", Some("same prompt"), Utc::now());
+    let prompted_trailing = make_session_evt(
+        "as-2way",
+        "k-p1",
+        "prompted",
+        Some("same prompt"),
+        Utc::now(),
+    );
+    let s1 = ack_svc.clone();
+    let s2 = ack_svc.clone();
+    let o1 = org.clone();
+    let o2 = org.clone();
+    let (r_u, r_p) = tokio::join!(
+        async move { s1.handle_event(&o1, &upd_in_flight).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            s2.handle_event(&o2, &prompted_trailing).await
+        }
+    );
+    assert!(matches!(r_u.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(
+        matches!(
+            r_p.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "prompted arriving while update for same prompt is in flight must coalesce"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 1);
+
+    // Out-of-order completion test: prompt A (slow) starts before prompt B (fast).
+    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(100));
+    let evt_a = make_session_evt(
+        "as-ooo",
+        "k-ooo-a",
+        "prompted",
+        Some("prompt-A"),
+        Utc::now(),
+    );
+    let evt_b = make_session_evt(
+        "as-ooo",
+        "k-ooo-b",
+        "prompted",
+        Some("prompt-B"),
+        Utc::now(),
+    );
+    let sa = ack_svc.clone();
+    let sb = ack_svc.clone();
+    let oa = org.clone();
+    let ob = org.clone();
+    let (ra, rb) = tokio::join!(
+        async move { sa.handle_event(&oa, &evt_a).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sb.handle_event(&ob, &evt_b).await
+        }
+    );
+    assert!(matches!(ra.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    assert!(matches!(rb.unwrap(), AgentSessionAckOutcome::Acked(_)));
+
+    // After both commit, `latest_prompts` must still hold `prompt-B` (the newer leader), so an
+    // `agentSessionUpdated` echo carrying `prompt-B` MUST be suppressed.
+    let echo_b = make_session_evt(
+        "as-ooo",
+        "k-ooo-b-echo",
+        "update",
+        Some("prompt-B"),
+        Utc::now(),
+    );
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &echo_b).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "older slow ack A must not overwrite newer ack B in latest_prompts"
+    );
+}

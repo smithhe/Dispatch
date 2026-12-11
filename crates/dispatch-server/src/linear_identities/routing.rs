@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
+use chrono::{DateTime, Utc};
 use dispatch_core::{AgentId, OrgId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -309,6 +310,13 @@ impl KeyedAsyncLocks {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedSessionPromptState {
+    prompt_hash: [u8; 32],
+    updated_at: DateTime<Utc>,
+    from_update_fallback: bool,
+}
+
 /// Routes inbound Linear `NormalizedLinearEvent`s (`AgentSession`, `Comment`, `Issue`) to
 /// registered, enabled addressable organizational agents in an organization.
 #[derive(Clone)]
@@ -318,7 +326,7 @@ pub struct LinearEventRouter {
     issue_locks: KeyedAsyncLocks,
     comment_states: Arc<Mutex<BoundedStateCache<HashSet<String>>>>,
     comment_locks: KeyedAsyncLocks,
-    session_states: Arc<Mutex<BoundedStateCache<Option<[u8; 32]>>>>,
+    session_states: Arc<Mutex<BoundedStateCache<ObservedSessionPromptState>>>,
     session_locks: KeyedAsyncLocks,
 }
 
@@ -383,22 +391,32 @@ impl LinearEventRouter {
             .filter(|s| !s.is_empty())
             .map(sha256_bytes);
 
-        let prev_prompt_hash = self
+        let prev_state = self
             .session_states
             .lock()
             .expect("lock poisoned")
-            .get(&state_key)
-            .flatten();
+            .get(&state_key);
 
         // For `agentSessionUpdated` echoes (e.g. triggered by Dispatch's own `agentActivityCreate`
         // bumping `updatedAt`), skip routing unless a newly changed prompt body is present.
+        // Conversely, if an `update` fallback raced ahead of a trailing `created`/`prompted` event
+        // for the exact same `(prompt_hash, updated_at)`, suppress the dual-stream duplicate without
+        // blocking legitimate sequential identical `prompted` turns.
         if !is_create_or_prompted {
             let Some(hash) = prompt_hash else {
                 return Ok(Vec::new());
             };
-            if prev_prompt_hash == Some(hash) {
+            if prev_state.is_some_and(|prev| prev.prompt_hash == hash) {
                 return Ok(Vec::new());
             }
+        } else if let Some(hash) = prompt_hash
+            && prev_state.is_some_and(|prev| {
+                prev.from_update_fallback
+                    && prev.prompt_hash == hash
+                    && prev.updated_at == event.updated_at
+            })
+        {
+            return Ok(Vec::new());
         }
 
         let mut actions = Vec::new();
@@ -464,12 +482,19 @@ impl LinearEventRouter {
             }
         }
 
-        // Commit session prompt state ONLY after all fallible registry lookups succeed.
-        if primary_agent_id.is_some() {
-            self.session_states
-                .lock()
-                .expect("lock poisoned")
-                .upsert(state_key, prompt_hash);
+        // Commit session prompt state ONLY after all fallible registry lookups succeed and only
+        // when a non-empty prompt hash was observed (so promptless events never erase prior state).
+        if primary_agent_id.is_some()
+            && let Some(hash) = prompt_hash
+        {
+            self.session_states.lock().expect("lock poisoned").upsert(
+                state_key,
+                ObservedSessionPromptState {
+                    prompt_hash: hash,
+                    updated_at: event.updated_at,
+                    from_update_fallback: !is_create_or_prompted,
+                },
+            );
         }
 
         Ok(actions)

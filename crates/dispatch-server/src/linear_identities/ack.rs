@@ -138,7 +138,7 @@ pub enum AgentSessionAckOutcome {
 struct LatestSessionPromptCache {
     max_entries: usize,
     ttl: Duration,
-    entries: HashMap<String, ([u8; 32], Instant, u64)>,
+    entries: HashMap<String, ([u8; 32], u64, Instant, u64)>,
     order: VecDeque<(String, u64)>,
     next_seq: u64,
 }
@@ -158,14 +158,29 @@ impl LatestSessionPromptCache {
         self.evict_expired(now);
         self.entries
             .get(session_key)
-            .is_some_and(|&(stored_hash, seen_at, _)| {
+            .is_some_and(|&(stored_hash, _, seen_at, _)| {
                 stored_hash == prompt_hash && now.saturating_duration_since(seen_at) < self.ttl
             })
     }
 
-    fn set_latest(&mut self, session_key: String, prompt_hash: [u8; 32], now: Instant) {
+    /// Updates the latest acknowledged prompt hash for `session_key` only if `leader_id` is at
+    /// least as recent as the currently stored entry, preventing out-of-order concurrent ack
+    /// completions from reverting `latest_prompts` to an older prompt.
+    fn set_latest(
+        &mut self,
+        session_key: String,
+        prompt_hash: [u8; 32],
+        leader_id: u64,
+        now: Instant,
+    ) {
         self.evict_expired(now);
         if self.max_entries == 0 {
+            return;
+        }
+        if let Some(&(_, stored_leader_id, seen_at, _)) = self.entries.get(&session_key)
+            && now.saturating_duration_since(seen_at) < self.ttl
+            && stored_leader_id > leader_id
+        {
             return;
         }
         if !self.entries.contains_key(&session_key) {
@@ -176,7 +191,7 @@ impl LatestSessionPromptCache {
                 if self
                     .entries
                     .get(&oldest_key)
-                    .is_some_and(|(_, _, cur_seq)| *cur_seq == oldest_seq)
+                    .is_some_and(|(_, _, _, cur_seq)| *cur_seq == oldest_seq)
                 {
                     self.entries.remove(&oldest_key);
                 }
@@ -185,13 +200,13 @@ impl LatestSessionPromptCache {
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
         self.entries
-            .insert(session_key.clone(), (prompt_hash, now, seq));
+            .insert(session_key.clone(), (prompt_hash, leader_id, now, seq));
         self.order.push_back((session_key, seq));
         if self.order.len() > self.max_entries.saturating_mul(4).max(16) {
             self.order.retain(|(k, s)| {
                 self.entries
                     .get(k)
-                    .is_some_and(|(_, _, cur_seq)| *cur_seq == *s)
+                    .is_some_and(|(_, _, _, cur_seq)| *cur_seq == *s)
             });
         }
     }
@@ -199,7 +214,7 @@ impl LatestSessionPromptCache {
     fn evict_expired(&mut self, now: Instant) {
         while let Some((front_key, front_seq)) = self.order.front() {
             match self.entries.get(front_key) {
-                Some(&(_, seen_at, cur_seq)) if cur_seq == *front_seq => {
+                Some(&(_, _, seen_at, cur_seq)) if cur_seq == *front_seq => {
                     if now.saturating_duration_since(seen_at) < self.ttl {
                         break;
                     }
@@ -248,9 +263,12 @@ impl InFlightGuard {
                 {
                     guard.in_flight_prompts.remove(&pkey);
                 }
-                guard
-                    .latest_prompts
-                    .set_latest(self.session_key.clone(), hash, Instant::now());
+                guard.latest_prompts.set_latest(
+                    self.session_key.clone(),
+                    hash,
+                    self.leader_id,
+                    Instant::now(),
+                );
             }
             guard.completed.record(self.event_key.clone());
         }
@@ -587,10 +605,11 @@ impl AgentSessionAckService {
         if let Some(rx) = guard.in_flight.get(event_key) {
             return LeadershipAcquisition::WaitForLeader(rx.clone());
         }
-        // Also coalesce `update`/`updated` echoes arriving while an earlier `created`/`prompted`
-        // ack for the exact same `(org_id, session_id, prompt_hash)` is still in flight.
-        if is_update_fallback
-            && let Some(hash) = prompt_hash
+        // Coalesce ANY concurrent delivery (regardless of action) when an active leader is already
+        // in flight for the exact same `(org_id, session_id, prompt_hash)` so simultaneous
+        // `agentSessionUpdated` + `agentSessionCreated`/`agentSessionPrompted` deliveries never
+        // double-ack or overwrite each other's leader slot.
+        if let Some(hash) = prompt_hash
             && let Some((_, rx)) = guard
                 .in_flight_prompts
                 .get(&(session_key.to_string(), hash))
