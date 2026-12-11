@@ -99,6 +99,16 @@ impl PollerSharedState {
         }
     }
 
+    fn record_backoff(&mut self, backoff: RateLimitBackoff) {
+        let should_replace = self
+            .rate_limit_backoff
+            .as_ref()
+            .is_none_or(|existing| backoff.next_allowed_at >= existing.next_allowed_at);
+        if should_replace {
+            self.rate_limit_backoff = Some(backoff);
+        }
+    }
+
     fn next_unit_f64(&mut self) -> f64 {
         self.entropy = self.entropy.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.entropy;
@@ -829,14 +839,14 @@ impl<S: ReviewGateStore> GitHubPoller<S> {
                 config.idle_backoff_max_interval,
                 "GitHub API rate-limit quota exhausted".to_string(),
             );
-            guard.rate_limit_backoff = Some(backoff);
+            guard.record_backoff(backoff);
         }
     }
 
     async fn record_rate_limit_error(&self, err: &GitHubPollerError) {
         if let GitHubPollerError::RateLimited(backoff) = err {
             let mut guard = self.shared.lock().await;
-            guard.rate_limit_backoff = Some(backoff.clone());
+            guard.record_backoff(backoff.clone());
         }
     }
 
@@ -999,5 +1009,49 @@ mod tests {
         let high = compute_adaptive_delay(active, max_idle, 0.15, true, 0, None, 50, 1.0);
         assert_eq!(low, Duration::from_secs(17));
         assert_eq!(high, Duration::from_secs(23));
+    }
+
+    #[test]
+    fn record_backoff_preserves_later_active_deadline() {
+        let now = Utc::now();
+        let mut state = PollerSharedState::new();
+
+        let longer = RateLimitBackoff {
+            next_allowed_at: now + chrono::Duration::seconds(120),
+            status: Some(429),
+            remaining: Some(0),
+            reset_at: Some(now + chrono::Duration::seconds(120)),
+            retry_after: Some(Duration::from_secs(120)),
+            reason: "secondary rate limit".to_string(),
+        };
+        let shorter = RateLimitBackoff {
+            next_allowed_at: now + chrono::Duration::seconds(30),
+            status: Some(403),
+            remaining: Some(0),
+            reset_at: Some(now + chrono::Duration::seconds(30)),
+            retry_after: Some(Duration::from_secs(30)),
+            reason: "shorter backoff".to_string(),
+        };
+        let even_longer = RateLimitBackoff {
+            next_allowed_at: now + chrono::Duration::seconds(300),
+            status: Some(429),
+            remaining: Some(0),
+            reset_at: Some(now + chrono::Duration::seconds(300)),
+            retry_after: Some(Duration::from_secs(300)),
+            reason: "extended backoff".to_string(),
+        };
+
+        state.record_backoff(longer.clone());
+        state.record_backoff(shorter);
+        assert_eq!(
+            state.active_backoff(now).expect("active").next_allowed_at,
+            longer.next_allowed_at
+        );
+
+        state.record_backoff(even_longer.clone());
+        assert_eq!(
+            state.active_backoff(now).expect("active").next_allowed_at,
+            even_longer.next_allowed_at
+        );
     }
 }

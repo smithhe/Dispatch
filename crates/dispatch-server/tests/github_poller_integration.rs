@@ -2959,3 +2959,158 @@ async fn widening_reviewer_filter_invalidates_reviews_etag_even_across_inflight_
         })
     )));
 }
+
+#[tokio::test]
+async fn unsolicited_not_modified_on_initial_pr_fetch_returns_http_status_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let app = Router::new().route(
+        "/repos/acme/dispatch/pulls/46",
+        get(|headers: HeaderMap| async move {
+            assert!(
+                headers.get(header::IF_NONE_MATCH).is_none(),
+                "initial PR fetch must not send If-None-Match"
+            );
+            StatusCode::NOT_MODIFIED.into_response()
+        }),
+    );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = Arc::new(InMemoryReviewGateStore::new());
+    let (poller, handle, _rx) =
+        GitHubPoller::new(mock_config(base_url), Arc::clone(&store)).expect("poller");
+    handle.track_pr(tracked(46)).await;
+
+    let outcome = poller.poll_once().await;
+    assert!(
+        outcome.events.is_empty(),
+        "unsolicited 304 must not emit events or skip hydration"
+    );
+    assert!(
+        outcome.errors.iter().any(|(pr, err)| {
+            *pr == pr_ref(46) && matches!(err, GitHubPollerError::HttpStatus { status: 304, .. })
+        }),
+        "expected HttpStatus 304 error, got: {:?}",
+        outcome.errors
+    );
+    assert!(
+        store
+            .get_gate(&OrgId::new("org_acme").unwrap(), &pr_ref(46))
+            .await
+            .unwrap()
+            .is_none(),
+        "store must not be hydrated on unsolicited 304"
+    );
+}
+
+#[tokio::test]
+async fn unsolicited_not_modified_on_newly_discovered_pagination_page_returns_http_status_error() {
+    let head = sha('6');
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let next_url = format!("{base_url}/repos/acme/dispatch/pulls/47/reviews?per_page=100&page=2");
+
+    let head_pr = head.clone();
+    let head_rev = head.clone();
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/dispatch/pulls/47",
+            get(move || {
+                let sha_str = head_pr.as_str().to_string();
+                async move {
+                    Json(json!({
+                        "number": 47,
+                        "state": "open",
+                        "draft": false,
+                        "merged": false,
+                        "user": { "login": "author-agent" },
+                        "head": { "ref": "feat/unsolicited-304-page2", "sha": sha_str },
+                        "base": { "ref": "main", "sha": sha('9').as_str() }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/dispatch/commits/{sha}/check-runs",
+            get(|| async { Json(json!({ "total_count": 0, "check_runs": [] })) }),
+        )
+        .route(
+            "/repos/acme/dispatch/pulls/47/reviews",
+            get(
+                move |Query(params): Query<HashMap<String, String>>, headers: HeaderMap| {
+                    let sha_str = head_rev.as_str().to_string();
+                    let next_url = next_url.clone();
+                    async move {
+                        if params.get("page").map(String::as_str) == Some("2") {
+                            assert!(
+                                headers.get(header::IF_NONE_MATCH).is_none(),
+                                "newly discovered page 2 must not send If-None-Match"
+                            );
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let mut resp = Json(json!([{
+                            "id": 4701,
+                            "user": { "login": "reviewer-a" },
+                            "state": "APPROVED",
+                            "commit_id": sha_str,
+                            "body": "page 1 approval",
+                            "submitted_at": "2026-01-01T00:01:00Z"
+                        }]))
+                        .into_response();
+                        resp.headers_mut()
+                            .insert(header::ETAG, HeaderValue::from_static(r#""rev-47-p1""#));
+                        resp.headers_mut().insert(
+                            header::LINK,
+                            HeaderValue::from_str(&format!(r#"<{next_url}>; rel="next""#)).unwrap(),
+                        );
+                        resp
+                    }
+                },
+            ),
+        );
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let store = Arc::new(InMemoryReviewGateStore::new());
+    let (poller, handle, _rx) =
+        GitHubPoller::new(mock_config(base_url), Arc::clone(&store)).expect("poller");
+    handle.track_pr(tracked(47)).await;
+
+    let outcome = poller.poll_once().await;
+    assert!(
+        outcome.errors.iter().any(|(pr, err)| {
+            *pr == pr_ref(47) && matches!(err, GitHubPollerError::HttpStatus { status: 304, .. })
+        }),
+        "expected HttpStatus 304 error for unsolicited page 2 304, got: {:?}",
+        outcome.errors
+    );
+    assert!(
+        !outcome.events.iter().any(|ev| matches!(
+            ev,
+            PullRequestEvent::ReviewGateUpdated {
+                decision: ReviewGateDecision::Unlocked { .. },
+                ..
+            }
+        )),
+        "must not unlock gate from page 1 alone when page 2 returns unsolicited 304"
+    );
+    assert!(
+        handle
+            .cached_etag_snapshot(&pr_ref(47))
+            .await
+            .unwrap()
+            .reviews_pages()
+            .is_empty(),
+        "reviews ETag cache must not advance when pagination fails with unsolicited 304"
+    );
+}

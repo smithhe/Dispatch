@@ -7,7 +7,7 @@ use std::time::Duration;
 use dispatch_core::ReviewPolicy;
 use subtle::ConstantTimeEq as _;
 use url::{Host, Url};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::GitHubPollerError;
 
@@ -44,7 +44,7 @@ pub struct GitHubToken(Zeroizing<String>);
 impl GitHubToken {
     /// Creates a new token, normalizing away an optional leading `Bearer ` or `token ` prefix.
     pub fn new(raw: impl Into<String>) -> Self {
-        let input = raw.into();
+        let input = Zeroizing::new(raw.into());
         let trimmed = input.trim();
         let bare = strip_auth_prefix(trimmed);
         Self(Zeroizing::new(bare))
@@ -283,7 +283,11 @@ impl GitHubPollerConfig {
                 map.insert(key.to_string(), val);
             }
         }
-        Self::from_map(&map)
+        let result = Self::from_map(&map);
+        if let Some(mut token) = map.remove("GITHUB_TOKEN") {
+            token.zeroize();
+        }
+        result
     }
 
     /// Loads configuration from an explicit key-value map (deterministic for tests).

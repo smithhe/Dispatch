@@ -352,6 +352,10 @@ pub(crate) async fn read_bounded_body_truncating(
     max_bytes: usize,
     raw_secret: Option<&str>,
 ) -> Result<Vec<u8>, GitHubPollerError> {
+    if max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+
     let mut buf = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -359,10 +363,10 @@ pub(crate) async fn read_bounded_body_truncating(
         .map_err(|err| GitHubPollerError::Http(redact_secret(&err.to_string(), raw_secret)))?
     {
         let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= max_bytes {
             break;
         }
-        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
     Ok(buf)
 }

@@ -103,10 +103,11 @@ impl PullRequestEtagCache {
     }
 
     /// Commits a newly observed PR metadata ETag after metadata reconciliation succeeds.
+    ///
+    /// Passing `None` clears any previously cached ETag so a `200 OK` response without an
+    /// `ETag` header does not retain a stale validator.
     pub fn set_pr_etag(&mut self, etag: Option<String>) {
-        if let Some(val) = etag {
-            self.pr_etag = Some(val);
-        }
+        self.pr_etag = etag;
     }
 
     /// Returns the head SHA for which check-run ETags are currently cached.
@@ -326,7 +327,7 @@ impl GitHubConditionalClient {
                     last_rate_limit = rate_limit;
                     let follow = match next_link {
                         LinkHeaderNext::NextUrl(raw_next) => {
-                            Some(self.validate_same_origin_link(&raw_next)?)
+                            Some(self.validate_same_origin_link(&url, &raw_next)?)
                         }
                         LinkHeaderNext::NoNextRel => None,
                         LinkHeaderNext::HeaderAbsent => {
@@ -351,7 +352,7 @@ impl GitHubConditionalClient {
                     last_rate_limit = rate_limit;
                     let validated_next = match next_link {
                         LinkHeaderNext::NextUrl(raw_next) => {
-                            Some(self.validate_same_origin_link(&raw_next)?)
+                            Some(self.validate_same_origin_link(&url, &raw_next)?)
                         }
                         LinkHeaderNext::NoNextRel | LinkHeaderNext::HeaderAbsent => None,
                     };
@@ -408,6 +409,7 @@ impl GitHubConditionalClient {
         if_none_match: Option<&str>,
     ) -> Result<SinglePageResponse<T>, GitHubPollerError> {
         let headers = self.build_request_headers(if_none_match)?;
+        let sent_if_none_match = if_none_match.is_some() && headers.contains_key(IF_NONE_MATCH);
 
         let mut response = self
             .http
@@ -424,7 +426,7 @@ impl GitHubConditionalClient {
         let rate_limit = parse_rate_limit_headers(response.headers(), now);
         let next_link = parse_link_next_url_from_headers(response.headers());
 
-        if status == reqwest::StatusCode::NOT_MODIFIED {
+        if status == reqwest::StatusCode::NOT_MODIFIED && sent_if_none_match {
             return Ok(SinglePageResponse::NotModified {
                 next_link,
                 rate_limit,
@@ -534,9 +536,17 @@ impl GitHubConditionalClient {
         })
     }
 
-    fn validate_same_origin_link(&self, raw_link: &str) -> Result<String, GitHubPollerError> {
+    fn validate_same_origin_link(
+        &self,
+        current_page_url: &str,
+        raw_link: &str,
+    ) -> Result<String, GitHubPollerError> {
+        let current =
+            Url::parse(current_page_url).map_err(|_| GitHubPollerError::InvalidPaginationLink {
+                reason: "malformed current page URL".to_string(),
+            })?;
         let parsed =
-            self.base_url
+            current
                 .join(raw_link)
                 .map_err(|_| GitHubPollerError::InvalidPaginationLink {
                     reason: "malformed pagination Link URL".to_string(),
@@ -579,26 +589,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_cross_origin_pagination_link() {
+    fn resolves_relative_and_rejects_cross_origin_pagination_link() {
         let cfg = GitHubPollerConfig {
             api_base_url: "http://127.0.0.1:9999".to_string(),
             ..GitHubPollerConfig::default()
         };
         let client = GitHubConditionalClient::new(cfg).expect("client");
-        assert!(
+        let current = "http://127.0.0.1:9999/repos/a/b/pulls/1/reviews?per_page=100";
+
+        assert_eq!(
             client
-                .validate_same_origin_link("http://127.0.0.1:9999/repos/a/b/reviews?page=2")
-                .is_ok()
+                .validate_same_origin_link(current, "?per_page=100&page=2")
+                .expect("query-relative link"),
+            "http://127.0.0.1:9999/repos/a/b/pulls/1/reviews?per_page=100&page=2"
+        );
+        assert_eq!(
+            client
+                .validate_same_origin_link(current, "reviews?per_page=100&page=3")
+                .expect("path-relative link"),
+            "http://127.0.0.1:9999/repos/a/b/pulls/1/reviews?per_page=100&page=3"
+        );
+        assert_eq!(
+            client
+                .validate_same_origin_link(
+                    current,
+                    "http://127.0.0.1:9999/repos/a/b/reviews?page=2"
+                )
+                .expect("absolute same-origin link"),
+            "http://127.0.0.1:9999/repos/a/b/reviews?page=2"
         );
         assert!(
             client
-                .validate_same_origin_link("https://evil.example/repos/a/b/reviews?page=2")
+                .validate_same_origin_link(current, "https://evil.example/repos/a/b/reviews?page=2")
                 .is_err()
         );
         assert!(
             client
-                .validate_same_origin_link("http://127.0.0.1:8888/repos/a/b/reviews?page=2")
+                .validate_same_origin_link(current, "//evil.example/repos/a/b/reviews?page=2")
                 .is_err()
         );
+        assert!(
+            client
+                .validate_same_origin_link(
+                    current,
+                    "http://127.0.0.1:8888/repos/a/b/reviews?page=2"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn set_pr_etag_none_clears_previously_cached_etag() {
+        let mut cache = PullRequestEtagCache::default();
+        cache.set_pr_etag(Some(r#""pr-v1""#.to_string()));
+        assert_eq!(cache.pr_etag(), Some(r#""pr-v1""#));
+
+        cache.set_pr_etag(None);
+        assert_eq!(cache.pr_etag(), None);
     }
 }
