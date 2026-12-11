@@ -2,7 +2,7 @@
 //! identities, attributed GraphQL mutations, `@mention`/`AgentSession` routing, and `<2s`
 //! `AgentSession` acknowledgements.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +40,11 @@ struct RecordedRequest {
     body: Value,
 }
 
+struct GraphqlGate {
+    entered_tx: tokio::sync::oneshot::Sender<()>,
+    release_rx: tokio::sync::oneshot::Receiver<Option<(StatusCode, String)>>,
+}
+
 #[derive(Default)]
 struct MockLinearState {
     oauth_forms: Mutex<Vec<HashMap<String, String>>>,
@@ -51,9 +56,27 @@ struct MockLinearState {
     oauth_delay: Mutex<Option<Duration>>,
     oauth_custom_response: Mutex<Option<Value>>,
     graphql_delay: Mutex<Option<Duration>>,
+    graphql_gates: Mutex<VecDeque<GraphqlGate>>,
     oauth_redirect_location: Mutex<Option<String>>,
     activity_counter: Mutex<u64>,
     comment_counter: Mutex<u64>,
+}
+
+impl MockLinearState {
+    fn enqueue_graphql_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<Option<(StatusCode, String)>>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.graphql_gates.lock().unwrap().push_back(GraphqlGate {
+            entered_tx,
+            release_rx,
+        });
+        (entered_rx, release_tx)
+    }
 }
 
 async fn spawn_mock_linear_server() -> (String, Arc<MockLinearState>) {
@@ -167,6 +190,14 @@ async fn handle_mock_graphql(
             auth_header: auth_header.clone(),
             body: body.clone(),
         });
+
+    let gate = state.graphql_gates.lock().unwrap().pop_front();
+    if let Some(gate) = gate {
+        let _ = gate.entered_tx.send(());
+        if let Ok(Some((status, err_body))) = gate.release_rx.await {
+            return (status, err_body).into_response();
+        }
+    }
 
     let delay = state.graphql_delay.lock().unwrap().take();
     if let Some(delay) = delay {
@@ -2790,48 +2821,69 @@ async fn round5_multi_leader_coalescing_superseded_guard_and_envelope_precedence
             }
         };
 
-    // 1. Multi-leader `in_flight_prompts`: `U1` (`update`, t1, slow) is in flight, `P2`
-    //    (`prompted`, t2 != t1) acquires its own leader without overwriting `U1`, and trailing
-    //    dual-stream twin `P1` (`prompted`, t1) STILL coalesces onto `U1`.
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(120));
+    // 1. Multi-leader `in_flight_prompts` (deterministic gate-synchronized): hold BOTH `U1`
+    //    (`update`, t1) and `P2` (`prompted`, t2 != t1) in flight simultaneously so
+    //    `in_flight_prompts` holds a 2-element `Vec` `[U1, P2]`, then launch trailing twin `P1`
+    //    (`prompted`, t1) and verify it scans the 2-element `Vec`, coalesces onto `U1`, and stays
+    //    waiting even after `P2` finishes and removes only itself.
+    let (u1_entered, u1_release) = state.enqueue_graphql_gate();
+    let (p2_entered, p2_release) = state.enqueue_graphql_gate();
     let t1 = Utc::now();
     let t2 = t1 + ChronoDuration::seconds(2);
     let u1 = make_session_evt("as-multi-leader", "k-ml-u1", "update", Some("retry"), t1);
     let p2 = make_session_evt("as-multi-leader", "k-ml-p2", "prompted", Some("retry"), t2);
     let p1 = make_session_evt("as-multi-leader", "k-ml-p1", "prompted", Some("retry"), t1);
+
     let su1 = ack_svc.clone();
-    let sp2 = ack_svc.clone();
-    let sp1 = ack_svc.clone();
     let ou1 = org.clone();
+    let u1_task = tokio::spawn(async move { su1.handle_event(&ou1, &u1).await });
+    u1_entered.await.unwrap();
+
+    let sp2 = ack_svc.clone();
     let op2 = org.clone();
+    let p2_task = tokio::spawn(async move { sp2.handle_event(&op2, &p2).await });
+    p2_entered.await.unwrap();
+
+    // Both `U1` and `P2` are now deterministically pinned in flight (`leaders.len() == 2`).
+    let sp1 = ack_svc.clone();
     let op1 = org.clone();
-    let (ru1, rp2, rp1) = tokio::join!(
-        async move { su1.handle_event(&ou1, &u1).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            sp2.handle_event(&op2, &p2).await
-        },
-        async move {
-            tokio::time::sleep(Duration::from_millis(45)).await;
-            sp1.handle_event(&op1, &p1).await
-        },
+    let p1_task = tokio::spawn(async move { sp1.handle_event(&op1, &p1).await });
+    // Let `P1` enter `WaitForLeader` while both leaders are still in flight.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        state.graphql_requests.lock().unwrap().len(),
+        2,
+        "P1(t1) must coalesce onto U1(t1) while [U1, P2] are both in flight"
     );
-    assert!(matches!(ru1.unwrap(), AgentSessionAckOutcome::Acked(_)));
-    assert!(matches!(rp2.unwrap(), AgentSessionAckOutcome::Acked(_)));
+
+    // Finish `P2` first and verify `P1` is still waiting on `U1` (proving `P2` removed only itself).
+    p2_release.send(None).unwrap();
+    assert!(matches!(
+        p2_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(!p1_task.is_finished());
+
+    // Now release `U1` and assert `U1` acked while `P1` suppressed cleanly.
+    u1_release.send(None).unwrap();
+    assert!(matches!(
+        u1_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
     assert!(
         matches!(
-            rp1.unwrap(),
+            p1_task.await.unwrap().unwrap(),
             AgentSessionAckOutcome::DuplicateSuppressed { .. }
         ),
         "trailing twin P1(t1) must still coalesce onto in-flight U1(t1) even after P2(t2) joined"
     );
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
 
-    // 2. Superseded-leader guard: `A#1` (slow) is in flight, `B#2` (fast) commits to
-    //    `latest_prompts`, and `A#3` arrives via `update` fallback while `A#1` is still in flight.
-    //    `A#3` MUST NOT coalesce onto stale `A#1` and must ack independently.
+    // 2. Superseded-leader guard (committed `B#2`, deterministic): pin `A#1` in flight, complete
+    //    `B#2`, then send `A#3` (`update` fallback) while `A#1` is STILL pinned. `A#3` MUST NOT
+    //    coalesce onto stale `A#1` and must ack independently.
     state.graphql_requests.lock().unwrap().clear();
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(120));
+    let (a1_entered, a1_release) = state.enqueue_graphql_gate();
     let t_sup = Utc::now();
     let a1 = make_session_evt(
         "as-superseded",
@@ -2855,28 +2907,26 @@ async fn round5_multi_leader_coalescing_superseded_guard_and_envelope_precedence
         t_sup + ChronoDuration::seconds(2),
     );
     let sa1 = ack_svc.clone();
-    let sb2 = ack_svc.clone();
-    let sa3 = ack_svc.clone();
     let oa1 = org.clone();
-    let ob2 = org.clone();
-    let oa3 = org.clone();
-    let (ra1, rb2, ra3) = tokio::join!(
-        async move { sa1.handle_event(&oa1, &a1).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            sb2.handle_event(&ob2, &b2).await
-        },
-        async move {
-            tokio::time::sleep(Duration::from_millis(55)).await;
-            sa3.handle_event(&oa3, &a3).await
-        },
-    );
-    assert!(matches!(ra1.unwrap(), AgentSessionAckOutcome::Acked(_)));
-    assert!(matches!(rb2.unwrap(), AgentSessionAckOutcome::Acked(_)));
+    let a1_task = tokio::spawn(async move { sa1.handle_event(&oa1, &a1).await });
+    a1_entered.await.unwrap();
+
+    assert!(matches!(
+        ack_svc.handle_event(&org, &b2).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
     assert!(
-        matches!(ra3.unwrap(), AgentSessionAckOutcome::Acked(_)),
+        matches!(
+            ack_svc.handle_event(&org, &a3).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
         "update fallback A#3 after B#2 committed must NOT coalesce onto superseded in-flight A#1"
     );
+    a1_release.send(None).unwrap();
+    assert!(matches!(
+        a1_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
 
     // 3. Delayed trailing dual-stream twin after `latest_prompts` has advanced to a newer turn:
@@ -2947,4 +2997,387 @@ async fn round5_multi_leader_coalescing_superseded_guard_and_envelope_precedence
         Some("Fresh prompt on envelope"),
         "stale non-prompt activity on entity node must not veto explicit envelope prompt"
     );
+}
+
+#[tokio::test]
+async fn round6_symmetric_twins_admitted_watermark_and_missing_updated_at_guard() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg.clone()).unwrap());
+    let graphql_client = Arc::new(ReqwestLinearAgentGraphqlClient::new(cfg.clone()).unwrap());
+    let availability = Arc::new(InMemoryAgentAvailabilityProvider::new());
+
+    let org = OrgId::new("org_demo").unwrap();
+    let planner = AgentId::new("agent_planner").unwrap();
+
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: planner.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-planner".into(),
+            linear_actor_id: "lin-actor-planner".into(),
+            oauth_client_id: "client-planner".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    token_store
+        .put_token(
+            &org,
+            &planner,
+            LinearAgentToken::new(
+                OAuthSecret::new_bearer_token("lin_oauth_planner_token"),
+                None,
+                vec!["read".into(), "write".into()],
+                Some(Utc::now() + ChronoDuration::hours(1)),
+                Utc::now(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let ack_svc = AgentSessionAckService::new(
+        cfg,
+        registry,
+        token_store,
+        oauth_client,
+        graphql_client,
+        availability,
+    )
+    .unwrap();
+
+    let make_session_evt =
+        |session_id: &str, dedupe: &str, action: &str, prompt: &str, ts, has_updated_at: bool| {
+            NormalizedLinearEvent {
+                dedupe_key: dedupe.into(),
+                resource: ResourceKind::AgentSession,
+                action: action.into(),
+                entity_id: session_id.into(),
+                created_at: Some(ts),
+                updated_at: ts,
+                has_server_timestamp: true,
+                has_updated_at,
+                observed_at: ts,
+                source: EventSource::Subscription,
+                field_shape: vec!["id".into()],
+                issue: None,
+                comment: None,
+                agent_session: Some(LinearAgentSessionEventSnapshot {
+                    issue_id: Some("lin-issue-1".into()),
+                    app_user_id: Some("lin-actor-planner".into()),
+                    actor_id: None,
+                    status: Some("active".into()),
+                    prompt_body: Some(prompt.into()),
+                    assignee_id: None,
+                    delegate_id: None,
+                }),
+            }
+        };
+
+    // 1. In-flight newer turn `B#2` (not yet committed) still advances `highest_admitted_leader_id`,
+    //    preventing `A#3` (`update` fallback) from collapsing onto older in-flight `A#1`.
+    let (a1_entered, a1_release) = state.enqueue_graphql_gate();
+    let (b2_entered, b2_release) = state.enqueue_graphql_gate();
+    let t0 = Utc::now();
+    let a1 = make_session_evt("as-r6-inflight-b", "k-r6-a1", "prompted", "retry", t0, true);
+    let b2 = make_session_evt(
+        "as-r6-inflight-b",
+        "k-r6-b2",
+        "prompted",
+        "continue",
+        t0 + ChronoDuration::seconds(1),
+        true,
+    );
+    let a3 = make_session_evt(
+        "as-r6-inflight-b",
+        "k-r6-a3",
+        "update",
+        "retry",
+        t0 + ChronoDuration::seconds(2),
+        true,
+    );
+
+    let sa1 = ack_svc.clone();
+    let oa1 = org.clone();
+    let a1_task = tokio::spawn(async move { sa1.handle_event(&oa1, &a1).await });
+    a1_entered.await.unwrap();
+
+    let sb2 = ack_svc.clone();
+    let ob2 = org.clone();
+    let b2_task = tokio::spawn(async move { sb2.handle_event(&ob2, &b2).await });
+    b2_entered.await.unwrap();
+
+    // Both `A#1` and `B#2` are pinned in flight (`latest_committed` is still `None`).
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &a3).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "A#3 update fallback must NOT coalesce onto A#1 while newer B#2 is admitted in flight"
+    );
+    b2_release.send(None).unwrap();
+    a1_release.send(None).unwrap();
+    assert!(matches!(
+        b2_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(matches!(
+        a1_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // 2. Failed newer same-prompt leader `P2(t2)` leaves `highest_admitted_leader_id == 2` so a
+    //    retry `U2(t2)` does NOT collapse onto older in-flight `P1(t1)`.
+    state.graphql_requests.lock().unwrap().clear();
+    let (p1_entered, p1_release) = state.enqueue_graphql_gate();
+    let (p2_entered, p2_release) = state.enqueue_graphql_gate();
+    let tf = Utc::now();
+    let p1 = make_session_evt("as-r6-failed-p2", "k-r6-p1", "prompted", "retry", tf, true);
+    let p2 = make_session_evt(
+        "as-r6-failed-p2",
+        "k-r6-p2",
+        "prompted",
+        "retry",
+        tf + ChronoDuration::seconds(1),
+        true,
+    );
+    let u2 = make_session_evt(
+        "as-r6-failed-p2",
+        "k-r6-u2",
+        "update",
+        "retry",
+        tf + ChronoDuration::seconds(1),
+        true,
+    );
+
+    let sp1 = ack_svc.clone();
+    let op1 = org.clone();
+    let p1_task = tokio::spawn(async move { sp1.handle_event(&op1, &p1).await });
+    p1_entered.await.unwrap();
+
+    let sp2 = ack_svc.clone();
+    let op2 = org.clone();
+    let p2_task = tokio::spawn(async move { sp2.handle_event(&op2, &p2).await });
+    p2_entered.await.unwrap();
+
+    // Fail `P2` so it drops out of `in_flight_prompts` while `P1` stays pinned.
+    p2_release
+        .send(Some((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "transient graphql failure".into(),
+        )))
+        .unwrap();
+    assert!(p2_task.await.unwrap().is_err());
+
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &u2).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "U2(t2) after failed P2(t2) must NOT coalesce onto older in-flight P1(t1)"
+    );
+    p1_release.send(None).unwrap();
+    assert!(matches!(
+        p1_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // 3. Exact-twin precedence for delayed `U_A(t1)` while `A#1(t1)` is still in flight AFTER
+    //    `B#2` commits: `U_A(t1)` MUST coalesce onto `A#1(t1)`, send no duplicate ack, and keep
+    //    `latest_prompts` on `B#2`.
+    state.graphql_requests.lock().unwrap().clear();
+    let (ta1_entered, ta1_release) = state.enqueue_graphql_gate();
+    let tt = Utc::now();
+    let ta1 = make_session_evt(
+        "as-r6-exact-twin",
+        "k-r6-ta1",
+        "prompted",
+        "retry",
+        tt,
+        true,
+    );
+    let tb2 = make_session_evt(
+        "as-r6-exact-twin",
+        "k-r6-tb2",
+        "prompted",
+        "continue",
+        tt + ChronoDuration::seconds(1),
+        true,
+    );
+    let ua_twin = make_session_evt("as-r6-exact-twin", "k-r6-ua", "update", "retry", tt, true);
+
+    let sta1 = ack_svc.clone();
+    let ota1 = org.clone();
+    let ta1_task = tokio::spawn(async move { sta1.handle_event(&ota1, &ta1).await });
+    ta1_entered.await.unwrap();
+
+    assert!(matches!(
+        ack_svc.handle_event(&org, &tb2).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    let sua = ack_svc.clone();
+    let oua = org.clone();
+    let ua_task = tokio::spawn(async move { sua.handle_event(&oua, &ua_twin).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        state.graphql_requests.lock().unwrap().len(),
+        2,
+        "exact twin U_A(t1) must coalesce onto still-in-flight A#1(t1) even after B#2 committed"
+    );
+
+    ta1_release.send(None).unwrap();
+    assert!(matches!(
+        ta1_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(matches!(
+        ua_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::DuplicateSuppressed { .. }
+    ));
+    // Verify `latest_prompts` still points to `continue` (not reverted to `retry`).
+    let echo_continue = make_session_evt(
+        "as-r6-exact-twin",
+        "k-r6-echo-b2",
+        "update",
+        "continue",
+        tt + ChronoDuration::seconds(3),
+        true,
+    );
+    assert!(matches!(
+        ack_svc.handle_event(&org, &echo_continue).await.unwrap(),
+        AgentSessionAckOutcome::DuplicateSuppressed { .. }
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+
+    // 4. Symmetric `completed_prompt_twins`: `P1(deploy, t1)` commits, `P2(ship, t2)` commits and
+    //    advances `latest_prompts`, then delayed `U1(deploy, t1)` arrives — suppressed without
+    //    double-acking or reverting `latest_prompts`.
+    state.graphql_requests.lock().unwrap().clear();
+    let ts1 = Utc::now();
+    let ts2 = ts1 + ChronoDuration::seconds(2);
+    let sp_1 = make_session_evt("as-r6-sym", "k-r6-sp1", "prompted", "deploy", ts1, true);
+    let sp_2 = make_session_evt("as-r6-sym", "k-r6-sp2", "prompted", "ship", ts2, true);
+    let su_1 = make_session_evt("as-r6-sym", "k-r6-su1", "update", "deploy", ts1, true);
+    let su_ship_echo = make_session_evt(
+        "as-r6-sym",
+        "k-r6-su2-echo",
+        "update",
+        "ship",
+        ts2 + ChronoDuration::seconds(1),
+        true,
+    );
+    assert!(matches!(
+        ack_svc.handle_event(&org, &sp_1).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(matches!(
+        ack_svc.handle_event(&org, &sp_2).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &su_1).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "delayed update twin U1(t1) after P1(t1) and P2(t2) must suppress via completed_prompt_twins"
+    );
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &su_ship_echo).await.unwrap(),
+            AgentSessionAckOutcome::DuplicateSuppressed { .. }
+        ),
+        "latest_prompts must remain on `ship` after suppressing delayed U1"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
+
+    // 5. Missing `updatedAt` (`has_updated_at == false`, falling back to immutable `createdAt`):
+    //    must NOT poison twin caches or falsely coalesce in-flight `prompted` turns on `A -> B -> A`.
+    state.graphql_requests.lock().unwrap().clear();
+    let t_static = Utc::now();
+    let nu1 = make_session_evt(
+        "as-r6-no-upd",
+        "k-r6-nu1",
+        "update",
+        "retry",
+        t_static,
+        false,
+    );
+    let np2 = make_session_evt(
+        "as-r6-no-upd",
+        "k-r6-np2",
+        "prompted",
+        "continue",
+        t_static,
+        false,
+    );
+    let np3 = make_session_evt(
+        "as-r6-no-upd",
+        "k-r6-np3",
+        "prompted",
+        "retry",
+        t_static,
+        false,
+    );
+    assert!(matches!(
+        ack_svc.handle_event(&org, &nu1).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(matches!(
+        ack_svc.handle_event(&org, &np2).await.unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &np3).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "missing updatedAt fallback to static createdAt must not falsely suppress A -> B -> A"
+    );
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+
+    // Also verify in-flight non-authoritative `updatedAt` does not falsely coalesce `P2` onto `U1`.
+    state.graphql_requests.lock().unwrap().clear();
+    let (nu_in_entered, nu_in_release) = state.enqueue_graphql_gate();
+    let nu_in = make_session_evt(
+        "as-r6-no-upd-inflight",
+        "k-r6-nui1",
+        "update",
+        "retry",
+        t_static,
+        false,
+    );
+    let np_in = make_session_evt(
+        "as-r6-no-upd-inflight",
+        "k-r6-npi2",
+        "prompted",
+        "retry",
+        t_static,
+        false,
+    );
+    let snu = ack_svc.clone();
+    let onu = org.clone();
+    let nu_task = tokio::spawn(async move { snu.handle_event(&onu, &nu_in).await });
+    nu_in_entered.await.unwrap();
+
+    assert!(
+        matches!(
+            ack_svc.handle_event(&org, &np_in).await.unwrap(),
+            AgentSessionAckOutcome::Acked(_)
+        ),
+        "prompted with has_updated_at=false must not coalesce onto in-flight update with static createdAt"
+    );
+    nu_in_release.send(None).unwrap();
+    assert!(matches!(
+        nu_task.await.unwrap().unwrap(),
+        AgentSessionAckOutcome::Acked(_)
+    ));
+    assert_eq!(state.graphql_requests.lock().unwrap().len(), 2);
 }

@@ -133,20 +133,29 @@ pub enum AgentSessionAckOutcome {
 }
 
 #[derive(Clone, Copy)]
-struct LatestSessionPromptEntry {
+struct CommittedPrompt {
     prompt_hash: [u8; 32],
     leader_id: u64,
+    committed_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct SessionPromptState {
+    highest_admitted_leader_id: u64,
+    latest_committed: Option<CommittedPrompt>,
     seen_at: Instant,
     seq: u64,
 }
 
-/// Bounded cache storing ONLY the most recently acknowledged prompt hash per `(org_id, session_id)`
-/// so unchanged persisted prompts on `agentSessionUpdated` echoes are suppressed while legitimate
-/// `A -> B -> A` prompt sequences within the TTL still ack normally.
+/// Bounded per-session cache storing:
+/// - `highest_admitted_leader_id` (monotonic watermark across admitted prompt leaders, including
+///   in-flight or failed turns, so newer turns never collapse onto a superseded in-flight leader),
+/// - `latest_committed` (most recently acknowledged prompt hash, suppressing `agentSessionUpdated`
+///   echoes while allowing legitimate `A -> B -> A` prompt sequences within the TTL).
 struct LatestSessionPromptCache {
     max_entries: usize,
     ttl: Duration,
-    entries: HashMap<String, LatestSessionPromptEntry>,
+    entries: HashMap<String, SessionPromptState>,
     order: VecDeque<(String, u64)>,
     next_seq: u64,
 }
@@ -169,24 +178,54 @@ impl LatestSessionPromptCache {
         now: Instant,
     ) -> bool {
         self.evict_expired(now);
-        self.entries.get(session_key).is_some_and(|entry| {
-            entry.prompt_hash == prompt_hash
-                && now.saturating_duration_since(entry.seen_at) < self.ttl
-        })
+        self.entries
+            .get(session_key)
+            .and_then(|entry| entry.latest_committed)
+            .is_some_and(|committed| {
+                committed.prompt_hash == prompt_hash
+                    && now.saturating_duration_since(committed.committed_at) < self.ttl
+            })
     }
 
-    fn latest_leader_id(&mut self, session_key: &str, now: Instant) -> Option<u64> {
+    fn highest_admitted_leader_id(&mut self, session_key: &str, now: Instant) -> Option<u64> {
         self.evict_expired(now);
         self.entries
             .get(session_key)
             .filter(|entry| now.saturating_duration_since(entry.seen_at) < self.ttl)
-            .map(|entry| entry.leader_id)
+            .map(|entry| entry.highest_admitted_leader_id)
+    }
+
+    /// Advances the per-session admitted-leader watermark without rolling back on failure/drop so
+    /// neither an in-flight newer turn nor a failed newer turn allows a later `update` fallback to
+    /// collapse onto an older in-flight leader.
+    fn record_admitted(&mut self, session_key: String, leader_id: u64, now: Instant) {
+        self.evict_expired(now);
+        if self.max_entries == 0 {
+            return;
+        }
+        let existing_live = self
+            .entries
+            .get(&session_key)
+            .copied()
+            .filter(|entry| now.saturating_duration_since(entry.seen_at) < self.ttl);
+        let highest_admitted_leader_id = existing_live.map_or(leader_id, |entry| {
+            entry.highest_admitted_leader_id.max(leader_id)
+        });
+        let latest_committed = existing_live
+            .and_then(|entry| entry.latest_committed)
+            .filter(|committed| now.saturating_duration_since(committed.committed_at) < self.ttl);
+        self.upsert_entry(
+            session_key,
+            highest_admitted_leader_id,
+            latest_committed,
+            now,
+        );
     }
 
     /// Updates the latest acknowledged prompt hash for `session_key` only if `leader_id` is at
-    /// least as recent as the currently stored entry, preventing out-of-order concurrent ack
-    /// completions from reverting `latest_prompts` to an older prompt.
-    fn set_latest(
+    /// least as recent as the currently committed entry, preventing out-of-order concurrent ack
+    /// completions from reverting `latest_committed` to an older prompt.
+    fn record_committed(
         &mut self,
         session_key: String,
         prompt_hash: [u8; 32],
@@ -197,12 +236,40 @@ impl LatestSessionPromptCache {
         if self.max_entries == 0 {
             return;
         }
-        if let Some(existing) = self.entries.get(&session_key)
-            && now.saturating_duration_since(existing.seen_at) < self.ttl
-            && existing.leader_id > leader_id
-        {
-            return;
-        }
+        let existing_live = self
+            .entries
+            .get(&session_key)
+            .copied()
+            .filter(|entry| now.saturating_duration_since(entry.seen_at) < self.ttl);
+        let highest_admitted_leader_id = existing_live.map_or(leader_id, |entry| {
+            entry.highest_admitted_leader_id.max(leader_id)
+        });
+        let existing_committed = existing_live
+            .and_then(|entry| entry.latest_committed)
+            .filter(|committed| now.saturating_duration_since(committed.committed_at) < self.ttl);
+        let latest_committed = match existing_committed {
+            Some(prev) if prev.leader_id > leader_id => Some(prev),
+            _ => Some(CommittedPrompt {
+                prompt_hash,
+                leader_id,
+                committed_at: now,
+            }),
+        };
+        self.upsert_entry(
+            session_key,
+            highest_admitted_leader_id,
+            latest_committed,
+            now,
+        );
+    }
+
+    fn upsert_entry(
+        &mut self,
+        session_key: String,
+        highest_admitted_leader_id: u64,
+        latest_committed: Option<CommittedPrompt>,
+        now: Instant,
+    ) {
         if !self.entries.contains_key(&session_key) {
             while self.entries.len() >= self.max_entries {
                 let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
@@ -221,9 +288,9 @@ impl LatestSessionPromptCache {
         let seq = self.next_seq;
         self.entries.insert(
             session_key.clone(),
-            LatestSessionPromptEntry {
-                prompt_hash,
-                leader_id,
+            SessionPromptState {
+                highest_admitted_leader_id,
+                latest_committed,
                 seen_at: now,
                 seq,
             },
@@ -256,6 +323,7 @@ impl LatestSessionPromptCache {
 struct InFlightPromptLeader {
     leader_id: u64,
     updated_at: DateTime<Utc>,
+    has_authoritative_updated_at: bool,
     from_update_fallback: bool,
     rx: watch::Receiver<Option<bool>>,
 }
@@ -265,6 +333,7 @@ type InFlightPromptMap = HashMap<(String, [u8; 32]), Vec<InFlightPromptLeader>>;
 struct AckDedupeState {
     completed: DedupeCache,
     completed_update_twins: DedupeCache,
+    completed_prompt_twins: DedupeCache,
     latest_prompts: LatestSessionPromptCache,
     in_flight: HashMap<String, watch::Receiver<Option<bool>>>,
     in_flight_prompts: InFlightPromptMap,
@@ -293,6 +362,7 @@ struct InFlightGuard {
     session_key: String,
     prompt_hash: Option<[u8; 32]>,
     event_updated_at: DateTime<Utc>,
+    has_authoritative_updated_at: bool,
     from_update_fallback: bool,
     leader_id: u64,
     tx: Option<watch::Sender<Option<bool>>>,
@@ -312,18 +382,20 @@ impl InFlightGuard {
                         guard.in_flight_prompts.remove(&pkey);
                     }
                 }
-                guard.latest_prompts.set_latest(
+                guard.latest_prompts.record_committed(
                     self.session_key.clone(),
                     hash,
                     self.leader_id,
                     Instant::now(),
                 );
-                if self.from_update_fallback {
-                    guard.completed_update_twins.record(dual_stream_twin_key(
-                        &self.session_key,
-                        hash,
-                        self.event_updated_at,
-                    ));
+                if self.has_authoritative_updated_at {
+                    let twin_key =
+                        dual_stream_twin_key(&self.session_key, hash, self.event_updated_at);
+                    if self.from_update_fallback {
+                        guard.completed_update_twins.record(twin_key);
+                    } else {
+                        guard.completed_prompt_twins.record(twin_key);
+                    }
                 }
             }
             guard.completed.record(self.event_key.clone());
@@ -388,6 +460,10 @@ impl AgentSessionAckService {
         let dedupe = Arc::new(Mutex::new(AckDedupeState {
             completed: DedupeCache::new(config.ack_dedupe_capacity, config.ack_dedupe_ttl),
             completed_update_twins: DedupeCache::new(
+                config.ack_dedupe_capacity,
+                config.ack_dedupe_ttl,
+            ),
+            completed_prompt_twins: DedupeCache::new(
                 config.ack_dedupe_capacity,
                 config.ack_dedupe_ttl,
             ),
@@ -511,6 +587,13 @@ impl AgentSessionAckService {
 
         let is_update_fallback =
             !is_create_action(&event.action) && !is_prompted_action(&event.action);
+        // Require an authoritative server `updatedAt` timestamp before keying or matching
+        // dual-stream twins by `updated_at`, so payloads that omit `updatedAt` and fall back to
+        // immutable `createdAt` never falsely suppress later `A -> B -> A` turns. Creation events
+        // may still participate when `has_server_timestamp` is true because `createdAt == updatedAt`
+        // at creation time (and the paired `update` side still requires `has_updated_at`).
+        let has_authoritative_updated_at =
+            event.has_server_timestamp && (event.has_updated_at || is_create_action(&event.action));
         let session_key = format!("{org_id}:{session_id}");
         let prompt_hash = snapshot
             .prompt_body
@@ -526,6 +609,7 @@ impl AgentSessionAckService {
                 &session_key,
                 prompt_hash,
                 event.updated_at,
+                has_authoritative_updated_at,
                 is_update_fallback,
             ) {
                 LeadershipAcquisition::Acquired(guard) => break guard,
@@ -654,6 +738,7 @@ impl AgentSessionAckService {
         session_key: &str,
         prompt_hash: Option<[u8; 32]>,
         event_updated_at: DateTime<Utc>,
+        has_authoritative_updated_at: bool,
         is_update_fallback: bool,
     ) -> LeadershipAcquisition {
         let mut guard = self.dedupe.lock().expect("lock poisoned");
@@ -661,23 +746,29 @@ impl AgentSessionAckService {
         if guard.completed.contains_at(event_key, now) {
             return LeadershipAcquisition::AlreadyCompleted;
         }
-        // For `update`/`updated` fallback events, suppress re-acks when the session's most
-        // recently acknowledged prompt matches this event's prompt (allowing `A -> B -> A` while
-        // suppressing `updatedAt` echoes carrying the unchanged persisted prompt).
-        // Conversely, for a trailing `created`/`prompted` event arriving after an `update`
-        // fallback already committed for the exact same `(session_key, prompt_hash, updated_at)`
-        // (even if a newer turn has since advanced `latest_prompts`), suppress the dual-stream
-        // duplicate and record `event_key` in `completed`.
+        // Symmetric dual-stream and echo suppression for already-committed turns:
+        // - For `update`/`updated` fallback events: suppress if `latest_prompts` still matches
+        //   this prompt (allowing `A -> B -> A` while suppressing `updatedAt` echoes), OR if a
+        //   non-fallback `created`/`prompted` twin already committed for the exact same
+        //   authoritative `(session_key, prompt_hash, updated_at)` (even after `latest_prompts`
+        //   has moved on to a newer turn).
+        // - For `created`/`prompted` events: suppress if an `update` fallback twin already
+        //   committed for the exact same authoritative `(session_key, prompt_hash, updated_at)`.
         if let Some(hash) = prompt_hash {
             if is_update_fallback {
-                if guard
-                    .latest_prompts
-                    .matches_update_echo(session_key, hash, now)
+                let matched_prompt_twin = has_authoritative_updated_at && {
+                    let twin_key = dual_stream_twin_key(session_key, hash, event_updated_at);
+                    guard.completed_prompt_twins.contains_at(&twin_key, now)
+                };
+                if matched_prompt_twin
+                    || guard
+                        .latest_prompts
+                        .matches_update_echo(session_key, hash, now)
                 {
                     guard.completed.record(event_key.to_string());
                     return LeadershipAcquisition::AlreadyCompleted;
                 }
-            } else {
+            } else if has_authoritative_updated_at {
                 let twin_key = dual_stream_twin_key(session_key, hash, event_updated_at);
                 if guard.completed_update_twins.contains_at(&twin_key, now) {
                     guard.completed.record(event_key.to_string());
@@ -690,29 +781,52 @@ impl AgentSessionAckService {
         }
         // Scope in-flight prompt coalescing strictly to dual-stream duplicates across all active
         // leaders for `(session_key, prompt_hash)`:
-        // - `is_update_fallback` coalesces only onto a non-superseded active leader (so an `A ->
-        //   B -> A` update fallback never collapses onto an older in-flight `A#1` once `B#2` has
-        //   committed to `latest_prompts`).
-        // - a trailing `created`/`prompted` coalesces only onto an active `update`-fallback leader
-        //   with the exact same `updated_at`.
+        // - `is_update_fallback` first checks for an exact authoritative `updated_at` match on a
+        //   non-fallback active twin (so a delayed dual-stream `update` twin always coalesces onto
+        //   its still-in-flight `created`/`prompted` twin even if a newer turn has already been
+        //   admitted or committed). Otherwise it coalesces onto an active leader ONLY when no
+        //   newer prompt leader has been admitted for this session (`highest_admitted <= leader_id`).
+        // - A trailing `created`/`prompted` coalesces only onto an active `update`-fallback leader
+        //   with the exact same authoritative `updated_at`.
         if let Some(hash) = prompt_hash {
-            let latest_leader_id = if is_update_fallback {
-                guard.latest_prompts.latest_leader_id(session_key, now)
+            let highest_admitted = if is_update_fallback {
+                guard
+                    .latest_prompts
+                    .highest_admitted_leader_id(session_key, now)
             } else {
                 None
             };
             if let Some(leaders) = guard
                 .in_flight_prompts
                 .get(&(session_key.to_string(), hash))
-                && let Some(matched) = leaders.iter().rev().find(|leader| {
-                    if is_update_fallback {
-                        latest_leader_id.is_none_or(|latest_id| latest_id <= leader.leader_id)
-                    } else {
-                        leader.from_update_fallback && leader.updated_at == event_updated_at
-                    }
-                })
             {
-                return LeadershipAcquisition::WaitForLeader(matched.rx.clone());
+                let matched = if is_update_fallback {
+                    let exact_twin = if has_authoritative_updated_at {
+                        leaders.iter().rev().find(|leader| {
+                            !leader.from_update_fallback
+                                && leader.has_authoritative_updated_at
+                                && leader.updated_at == event_updated_at
+                        })
+                    } else {
+                        None
+                    };
+                    exact_twin.or_else(|| {
+                        leaders.iter().rev().find(|leader| {
+                            highest_admitted.is_none_or(|highest_id| highest_id <= leader.leader_id)
+                        })
+                    })
+                } else if has_authoritative_updated_at {
+                    leaders.iter().rev().find(|leader| {
+                        leader.from_update_fallback
+                            && leader.has_authoritative_updated_at
+                            && leader.updated_at == event_updated_at
+                    })
+                } else {
+                    None
+                };
+                if let Some(leader) = matched {
+                    return LeadershipAcquisition::WaitForLeader(leader.rx.clone());
+                }
             }
         }
         guard.next_leader_id = guard.next_leader_id.saturating_add(1);
@@ -721,12 +835,16 @@ impl AgentSessionAckService {
         guard.in_flight.insert(event_key.to_string(), rx.clone());
         if let Some(hash) = prompt_hash {
             guard
+                .latest_prompts
+                .record_admitted(session_key.to_string(), leader_id, now);
+            guard
                 .in_flight_prompts
                 .entry((session_key.to_string(), hash))
                 .or_default()
                 .push(InFlightPromptLeader {
                     leader_id,
                     updated_at: event_updated_at,
+                    has_authoritative_updated_at,
                     from_update_fallback: is_update_fallback,
                     rx,
                 });
@@ -737,6 +855,7 @@ impl AgentSessionAckService {
             session_key: session_key.to_string(),
             prompt_hash,
             event_updated_at,
+            has_authoritative_updated_at,
             from_update_fallback: is_update_fallback,
             leader_id,
             tx: Some(tx),
