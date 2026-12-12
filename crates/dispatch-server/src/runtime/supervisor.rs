@@ -113,6 +113,10 @@ pub struct SupervisorStopOutcome {
     pub scope: StopScope,
     pub target_id: String,
     pub confirmed_cancelled: Vec<ExecutionId>,
+    /// Executions that had already terminated naturally (`Completed` or `Failed`) before
+    /// cancellation took effect, preserved rather than reported as cancelled.
+    #[serde(default)]
+    pub already_terminal: Vec<(ExecutionId, TerminalOutcome)>,
     pub entered_unknown_hold: Vec<ExecutionId>,
     pub already_held_unknown: Vec<ExecutionId>,
 }

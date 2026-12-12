@@ -624,10 +624,23 @@ fn probe_verified_cancelling_group(record: &PersistedProcessRecord) -> RestartPr
     }
 }
 
-fn force_kill_managed_entry(entry: &ManagedEntry, pid: &str) -> ForceKillResult {
+struct ForceKillTombstoneCtx<'a> {
+    state_file_lock: &'a StdMutex<()>,
+    state_dir: &'a Path,
+    clock: &'a Arc<dyn RuntimeClock>,
+}
+
+fn force_kill_managed_entry(
+    entry: &ManagedEntry,
+    pid: &str,
+    tombstone_ctx: Option<ForceKillTombstoneCtx<'_>>,
+) -> ForceKillResult {
     entry.close_stdin();
     let pgid = entry.pgid;
     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+    // Mark cancellation requested while holding `entry.child` before signalling `SIGKILL` so a
+    // concurrent `probe_status` can never misclassify a force-killed child as a natural exit.
+    entry.cancel_requested.store(true, Ordering::SeqCst);
 
     let _ = signal_process_group(pgid, "KILL");
     let _ = child.kill();
@@ -664,6 +677,18 @@ fn force_kill_managed_entry(entry: &ManagedEntry, pid: &str) -> ForceKillResult 
         };
 
         if leader_reaped && !group_alive {
+            // Persist the `"exited_cancelled"` tombstone while still holding `entry.child`
+            // (preserving the strict `entry.child -> state_file_lock` invariant across all
+            // live-child exit paths).
+            if let Some(ctx) = tombstone_ctx {
+                mark_process_state_exited(
+                    ctx.state_file_lock,
+                    ctx.state_dir,
+                    pid,
+                    "exited_cancelled",
+                    ctx.clock.now_utc(),
+                );
+            }
             return ForceKillResult::ConfirmedKilled {
                 detail: Some(leader_detail),
             };
@@ -902,7 +927,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 // Fail closed: if restart-recovery state cannot be durably persisted, terminate
                 // the spawned process group before returning. Only drop tracking if termination
                 // is confirmed; otherwise return `AmbiguousLaunch`.
-                match force_kill_managed_entry(&entry, &pid_key) {
+                match force_kill_managed_entry(&entry, &pid_key, None) {
                     ForceKillResult::ConfirmedKilled { .. } => {
                         children
                             .lock()
@@ -1204,9 +1229,18 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         detail: Some(format!("exited with {status}")),
                                     });
                                 }
-                                Some(true) | None => {
-                                    // Descendants still alive or group probe failed: fall through
-                                    // and signal SIGTERM to the process group.
+                                Some(true) => {
+                                    // Descendants still alive: fall through and signal SIGTERM to
+                                    // the process group.
+                                }
+                                None => {
+                                    // Group probe failed: do not mutate `cancel_requested` on an
+                                    // already-exited leader before returning `ProbeFailed`.
+                                    return Ok(GracefulCancelResult::ProbeFailed {
+                                        reason: format!(
+                                            "failed to verify process group {pgid} exit for `{pid}`"
+                                        ),
+                                    });
                                 }
                             }
                         }
@@ -1220,24 +1254,34 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     // Mark cancellation requested while holding `entry.child` so subsequent
                     // `probe_status` calls classify exits during the grace period as
                     // `exited_cancelled` rather than natural `Completed`.
-                    entry.cancel_requested.store(true, Ordering::SeqCst);
+                    let prev_cancel_requested = entry.cancel_requested.swap(true, Ordering::SeqCst);
+                    drop(child);
+
+                    // Best-effort non-blocking ACP cancel frame over decoupled stdin channel;
+                    // never holds the child lock and never blocks issuing SIGTERM to `-pgid`.
+                    let msg = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "reason": reason_owned },
+                    });
+                    let stdin_sent = entry.try_send_stdin(msg.to_string()).is_ok();
+
+                    return match signal_process_group(pgid, "TERM") {
+                        Some(_) => Ok(GracefulCancelResult::Signalled),
+                        None => {
+                            // Restore `cancel_requested` only when neither the ACP cancel frame
+                            // nor `SIGTERM` was delivered (and no prior cancel had already been
+                            // requested) so a subsequent natural exit is not misclassified.
+                            if !stdin_sent && !prev_cancel_requested {
+                                let _child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                                entry.cancel_requested.store(false, Ordering::SeqCst);
+                            }
+                            Ok(GracefulCancelResult::ProbeFailed {
+                                reason: format!("failed to send SIGTERM to process group {pgid}"),
+                            })
+                        }
+                    };
                 }
-
-                // Best-effort non-blocking ACP cancel frame over decoupled stdin channel; never
-                // holds the child lock and never blocks issuing SIGTERM to `-pgid`.
-                let msg = json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "reason": reason_owned },
-                });
-                let _ = entry.try_send_stdin(msg.to_string());
-
-                return match signal_process_group(pgid, "TERM") {
-                    Some(_) => Ok(GracefulCancelResult::Signalled),
-                    None => Ok(GracefulCancelResult::ProbeFailed {
-                        reason: format!("failed to send SIGTERM to process group {pgid}"),
-                    }),
-                };
             }
 
             // Coordinator restart recovery path: signal persisted process group if start_ticks match.
@@ -1329,19 +1373,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
 
         let result = tokio::task::spawn_blocking(move || {
             if let Some(entry) = entry {
-                let res = force_kill_managed_entry(&entry, &pid);
+                let tombstone_ctx = state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                    state_file_lock: &state_file_lock,
+                    state_dir: dir,
+                    clock: &clock,
+                });
+                let res = force_kill_managed_entry(&entry, &pid, tombstone_ctx);
                 if matches!(res, ForceKillResult::ConfirmedKilled { .. }) {
-                    // Write tombstone BEFORE removing from `children`, serialized under
-                    // `state_file_lock` inside `spawn_blocking`.
-                    if let Some(ref dir) = state_dir {
-                        mark_process_state_exited(
-                            &state_file_lock,
-                            dir,
-                            &pid,
-                            "exited_cancelled",
-                            clock.now_utc(),
-                        );
-                    }
                     entry.close_stdin();
                     transport_map
                         .lock()

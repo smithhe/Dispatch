@@ -35,6 +35,18 @@ fn outcome_to_terminal(outcome: ExecutionOutcome) -> Option<TerminalOutcome> {
     }
 }
 
+fn terminal_to_stop_verification(
+    outcome: TerminalOutcome,
+    detail: Option<String>,
+) -> RuntimeStopVerification {
+    match outcome {
+        TerminalOutcome::Completed | TerminalOutcome::Failed => {
+            RuntimeStopVerification::AlreadyTerminal { outcome, detail }
+        }
+        TerminalOutcome::Cancelled => RuntimeStopVerification::ConfirmedStopped { detail },
+    }
+}
+
 fn non_empty_trimmed(opt: Option<String>, fallback: &str) -> String {
     opt.and_then(|s| {
         let trimmed = s.trim();
@@ -989,6 +1001,7 @@ impl ExecutionSupervisor {
 
         let now = self.clock.now_utc();
         let mut confirmed_cancelled = Vec::new();
+        let mut already_terminal = Vec::new();
         let mut entered_unknown_hold = Vec::new();
 
         // Always iterate every affected execution without short-circuiting so a single error
@@ -998,10 +1011,18 @@ impl ExecutionSupervisor {
                 .finalize_cancelling_execution(&exec_id, control.reason(), now)
                 .await
             {
-                Ok(verification) if verification.is_confirmed_stopped() => {
-                    confirmed_cancelled.push(exec_id);
-                }
-                Ok(_) | Err(_) => {
+                Ok(verification) => match verification.confirmed_terminal_outcome() {
+                    Some(TerminalOutcome::Cancelled) => {
+                        confirmed_cancelled.push(exec_id);
+                    }
+                    Some(natural @ (TerminalOutcome::Completed | TerminalOutcome::Failed)) => {
+                        already_terminal.push((exec_id, natural));
+                    }
+                    None => {
+                        entered_unknown_hold.push(exec_id);
+                    }
+                },
+                Err(_) => {
                     entered_unknown_hold.push(exec_id);
                 }
             }
@@ -1011,6 +1032,7 @@ impl ExecutionSupervisor {
             scope: control.scope(),
             target_id,
             confirmed_cancelled,
+            already_terminal,
             entered_unknown_hold,
             already_held_unknown: report.held_in_unknown,
         })
@@ -1030,13 +1052,21 @@ impl ExecutionSupervisor {
                 .execution(execution_id)
                 .map(ExecutionRecord::outcome);
             match outcome {
-                Some(
-                    ExecutionOutcome::Completed
-                    | ExecutionOutcome::Failed
-                    | ExecutionOutcome::Cancelled,
-                ) => {
+                Some(ExecutionOutcome::Completed) => {
+                    return Ok(RuntimeStopVerification::AlreadyTerminal {
+                        outcome: TerminalOutcome::Completed,
+                        detail: Some("execution already completed".to_string()),
+                    });
+                }
+                Some(ExecutionOutcome::Failed) => {
+                    return Ok(RuntimeStopVerification::AlreadyTerminal {
+                        outcome: TerminalOutcome::Failed,
+                        detail: Some("execution already failed".to_string()),
+                    });
+                }
+                Some(ExecutionOutcome::Cancelled) => {
                     return Ok(RuntimeStopVerification::ConfirmedStopped {
-                        detail: Some("execution already terminal".to_string()),
+                        detail: Some("execution already cancelled".to_string()),
                     });
                 }
                 Some(ExecutionOutcome::Running) => {
@@ -1199,19 +1229,30 @@ impl ExecutionSupervisor {
             self.account_or_enqueue_active_time(execution_id, effective_now)
                 .await;
 
+            enum CancelCandidate {
+                Ready(Box<(ExecutionRecord, ExecutionRecord)>),
+                AlreadyFinalized(TerminalOutcome),
+                Missing,
+            }
+
             let candidate = {
                 let mut state = self.state.lock().await;
                 let current_rec = state.locks.execution(execution_id).cloned();
                 match current_rec.as_ref().map(ExecutionRecord::outcome) {
-                    Some(
-                        ExecutionOutcome::Completed
-                        | ExecutionOutcome::Failed
-                        | ExecutionOutcome::Cancelled,
-                    ) => {
-                        // Concurrent completion/cancellation already finalized this run idempotently.
+                    Some(ExecutionOutcome::Completed) => {
                         state.sessions.remove(execution_id);
                         state.idempotency_to_exec.retain(|_, id| id != execution_id);
-                        None
+                        CancelCandidate::AlreadyFinalized(TerminalOutcome::Completed)
+                    }
+                    Some(ExecutionOutcome::Failed) => {
+                        state.sessions.remove(execution_id);
+                        state.idempotency_to_exec.retain(|_, id| id != execution_id);
+                        CancelCandidate::AlreadyFinalized(TerminalOutcome::Failed)
+                    }
+                    Some(ExecutionOutcome::Cancelled) => {
+                        state.sessions.remove(execution_id);
+                        state.idempotency_to_exec.retain(|_, id| id != execution_id);
+                        CancelCandidate::AlreadyFinalized(TerminalOutcome::Cancelled)
                     }
                     Some(ExecutionOutcome::UnknownHold) => {
                         let cur = current_rec.unwrap();
@@ -1220,20 +1261,27 @@ impl ExecutionSupervisor {
                             target_outcome,
                             Some(note.clone()),
                         )?;
-                        Some((cur, cand))
+                        CancelCandidate::Ready(Box::new((cur, cand)))
                     }
                     Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
                         let cur = current_rec.unwrap();
                         let cand = build_terminal_candidate_record(&cur, target_outcome, None)?;
-                        Some((cur, cand))
+                        CancelCandidate::Ready(Box::new((cur, cand)))
                     }
-                    None => None,
+                    None => CancelCandidate::Missing,
                 }
             };
 
-            let Some((current_rec, candidate_rec)) = candidate else {
-                let _ = self.store.delete_runtime_session(execution_id).await;
-                return Ok(verification);
+            let (current_rec, candidate_rec) = match candidate {
+                CancelCandidate::Ready(pair) => *pair,
+                CancelCandidate::AlreadyFinalized(existing_terminal) => {
+                    let _ = self.store.delete_runtime_session(execution_id).await;
+                    return Ok(terminal_to_stop_verification(existing_terminal, Some(note)));
+                }
+                CancelCandidate::Missing => {
+                    let _ = self.store.delete_runtime_session(execution_id).await;
+                    return Ok(terminal_to_stop_verification(target_outcome, Some(note)));
+                }
             };
 
             // Persist terminal transition FIRST (self-healing if an earlier UnknownHold write
@@ -1306,7 +1354,7 @@ impl ExecutionSupervisor {
                         state.emit(SupervisorEvent::ExecutionReconciled {
                             execution_id: execution_id.clone(),
                             outcome: effective_terminal,
-                            note,
+                            note: note.clone(),
                         });
                         state.locks.execution(execution_id).cloned()
                     }
@@ -1343,7 +1391,10 @@ impl ExecutionSupervisor {
                     .await;
             }
             let _ = self.store.delete_runtime_session(execution_id).await;
-            return Ok(verification);
+            return Ok(terminal_to_stop_verification(
+                effective_terminal,
+                Some(note),
+            ));
         }
 
         // Account active time for unconfirmed stops without billing past any already-cached

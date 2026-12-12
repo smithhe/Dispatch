@@ -5825,4 +5825,49 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
         ExecutionOutcome::Cancelled
     );
     assert!(!trap_tombstone.exists());
+
+    // 4) When DB is healthy, `stop_ticket` on an unpolled natural exit reports the execution in
+    //    `SupervisorStopOutcome::already_terminal` (NOT `confirmed_cancelled`) with `Completed`!
+    let sub_ok = domain.subtask("ticket-r9-no-resurrect");
+    let exec_ok = ExecutionId::new("exec-r9-no-resurrect").unwrap();
+    let r_ok = sup_fast
+        .launch_execution(
+            &sub_ok,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_ok.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_ok.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Healthy stop on unpolled natural exit",
+            ),
+        )
+        .await
+        .unwrap();
+    let ok_tombstone = state_dir
+        .path()
+        .join(format!("{}.json", r_ok.handle.session_id));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let stop_ok = sup_fast
+        .stop_ticket(&domain.org_id, sub_ok.ticket_id(), "stop natural completed")
+        .await
+        .unwrap();
+    assert!(
+        stop_ok.confirmed_cancelled.is_empty(),
+        "naturally completed run must not be reported in confirmed_cancelled"
+    );
+    assert_eq!(
+        stop_ok.already_terminal,
+        vec![(exec_ok.clone(), TerminalOutcome::Completed)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_ok).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert!(!ok_tombstone.exists());
 }
