@@ -5633,41 +5633,46 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
 // ---------------------------------------------------------------------------
 
 /// Deterministically waits (up to 2s) for the OS leader process recorded in `state_file` to exit
-/// without calling `probe_status`, avoiding fixed-sleep flakes under heavy CI CPU load.
+/// without calling `probe_status`, failing loudly on timeout rather than silently racing into
+/// `stop_ticket` while the worker is still running.
 async fn wait_for_persisted_leader_exit(state_file: &std::path::Path) {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(bytes) = std::fs::read(state_file)
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(pid) = val.get("leader_pid").and_then(serde_json::Value::as_u64)
-        {
-            let stat_path = format!("/proc/{pid}/stat");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                match std::fs::read_to_string(&stat_path) {
-                    Err(_) => return,
-                    Ok(stat) => {
-                        let state = stat
-                            .rfind(')')
-                            .and_then(|idx| stat.get(idx + 2..))
-                            .and_then(|rest| rest.chars().next());
-                        if matches!(state, Some('Z' | 'X' | 'x')) {
-                            return;
-                        }
+        let bytes = std::fs::read(state_file).expect("persisted process state file must exist");
+        let val: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("persisted process state must be valid JSON");
+        let pid = val
+            .get("leader_pid")
+            .and_then(serde_json::Value::as_u64)
+            .expect("persisted process state must include leader_pid");
+        let stat_path = format!("/proc/{pid}/stat");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::read_to_string(&stat_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => {}
+                Ok(stat) => {
+                    let state = stat
+                        .rfind(')')
+                        .and_then(|idx| stat.get(idx + 2..))
+                        .and_then(|rest| rest.chars().next());
+                    if matches!(state, Some('Z' | 'X' | 'x')) {
+                        return;
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "persisted leader PID {pid} did not exit within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = state_file;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    tokio::time::sleep(Duration::from_millis(250)).await;
 }
 
 #[tokio::test]

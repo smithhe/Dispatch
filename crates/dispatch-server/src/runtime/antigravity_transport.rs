@@ -1196,8 +1196,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 let pgid = entry.pgid;
                 {
                     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut leader_exited = false;
                     match child.try_wait() {
                         Ok(Some(status)) => {
+                            leader_exited = true;
                             match signal_process_group(pgid, "0") {
                                 Some(false) => {
                                     let already_cancelled =
@@ -1253,14 +1255,19 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     }
                     // Hold `entry.child` across the non-blocking ACP cancel frame (`stdin_tx` leaf
                     // lock) and `SIGTERM` dispatch so `cancel_requested` is set atomically iff
-                    // cancellation was actually delivered, eliminating rollback, `probe_status`,
-                    // and `Signalled`/`cancel_requested` split-brain races.
-                    let msg = json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": { "reason": reason_owned },
-                    });
-                    let stdin_sent = entry.try_send_stdin(msg.to_string()).is_ok();
+                    // cancellation was actually delivered. Skip stdin delivery when the leader
+                    // was already reaped so a parked writer channel cannot falsely report
+                    // `stdin_sent == true` on a dead leader.
+                    let stdin_sent = if !leader_exited {
+                        let msg = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": { "reason": reason_owned },
+                        });
+                        entry.try_send_stdin(msg.to_string()).is_ok()
+                    } else {
+                        false
+                    };
                     let term_result = signal_process_group(pgid, "TERM");
                     if stdin_sent || term_result == Some(true) {
                         entry.cancel_requested.store(true, Ordering::SeqCst);
@@ -1273,47 +1280,60 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         };
                     }
 
-                    // Neither ACP cancel frame nor SIGTERM was delivered. When `SIGTERM` returned
-                    // `Some(false)` (e.g., process group exited between `kill -0` and `kill -TERM`),
-                    // re-verify exit under `entry.child` instead of returning `Signalled` with
-                    // `cancel_requested == false`.
-                    if term_result == Some(false)
-                        && let Ok(Some(status)) = child.try_wait()
-                        && signal_process_group(pgid, "0") == Some(false)
-                    {
-                        let already_cancelled = entry.cancel_requested.load(Ordering::SeqCst);
-                        let (tombstone_label, outcome) = if already_cancelled {
-                            ("exited_cancelled", TerminalOutcome::Cancelled)
-                        } else if status.success() {
-                            ("exited_success", TerminalOutcome::Completed)
-                        } else {
-                            ("exited_failure", TerminalOutcome::Failed)
-                        };
-                        if let Some(ref dir) = state_dir {
-                            mark_process_state_exited(
-                                &state_file_lock,
-                                dir,
-                                &pid,
-                                tombstone_label,
-                                clock.now_utc(),
-                            );
+                    // Neither ACP cancel frame nor `SIGTERM` was delivered.
+                    match term_result {
+                        Some(false) => {
+                            // Re-check whether the process group finished exiting between
+                            // `try_wait`/`kill -0` and `kill -TERM` so natural exits are
+                            // preserved immediately.
+                            if let Ok(Some(status)) = child.try_wait()
+                                && signal_process_group(pgid, "0") == Some(false)
+                            {
+                                let already_cancelled =
+                                    entry.cancel_requested.load(Ordering::SeqCst);
+                                let (tombstone_label, outcome) = if already_cancelled {
+                                    ("exited_cancelled", TerminalOutcome::Cancelled)
+                                } else if status.success() {
+                                    ("exited_success", TerminalOutcome::Completed)
+                                } else {
+                                    ("exited_failure", TerminalOutcome::Failed)
+                                };
+                                if let Some(ref dir) = state_dir {
+                                    mark_process_state_exited(
+                                        &state_file_lock,
+                                        dir,
+                                        &pid,
+                                        tombstone_label,
+                                        clock.now_utc(),
+                                    );
+                                }
+                                drop(child);
+                                entry.close_stdin();
+                                transport_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&pid);
+                                return Ok(GracefulCancelResult::AlreadyExited {
+                                    outcome: Some(outcome),
+                                    detail: Some(format!("exited with {status}")),
+                                });
+                            }
+                            // Leader or descendants remain alive (e.g., changed PGID, `EPERM`, or
+                            // non-Unix stub): leave `cancel_requested` untouched (any natural exit
+                            // during the grace loop stays `AlreadyTerminal`), and return
+                            // `Signalled` so `AntigravityAdapter::cancel` can escalate to
+                            // `force_kill` (`child.kill()`).
+                            drop(child);
+                            return Ok(GracefulCancelResult::Signalled);
                         }
-                        drop(child);
-                        entry.close_stdin();
-                        transport_map
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&pid);
-                        return Ok(GracefulCancelResult::AlreadyExited {
-                            outcome: Some(outcome),
-                            detail: Some(format!("exited with {status}")),
-                        });
+                        None => {
+                            drop(child);
+                            return Ok(GracefulCancelResult::ProbeFailed {
+                                reason: format!("failed to send SIGTERM to process group {pgid}"),
+                            });
+                        }
+                        Some(true) => unreachable!(),
                     }
-                    drop(child);
-
-                    return Ok(GracefulCancelResult::ProbeFailed {
-                        reason: format!("failed to send SIGTERM to process group {pgid}"),
-                    });
                 }
             }
 
