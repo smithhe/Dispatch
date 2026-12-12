@@ -448,10 +448,14 @@ pub(crate) fn build_session_url(
 }
 
 /// Evaluates a remote cancel/stop response with strict fail-closed precedence:
-/// - `confirmed_stopped == Some(false)` ALWAYS prevents returning `ConfirmedStopped`.
+/// - `confirmed_stopped == Some(false)` ALWAYS prevents returning a confirmed terminal stop.
+/// - Natural terminal states (`completed`, `succeeded`, `failed`) map to
+///   [`RuntimeStopVerification::AlreadyTerminal`] so executions that finished naturally right
+///   before `cancel()` arrived are preserved instead of trapped in `UnknownHold` or clobbered to
+///   `Cancelled`.
 /// - Active/in-progress states (`still_running`, `running`, `stopping`, `queued`, `cancelling`,
-///   `pending`) and unrecognized status/verification tokens fail closed to `StillRunning` or
-///   `Unknown` whenever fields contradict `confirmed_stopped == Some(true)`.
+///   `pending`), contradictory fields (`completed` + `failed`, or running + terminal), and
+///   unrecognized status/verification tokens fail closed to `StillRunning` or `Unknown`.
 pub(crate) fn evaluate_stop_verification(
     confirmed_stopped: Option<bool>,
     verification: Option<&str>,
@@ -461,46 +465,69 @@ pub(crate) fn evaluate_stop_verification(
 ) -> RuntimeStopVerification {
     let detail = detail.filter(|s| !s.trim().is_empty());
 
-    let classify = |raw: Option<&str>| -> (bool, bool, bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StopToken {
+        Absent,
+        Stopped,
+        NaturalCompleted,
+        NaturalFailed,
+        Running,
+        Unknown,
+    }
+
+    let classify = |raw: Option<&str>| -> StopToken {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None => (false, false, false),
-            Some("confirmed_stopped" | "stopped" | "cancelled") => (true, false, false),
+            None => StopToken::Absent,
+            Some("confirmed_stopped" | "stopped" | "cancelled") => StopToken::Stopped,
+            Some("completed" | "succeeded") => StopToken::NaturalCompleted,
+            Some("failed") => StopToken::NaturalFailed,
             Some(
                 "still_running" | "running" | "stopping" | "queued" | "cancelling" | "pending",
-            ) => (false, true, false),
-            Some(_) => (false, false, true),
+            ) => StopToken::Running,
+            Some(_) => StopToken::Unknown,
         }
     };
 
-    let (v_stopped, v_running, v_unknown) = classify(verification);
-    let (s_stopped, s_running, s_unknown) = classify(status);
-    let says_stopped = v_stopped || s_stopped;
-    let says_running = v_running || s_running;
-    let says_unknown = v_unknown || s_unknown;
+    let v = classify(verification);
+    let s = classify(status);
+    let says_stopped = v == StopToken::Stopped || s == StopToken::Stopped;
+    let says_completed = v == StopToken::NaturalCompleted || s == StopToken::NaturalCompleted;
+    let says_failed = v == StopToken::NaturalFailed || s == StopToken::NaturalFailed;
+    let says_terminal = says_stopped || says_completed || says_failed;
+    let says_running = v == StopToken::Running || s == StopToken::Running;
+    let says_unknown = v == StopToken::Unknown || s == StopToken::Unknown;
 
     // Fail closed if `confirmed_stopped` explicitly says false.
     if confirmed_stopped == Some(false) {
-        if says_stopped || says_unknown {
+        if says_terminal || says_unknown {
             return RuntimeStopVerification::Unknown {
                 reason: detail.unwrap_or_else(|| {
-                    "contradictory stop response: confirmed_stopped=false with stopped/unknown indicator".to_string()
+                    "contradictory stop response: confirmed_stopped=false with terminal/unknown indicator".to_string()
                 }),
             };
         }
         return RuntimeStopVerification::StillRunning { detail };
     }
 
-    // Fail closed if any field reports unknown/unrecognized or contradicts confirmed_stopped=true.
+    // Fail closed if any field reports unknown/unrecognized or contradicts another field.
     if says_unknown {
         return RuntimeStopVerification::Unknown {
             reason: detail.unwrap_or_else(|| fallback_unknown.to_string()),
         };
     }
+    if says_completed && says_failed {
+        return RuntimeStopVerification::Unknown {
+            reason: detail.unwrap_or_else(|| {
+                "contradictory stop response: both completed and failed indicators present"
+                    .to_string()
+            }),
+        };
+    }
     if says_running {
-        if confirmed_stopped == Some(true) || says_stopped {
+        if confirmed_stopped == Some(true) || says_terminal {
             return RuntimeStopVerification::Unknown {
                 reason: detail.unwrap_or_else(|| {
-                    "contradictory stop response: both running and stopped indicators present"
+                    "contradictory stop response: both running and terminal indicators present"
                         .to_string()
                 }),
             };
@@ -508,11 +535,103 @@ pub(crate) fn evaluate_stop_verification(
         return RuntimeStopVerification::StillRunning { detail };
     }
 
+    if says_completed {
+        return RuntimeStopVerification::AlreadyTerminal {
+            outcome: TerminalOutcome::Completed,
+            detail,
+        };
+    }
+    if says_failed {
+        return RuntimeStopVerification::AlreadyTerminal {
+            outcome: TerminalOutcome::Failed,
+            detail,
+        };
+    }
     if confirmed_stopped == Some(true) || says_stopped {
         return RuntimeStopVerification::ConfirmedStopped { detail };
     }
 
     RuntimeStopVerification::Unknown {
         reason: detail.unwrap_or_else(|| fallback_unknown.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::antigravity_transport::classify_kill_output;
+
+    #[test]
+    fn evaluate_stop_verification_preserves_natural_terminal_and_fails_closed_on_contradictions() {
+        assert_eq!(
+            evaluate_stop_verification(Some(true), None, Some("completed"), None, "unknown"),
+            RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Completed,
+                detail: None,
+            }
+        );
+        assert_eq!(
+            evaluate_stop_verification(
+                Some(true),
+                Some("confirmed_stopped"),
+                Some("succeeded"),
+                Some("finished naturally".to_string()),
+                "unknown",
+            ),
+            RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Completed,
+                detail: Some("finished naturally".to_string()),
+            }
+        );
+        assert_eq!(
+            evaluate_stop_verification(None, None, Some("failed"), None, "unknown"),
+            RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Failed,
+                detail: None,
+            }
+        );
+        assert!(matches!(
+            evaluate_stop_verification(Some(false), None, Some("completed"), None, "unknown"),
+            RuntimeStopVerification::Unknown { .. }
+        ));
+        assert!(matches!(
+            evaluate_stop_verification(None, Some("completed"), Some("failed"), None, "unknown"),
+            RuntimeStopVerification::Unknown { .. }
+        ));
+        assert!(matches!(
+            evaluate_stop_verification(None, Some("running"), Some("completed"), None, "unknown"),
+            RuntimeStopVerification::Unknown { .. }
+        ));
+        assert_eq!(
+            evaluate_stop_verification(Some(true), None, Some("cancelled"), None, "unknown"),
+            RuntimeStopVerification::ConfirmedStopped { detail: None }
+        );
+    }
+
+    #[test]
+    fn classify_kill_output_distinguishes_esrch_from_eperm_and_shell_errors() {
+        assert_eq!(classify_kill_output(Some(0), ""), Some(true));
+        assert_eq!(
+            classify_kill_output(Some(1), "_: 1: kill: No such process\n"),
+            Some(false)
+        );
+        assert_eq!(
+            classify_kill_output(Some(1), "sh: line 0: kill: (-123) - No such process\n"),
+            Some(false)
+        );
+        // EPERM must fail closed to Unknown (`None`), never `Some(false)`!
+        assert_eq!(
+            classify_kill_output(Some(1), "_: 1: kill: Operation not permitted\n"),
+            None
+        );
+        assert_eq!(
+            classify_kill_output(Some(1), "kill: permission denied\n"),
+            None
+        );
+        // Empty stderr on non-zero exit, unexpected exit codes, or signal termination -> `None`!
+        assert_eq!(classify_kill_output(Some(1), ""), None);
+        assert_eq!(classify_kill_output(Some(2), "No such process"), None);
+        assert_eq!(classify_kill_output(Some(127), "kill: not found"), None);
+        assert_eq!(classify_kill_output(None, "No such process"), None);
     }
 }

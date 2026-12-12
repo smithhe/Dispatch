@@ -767,11 +767,27 @@ impl ExecutionSupervisor {
         let _ = self.flush_pending_usage_deltas().await;
 
         // Pre-launch goal-wide guardrail check (4h active / 15 attempts / 3 review rounds).
-        // Fails closed BEFORE acquiring execution locks or contacting any runtime.
-        let current_usage = self
-            .store
-            .get_goal_usage(subtask.org_id(), subtask.goal_id())
-            .await?;
+        // Serialized under `pending_usage_flush_lock` so any still-uncommitted active-time deltas
+        // for `(org_id, goal_id)` are included without double-counting, failing closed BEFORE
+        // acquiring execution locks or contacting any runtime.
+        let current_usage = {
+            let _flush_guard = self.pending_usage_flush_lock.lock().await;
+            let mut usage = self
+                .store
+                .get_goal_usage(subtask.org_id(), subtask.goal_id())
+                .await?;
+            let state = self.state.lock().await;
+            for pending in state.all_uncommitted_deltas() {
+                if &pending.org_id == subtask.org_id() && &pending.goal_id == subtask.goal_id() {
+                    usage.active_secs = usage.active_secs.saturating_add(pending.delta.active_secs);
+                    usage.attempts = usage.attempts.saturating_add(pending.delta.attempts);
+                    usage.review_rounds = usage
+                        .review_rounds
+                        .saturating_add(pending.delta.review_rounds);
+                }
+            }
+            usage
+        };
         if let GoalGuardrailStatus::Exceeded { reasons } =
             self.config.goal_guardrails.evaluate(current_usage)?
         {
@@ -830,20 +846,42 @@ impl ExecutionSupervisor {
         let idempotency_key = req.idempotency_key.clone();
 
         // Atomically increment goal attempts and fail closed + roll back locks if persistence
-        // fails or a concurrent launch pushed attempts past `max_attempts`.
-        let updated_usage = match self
-            .store
-            .record_goal_usage_delta(
-                record.org_id(),
-                record.goal_id(),
-                GoalUsage {
-                    active_secs: 0,
-                    attempts: 1,
-                    review_rounds: 0,
-                },
-            )
-            .await
-        {
+        // fails or a concurrent launch / uncommitted active-time delta pushed usage past caps.
+        let updated_usage_res = {
+            let _flush_guard = self.pending_usage_flush_lock.lock().await;
+            match self
+                .store
+                .record_goal_usage_delta(
+                    record.org_id(),
+                    record.goal_id(),
+                    GoalUsage {
+                        active_secs: 0,
+                        attempts: 1,
+                        review_rounds: 0,
+                    },
+                )
+                .await
+            {
+                Ok(mut usage) => {
+                    let state = self.state.lock().await;
+                    for pending in state.all_uncommitted_deltas() {
+                        if &pending.org_id == record.org_id()
+                            && &pending.goal_id == record.goal_id()
+                        {
+                            usage.active_secs =
+                                usage.active_secs.saturating_add(pending.delta.active_secs);
+                            usage.attempts = usage.attempts.saturating_add(pending.delta.attempts);
+                            usage.review_rounds = usage
+                                .review_rounds
+                                .saturating_add(pending.delta.review_rounds);
+                        }
+                    }
+                    Ok(usage)
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let updated_usage = match updated_usage_res {
             Ok(usage) => usage,
             Err(err) => {
                 self.rollback_pre_launch_failure(&exec_id).await;
@@ -851,16 +889,7 @@ impl ExecutionSupervisor {
             }
         };
 
-        let mut post_increment_reasons = Vec::new();
-        if updated_usage.active_secs >= self.config.goal_guardrails.max_active_secs() {
-            post_increment_reasons.push(GoalLimitExceeded::MaxActiveSecs);
-        }
-        if updated_usage.attempts > self.config.goal_guardrails.max_attempts() {
-            post_increment_reasons.push(GoalLimitExceeded::MaxAttempts);
-        }
-        if updated_usage.review_rounds >= self.config.goal_guardrails.max_review_rounds() {
-            post_increment_reasons.push(GoalLimitExceeded::MaxReviewRounds);
-        }
+        let post_increment_reasons = self.evaluate_active_goal_budget(updated_usage)?;
         if !post_increment_reasons.is_empty() {
             self.rollback_pre_launch_failure(&exec_id).await;
             self.state

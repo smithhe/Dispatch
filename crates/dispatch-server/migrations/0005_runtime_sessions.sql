@@ -3,7 +3,7 @@
 
 CREATE TABLE runtime_sessions (
     execution_id TEXT PRIMARY KEY REFERENCES execution_runs (id) ON DELETE CASCADE,
-    handle_json JSONB NOT NULL,
+    handle_json JSONB NOT NULL CHECK (jsonb_typeof(handle_json) = 'object'),
     started_at TIMESTAMPTZ NOT NULL,
     last_activity_at TIMESTAMPTZ NOT NULL,
     last_accounted_at TIMESTAMPTZ NOT NULL,

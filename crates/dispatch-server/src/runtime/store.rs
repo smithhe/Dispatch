@@ -56,6 +56,17 @@ impl RuntimeStoreError {
             _ => None,
         }
     }
+
+    /// Returns `true` when this error is a monotonic `stop_requested` conflict caused by an
+    /// external stop-control writer upgrading `stop_requested` in durable storage.
+    pub fn is_stop_requested_conflict(&self) -> bool {
+        match self {
+            Self::Conflict(msg) | Self::Db(DbError::Conflict(msg)) => {
+                msg.contains("stop_requested")
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Storage abstraction wiring [`super::ExecutionSupervisor`] to durable execution runs, goal
@@ -72,6 +83,13 @@ pub trait ExecutionRuntimeStore: Send + Sync {
         &self,
         record: &ExecutionRecord,
     ) -> Result<bool, RuntimeStoreError>;
+
+    /// Loads the current durable [`ExecutionRecord`] for `(org_id, execution_id)` when present.
+    async fn get_execution_run(
+        &self,
+        org_id: &OrgId,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<ExecutionRecord>, RuntimeStoreError>;
 
     /// Loads current cumulative [`GoalUsage`] for `(org_id, goal_id)`.
     async fn get_goal_usage(
@@ -223,6 +241,14 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
         record: &ExecutionRecord,
     ) -> Result<bool, RuntimeStoreError> {
         Ok(self.repo.update_execution_run(record).await?)
+    }
+
+    async fn get_execution_run(
+        &self,
+        org_id: &OrgId,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<ExecutionRecord>, RuntimeStoreError> {
+        Ok(self.repo.get_execution_run(org_id, execution_id).await?)
     }
 
     async fn get_goal_usage(
@@ -758,6 +784,19 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
             .executions
             .insert(record.execution_id().clone(), record.clone());
         Ok(true)
+    }
+
+    async fn get_execution_run(
+        &self,
+        org_id: &OrgId,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<ExecutionRecord>, RuntimeStoreError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .executions
+            .get(execution_id)
+            .filter(|rec| rec.org_id() == org_id)
+            .cloned())
     }
 
     async fn get_goal_usage(

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dispatch_core::RuntimeKind;
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
@@ -652,6 +652,25 @@ impl RuntimeAdapter for CodexAdapter {
             }
             Err(err) => Err(err),
         }
+    }
+
+    async fn release_reconciled_slot(
+        &self,
+        execution_id: &ExecutionId,
+        _agent_id: &AgentId,
+        _host_id: Option<&HostId>,
+    ) {
+        self.idempotency
+            .lock()
+            .await
+            .retain(|_, handle| &handle.execution_id != execution_id);
+    }
+
+    async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
+        self.idempotency
+            .lock()
+            .await
+            .insert(handle.idempotency_key.clone(), handle.clone());
     }
 }
 

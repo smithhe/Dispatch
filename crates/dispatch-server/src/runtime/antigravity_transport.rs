@@ -811,30 +811,47 @@ fn spawn_stdin_writer_thread(mut stdin: std::process::ChildStdin) -> SyncSender<
     tx
 }
 
+/// Classifies the exit status and `LC_ALL=C` stderr of `kill -<sig> -<pgid>` with strict
+/// fail-closed semantics:
+/// - `Some(true)` only when exit code is `0` (signal delivered / process group alive).
+/// - `Some(false)` only when exit code is `1` and stderr positively confirms `No such process`
+///   (`ESRCH`), never treating `EPERM`, signal termination, or shell errors as confirmed exit.
+/// - `None` (`Unknown`) for all other error cases.
+pub(crate) fn classify_kill_output(code: Option<i32>, stderr: &str) -> Option<bool> {
+    match code {
+        Some(0) => Some(true),
+        Some(1) if stderr.to_ascii_lowercase().contains("no such process") => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(unix)]
 fn signal_process_group(pgid: u32, signal: &'static str) -> Option<bool> {
     if pgid == 0 {
-        return Some(false);
+        return None;
     }
     let script = match signal {
-        "0" => "kill -0 \"-$1\" 2>/dev/null",
-        "TERM" => "kill -TERM \"-$1\" 2>/dev/null",
-        "KILL" => "kill -KILL \"-$1\" 2>/dev/null",
+        "0" => "kill -0 \"-$1\"",
+        "TERM" => "kill -TERM \"-$1\"",
+        "KILL" => "kill -KILL \"-$1\"",
         _ => return None,
     };
-    Command::new("/bin/sh")
+    let output = Command::new("/bin/sh")
         .args(["-c", script, "_", &pgid.to_string()])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
-        .map(|s| s.success())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    classify_kill_output(output.status.code(), &stderr)
 }
 
 #[cfg(not(unix))]
 fn signal_process_group(_pgid: u32, _signal: &'static str) -> Option<bool> {
-    Some(false)
+    None
 }
 
 #[async_trait]
@@ -847,13 +864,14 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let pid_key = process_id.clone();
 
         tokio::task::spawn_blocking(move || {
-            let secrets: Vec<String> = spec
+            // Borrow raw secret slices directly from `Zeroizing<String>` entries in `spec.env`
+            // without cloning secrets into a non-zeroizing `Vec<String>`.
+            let secret_refs: Vec<&str> = spec
                 .env
                 .iter()
                 .filter(|(k, _)| k.contains("TOKEN") || k.contains("SECRET") || k.contains("KEY"))
-                .map(|(_, v)| v.as_str().to_string())
+                .map(|(_, v)| v.as_str())
                 .collect();
-            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
             let mut cmd = Command::new(&spec.binary);
             cmd.args(&spec.args)

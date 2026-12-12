@@ -761,6 +761,10 @@ impl RuntimeAdapter for HermesAdapter {
             .idempotency
             .retain(|_, handle| &handle.execution_id != execution_id);
     }
+
+    async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
+        self.register_rehydrated_session(handle.clone()).await;
+    }
 }
 
 #[derive(Deserialize)]

@@ -603,6 +603,16 @@ impl RuntimeAdapter for AntigravityAdapter {
 
     async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
         let mut guard = self.state.lock().await;
+        guard.by_agent.insert(
+            handle.agent_id.clone(),
+            ActiveAgentSlot {
+                execution_id: handle.execution_id.clone(),
+                process_id: Some(handle.session_id.clone()),
+            },
+        );
+        guard
+            .idempotency
+            .insert(handle.idempotency_key.clone(), handle.clone());
         guard
             .reconcilable_process_ids
             .insert(handle.execution_id.clone(), handle.session_id.clone());

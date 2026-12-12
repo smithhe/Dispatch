@@ -6153,3 +6153,931 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
         vec![(exec_race.clone(), TerminalOutcome::Completed)]
     );
 }
+
+// ---------------------------------------------------------------------------
+// 17. Product-review hardening regression tests (final-attempt 45m soft
+//     checkpoint auto-continue, external StopControl stop_requested conflict
+//     self-healing, launch_execution pending-delta goal budget accounting,
+//     reconcile_unknown_hold_manually validation before billing, Hermes
+//     on_session_rehydrated host occupancy restoration, remote natural
+//     terminal stop verification, and PostgresExecutionRuntimeStore live test)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pending_delta_launch_cap()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-pr-final-attempt",
+            "ticket-pr-ext-stop-poll",
+            "ticket-pr-ext-stop-hold",
+            "ticket-pr-pending-cap-a",
+            "ticket-pr-pending-cap-b",
+        ],
+    );
+
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig {
+                cancel_grace_period: Duration::from_millis(20),
+                cancel_poll_interval: Duration::from_millis(10),
+                ..AntigravityAdapterConfig::default()
+            },
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+
+    // 1) Final allowed attempt (`attempts == max_attempts == 1`) MUST auto-continue at 45m soft
+    //    checkpoint instead of being spuriously cancelled!
+    let mut reg_final = RuntimeRegistry::new();
+    reg_final.register(Arc::clone(&agy_adapter) as _);
+    let clock_final = Arc::new(ManualClock::new(anchor_time()));
+    let sup_final = ExecutionSupervisor::new(
+        Arc::new(reg_final),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock_final) as _,
+        SupervisorConfig {
+            execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
+            goal_guardrails: dispatch_core::GoalGuardrails::new(14_400, 1, 3).unwrap(),
+        },
+    )
+    .unwrap();
+
+    let sub_fa = domain.subtask("ticket-pr-final-attempt");
+    let exec_fa = ExecutionId::new("exec-pr-final-attempt").unwrap();
+    sup_final
+        .launch_execution(
+            &sub_fa,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_fa.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_fa.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Final allowed attempt soft checkpoint",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .attempts,
+        1
+    );
+
+    // Advance 120s and invoke `reconcile_unknown_hold_manually` on the still-`Running` execution:
+    // MUST fail with `NotInUnknownHold` WITHOUT billing active time!
+    clock_final.advance(Duration::from_secs(120));
+    assert!(matches!(
+        sup_final
+            .reconcile_unknown_hold_manually(
+                &exec_fa,
+                RuntimeKind::Antigravity,
+                TerminalOutcome::Failed,
+                "should reject running execution before billing",
+            )
+            .await
+            .unwrap_err(),
+        SupervisorError::Execution(dispatch_core::ExecutionError::NotInUnknownHold(..))
+    ));
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        0,
+        "invalid reconcile_unknown_hold_manually must not bill active time"
+    );
+
+    // Advance with heartbeats up to 45m (2700s total) -> soft checkpoint MUST auto-continue!
+    for step in 1..=9 {
+        let step_secs = if step == 1 { 180 } else { 300 };
+        clock_final.advance(Duration::from_secs(step_secs));
+        sup_final
+            .record_heartbeat(&exec_fa, Some(&format!("fa-hb-{step}")))
+            .await
+            .unwrap();
+        let status = sup_final.tick_execution(&exec_fa).await.unwrap();
+        if step == 9 {
+            assert_eq!(status, ExecutionGuardrailStatus::SoftCheckpointReached);
+        }
+    }
+    assert_eq!(
+        sup_final
+            .execution_record(&exec_fa)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Running,
+        "final allowed attempt (attempts == max_attempts) must continue past 45m soft checkpoint"
+    );
+    assert!(sup_final.events().await.iter().any(|ev| matches!(
+        ev,
+        SupervisorEvent::CheckpointYielded {
+            execution_id,
+            continued: true,
+            ..
+        } if execution_id == &exec_fa
+    )));
+    assert!(
+        !sup_final
+            .events()
+            .await
+            .iter()
+            .any(|ev| matches!(ev, SupervisorEvent::GoalBudgetExhausted { .. }))
+    );
+
+    // Cleanly stop `exec_fa` before proceeding to external-stop self-healing tests.
+    let _ = sup_final
+        .stop_ticket(&domain.org_id, sub_fa.ticket_id(), "cleanup final attempt")
+        .await
+        .unwrap();
+    store
+        .clear_ticket_stop(&domain.org_id, sub_fa.ticket_id())
+        .await
+        .unwrap();
+
+    // 2) External DB `set_goal_stop` / `set_ticket_stop` upgrading `stop_requested` in durable
+    //    storage while in-memory locks have `stop_requested = None` MUST self-heal cleanly
+    //    across BOTH `poll_execution` and `reconcile_unknown_holds` without wedging locks!
+    let mut reg_main = RuntimeRegistry::new();
+    reg_main.register(Arc::clone(&agy_adapter) as _);
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::new(reg_main),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // (a) External `set_goal_stop` while execution is Running -> natural exit via `poll_execution`
+    //     self-heals the `stop_requested` conflict and commits `Completed`!
+    let sub_ep = domain.subtask("ticket-pr-ext-stop-poll");
+    let exec_ep = ExecutionId::new("exec-pr-ext-stop-poll").unwrap();
+    let r_ep = supervisor
+        .launch_execution(
+            &sub_ep,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_ep.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_ep.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "External goal stop during natural completion",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Simulate external writer (e.g., Linear sync) persisting Stop Goal directly to store!
+    store
+        .set_goal_stop(
+            &domain.org_id,
+            &domain.goal_id,
+            &StopControl::new(StopScope::Goal, "external linear stop goal").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_execution(&exec_ep).unwrap().stop_requested(),
+        Some(StopScope::Goal)
+    );
+    transport.set_process_behavior(
+        &r_ep.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedSuccess {
+                summary: Some("done before external stop noticed".to_string()),
+            },
+            ..MockProcessBehavior::default()
+        },
+    );
+    let poll_ep = supervisor.poll_execution(&exec_ep).await.unwrap();
+    assert!(matches!(poll_ep, RuntimeSessionStatus::Succeeded { .. }));
+    assert_eq!(
+        store.get_execution(&exec_ep).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        store.get_execution(&exec_ep).unwrap().stop_requested(),
+        Some(StopScope::Goal)
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    store
+        .clear_goal_stop(&domain.org_id, &domain.goal_id)
+        .await
+        .unwrap();
+
+    // (b) `poll_execution` hits DB blip (memory -> `UnknownHold`, DB stays `Running`), THEN
+    //     external `set_ticket_stop` upgrades DB to `Cancelling, stop_requested = Some(Ticket)`,
+    //     THEN `reconcile_unknown_holds()` self-heals BOTH `InconsistentHoldReconciliation` AND
+    //     `stop_requested` conflict cleanly!
+    let sub_eh = domain.subtask("ticket-pr-ext-stop-hold");
+    let exec_eh = ExecutionId::new("exec-pr-ext-stop-hold").unwrap();
+    let r_eh = supervisor
+        .launch_execution(
+            &sub_eh,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_eh.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_eh.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "External ticket stop during UnknownHold repair",
+            ),
+        )
+        .await
+        .unwrap();
+    transport.set_process_behavior(
+        &r_eh.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedSuccess {
+                summary: Some("finished during blip".to_string()),
+            },
+            ..MockProcessBehavior::default()
+        },
+    );
+    store.fail_next_n_update_execution_runs(2);
+    assert!(supervisor.poll_execution(&exec_eh).await.is_err());
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_eh)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::UnknownHold
+    );
+    assert_eq!(
+        store.get_execution(&exec_eh).unwrap().outcome(),
+        ExecutionOutcome::Running
+    );
+
+    store
+        .set_ticket_stop(
+            &domain.org_id,
+            sub_eh.ticket_id(),
+            &StopControl::new(StopScope::Ticket, "external linear stop ticket").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_execution(&exec_eh).unwrap().stop_requested(),
+        Some(StopScope::Ticket)
+    );
+
+    let rec_eh = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_eh.reconciled,
+        vec![(exec_eh.clone(), TerminalOutcome::Completed)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_eh).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        store.get_execution(&exec_eh).unwrap().stop_requested(),
+        Some(StopScope::Ticket)
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    // 3) Uncommitted `pending_usage_deltas` MUST be summed in `launch_execution` goal budget
+    //    checks so transient flush failures cannot allow launches past the 4h `max_active_secs`!
+    store.seed_goal_usage(
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        GoalUsage {
+            active_secs: 14_000,
+            attempts: 1,
+            review_rounds: 0,
+        },
+    );
+    let sub_ca = domain.subtask("ticket-pr-pending-cap-a");
+    let exec_ca = ExecutionId::new("exec-pr-pending-cap-a").unwrap();
+    supervisor
+        .launch_execution(
+            &sub_ca,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_ca.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_ca.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Queue 600s pending delta",
+            ),
+        )
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(600));
+    store.fail_next_usage_delta();
+    let _ = supervisor
+        .stop_ticket(&domain.org_id, sub_ca.ticket_id(), "stop with delta blip")
+        .await
+        .unwrap();
+    assert_eq!(supervisor.pending_usage_delta_count().await, 1);
+
+    // Fail the opportunistic flush inside `launch_execution` so the 600s delta remains pending!
+    store.fail_next_usage_delta();
+    let sub_cb = domain.subtask("ticket-pr-pending-cap-b");
+    let exec_cb = ExecutionId::new("exec-pr-pending-cap-b").unwrap();
+    let err = supervisor
+        .launch_execution(
+            &sub_cb,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_cb.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_cb.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Must fail closed against pending 600s delta",
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SupervisorError::GoalBudgetExhausted { ref reasons, usage, .. }
+            if reasons.contains(&GoalLimitExceeded::MaxActiveSecs) && usage.active_secs == 14_600
+    ));
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+}
+
+#[tokio::test]
+async fn product_review_rehydration_restores_hermes_host_occupancy_and_remote_natural_terminal_stop()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-pr-hermes-rehyd-1",
+            "ticket-pr-hermes-rehyd-2",
+            "ticket-pr-cursor-natural-stop",
+        ],
+    );
+
+    // 1) Hermes shared-host occupancy MUST be restored automatically by
+    //    `ExecutionSupervisor::rehydrate_from_store` via `RuntimeAdapter::on_session_rehydrated`,
+    //    rejecting a second launch on the same shared host even on a brand-new `HermesAdapter`!
+    let hermes_router = Router::new().route(
+        "/v1/profiles/launch",
+        post(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": "hermes-rehyd-sess-1",
+                    "status": { "state": "running" }
+                })),
+            )
+        }),
+    );
+    let hermes_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hermes_addr = hermes_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(hermes_listener, hermes_router).await;
+    });
+
+    let hermes_before = Arc::new(
+        HermesAdapter::new(HermesAdapterConfig::new(format!("http://{hermes_addr}"))).unwrap(),
+    );
+    let mut reg_before = RuntimeRegistry::new();
+    reg_before.register(Arc::clone(&hermes_before) as _);
+    let sup_before = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(reg_before),
+        Arc::clone(&store) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_h1 = domain.subtask("ticket-pr-hermes-rehyd-1");
+    let exec_h1 = ExecutionId::new("exec-pr-hermes-rehyd-1").unwrap();
+    sup_before
+        .launch_execution(
+            &sub_h1,
+            &domain.agent_hermes_a,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_h1.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_h1.ticket_id().clone(),
+                domain.agent_hermes_a.clone(),
+                Some(domain.host_shared.clone()),
+                RuntimeKind::Hermes,
+                "Hermes active session before restart",
+            ),
+        )
+        .await
+        .unwrap();
+    drop(sup_before);
+    drop(hermes_before);
+
+    // Fresh coordinator + fresh HermesAdapter pointing at same store.
+    let hermes_after = Arc::new(
+        HermesAdapter::new(HermesAdapterConfig::new(format!("http://{hermes_addr}"))).unwrap(),
+    );
+    let mut reg_after = RuntimeRegistry::new();
+    reg_after.register(Arc::clone(&hermes_after) as _);
+    let sup_after = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(reg_after),
+        Arc::clone(&store) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
+    assert_eq!(
+        hermes_after
+            .active_execution_on_host(&domain.host_shared)
+            .await,
+        Some(exec_h1.clone())
+    );
+
+    // Direct adapter launch on the same shared host MUST fail closed with `SharedHostOccupied`!
+    let second_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-pr-hermes-rehyd-2").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-pr-hermes-rehyd-2").unwrap(),
+        domain.agent_hermes_b.clone(),
+        Some(domain.host_shared.clone()),
+        RuntimeKind::Hermes,
+        "Second Hermes run on already-occupied shared host after restart",
+    );
+    assert!(matches!(
+        hermes_after.launch(second_req).await.unwrap_err(),
+        RuntimeError::SharedHostOccupied { ref host_id, ref held_by }
+            if host_id == &domain.host_shared && held_by == &exec_h1
+    ));
+
+    // 2) Remote CursorCloud `/stop` returning `status: "completed"` maps to
+    //    `RuntimeStopVerification::AlreadyTerminal { outcome: Completed }` instead of trapping
+    //    in `UnknownHold` or clobbering to `Cancelled`!
+    let cursor_router = Router::new()
+        .route(
+            "/v1/agents/tasks",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "task_id": "cursor-natural-done-1",
+                        "state": "running"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/agents/tasks/{tid}/stop",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "confirmed_stopped": true,
+                        "status": "completed",
+                        "detail": "task finished right before stop arrived"
+                    })),
+                )
+            }),
+        );
+    let cursor_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cursor_addr = cursor_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cursor_listener, cursor_router).await;
+    });
+    let cursor_adapter = Arc::new(
+        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+            format!("http://{cursor_addr}"),
+            RuntimeSecret::new("cur_natural_done_key"),
+        ))
+        .unwrap(),
+    );
+    let mut reg_cur = RuntimeRegistry::new();
+    reg_cur.register(cursor_adapter);
+    let sup_cur = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(reg_cur),
+        Arc::clone(&store) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_cur = domain.subtask("ticket-pr-cursor-natural-stop");
+    let exec_cur = ExecutionId::new("exec-pr-cursor-natural-stop").unwrap();
+    sup_cur
+        .launch_execution(
+            &sub_cur,
+            &domain.agent_cursor,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_cur.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_cur.ticket_id().clone(),
+                domain.agent_cursor.clone(),
+                None,
+                RuntimeKind::CursorCloud,
+                "Remote natural completion right before stop",
+            ),
+        )
+        .await
+        .unwrap();
+
+    let stop_out = sup_cur
+        .stop_ticket(&domain.org_id, sub_cur.ticket_id(), "stop remote task")
+        .await
+        .unwrap();
+    assert!(stop_out.entered_unknown_hold.is_empty());
+    assert!(stop_out.confirmed_cancelled.is_empty());
+    assert_eq!(
+        stop_out.already_terminal,
+        vec![(exec_cur.clone(), TerminalOutcome::Completed)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_cur).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert!(!sup_cur.is_agent_locked(&domain.agent_cursor).await);
+}
+
+#[tokio::test]
+async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_rehydration() {
+    let url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(u) if !u.trim().is_empty() => u.trim().to_string(),
+        _ => {
+            if std::env::var("REQUIRE_POSTGRES_TESTS").as_deref() == Ok("1") {
+                panic!(
+                    "REQUIRE_POSTGRES_TESTS=1 is set, but TEST_DATABASE_URL is missing or empty"
+                );
+            }
+            return;
+        }
+    };
+
+    let schema = format!("dispatch_rt_test_{:016x}", rand::random::<u64>());
+    let admin_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&url)
+        .await
+        .expect("connect admin pool to TEST_DATABASE_URL");
+    sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated schema");
+
+    let schema_for_hook = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(6)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |conn, _meta| {
+            let stmt = format!(r#"SET search_path TO "{schema_for_hook}""#);
+            Box::pin(async move {
+                sqlx::query(&stmt).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect schema-scoped pool");
+
+    dispatch_server::db::run_migrations(&pool)
+        .await
+        .expect("run migrations including 0005_runtime_sessions");
+
+    let repos = dispatch_server::db::Repositories::new(pool.clone());
+    let pg_store =
+        Arc::new(dispatch_server::runtime::PostgresExecutionRuntimeStore::new(repos.work()));
+
+    let domain = TestDomain::new();
+    let project_id = ProjectId::new("proj_pg_rt").unwrap();
+    let team_id = TeamId::new("team_pg_rt").unwrap();
+    let now = anchor_time();
+
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(domain.org_id.clone(), "Runtime PG Org", "rt-pg-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_id.clone(), domain.org_id.clone(), "RT", "RT").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                domain.agent_antigravity.clone(),
+                domain.org_id.clone(),
+                team_id.clone(),
+                "PG Antigravity",
+                "Worker",
+                RuntimeKind::Antigravity,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let project_policy = ProjectPolicy {
+        org_id: domain.org_id.clone(),
+        project_id: project_id.clone(),
+        scope: PolicyScope::new(
+            [RepoIdentifier::parse("example-org/dispatch").unwrap()],
+            [],
+            [ActionType::ReadRepo, ActionType::RunTests],
+        )
+        .unwrap(),
+        execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
+        goal_guardrails: dispatch_core::GoalGuardrails::default(),
+    };
+    repos
+        .policy()
+        .upsert_project_policy(&project_policy)
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_goal(&dispatch_server::db::GoalRecord {
+            id: domain.goal_id.clone(),
+            org_id: domain.org_id.clone(),
+            project_id: project_id.clone(),
+            title: "PG Runtime Store Goal".into(),
+            description: "Test runtime_sessions and rehydration".into(),
+            status: dispatch_server::db::GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Create 3-level ticket hierarchy: grandparent -> parent -> child for `active_stop_scope`.
+    let gp_ticket = TicketId::new("ticket-pg-gp").unwrap();
+    let parent_ticket = TicketId::new("ticket-pg-parent").unwrap();
+    let child_ticket = TicketId::new("ticket-pg-child").unwrap();
+    for (tid, parent) in [
+        (&gp_ticket, None),
+        (&parent_ticket, Some(gp_ticket.clone())),
+        (&child_ticket, Some(parent_ticket.clone())),
+    ] {
+        repos
+            .work()
+            .create_ticket(&dispatch_server::db::TicketRecord {
+                id: tid.clone(),
+                org_id: domain.org_id.clone(),
+                project_id: project_id.clone(),
+                goal_id: domain.goal_id.clone(),
+                parent_ticket_id: parent,
+                assigned_agent_id: None,
+                linear_issue_id: None,
+                title: format!("Ticket {tid}"),
+                description: String::new(),
+                workflow: dispatch_core::TicketWorkflow::new(dispatch_core::TicketStage::Ready)
+                    .unwrap(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1) Launch via `ExecutionSupervisor` backed by real `PostgresExecutionRuntimeStore`.
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+    let mut reg = RuntimeRegistry::new();
+    reg.register(Arc::clone(&adapter) as _);
+    let clock = Arc::new(ManualClock::new(now));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::new(reg),
+        Arc::clone(&pg_store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_child = domain.subtask(child_ticket.as_str());
+    let exec_id = ExecutionId::new("exec-pg-rt-1").unwrap();
+    let receipt = supervisor
+        .launch_execution(
+            &sub_child,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_id.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                child_ticket.clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "PG runtime session lifecycle",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 2) Verify `0005_runtime_sessions.sql` CHECK constraint rejects non-object `handle_json`.
+    let bad_json_res = sqlx::query(
+        r#"
+        INSERT INTO runtime_sessions (
+            execution_id, handle_json, started_at, last_activity_at, last_accounted_at, next_checkpoint_secs
+        ) VALUES ($1, '[]'::jsonb, $2, $2, $2, 2700)
+        "#,
+    )
+    .bind("exec-pg-bad-json")
+    .bind(now)
+    .execute(&pool)
+    .await;
+    assert!(
+        bad_json_res.is_err(),
+        "non-object handle_json must be rejected by CHECK constraint"
+    );
+
+    // 3) Verify CRUD + `ON CONFLICT` monotonic `LEAST(started_at)` / `GREATEST(...)` upsert.
+    let loaded = pg_store
+        .get_runtime_session(&exec_id)
+        .await
+        .unwrap()
+        .expect("persisted runtime session exists");
+    assert_eq!(loaded.handle, receipt.handle);
+    assert_eq!(pg_store.list_runtime_sessions().await.unwrap().len(), 1);
+    assert!(
+        pg_store
+            .get_execution_run(&domain.org_id, &exec_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        pg_store
+            .get_execution_started_at(&domain.org_id, &exec_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let advanced_t = now + chrono::Duration::seconds(300);
+    pg_store
+        .save_runtime_session(&dispatch_server::runtime::PersistedRuntimeSession {
+            handle: receipt.handle.clone(),
+            started_at: now + chrono::Duration::seconds(60),
+            last_activity_at: advanced_t,
+            last_accounted_at: advanced_t,
+            next_checkpoint_secs: 5_400,
+        })
+        .await
+        .unwrap();
+    // Write a regressed session snapshot -> `LEAST`/`GREATEST` MUST preserve earliest `started_at`
+    // and latest `last_activity_at` / `last_accounted_at` / `next_checkpoint_secs`!
+    pg_store
+        .save_runtime_session(&dispatch_server::runtime::PersistedRuntimeSession {
+            handle: receipt.handle.clone(),
+            started_at: now + chrono::Duration::seconds(120),
+            last_activity_at: now + chrono::Duration::seconds(10),
+            last_accounted_at: now + chrono::Duration::seconds(10),
+            next_checkpoint_secs: 2_700,
+        })
+        .await
+        .unwrap();
+    let monotonic = pg_store
+        .get_runtime_session(&exec_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(monotonic.started_at, now);
+    assert_eq!(monotonic.last_activity_at, advanced_t);
+    assert_eq!(monotonic.last_accounted_at, advanced_t);
+    assert_eq!(monotonic.next_checkpoint_secs, 5_400);
+
+    // 4) Verify `active_stop_scope` traverses grandparent -> parent -> child ticket hierarchy.
+    assert_eq!(
+        pg_store
+            .active_stop_scope(&domain.org_id, &domain.goal_id, &child_ticket)
+            .await
+            .unwrap(),
+        None
+    );
+    pg_store
+        .set_ticket_stop(
+            &domain.org_id,
+            &gp_ticket,
+            &StopControl::new(StopScope::Ticket, "stop grandparent").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pg_store
+            .active_stop_scope(&domain.org_id, &domain.goal_id, &child_ticket)
+            .await
+            .unwrap(),
+        Some(StopScope::Ticket)
+    );
+    pg_store
+        .set_goal_stop(
+            &domain.org_id,
+            &domain.goal_id,
+            &StopControl::new(StopScope::Goal, "stop goal").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pg_store
+            .active_stop_scope(&domain.org_id, &domain.goal_id, &child_ticket)
+            .await
+            .unwrap(),
+        Some(StopScope::Goal)
+    );
+
+    // 5) Verify `ExecutionSupervisor::rehydrate_from_store` restores locks, sessions, and
+    //    adapter occupancy from real Postgres, and cleans up `runtime_sessions` on completion!
+    drop(supervisor);
+    let adapter_after = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+    let mut reg_after = RuntimeRegistry::new();
+    reg_after.register(Arc::clone(&adapter_after) as _);
+    let sup_after = ExecutionSupervisor::new(
+        Arc::new(reg_after),
+        Arc::clone(&pg_store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
+    assert_eq!(
+        adapter_after
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_id.clone())
+    );
+
+    transport.set_process_behavior(
+        &receipt.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedSuccess {
+                summary: Some("completed cleanly in postgres test".to_string()),
+            },
+            ..MockProcessBehavior::default()
+        },
+    );
+    let _ = sup_after.poll_execution(&exec_id).await.unwrap();
+    assert_eq!(
+        pg_store
+            .get_execution_run(&domain.org_id, &exec_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert!(
+        pg_store
+            .get_runtime_session(&exec_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    pool.close().await;
+    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+}

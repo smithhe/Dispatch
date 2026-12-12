@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     ExecutionError, ExecutionGuardrailStatus, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GoalGuardrailStatus, GoalId, GoalUsage, OrgId, RuntimeKind, StopControl, StopScope,
+    GoalId, GoalLimitExceeded, GoalUsage, OrgId, RuntimeKind, StopControl, StopScope,
     TerminalOutcome, TicketId,
 };
 
@@ -57,6 +57,39 @@ fn non_empty_trimmed(opt: Option<String>, fallback: &str) -> String {
         }
     })
     .unwrap_or_else(|| fallback.to_string())
+}
+
+fn merge_stop_scope(a: Option<StopScope>, b: Option<StopScope>) -> Option<StopScope> {
+    match (a, b) {
+        (Some(StopScope::Goal), _) | (_, Some(StopScope::Goal)) => Some(StopScope::Goal),
+        (Some(StopScope::Ticket), _) | (_, Some(StopScope::Ticket)) => Some(StopScope::Ticket),
+        (None, None) => None,
+    }
+}
+
+fn with_upgraded_stop_scope(
+    rec: &ExecutionRecord,
+    stop_scope: Option<StopScope>,
+) -> Result<ExecutionRecord, ExecutionError> {
+    let merged = merge_stop_scope(rec.stop_requested(), stop_scope);
+    let outcome = if rec.outcome() == ExecutionOutcome::Running && merged.is_some() {
+        ExecutionOutcome::Cancelling
+    } else {
+        rec.outcome()
+    };
+    ExecutionRecord::from_persisted(
+        rec.execution_id().clone(),
+        rec.org_id().clone(),
+        rec.goal_id().clone(),
+        rec.ticket_id().clone(),
+        rec.ancestor_ticket_ids().to_vec(),
+        rec.agent_id().clone(),
+        rec.host_id().cloned(),
+        outcome,
+        merged,
+        rec.hold_reason().map(str::to_string),
+        rec.reconciliation_note().map(str::to_string),
+    )
 }
 
 pub(super) fn build_terminal_candidate_record(
@@ -260,15 +293,18 @@ impl ExecutionSupervisor {
                     return Ok(ExecutionGuardrailStatus::SoftCheckpointReached);
                 }
 
-                if let GoalGuardrailStatus::Exceeded { reasons } =
-                    self.config.goal_guardrails.evaluate(updated_usage)?
-                {
+                // Soft checkpoint auto-continue does NOT start a new attempt; matching
+                // `launch_execution`'s post-increment check, evaluate `attempts > max_attempts`
+                // strictly so the final allowed attempt (`attempts == max_attempts`) is not
+                // spuriously killed at 45m.
+                let checkpoint_reasons = self.evaluate_active_goal_budget(updated_usage)?;
+                if !checkpoint_reasons.is_empty() {
                     self.state
                         .lock()
                         .await
                         .emit(SupervisorEvent::GoalBudgetExhausted {
                             goal_id: goal_id.clone(),
-                            reasons: reasons.clone(),
+                            reasons: checkpoint_reasons.clone(),
                             usage: updated_usage,
                         });
                     let _ = self
@@ -286,7 +322,9 @@ impl ExecutionSupervisor {
                             execution_id: execution_id.clone(),
                             active_secs,
                             continued: false,
-                            reason: format!("goal budget exhausted at checkpoint: {reasons:?}"),
+                            reason: format!(
+                                "goal budget exhausted at checkpoint: {checkpoint_reasons:?}"
+                            ),
                         });
                     return Ok(ExecutionGuardrailStatus::SoftCheckpointReached);
                 }
@@ -850,8 +888,32 @@ impl ExecutionSupervisor {
             }
             .into());
         }
+        // Validate `UnknownHold` BEFORE billing active time and prefer any already-cached
+        // `confirmed_terminal.confirmed_at` timestamp (clamped to `now`) so invalid calls never
+        // bill usage and post-termination hold downtime is never over-billed.
         let now = self.clock.now_utc();
-        self.account_or_enqueue_active_time(execution_id, now).await;
+        let effective_now = {
+            let state = self.state.lock().await;
+            let current = state
+                .locks
+                .execution(execution_id)
+                .ok_or_else(|| ExecutionError::ExecutionNotFound(execution_id.clone()))?;
+            if current.outcome() != ExecutionOutcome::UnknownHold {
+                return Err(ExecutionError::NotInUnknownHold(
+                    execution_id.clone(),
+                    current.outcome(),
+                )
+                .into());
+            }
+            state
+                .sessions
+                .get(execution_id)
+                .and_then(|s| s.confirmed_terminal.as_ref().map(|c| c.confirmed_at))
+                .map(|ts| ts.min(now))
+                .unwrap_or(now)
+        };
+        self.account_or_enqueue_active_time(execution_id, effective_now)
+            .await;
 
         let (current_rec, candidate) = {
             let state = self.state.lock().await;
@@ -927,6 +989,84 @@ impl ExecutionSupervisor {
         current_rec: &ExecutionRecord,
         candidate_rec: &ExecutionRecord,
     ) -> Result<PersistTerminalOutcome, RuntimeStoreError> {
+        let mut active_current = current_rec.clone();
+        let mut active_candidate = candidate_rec.clone();
+
+        for attempt in 0..2 {
+            match self
+                .try_persist_terminal_once(&active_current, &active_candidate)
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) if attempt == 0 && err.is_stop_requested_conflict() => {
+                    // An external stop-control writer (e.g., linear sync Stop Ticket / Stop Goal)
+                    // monotonically upgraded `stop_requested` in durable storage while in-memory
+                    // `ExecutionLocks` still had a lower/absent stop scope. Reload the persisted
+                    // row, monotonically upgrade `stop_requested` in memory and on our records,
+                    // and retry so reconciliation/finalization never wedges locks permanently.
+                    let Some(persisted) = self
+                        .store
+                        .get_execution_run(active_current.org_id(), active_current.execution_id())
+                        .await?
+                    else {
+                        return Err(err);
+                    };
+                    if let Some(store_terminal) = outcome_to_terminal(persisted.outcome()) {
+                        return Ok(PersistTerminalOutcome::AlreadyTerminalInStore(
+                            store_terminal,
+                        ));
+                    }
+                    let upgraded_scope = merge_stop_scope(
+                        persisted.stop_requested(),
+                        active_candidate.stop_requested(),
+                    );
+                    if let Some(scope) = upgraded_scope {
+                        let mut state = self.state.lock().await;
+                        let _ = state
+                            .locks
+                            .request_cancel(active_current.execution_id(), scope);
+                    }
+                    active_current = with_upgraded_stop_scope(&active_current, upgraded_scope)?;
+                    active_candidate = if persisted.outcome() == ExecutionOutcome::UnknownHold
+                        && active_candidate.hold_reason().is_none()
+                    {
+                        let terminal =
+                            outcome_to_terminal(active_candidate.outcome()).ok_or(err)?;
+                        ExecutionRecord::from_persisted(
+                            persisted.execution_id().clone(),
+                            persisted.org_id().clone(),
+                            persisted.goal_id().clone(),
+                            persisted.ticket_id().clone(),
+                            persisted.ancestor_ticket_ids().to_vec(),
+                            persisted.agent_id().clone(),
+                            persisted.host_id().cloned(),
+                            ExecutionOutcome::from(terminal),
+                            upgraded_scope,
+                            persisted.hold_reason().map(str::to_string),
+                            Some(
+                                active_candidate
+                                    .reconciliation_note()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        format!("reconciled terminal outcome {terminal:?}")
+                                    }),
+                            ),
+                        )?
+                    } else {
+                        with_upgraded_stop_scope(&active_candidate, upgraded_scope)?
+                    };
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("bounded two-attempt persist loop always returns")
+    }
+
+    async fn try_persist_terminal_once(
+        &self,
+        current_rec: &ExecutionRecord,
+        candidate_rec: &ExecutionRecord,
+    ) -> Result<PersistTerminalOutcome, RuntimeStoreError> {
         match self.store.update_execution_run(candidate_rec).await {
             Ok(_) => Ok(PersistTerminalOutcome::Committed),
             Err(err)
@@ -979,6 +1119,26 @@ impl ExecutionSupervisor {
                 Err(err)
             }
         }
+    }
+
+    pub(super) fn evaluate_active_goal_budget(
+        &self,
+        usage: GoalUsage,
+    ) -> Result<Vec<GoalLimitExceeded>, dispatch_core::GuardrailError> {
+        if usage.active_secs < 0 || usage.attempts < 0 || usage.review_rounds < 0 {
+            return Err(dispatch_core::GuardrailError::NegativeMeasurement);
+        }
+        let mut reasons = Vec::new();
+        if usage.active_secs >= self.config.goal_guardrails.max_active_secs() {
+            reasons.push(GoalLimitExceeded::MaxActiveSecs);
+        }
+        if usage.attempts > self.config.goal_guardrails.max_attempts() {
+            reasons.push(GoalLimitExceeded::MaxAttempts);
+        }
+        if usage.review_rounds >= self.config.goal_guardrails.max_review_rounds() {
+            reasons.push(GoalLimitExceeded::MaxReviewRounds);
+        }
+        Ok(reasons)
     }
 
     async fn execute_stop_report(

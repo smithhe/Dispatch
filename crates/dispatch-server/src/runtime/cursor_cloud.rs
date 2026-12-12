@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dispatch_core::RuntimeKind;
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::json;
@@ -546,6 +546,25 @@ impl RuntimeAdapter for CursorCloudAdapter {
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::CursorCloud, handle.runtime_kind)?;
         self.fetch_task_status(handle).await
+    }
+
+    async fn release_reconciled_slot(
+        &self,
+        execution_id: &ExecutionId,
+        _agent_id: &AgentId,
+        _host_id: Option<&HostId>,
+    ) {
+        self.idempotency
+            .lock()
+            .await
+            .retain(|_, handle| &handle.execution_id != execution_id);
+    }
+
+    async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
+        self.idempotency
+            .lock()
+            .await
+            .insert(handle.idempotency_key.clone(), handle.clone());
     }
 }
 
