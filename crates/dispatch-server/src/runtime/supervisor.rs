@@ -148,18 +148,33 @@ pub enum SupervisorError {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct PendingUsageDelta {
+    pub(super) execution_id: ExecutionId,
+    pub(super) org_id: OrgId,
+    pub(super) goal_id: GoalId,
+    pub(super) delta: GoalUsage,
+    pub(super) accounted_through: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct SupervisedSession {
     pub(super) handle: RuntimeSessionHandle,
     pub(super) org_id: OrgId,
     pub(super) goal_id: GoalId,
     pub(super) started_at: DateTime<Utc>,
     pub(super) last_activity_at: DateTime<Utc>,
+    /// In-memory accounting watermark (may lead `durable_accounted_at` while a delta is queued
+    /// in `pending_usage_deltas` so concurrent calls never double-enqueue the same interval).
     pub(super) last_accounted_at: DateTime<Utc>,
+    /// Highest watermark durably committed via `record_goal_usage_delta`. Only this value is
+    /// ever serialized to `runtime_sessions` so a crash before queue drain never undercounts.
+    pub(super) durable_accounted_at: DateTime<Utc>,
     pub(super) next_checkpoint_secs: i64,
     pub(super) disconnected: bool,
     pub(super) seen_event_ids: HashSet<String>,
     pub(super) tick_lock: Arc<Mutex<()>>,
     pub(super) accounting_lock: Arc<Mutex<()>>,
+    pub(super) save_lock: Arc<Mutex<()>>,
     pub(super) session_save_dirty: bool,
 }
 
@@ -169,7 +184,7 @@ impl SupervisedSession {
             handle: self.handle.clone(),
             started_at: self.started_at,
             last_activity_at: self.last_activity_at,
-            last_accounted_at: self.last_accounted_at,
+            last_accounted_at: self.durable_accounted_at,
             next_checkpoint_secs: self.next_checkpoint_secs,
         }
     }
@@ -179,7 +194,7 @@ pub(super) struct SupervisorState {
     pub(super) locks: ExecutionLocks,
     pub(super) sessions: BTreeMap<ExecutionId, SupervisedSession>,
     pub(super) idempotency_to_exec: BTreeMap<String, ExecutionId>,
-    pub(super) pending_usage_deltas: Vec<(OrgId, GoalId, GoalUsage)>,
+    pub(super) pending_usage_deltas: Vec<PendingUsageDelta>,
     pub(super) events: Vec<SupervisorEvent>,
 }
 
@@ -354,11 +369,13 @@ impl ExecutionSupervisor {
                         started_at: persisted.started_at,
                         last_activity_at: persisted.last_activity_at,
                         last_accounted_at: persisted.last_accounted_at,
+                        durable_accounted_at: persisted.last_accounted_at,
                         next_checkpoint_secs: persisted.next_checkpoint_secs,
                         disconnected: false,
                         seen_event_ids: HashSet::new(),
                         tick_lock: Arc::new(Mutex::new(())),
                         accounting_lock: Arc::new(Mutex::new(())),
+                        save_lock: Arc::new(Mutex::new(())),
                         session_save_dirty: false,
                     },
                 );
@@ -482,11 +499,13 @@ impl ExecutionSupervisor {
             started_at,
             last_activity_at,
             last_accounted_at,
+            durable_accounted_at: last_accounted_at,
             next_checkpoint_secs,
             disconnected: false,
             seen_event_ids: HashSet::new(),
             tick_lock: Arc::new(Mutex::new(())),
             accounting_lock: Arc::new(Mutex::new(())),
+            save_lock: Arc::new(Mutex::new(())),
             session_save_dirty: false,
         };
         let persisted = session.to_persisted();
@@ -750,6 +769,7 @@ impl ExecutionSupervisor {
                         started_at: now,
                         last_activity_at: now,
                         last_accounted_at: now,
+                        durable_accounted_at: now,
                         next_checkpoint_secs: self
                             .config
                             .execution_guardrails
@@ -758,6 +778,7 @@ impl ExecutionSupervisor {
                         seen_event_ids: HashSet::new(),
                         tick_lock: Arc::new(Mutex::new(())),
                         accounting_lock: Arc::new(Mutex::new(())),
+                        save_lock: Arc::new(Mutex::new(())),
                         session_save_dirty: false,
                     };
                     let persisted = session.to_persisted();
@@ -883,7 +904,7 @@ impl ExecutionSupervisor {
         event_id: Option<&str>,
     ) -> Result<bool, SupervisorError> {
         let now = self.clock.now_utc();
-        let persisted = {
+        {
             let mut state = self.state.lock().await;
             let session = state
                 .sessions
@@ -897,15 +918,12 @@ impl ExecutionSupervisor {
             }
             session.last_activity_at = now;
             session.disconnected = false;
-            let persisted = session.to_persisted();
             state.emit(SupervisorEvent::HeartbeatRecorded {
                 execution_id: execution_id.clone(),
                 at: now,
             });
-            persisted
-        };
-        self.save_or_mark_session_dirty(execution_id, &persisted)
-            .await;
+        }
+        self.save_or_mark_session_dirty(execution_id).await;
         Ok(true)
     }
 

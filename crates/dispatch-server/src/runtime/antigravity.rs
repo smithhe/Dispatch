@@ -405,8 +405,12 @@ impl RuntimeAdapter for AntigravityAdapter {
                         detail: Some("graceful shutdown confirmed".to_string()),
                     });
                 }
-                Ok(ProcessProbeState::Unknown { reason }) => {
-                    return Ok(RuntimeStopVerification::Unknown { reason });
+                Ok(ProcessProbeState::Unknown { .. }) => {
+                    // During a verified graceful-cancel window, `leader_pid` may exit and be
+                    // reaped before a descendant finishes shutting down (or ignores SIGTERM).
+                    // Allow remaining grace time and then escalate to `force_kill` instead of
+                    // aborting cancellation early; if the transport truly cannot verify stop,
+                    // `force_kill` will honestly report `Unknown`.
                 }
                 Ok(ProcessProbeState::Disconnected { reason }) => {
                     return Ok(RuntimeStopVerification::Unknown {

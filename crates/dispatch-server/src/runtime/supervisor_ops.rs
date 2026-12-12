@@ -8,14 +8,30 @@ use dispatch_core::{
     TerminalOutcome, TicketId,
 };
 
-use super::store::{PersistedRuntimeSession, RuntimeStoreError};
+use super::store::RuntimeStoreError;
 use super::supervisor::{
-    ExecutionSupervisor, SupervisorError, SupervisorEvent, SupervisorStopOutcome,
-    UnknownHoldReconciliationReport,
+    ExecutionSupervisor, PendingUsageDelta, SupervisorError, SupervisorEvent,
+    SupervisorStopOutcome, UnknownHoldReconciliationReport,
 };
 use super::types::{
     CheckpointAck, RuntimeSessionHandle, RuntimeSessionStatus, RuntimeStopVerification,
 };
+
+enum PersistTerminalOutcome {
+    Committed,
+    AlreadyTerminalInStore(TerminalOutcome),
+}
+
+fn outcome_to_terminal(outcome: ExecutionOutcome) -> Option<TerminalOutcome> {
+    match outcome {
+        ExecutionOutcome::Completed => Some(TerminalOutcome::Completed),
+        ExecutionOutcome::Failed => Some(TerminalOutcome::Failed),
+        ExecutionOutcome::Cancelled => Some(TerminalOutcome::Cancelled),
+        ExecutionOutcome::Running
+        | ExecutionOutcome::Cancelling
+        | ExecutionOutcome::UnknownHold => None,
+    }
+}
 
 fn non_empty_trimmed(opt: Option<String>, fallback: &str) -> String {
     opt.and_then(|s| {
@@ -235,18 +251,18 @@ impl ExecutionSupervisor {
 
                 // Auto-continue: refresh `last_activity_at` ONLY when the runtime positively
                 // accepted the checkpoint (never reset the stall timer on Unsupported/Deferred).
-                let persisted = {
+                let has_session = {
                     let mut state = self.state.lock().await;
-                    let persisted = if let Some(session) = state.sessions.get_mut(execution_id) {
+                    let has_session = if let Some(session) = state.sessions.get_mut(execution_id) {
                         if matches!(ack, CheckpointAck::Accepted { .. }) {
                             session.last_activity_at = now;
                         }
                         session.next_checkpoint_secs = session.next_checkpoint_secs.saturating_add(
                             self.config.execution_guardrails.soft_checkpoint_secs(),
                         );
-                        Some(session.to_persisted())
+                        true
                     } else {
-                        None
+                        false
                     };
                     state.emit(SupervisorEvent::CheckpointYielded {
                         execution_id: execution_id.clone(),
@@ -254,10 +270,10 @@ impl ExecutionSupervisor {
                         continued: true,
                         reason: "auto-continued within active stop and goal guardrails".to_string(),
                     });
-                    persisted
+                    has_session
                 };
-                if let Some(p) = persisted {
-                    self.save_or_mark_session_dirty(execution_id, &p).await;
+                if has_session {
+                    self.save_or_mark_session_dirty(execution_id).await;
                 }
                 Ok(ExecutionGuardrailStatus::SoftCheckpointReached)
             }
@@ -312,46 +328,60 @@ impl ExecutionSupervisor {
     }
 
     /// Retries any previously failed active-time [`GoalUsage`] deltas queued during terminal
-    /// transitions or cancellations, and flushes any dirty runtime session watermarks whose
-    /// durable `save_runtime_session` previously failed. Returns the number of queued usage deltas
-    /// flushed durably.
+    /// transitions or cancellations **first**, advancing `durable_accounted_at` only once each
+    /// delta commits, and then flushes any dirty runtime session watermarks. Returns the number
+    /// of queued usage deltas flushed durably.
     pub async fn flush_pending_usage_deltas(&self) -> usize {
-        self.flush_dirty_runtime_sessions().await;
-
-        let _flush_guard = self.pending_usage_flush_lock.lock().await;
-        let queued = {
-            let mut state = self.state.lock().await;
-            std::mem::take(&mut state.pending_usage_deltas)
-        };
-        if queued.is_empty() {
-            return 0;
-        }
-        let mut flushed = 0usize;
-        let mut remaining = Vec::new();
-        for (org_id, goal_id, delta) in queued {
-            match self
-                .store
-                .record_goal_usage_delta(&org_id, &goal_id, delta)
-                .await
-            {
-                Ok(_) => flushed += 1,
-                Err(err) => {
-                    tracing::warn!(
-                        org_id = %org_id,
-                        goal_id = %goal_id,
-                        active_secs = delta.active_secs,
-                        error = %err,
-                        "retrying pending goal usage delta failed; retaining in retry queue"
-                    );
-                    remaining.push((org_id, goal_id, delta));
+        let flushed = {
+            let _flush_guard = self.pending_usage_flush_lock.lock().await;
+            let queued = {
+                let mut state = self.state.lock().await;
+                std::mem::take(&mut state.pending_usage_deltas)
+            };
+            let mut flushed = 0usize;
+            if !queued.is_empty() {
+                let mut remaining = Vec::new();
+                for item in queued {
+                    match self
+                        .store
+                        .record_goal_usage_delta(&item.org_id, &item.goal_id, item.delta)
+                        .await
+                    {
+                        Ok(_) => {
+                            flushed += 1;
+                            let mut state = self.state.lock().await;
+                            if let Some(session) = state.sessions.get_mut(&item.execution_id) {
+                                if item.accounted_through > session.durable_accounted_at {
+                                    session.durable_accounted_at = item.accounted_through;
+                                }
+                                session.session_save_dirty = true;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                execution_id = %item.execution_id,
+                                org_id = %item.org_id,
+                                goal_id = %item.goal_id,
+                                active_secs = item.delta.active_secs,
+                                error = %err,
+                                "retrying pending goal usage delta failed; retaining in retry queue"
+                            );
+                            remaining.push(item);
+                        }
+                    }
+                }
+                if !remaining.is_empty() {
+                    let mut state = self.state.lock().await;
+                    remaining.append(&mut state.pending_usage_deltas);
+                    state.pending_usage_deltas = remaining;
                 }
             }
-        }
-        if !remaining.is_empty() {
-            let mut state = self.state.lock().await;
-            remaining.append(&mut state.pending_usage_deltas);
-            state.pending_usage_deltas = remaining;
-        }
+            flushed
+        };
+
+        // Flush dirty session watermarks ONLY AFTER retrying queued usage deltas so
+        // `runtime_sessions.last_accounted_at` never advances past durably committed usage.
+        self.flush_dirty_runtime_sessions().await;
         flushed
     }
 
@@ -497,12 +527,9 @@ impl ExecutionSupervisor {
                 let current_rec = state.locks.execution(&exec_id).cloned();
                 match current_rec.as_ref().map(ExecutionRecord::outcome) {
                     Some(ExecutionOutcome::UnknownHold) => {
-                        match build_terminal_candidate_record(
-                            current_rec.as_ref().unwrap(),
-                            terminal,
-                            Some(note.clone()),
-                        ) {
-                            Ok(cand) => Some((cand, true)),
+                        let cur = current_rec.unwrap();
+                        match build_terminal_candidate_record(&cur, terminal, Some(note.clone())) {
+                            Ok(cand) => Some((cur, cand, true)),
                             Err(err) => {
                                 tracing::warn!(
                                     execution_id = %exec_id,
@@ -515,12 +542,9 @@ impl ExecutionSupervisor {
                         }
                     }
                     Some(ExecutionOutcome::Cancelling | ExecutionOutcome::Running) => {
-                        match build_terminal_candidate_record(
-                            current_rec.as_ref().unwrap(),
-                            terminal,
-                            None,
-                        ) {
-                            Ok(cand) => Some((cand, false)),
+                        let cur = current_rec.unwrap();
+                        match build_terminal_candidate_record(&cur, terminal, None) {
+                            Ok(cand) => Some((cur, cand, false)),
                             Err(err) => {
                                 tracing::warn!(
                                     execution_id = %exec_id,
@@ -542,26 +566,20 @@ impl ExecutionSupervisor {
                 }
             };
 
-            let Some((candidate_rec, was_unknown_hold)) = candidate else {
+            let Some((current_rec, candidate_rec, was_unknown_hold)) = candidate else {
                 continue;
             };
 
-            // Persist durable DB transition FIRST so a transient DB outage never releases
-            // in-memory locks/adapter slots while leaving PostgreSQL unique indexes wedged.
-            match self.store.update_execution_run(&candidate_rec).await {
-                Ok(_) => {}
-                Err(RuntimeStoreError::Execution(ExecutionError::InvalidTransition { .. })) => {
-                    // Another task finalized the row concurrently in durable storage.
-                    let mut state = self.state.lock().await;
-                    if state
-                        .locks
-                        .execution(&exec_id)
-                        .is_some_and(|r| r.outcome().is_terminal())
-                    {
-                        state.sessions.remove(&exec_id);
-                        state.idempotency_to_exec.retain(|_, id| id != &exec_id);
-                    }
-                    continue;
+            // Persist durable DB transition FIRST (self-healing if an earlier UnknownHold write
+            // failed transiently, and recognizing already-terminal DB rows whether direct or
+            // wrapped inside `DbError::Execution`).
+            let effective_terminal = match self
+                .persist_terminal_transition_with_hold_repair(&current_rec, &candidate_rec)
+                .await
+            {
+                Ok(PersistTerminalOutcome::Committed) => terminal,
+                Ok(PersistTerminalOutcome::AlreadyTerminalInStore(store_terminal)) => {
+                    store_terminal
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -572,7 +590,7 @@ impl ExecutionSupervisor {
                     report.still_held.push(exec_id);
                     continue;
                 }
-            }
+            };
 
             let finalized_rec = {
                 let mut state = self.state.lock().await;
@@ -582,11 +600,14 @@ impl ExecutionSupervisor {
                     .map(ExecutionRecord::outcome);
                 match current_outcome {
                     Some(ExecutionOutcome::UnknownHold) => {
-                        match state.locks.reconcile_hold(&exec_id, terminal, note.clone()) {
+                        match state
+                            .locks
+                            .reconcile_hold(&exec_id, effective_terminal, note.clone())
+                        {
                             Ok(()) => {
                                 state.emit(SupervisorEvent::ExecutionReconciled {
                                     execution_id: exec_id.clone(),
-                                    outcome: terminal,
+                                    outcome: effective_terminal,
                                     note,
                                 });
                                 state.sessions.remove(&exec_id);
@@ -610,18 +631,18 @@ impl ExecutionSupervisor {
                             .get(&exec_id)
                             .map(|s| (now - s.started_at).num_seconds().max(0))
                             .unwrap_or(0);
-                        match state.locks.finish(&exec_id, terminal) {
+                        match state.locks.finish(&exec_id, effective_terminal) {
                             Ok(()) => {
                                 if was_unknown_hold {
                                     state.emit(SupervisorEvent::ExecutionReconciled {
                                         execution_id: exec_id.clone(),
-                                        outcome: terminal,
+                                        outcome: effective_terminal,
                                         note,
                                     });
                                 } else {
                                     state.emit(SupervisorEvent::ExecutionFinished {
                                         execution_id: exec_id.clone(),
-                                        outcome: terminal,
+                                        outcome: effective_terminal,
                                         elapsed_active_secs: elapsed,
                                     });
                                 }
@@ -656,7 +677,7 @@ impl ExecutionSupervisor {
                 .release_reconciled_slot(&exec_id, rec.agent_id(), rec.host_id())
                 .await;
             let _ = self.store.delete_runtime_session(&exec_id).await;
-            report.reconciled.push((exec_id, terminal));
+            report.reconciled.push((exec_id, effective_terminal));
         }
 
         Ok(report)
@@ -668,6 +689,8 @@ impl ExecutionSupervisor {
     ///
     /// Persists the terminal transition in durable storage BEFORE mutating in-memory locks or
     /// releasing adapter occupancy slots so transient DB errors leave the hold cleanly retryable.
+    /// Also self-heals if an earlier `UnknownHold` write failed transiently or if a prior task
+    /// committed the terminal DB row before crashing.
     pub async fn reconcile_unknown_hold_manually(
         &self,
         execution_id: &ExecutionId,
@@ -685,12 +708,13 @@ impl ExecutionSupervisor {
         let now = self.clock.now_utc();
         self.account_or_enqueue_active_time(execution_id, now).await;
 
-        let candidate = {
+        let (current_rec, candidate) = {
             let state = self.state.lock().await;
             let current = state
                 .locks
                 .execution(execution_id)
-                .ok_or_else(|| ExecutionError::ExecutionNotFound(execution_id.clone()))?;
+                .ok_or_else(|| ExecutionError::ExecutionNotFound(execution_id.clone()))?
+                .clone();
             if current.outcome() != ExecutionOutcome::UnknownHold {
                 return Err(ExecutionError::NotInUnknownHold(
                     execution_id.clone(),
@@ -698,25 +722,44 @@ impl ExecutionSupervisor {
                 )
                 .into());
             }
-            build_terminal_candidate_record(current, terminal, Some(note.clone()))?
+            let cand = build_terminal_candidate_record(&current, terminal, Some(note.clone()))?;
+            (current, cand)
         };
 
         // Persist durable transition FIRST so transient DB failure leaves locks & adapter slots
         // intact for a clean caller retry.
-        self.store.update_execution_run(&candidate).await?;
+        let effective_terminal = match self
+            .persist_terminal_transition_with_hold_repair(&current_rec, &candidate)
+            .await?
+        {
+            PersistTerminalOutcome::Committed => terminal,
+            PersistTerminalOutcome::AlreadyTerminalInStore(store_terminal) => store_terminal,
+        };
 
         let reconciled = {
             let mut state = self.state.lock().await;
-            state
+            match state
                 .locks
-                .reconcile_hold(execution_id, terminal, note.clone())?;
+                .execution(execution_id)
+                .map(ExecutionRecord::outcome)
+            {
+                Some(ExecutionOutcome::UnknownHold) => {
+                    state
+                        .locks
+                        .reconcile_hold(execution_id, effective_terminal, note.clone())?;
+                    state.emit(SupervisorEvent::ExecutionReconciled {
+                        execution_id: execution_id.clone(),
+                        outcome: effective_terminal,
+                        note,
+                    });
+                }
+                Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
+                    state.locks.finish(execution_id, effective_terminal)?;
+                }
+                _ => {}
+            }
             state.sessions.remove(execution_id);
             state.idempotency_to_exec.retain(|_, id| id != execution_id);
-            state.emit(SupervisorEvent::ExecutionReconciled {
-                execution_id: execution_id.clone(),
-                outcome: terminal,
-                note,
-            });
             state
                 .locks
                 .execution(execution_id)
@@ -731,6 +774,65 @@ impl ExecutionSupervisor {
         }
         let _ = self.store.delete_runtime_session(execution_id).await;
         Ok(reconciled)
+    }
+
+    async fn persist_terminal_transition_with_hold_repair(
+        &self,
+        current_rec: &ExecutionRecord,
+        candidate_rec: &ExecutionRecord,
+    ) -> Result<PersistTerminalOutcome, RuntimeStoreError> {
+        match self.store.update_execution_run(candidate_rec).await {
+            Ok(_) => Ok(PersistTerminalOutcome::Committed),
+            Err(err)
+                if matches!(
+                    err.as_execution_error(),
+                    Some(ExecutionError::InconsistentHoldReconciliation)
+                ) && current_rec.outcome() == ExecutionOutcome::UnknownHold =>
+            {
+                // An earlier best-effort `Running | Cancelling -> UnknownHold` persistence failed
+                // transiently, so durable storage still holds `Running`/`Cancelling`. Repair by
+                // persisting `UnknownHold` first, then committing the reconciled terminal state.
+                match self.store.update_execution_run(current_rec).await {
+                    Ok(_) => {}
+                    Err(hold_err) => {
+                        if let Some(ExecutionError::InvalidTransition { from, .. }) =
+                            hold_err.as_execution_error()
+                            && let Some(store_terminal) = outcome_to_terminal(*from)
+                        {
+                            return Ok(PersistTerminalOutcome::AlreadyTerminalInStore(
+                                store_terminal,
+                            ));
+                        }
+                        return Err(hold_err);
+                    }
+                }
+                match self.store.update_execution_run(candidate_rec).await {
+                    Ok(_) => Ok(PersistTerminalOutcome::Committed),
+                    Err(retry_err) => {
+                        if let Some(ExecutionError::InvalidTransition { from, .. }) =
+                            retry_err.as_execution_error()
+                            && let Some(store_terminal) = outcome_to_terminal(*from)
+                        {
+                            return Ok(PersistTerminalOutcome::AlreadyTerminalInStore(
+                                store_terminal,
+                            ));
+                        }
+                        Err(retry_err)
+                    }
+                }
+            }
+            Err(err) => {
+                if let Some(ExecutionError::InvalidTransition { from, .. }) =
+                    err.as_execution_error()
+                    && let Some(store_terminal) = outcome_to_terminal(*from)
+                {
+                    return Ok(PersistTerminalOutcome::AlreadyTerminalInStore(
+                        store_terminal,
+                    ));
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn execute_stop_report(
@@ -1095,26 +1197,44 @@ impl ExecutionSupervisor {
                 | RuntimeSessionStatus::Cancelled { .. } => None,
             }
         };
-        if let Some(p) = persisted {
-            self.save_or_mark_session_dirty(execution_id, &p).await;
+        if persisted.is_some() {
+            self.save_or_mark_session_dirty(execution_id).await;
         }
         Ok(())
     }
 
-    pub(super) async fn save_or_mark_session_dirty(
-        &self,
-        execution_id: &ExecutionId,
-        persisted: &PersistedRuntimeSession,
-    ) {
-        match self.store.save_runtime_session(persisted).await {
+    /// Serializes `save_runtime_session` per execution using `session.save_lock` and always
+    /// snapshots the latest `durable_accounted_at` watermark so concurrent saves can never
+    /// regress persisted state or leave `session_save_dirty == false` when newer state exists.
+    pub(super) async fn save_or_mark_session_dirty(&self, execution_id: &ExecutionId) {
+        let save_lock = {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .get(execution_id)
+                .map(|s| s.save_lock.clone())
+        };
+        let Some(save_lock) = save_lock else {
+            return;
+        };
+        let _save_guard = save_lock.lock().await;
+
+        let persisted = {
+            let state = self.state.lock().await;
+            let Some(session) = state.sessions.get(execution_id) else {
+                return;
+            };
+            session.to_persisted()
+        };
+
+        match self.store.save_runtime_session(&persisted).await {
             Ok(()) => {
                 let mut state = self.state.lock().await;
-                if let Some(session) = state.sessions.get_mut(execution_id)
-                    && session.last_accounted_at == persisted.last_accounted_at
-                    && session.last_activity_at == persisted.last_activity_at
-                    && session.next_checkpoint_secs == persisted.next_checkpoint_secs
-                {
-                    session.session_save_dirty = false;
+                if let Some(session) = state.sessions.get_mut(execution_id) {
+                    session.session_save_dirty = session.durable_accounted_at
+                        != persisted.last_accounted_at
+                        || session.last_activity_at != persisted.last_activity_at
+                        || session.next_checkpoint_secs != persisted.next_checkpoint_secs;
                 }
             }
             Err(err) => {
@@ -1132,17 +1252,17 @@ impl ExecutionSupervisor {
     }
 
     async fn flush_dirty_runtime_sessions(&self) {
-        let dirty: Vec<(ExecutionId, PersistedRuntimeSession)> = {
+        let dirty_ids: Vec<ExecutionId> = {
             let state = self.state.lock().await;
             state
                 .sessions
                 .iter()
                 .filter(|(_, s)| s.session_save_dirty)
-                .map(|(id, s)| (id.clone(), s.to_persisted()))
+                .map(|(id, _)| id.clone())
                 .collect()
         };
-        for (exec_id, persisted) in dirty {
-            self.save_or_mark_session_dirty(&exec_id, &persisted).await;
+        for exec_id in dirty_ids {
+            self.save_or_mark_session_dirty(&exec_id).await;
         }
     }
 
@@ -1182,17 +1302,22 @@ impl ExecutionSupervisor {
             .await
         {
             Ok(_) => {
-                let persisted = {
+                let has_session = {
                     let mut state = self.state.lock().await;
-                    state.sessions.get_mut(execution_id).map(|session| {
+                    if let Some(session) = state.sessions.get_mut(execution_id) {
                         if now > session.last_accounted_at {
                             session.last_accounted_at = now;
                         }
-                        session.to_persisted()
-                    })
+                        if now > session.durable_accounted_at {
+                            session.durable_accounted_at = now;
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 };
-                if let Some(p) = persisted {
-                    self.save_or_mark_session_dirty(execution_id, &p).await;
+                if has_session {
+                    self.save_or_mark_session_dirty(execution_id).await;
                 }
             }
             Err(err) => {
@@ -1205,13 +1330,21 @@ impl ExecutionSupervisor {
                     "failed to persist active-time usage delta; queuing for retry"
                 );
                 let mut state = self.state.lock().await;
+                // Advance ONLY in-memory `last_accounted_at` so concurrent ticks do not
+                // double-enqueue; leave `durable_accounted_at` untouched so `runtime_sessions`
+                // never persists past durably committed usage!
                 if let Some(session) = state.sessions.get_mut(execution_id)
                     && now > session.last_accounted_at
                 {
                     session.last_accounted_at = now;
-                    session.session_save_dirty = true;
                 }
-                state.pending_usage_deltas.push((org_id, goal_id, delta));
+                state.pending_usage_deltas.push(PendingUsageDelta {
+                    execution_id: execution_id.clone(),
+                    org_id,
+                    goal_id,
+                    delta,
+                    accounted_through: now,
+                });
             }
         }
     }
@@ -1258,19 +1391,23 @@ impl ExecutionSupervisor {
             self.store.get_goal_usage(&org_id, &goal_id).await?
         };
 
-        // Advance `last_accounted_at` ONLY after durable persistence succeeded so transient DB
-        // failures never drop active-time deltas.
-        let persisted = {
+        // Advance both in-memory and durable watermarks ONLY after durable persistence succeeded.
+        let has_session = {
             let mut state = self.state.lock().await;
-            state.sessions.get_mut(execution_id).map(|session| {
+            if let Some(session) = state.sessions.get_mut(execution_id) {
                 if now > session.last_accounted_at {
                     session.last_accounted_at = now;
                 }
-                session.to_persisted()
-            })
+                if now > session.durable_accounted_at {
+                    session.durable_accounted_at = now;
+                }
+                true
+            } else {
+                false
+            }
         };
-        if let Some(p) = persisted {
-            self.save_or_mark_session_dirty(execution_id, &p).await;
+        if has_session {
+            self.save_or_mark_session_dirty(execution_id).await;
         }
         Ok(updated)
     }

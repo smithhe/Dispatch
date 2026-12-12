@@ -4133,3 +4133,410 @@ async fn codex_ws_skips_colliding_numeric_server_request_id_and_rejects_empty_re
         }
     ));
 }
+
+// ---------------------------------------------------------------------------
+// 11. Round 4 hardening regression tests (durable_accounted_at vs pending
+//     deltas ordering, InconsistentHoldReconciliation self-healing, committed-
+//     but-unapplied InvalidTransition repair, monotonic save_runtime_session,
+//     and post-restart leader-exits-first SIGTERM -> force_kill escalation)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_heals_hold_and_terminal_drift()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-r4-watermark",
+            "ticket-r4-inconsistent-auto",
+            "ticket-r4-inconsistent-manual",
+            "ticket-r4-terminal-drift",
+        ],
+    );
+
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig {
+                cancel_grace_period: Duration::from_millis(20),
+                cancel_poll_interval: Duration::from_millis(10),
+                ..AntigravityAdapterConfig::default()
+            },
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+    let hermes_router = Router::new().route(
+        "/v1/profiles/launch",
+        post(|| async { (StatusCode::OK, "truncated-json{{{".to_string()) }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, hermes_router).await;
+    });
+    let hermes_adapter =
+        Arc::new(HermesAdapter::new(HermesAdapterConfig::new(format!("http://{addr}"))).unwrap());
+
+    let mut registry = RuntimeRegistry::new();
+    registry
+        .register(Arc::clone(&agy_adapter) as _)
+        .register(Arc::clone(&hermes_adapter) as _);
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::new(registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // 1) `durable_accounted_at` MUST NOT advance in `runtime_sessions` while a failed usage delta
+    //    is still queued in `pending_usage_deltas` (even across heartbeats and failed flushes)!
+    let sub_wm = domain.subtask("ticket-r4-watermark");
+    let exec_wm = ExecutionId::new("exec-r4-watermark").unwrap();
+    let r_wm = supervisor
+        .launch_execution(
+            &sub_wm,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_wm.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_wm.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Watermark vs pending delta ordering",
+            ),
+        )
+        .await
+        .unwrap();
+
+    clock.advance(Duration::from_secs(180));
+    transport.set_process_behavior(
+        &r_wm.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::Running,
+            exits_gracefully_on_cancel: false,
+            force_kill_result: ForceKillResult::Unknown {
+                reason: "probe offline".to_string(),
+            },
+            fail_probe_with: Some("probe offline".to_string()),
+            reattach_state: None,
+        },
+    );
+    store.fail_next_usage_delta();
+    let stop_wm = supervisor
+        .stop_ticket(&domain.org_id, sub_wm.ticket_id(), "hold with failed delta")
+        .await
+        .unwrap();
+    assert_eq!(stop_wm.entered_unknown_hold, vec![exec_wm.clone()]);
+    assert_eq!(supervisor.pending_usage_delta_count().await, 1);
+
+    // Concurrent heartbeat + another failed flush MUST keep persisted `last_accounted_at` at T0!
+    supervisor
+        .record_heartbeat(&exec_wm, Some("hb-while-pending"))
+        .await
+        .unwrap();
+    store.fail_next_usage_delta();
+    assert_eq!(supervisor.flush_pending_usage_deltas().await, 0);
+    assert_eq!(
+        store
+            .get_runtime_session(&exec_wm)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accounted_at,
+        anchor_time()
+    );
+
+    // Once DB recovers, `flush_pending_usage_deltas` commits usage FIRST, then updates watermark!
+    assert_eq!(supervisor.flush_pending_usage_deltas().await, 1);
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        180
+    );
+    assert_eq!(
+        store
+            .get_runtime_session(&exec_wm)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accounted_at,
+        anchor_time() + chrono::Duration::seconds(180)
+    );
+
+    // Monotonic `save_runtime_session`: writing a stale snapshot MUST NOT regress watermarks!
+    let mut stale_snapshot = store.get_runtime_session(&exec_wm).await.unwrap().unwrap();
+    stale_snapshot.last_accounted_at = anchor_time();
+    stale_snapshot.last_activity_at = anchor_time();
+    stale_snapshot.next_checkpoint_secs = 60;
+    store.save_runtime_session(&stale_snapshot).await.unwrap();
+    let after_stale = store.get_runtime_session(&exec_wm).await.unwrap().unwrap();
+    assert_eq!(
+        after_stale.last_accounted_at,
+        anchor_time() + chrono::Duration::seconds(180)
+    );
+    assert_eq!(after_stale.next_checkpoint_secs, 2700);
+
+    // Clean up exec_wm via recovery.
+    transport.set_process_behavior(
+        &r_wm.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedCancelled {
+                reason: Some("stopped".to_string()),
+            },
+            fail_probe_with: None,
+            ..MockProcessBehavior::default()
+        },
+    );
+    assert_eq!(
+        supervisor
+            .reconcile_unknown_holds()
+            .await
+            .unwrap()
+            .reconciled,
+        vec![(exec_wm, TerminalOutcome::Cancelled)]
+    );
+
+    // 2) `InconsistentHoldReconciliation` self-healing (auto): DB `UnknownHold` update fails so
+    //    DB stays `Cancelling` while memory is `UnknownHold` -> `reconcile_unknown_holds` repairs
+    //    DB (`Cancelling -> UnknownHold -> Cancelled`) and releases all locks cleanly!
+    let sub_inc = domain.subtask("ticket-r4-inconsistent-auto");
+    let exec_inc = ExecutionId::new("exec-r4-inconsistent-auto").unwrap();
+    let r_inc = supervisor
+        .launch_execution(
+            &sub_inc,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_inc.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_inc.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "InconsistentHoldReconciliation auto repair",
+            ),
+        )
+        .await
+        .unwrap();
+    transport.set_process_behavior(
+        &r_inc.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::Running,
+            exits_gracefully_on_cancel: false,
+            force_kill_result: ForceKillResult::Unknown {
+                reason: "offline".to_string(),
+            },
+            fail_probe_with: Some("offline".to_string()),
+            reattach_state: None,
+        },
+    );
+    store.fail_next_update_execution_run();
+    let _ = supervisor
+        .stop_ticket(&domain.org_id, sub_inc.ticket_id(), "hold db write fails")
+        .await
+        .unwrap();
+    // DB still has Cancelling while memory has UnknownHold!
+    assert_eq!(
+        store.get_execution(&exec_inc).unwrap().outcome(),
+        ExecutionOutcome::Cancelling
+    );
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_inc)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::UnknownHold
+    );
+
+    transport.set_process_behavior(
+        &r_inc.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedCancelled {
+                reason: Some("confirmed stopped".to_string()),
+            },
+            fail_probe_with: None,
+            ..MockProcessBehavior::default()
+        },
+    );
+    let repaired = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        repaired.reconciled,
+        vec![(exec_inc.clone(), TerminalOutcome::Cancelled)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_inc).unwrap().outcome(),
+        ExecutionOutcome::Cancelled
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    // 3) `InconsistentHoldReconciliation` self-healing (manual): AmbiguousLaunch DB write fails
+    //    leaving DB `Running` while memory is `UnknownHold` -> manual reconciliation self-heals!
+    let sub_man = domain.subtask("ticket-r4-inconsistent-manual");
+    let exec_man = ExecutionId::new("exec-r4-inconsistent-manual").unwrap();
+    store.fail_next_update_execution_run();
+    let _ = supervisor
+        .launch_execution(
+            &sub_man,
+            &domain.agent_hermes_a,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_man.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_man.ticket_id().clone(),
+                domain.agent_hermes_a.clone(),
+                Some(domain.host_shared.clone()),
+                RuntimeKind::Hermes,
+                "InconsistentHoldReconciliation manual repair",
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        store.get_execution(&exec_man).unwrap().outcome(),
+        ExecutionOutcome::Running
+    );
+    let rec_man = supervisor
+        .reconcile_unknown_hold_manually(
+            &exec_man,
+            RuntimeKind::Hermes,
+            TerminalOutcome::Failed,
+            "verified externally dead",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_man.outcome(), ExecutionOutcome::Failed);
+    assert_eq!(
+        store.get_execution(&exec_man).unwrap().outcome(),
+        ExecutionOutcome::Failed
+    );
+    assert!(!supervisor.is_host_locked(&domain.host_shared).await);
+    assert!(
+        hermes_adapter
+            .active_execution_on_host(&domain.host_shared)
+            .await
+            .is_none()
+    );
+
+    // 4) Committed-but-unapplied terminal DB row repair (`InvalidTransition` from already-terminal
+    //    DB row): simulate DB already transitioned to `Cancelled` while in-memory is `UnknownHold`,
+    //    and verify `reconcile_unknown_hold_manually` repairs in-memory locks & releases slots!
+    let sub_td = domain.subtask("ticket-r4-terminal-drift");
+    let exec_td = ExecutionId::new("exec-r4-terminal-drift").unwrap();
+    let _ = supervisor
+        .launch_execution(
+            &sub_td,
+            &domain.agent_hermes_a,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_td.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_td.ticket_id().clone(),
+                domain.agent_hermes_a.clone(),
+                Some(domain.host_shared.clone()),
+                RuntimeKind::Hermes,
+                "Committed-but-unapplied terminal drift",
+            ),
+        )
+        .await
+        .unwrap_err();
+    let persisted_hold = store.get_execution(&exec_td).unwrap();
+    let committed_terminal = dispatch_core::ExecutionRecord::from_persisted(
+        persisted_hold.execution_id().clone(),
+        persisted_hold.org_id().clone(),
+        persisted_hold.goal_id().clone(),
+        persisted_hold.ticket_id().clone(),
+        persisted_hold.ancestor_ticket_ids().to_vec(),
+        persisted_hold.agent_id().clone(),
+        persisted_hold.host_id().cloned(),
+        ExecutionOutcome::Cancelled,
+        persisted_hold.stop_requested(),
+        persisted_hold.hold_reason().map(str::to_string),
+        Some("committed by prior task".to_string()),
+    )
+    .unwrap();
+    store
+        .update_execution_run(&committed_terminal)
+        .await
+        .unwrap();
+
+    let repaired_td = supervisor
+        .reconcile_unknown_hold_manually(
+            &exec_td,
+            RuntimeKind::Hermes,
+            TerminalOutcome::Failed,
+            "repairing committed terminal drift",
+        )
+        .await
+        .unwrap();
+    assert_eq!(repaired_td.outcome(), ExecutionOutcome::Cancelled);
+    assert!(!supervisor.is_host_locked(&domain.host_shared).await);
+    assert!(
+        hermes_adapter
+            .active_execution_on_host(&domain.host_shared)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn antigravity_post_restart_cancel_escalates_to_force_kill_when_leader_exits_before_descendant()
+ {
+    let domain = TestDomain::new();
+    let state_dir = tempfile::tempdir().unwrap();
+    // Leader traps SIGTERM by exiting immediately, while its background grandchild ignores SIGTERM!
+    // After restart, SIGTERM kills leader first while grandchild stays alive in `-pgid`, so
+    // `cancel()` MUST escalate cleanly to `force_kill()` and confirm the entire group stopped.
+    let script = "sh -c 'trap \"\" TERM; sleep 60' & \
+                  trap 'exit 0' TERM; \
+                  while :; do sleep 1; done";
+    let cfg = AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), script.to_string(), "--".to_string()],
+        cancel_grace_period: Duration::from_millis(80),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    }
+    .with_state_dir(state_dir.path());
+
+    let adapter_before = AntigravityAdapter::with_std_process(cfg.clone()).unwrap();
+    let receipt = adapter_before
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-r4-descendant").unwrap(),
+            domain.org_id,
+            domain.goal_id,
+            TicketId::new("ticket-r4-descendant").unwrap(),
+            domain.agent_antigravity,
+            None,
+            RuntimeKind::Antigravity,
+            "Leader exits before SIGTERM-ignoring descendant",
+        ))
+        .await
+        .unwrap();
+    // Give leader a moment to fork the SIGTERM-ignoring grandchild.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(adapter_before);
+
+    let adapter_after = AntigravityAdapter::with_std_process(cfg).unwrap();
+    let stop = adapter_after
+        .cancel(&receipt.handle, "stop recovered group")
+        .await
+        .unwrap();
+    assert!(
+        stop.is_confirmed_stopped(),
+        "expected ConfirmedStopped after SIGTERM->SIGKILL escalation, got {stop:?}"
+    );
+}

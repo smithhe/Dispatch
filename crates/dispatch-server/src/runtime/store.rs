@@ -47,6 +47,17 @@ pub enum RuntimeStoreError {
     Conflict(String),
 }
 
+impl RuntimeStoreError {
+    /// Returns the underlying [`ExecutionError`] whether returned directly or wrapped inside
+    /// [`DbError::Execution`] by a PostgreSQL repository call.
+    pub fn as_execution_error(&self) -> Option<&ExecutionError> {
+        match self {
+            Self::Execution(err) | Self::Db(DbError::Execution(err)) => Some(err),
+            _ => None,
+        }
+    }
+}
+
 /// Storage abstraction wiring [`super::ExecutionSupervisor`] to durable execution runs, goal
 /// usage counters, stop controls, runtime session metadata, and startup lock rehydration.
 #[async_trait]
@@ -346,10 +357,10 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
             VALUES ($1, $2, $3, $4, $5, $6, NOW())
             ON CONFLICT (execution_id) DO UPDATE SET
                 handle_json = EXCLUDED.handle_json,
-                started_at = EXCLUDED.started_at,
-                last_activity_at = EXCLUDED.last_activity_at,
-                last_accounted_at = EXCLUDED.last_accounted_at,
-                next_checkpoint_secs = EXCLUDED.next_checkpoint_secs,
+                started_at = LEAST(runtime_sessions.started_at, EXCLUDED.started_at),
+                last_activity_at = GREATEST(runtime_sessions.last_activity_at, EXCLUDED.last_activity_at),
+                last_accounted_at = GREATEST(runtime_sessions.last_accounted_at, EXCLUDED.last_accounted_at),
+                next_checkpoint_secs = GREATEST(runtime_sessions.next_checkpoint_secs, EXCLUDED.next_checkpoint_secs),
                 updated_at = NOW()
             "#,
         )
@@ -666,14 +677,60 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
             }
             .into());
         }
-        if existing.outcome() == ExecutionOutcome::UnknownHold
-            && record.outcome().is_terminal()
-            && record.reconciliation_note().is_none()
-        {
-            return Err(ExecutionError::RequiresExplicitReconciliation(
-                existing.execution_id().clone(),
-            )
-            .into());
+        match (existing.outcome(), record.outcome()) {
+            (
+                ExecutionOutcome::Running,
+                ExecutionOutcome::Cancelling | ExecutionOutcome::UnknownHold,
+            ) => {}
+            (
+                ExecutionOutcome::Running | ExecutionOutcome::Cancelling,
+                ExecutionOutcome::Completed
+                | ExecutionOutcome::Failed
+                | ExecutionOutcome::Cancelled,
+            ) => {
+                if record.hold_reason().is_some() || record.reconciliation_note().is_some() {
+                    return Err(ExecutionError::InconsistentHoldReconciliation.into());
+                }
+            }
+            (
+                ExecutionOutcome::Cancelling,
+                ExecutionOutcome::Cancelling | ExecutionOutcome::UnknownHold,
+            ) => {}
+            (ExecutionOutcome::UnknownHold, ExecutionOutcome::UnknownHold) => {
+                if existing.hold_reason() != record.hold_reason() {
+                    return Err(RuntimeStoreError::Conflict(format!(
+                        "execution `{}` hold_reason cannot be overwritten in UnknownHold",
+                        existing.execution_id()
+                    )));
+                }
+            }
+            (
+                ExecutionOutcome::UnknownHold,
+                ExecutionOutcome::Completed
+                | ExecutionOutcome::Failed
+                | ExecutionOutcome::Cancelled,
+            ) => {
+                if record.reconciliation_note().is_none() {
+                    return Err(ExecutionError::RequiresExplicitReconciliation(
+                        existing.execution_id().clone(),
+                    )
+                    .into());
+                }
+                if existing.hold_reason() != record.hold_reason() {
+                    return Err(RuntimeStoreError::Conflict(format!(
+                        "execution `{}` reconciliation must preserve persisted hold_reason",
+                        existing.execution_id()
+                    )));
+                }
+            }
+            (from, to) => {
+                return Err(ExecutionError::InvalidTransition {
+                    execution_id: existing.execution_id().clone(),
+                    from,
+                    to,
+                }
+                .into());
+            }
         }
         guard
             .executions
@@ -941,12 +998,24 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
                 "injected transient runtime session persistence error".to_string(),
             ));
         }
+        let merged = match guard.sessions.get(&session.handle.execution_id) {
+            Some(existing) => PersistedRuntimeSession {
+                handle: session.handle.clone(),
+                started_at: existing.started_at.min(session.started_at),
+                last_activity_at: existing.last_activity_at.max(session.last_activity_at),
+                last_accounted_at: existing.last_accounted_at.max(session.last_accounted_at),
+                next_checkpoint_secs: existing
+                    .next_checkpoint_secs
+                    .max(session.next_checkpoint_secs),
+            },
+            None => session.clone(),
+        };
         guard
             .execution_started_at
-            .insert(session.handle.execution_id.clone(), session.started_at);
+            .insert(merged.handle.execution_id.clone(), merged.started_at);
         guard
             .sessions
-            .insert(session.handle.execution_id.clone(), session.clone());
+            .insert(merged.handle.execution_id.clone(), merged);
         Ok(())
     }
 
