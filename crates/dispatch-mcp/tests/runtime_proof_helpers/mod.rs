@@ -1,0 +1,518 @@
+//! Shared cross-crate integration harness wiring the real `dispatch-server` Axum router,
+//! `AuthService`, `WorkerService`, `ExecutionSupervisor`, all 3 runtime adapters (`Codex`,
+//! `CursorCloud`, `Antigravity`), mock runtime endpoints, and the real compiled `dispatch-mcp`
+//! stdio subprocess.
+
+pub mod mcp_subprocess;
+pub mod mock_codex_ws;
+pub mod unified_store;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use dispatch_core::{
+    ActionType, Agent, AgentId, GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, Organization,
+    PolicyScope, ProjectId, ProjectPolicy, RepoIdentifier, RuntimeKind, ServerConfig, SubtaskScope,
+    TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
+};
+use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
+use dispatch_server::runtime::{
+    AntigravityAdapter, AntigravityAdapterConfig, CodexAdapter, CodexAdapterConfig,
+    CursorCloudAdapter, CursorCloudAdapterConfig, ExecutionSupervisor,
+    InMemoryExecutionRuntimeStore, ManualClock, MockAcpProcessTransport, RuntimeRegistry,
+    RuntimeSecret, SupervisorConfig,
+};
+use dispatch_server::storage::ArtifactStore;
+use dispatch_server::worker::InMemoryWorkerBackend;
+use dispatch_server::{AppState, build_router};
+pub use mcp_subprocess::McpSubprocessClient;
+use mock_codex_ws::{MockCodexState, spawn_mock_codex_ws};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use unified_store::UnifiedTestStore;
+
+// ---------------------------------------------------------------------------
+// Mock Cursor Cloud HTTP API server
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct MockCursorState {
+    pub expected_api_key: String,
+    pub launch_count: AtomicUsize,
+    pub checkpoint_count: AtomicUsize,
+    pub stop_count: AtomicUsize,
+    pub fail_stop_with_503: AtomicBool,
+    pub fail_status_with_503: AtomicBool,
+    pub echo_secret_on_error: StdMutex<Option<String>>,
+    pub last_launch_body: Mutex<Option<Value>>,
+    pub statuses: Mutex<HashMap<String, Value>>,
+    pub tasks_by_key: Mutex<HashMap<String, String>>,
+}
+
+pub async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
+    async fn handle_launch(
+        State(st): State<Arc<MockCursorState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(auth, format!("Bearer {}", st.expected_api_key));
+
+        if let Some(secret) = st.echo_secret_on_error.lock().unwrap().clone() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("rejected secret {secret}") })),
+            );
+        }
+
+        *st.last_launch_body.lock().await = Some(body.clone());
+        let key = body["idempotency_key"].as_str().unwrap_or("").to_string();
+        let mut by_key = st.tasks_by_key.lock().await;
+        if let Some(existing) = by_key.get(&key) {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "task_id": existing,
+                    "deduplicated": true,
+                    "status": { "state": "running" }
+                })),
+            );
+        }
+
+        let n = st.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let tid = format!("cursor-task-{n}");
+        by_key.insert(key, tid.clone());
+        st.statuses
+            .lock()
+            .await
+            .insert(tid.clone(), json!({ "state": "running" }));
+        (
+            StatusCode::OK,
+            Json(json!({
+                "task_id": tid,
+                "deduplicated": false,
+                "status": { "state": "running" }
+            })),
+        )
+    }
+
+    async fn handle_status(
+        State(st): State<Arc<MockCursorState>>,
+        Path(tid): Path<String>,
+    ) -> (StatusCode, Json<Value>) {
+        if st.fail_status_with_503.load(Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "cloud api temporarily unavailable" })),
+            );
+        }
+        let status = st
+            .statuses
+            .lock()
+            .await
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| json!({ "state": "running" }));
+        (StatusCode::OK, Json(status))
+    }
+
+    async fn handle_checkpoint(
+        State(st): State<Arc<MockCursorState>>,
+        Path(tid): Path<String>,
+    ) -> (StatusCode, Json<Value>) {
+        st.checkpoint_count.fetch_add(1, Ordering::SeqCst);
+        (
+            StatusCode::OK,
+            Json(json!({
+                "ack": "accepted",
+                "checkpoint_id": format!("cursor-ckpt-{tid}")
+            })),
+        )
+    }
+
+    async fn handle_stop(
+        State(st): State<Arc<MockCursorState>>,
+        Path(tid): Path<String>,
+    ) -> (StatusCode, Json<Value>) {
+        st.stop_count.fetch_add(1, Ordering::SeqCst);
+        if st.fail_stop_with_503.load(Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "network partition during stop" })),
+            );
+        }
+        st.statuses
+            .lock()
+            .await
+            .insert(tid, json!({ "state": "cancelled", "reason": "stopped" }));
+        (
+            StatusCode::OK,
+            Json(json!({
+                "verification": "confirmed_stopped",
+                "confirmed_stopped": true,
+                "detail": "cloud task stopped",
+            })),
+        )
+    }
+
+    let app = Router::new()
+        .route("/v1/agents/tasks", post(handle_launch))
+        .route("/v1/agents/tasks/{tid}", get(handle_status))
+        .route("/v1/agents/tasks/{tid}/checkpoint", post(handle_checkpoint))
+        .route("/v1/agents/tasks/{tid}/stop", post(handle_stop))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+// ---------------------------------------------------------------------------
+// Full Cross-Crate Harness (dispatch-server + ExecutionSupervisor + 3 Runtimes)
+// ---------------------------------------------------------------------------
+
+pub struct CrossCrateHarness {
+    pub server_url: String,
+    pub org_id: OrgId,
+    pub goal_id: GoalId,
+    pub goal_scope: GoalScope,
+    pub roster: OrgRoster,
+    pub agent_codex: AgentId,
+    pub agent_cursor: AgentId,
+    pub agent_antigravity: AgentId,
+    pub token_codex: String,
+    pub token_cursor: String,
+    pub token_antigravity: String,
+    pub worker_backend: Arc<InMemoryWorkerBackend>,
+    pub runtime_store: Arc<InMemoryExecutionRuntimeStore>,
+    pub artifacts: Arc<ArtifactStore>,
+    pub clock: Arc<ManualClock>,
+    pub supervisor: ExecutionSupervisor,
+    pub codex_state: Arc<MockCodexState>,
+    pub cursor_state: Arc<MockCursorState>,
+    pub cursor_api_key: String,
+    pub agy_transport: Arc<MockAcpProcessTransport>,
+    _server_task: tokio::task::JoinHandle<()>,
+}
+
+impl CrossCrateHarness {
+    pub async fn new(tickets: &[(&str, RuntimeKind)]) -> Self {
+        let anchor = Utc::now();
+        let clock = Arc::new(ManualClock::new(anchor));
+
+        let mut env = HashMap::new();
+        env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+        env.insert("OBJECT_STORE_PREFIX".into(), "proof-harness".into());
+        let config = ServerConfig::from_map(&env).expect("valid server config");
+        let artifacts = Arc::new(ArtifactStore::from_config(&config.object_store).unwrap());
+        let worker_backend = Arc::new(InMemoryWorkerBackend::new());
+        let runtime_store = Arc::new(InMemoryExecutionRuntimeStore::new());
+
+        let org_id = OrgId::new("org_proof").unwrap();
+        let team_id = TeamId::new("team_eng").unwrap();
+        let project_id = ProjectId::new("proj_core").unwrap();
+        let goal_id = GoalId::new("goal_proof").unwrap();
+
+        let agent_codex = AgentId::new("agent_codex").unwrap();
+        let agent_cursor = AgentId::new("agent_cursor").unwrap();
+        let agent_antigravity = AgentId::new("agent_antigravity").unwrap();
+
+        let org = Organization::new(org_id.clone(), "Example Org", "example-org").unwrap();
+        let team = Team::new(team_id.clone(), org_id.clone(), "Engineering", "ENG").unwrap();
+
+        let perms = [
+            ActionType::ReadRepo,
+            ActionType::CreateBranch,
+            ActionType::PushCode,
+            ActionType::OpenPullRequest,
+            ActionType::RunTests,
+        ];
+        let mk_agent = |id: &AgentId, name: &str, runtime: RuntimeKind| {
+            Agent::new(
+                id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                name,
+                "engineer",
+                runtime,
+            )
+            .unwrap()
+            .with_permissions(perms)
+        };
+        let a_codex = mk_agent(&agent_codex, "Codex Worker", RuntimeKind::Codex);
+        let a_cursor = mk_agent(
+            &agent_cursor,
+            "Cursor Cloud Worker",
+            RuntimeKind::CursorCloud,
+        );
+        let a_agy = mk_agent(
+            &agent_antigravity,
+            "Antigravity Worker",
+            RuntimeKind::Antigravity,
+        );
+
+        let mut roster = OrgRoster::new();
+        roster.register_organization(org.clone()).unwrap();
+        roster.register_team(team.clone()).unwrap();
+        roster.register_agent(a_codex.clone()).unwrap();
+        roster.register_agent(a_cursor.clone()).unwrap();
+        roster.register_agent(a_agy.clone()).unwrap();
+
+        worker_backend.seed_organization(org).await.unwrap();
+        worker_backend.seed_team(team).await.unwrap();
+        worker_backend.seed_agent(a_codex).await.unwrap();
+        worker_backend.seed_agent(a_cursor).await.unwrap();
+        worker_backend.seed_agent(a_agy).await.unwrap();
+
+        let repo = RepoIdentifier::parse("example-org/sample-repo").unwrap();
+        let scope = PolicyScope::new([repo], [TargetEnvironment::development()], perms).unwrap();
+        let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
+        let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope).unwrap();
+
+        worker_backend.seed_project_policy(project_policy).await;
+        worker_backend
+            .seed_goal(GoalRecord {
+                id: goal_id.clone(),
+                org_id: org_id.clone(),
+                project_id: project_id.clone(),
+                title: "Runtime Proof Harness Goal".to_string(),
+                description: "Cross-crate runtime verification".to_string(),
+                status: GoalStatus::Active,
+                usage: GoalUsage::default(),
+                created_at: anchor,
+                updated_at: anchor,
+            })
+            .await;
+        worker_backend.seed_goal_scope(goal_scope.clone()).await;
+
+        runtime_store.register_goal(org_id.clone(), goal_id.clone());
+        for (aid, rt) in [
+            (&agent_codex, RuntimeKind::Codex),
+            (&agent_cursor, RuntimeKind::CursorCloud),
+            (&agent_antigravity, RuntimeKind::Antigravity),
+        ] {
+            runtime_store.register_agent(aid.clone(), org_id.clone(), rt, None);
+        }
+
+        for &(tid_str, rt) in tickets {
+            let tid = TicketId::new(tid_str).unwrap();
+            let assignee = match rt {
+                RuntimeKind::Codex => agent_codex.clone(),
+                RuntimeKind::CursorCloud => agent_cursor.clone(),
+                RuntimeKind::Antigravity => agent_antigravity.clone(),
+            };
+            let sub =
+                SubtaskScope::derive(tid.clone(), &goal_scope, goal_scope.scope().clone()).unwrap();
+            worker_backend.seed_subtask_scope(sub).await;
+            worker_backend
+                .seed_ticket(TicketRecord {
+                    id: tid.clone(),
+                    org_id: org_id.clone(),
+                    project_id: project_id.clone(),
+                    goal_id: goal_id.clone(),
+                    parent_ticket_id: None,
+                    assigned_agent_id: Some(assignee),
+                    linear_issue_id: None,
+                    title: format!("Ticket {tid_str}"),
+                    description: format!("Verification task for {rt:?}"),
+                    workflow: TicketWorkflow::new_with_kind(
+                        TicketStage::InProgress,
+                        TicketKind::Code,
+                    )
+                    .unwrap(),
+                    created_at: anchor,
+                    updated_at: anchor,
+                })
+                .await;
+            runtime_store.register_ticket(org_id.clone(), goal_id.clone(), tid, None);
+        }
+
+        let app_state = AppState::new(config)
+            .with_worker_backend(worker_backend.clone())
+            .with_artifact_store(artifacts.clone());
+
+        let token_codex = app_state
+            .auth
+            .issue_worker_token(
+                org_id.clone(),
+                agent_codex.clone(),
+                Some("codex".into()),
+                None,
+            )
+            .await
+            .unwrap()
+            .bearer_token
+            .expose()
+            .to_string();
+        let token_cursor = app_state
+            .auth
+            .issue_worker_token(
+                org_id.clone(),
+                agent_cursor.clone(),
+                Some("cursor".into()),
+                None,
+            )
+            .await
+            .unwrap()
+            .bearer_token
+            .expose()
+            .to_string();
+        let token_antigravity = app_state
+            .auth
+            .issue_worker_token(
+                org_id.clone(),
+                agent_antigravity.clone(),
+                Some("antigravity".into()),
+                None,
+            )
+            .await
+            .unwrap()
+            .bearer_token
+            .expose()
+            .to_string();
+
+        let router = build_router(app_state).expect("build dispatch-server router");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let codex_auth = "codex_synthetic_ws_token_42";
+        let codex_state = Arc::new(MockCodexState {
+            expected_auth: Some(format!("Bearer {codex_auth}")),
+            ..MockCodexState::default()
+        });
+        let codex_ws_url = spawn_mock_codex_ws(Arc::clone(&codex_state)).await;
+        let codex_adapter = Arc::new(
+            CodexAdapter::new(
+                CodexAdapterConfig::new(codex_ws_url)
+                    .with_auth_token(RuntimeSecret::new(codex_auth)),
+            )
+            .unwrap(),
+        );
+
+        let cursor_api_key = "cur_synthetic_api_key_999".to_string();
+        let cursor_state = Arc::new(MockCursorState {
+            expected_api_key: cursor_api_key.clone(),
+            ..MockCursorState::default()
+        });
+        let cursor_url = spawn_mock_cursor_http(Arc::clone(&cursor_state)).await;
+        let mut cursor_cfg =
+            CursorCloudAdapterConfig::new(cursor_url, RuntimeSecret::new(&cursor_api_key));
+        cursor_cfg.private_network_hint = Some("tailnet-private".to_string());
+        let cursor_adapter = Arc::new(CursorCloudAdapter::new(cursor_cfg).unwrap());
+
+        let agy_transport = Arc::new(MockAcpProcessTransport::new());
+        let agy_adapter = Arc::new(
+            AntigravityAdapter::new(
+                AntigravityAdapterConfig {
+                    binary: "agy".to_string(),
+                    base_args: vec!["acp".to_string()],
+                    cancel_grace_period: Duration::from_millis(50),
+                    cancel_poll_interval: Duration::from_millis(10),
+                    state_dir: None,
+                },
+                Arc::clone(&agy_transport) as _,
+            )
+            .unwrap(),
+        );
+
+        let mut registry = RuntimeRegistry::new();
+        registry
+            .register(codex_adapter)
+            .register(cursor_adapter)
+            .register(agy_adapter);
+
+        let unified = Arc::new(UnifiedTestStore::new(
+            Arc::clone(&runtime_store),
+            Arc::clone(&worker_backend),
+            Arc::clone(&clock),
+        ));
+        let supervisor = ExecutionSupervisor::new(
+            Arc::new(registry),
+            unified,
+            Arc::clone(&clock) as _,
+            SupervisorConfig::default(),
+        )
+        .unwrap();
+
+        Self {
+            server_url: format!("http://{addr}"),
+            org_id,
+            goal_id,
+            goal_scope,
+            roster,
+            agent_codex,
+            agent_cursor,
+            agent_antigravity,
+            token_codex,
+            token_cursor,
+            token_antigravity,
+            worker_backend,
+            runtime_store,
+            artifacts,
+            clock,
+            supervisor,
+            codex_state,
+            cursor_state,
+            cursor_api_key,
+            agy_transport,
+            _server_task: server_task,
+        }
+    }
+
+    pub fn subtask(&self, ticket_str: &str) -> SubtaskScope {
+        let tid = TicketId::new(ticket_str).unwrap();
+        SubtaskScope::derive(tid, &self.goal_scope, self.goal_scope.scope().clone()).unwrap()
+    }
+
+    pub fn agent_for(&self, runtime: RuntimeKind) -> &AgentId {
+        match runtime {
+            RuntimeKind::Codex => &self.agent_codex,
+            RuntimeKind::CursorCloud => &self.agent_cursor,
+            RuntimeKind::Antigravity => &self.agent_antigravity,
+        }
+    }
+
+    pub fn token_for(&self, runtime: RuntimeKind) -> &str {
+        match runtime {
+            RuntimeKind::Codex => &self.token_codex,
+            RuntimeKind::CursorCloud => &self.token_cursor,
+            RuntimeKind::Antigravity => &self.token_antigravity,
+        }
+    }
+
+    pub fn launch_req(
+        &self,
+        execution_id: dispatch_core::ExecutionId,
+        ticket_id: TicketId,
+        runtime: RuntimeKind,
+        prompt: impl Into<String>,
+    ) -> dispatch_server::runtime::RuntimeLaunchRequest {
+        dispatch_server::runtime::RuntimeLaunchRequest::new(
+            execution_id,
+            self.org_id.clone(),
+            self.goal_id.clone(),
+            ticket_id,
+            self.agent_for(runtime).clone(),
+            None,
+            runtime,
+            prompt,
+        )
+    }
+}
