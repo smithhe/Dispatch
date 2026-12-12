@@ -8,6 +8,7 @@ pub mod linear_identities;
 pub mod linear_subscriptions;
 pub mod linear_sync;
 pub mod openapi;
+pub mod runtime;
 pub mod storage;
 
 use std::sync::Arc;
