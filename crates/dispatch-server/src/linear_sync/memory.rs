@@ -248,6 +248,8 @@ impl LinearGraphqlClient for InMemoryLinearGraphqlClient {
                     "updatedAt".to_string(),
                 ],
                 issue: Some(issue.to_event_snapshot()),
+                comment: None,
+                agent_session: None,
             })
             .collect();
         events.sort_by(|a, b| {

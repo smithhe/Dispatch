@@ -1149,6 +1149,8 @@ mod tests {
             source,
             field_shape: vec!["id".to_string()],
             issue: None,
+            comment: None,
+            agent_session: None,
         }
     }
 

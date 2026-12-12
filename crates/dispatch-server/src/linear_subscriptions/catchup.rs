@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use super::{
     DEFAULT_CATCHUP_MAX_PAGES_PER_RESOURCE, DEFAULT_MAX_HTTP_RESPONSE_BYTES, EventSource,
     LinearAuth, LinearSyncError, NormalizedLinearEvent, RedactedEventSummary, ResourceKind,
-    ResourceWatermarks, extract_issue_event_snapshot, json_field_shape, redact_secret_occurrences,
+    ResourceWatermarks, extract_agent_session_event_snapshot, extract_comment_event_snapshot,
+    extract_issue_event_snapshot, json_field_shape, redact_secret_occurrences,
     validate_endpoint_url, validate_positive_duration,
 };
 
@@ -97,6 +98,7 @@ query DispatchCatchUpIssues($since: DateTimeOrDuration!, $first: Int!, $after: S
       id
       createdAt
       updatedAt
+      description
       state {
         id
         name
@@ -135,8 +137,18 @@ query DispatchCatchUpComments($since: DateTimeOrDuration!, $first: Int!, $after:
       id
       createdAt
       updatedAt
+      body
+      user {
+        id
+      }
       issue {
         id
+        assignee {
+          id
+        }
+        delegate {
+          id
+        }
       }
     }
   }
@@ -206,8 +218,20 @@ query DispatchCatchUpAgentSessions($first: Int!, $after: String) {
       createdAt
       updatedAt
       status
+      appUser {
+        id
+      }
+      comment {
+        body
+      }
       issue {
         id
+        assignee {
+          id
+        }
+        delegate {
+          id
+        }
       }
     }
   }
@@ -1350,6 +1374,12 @@ fn collect_resource_nodes(
         let issue = (resource == ResourceKind::Issue)
             .then(|| extract_issue_event_snapshot(node))
             .flatten();
+        let comment = (resource == ResourceKind::Comment)
+            .then(|| extract_comment_event_snapshot(node))
+            .flatten();
+        let agent_session = (resource == ResourceKind::AgentSession)
+            .then(|| extract_agent_session_event_snapshot(node))
+            .flatten();
 
         out.push(NormalizedLinearEvent {
             dedupe_key: NormalizedLinearEvent::build_dedupe_key(resource, entity_id, updated_at),
@@ -1364,6 +1394,8 @@ fn collect_resource_nodes(
             source: EventSource::CatchUpQuery,
             field_shape: json_field_shape(node),
             issue,
+            comment,
+            agent_session,
         });
     }
 
