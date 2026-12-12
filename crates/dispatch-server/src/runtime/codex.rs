@@ -121,6 +121,20 @@ impl fmt::Debug for CodexAdapter {
     }
 }
 
+enum RpcCallError {
+    PreSend(RuntimeError),
+    ServerRejected(RuntimeError),
+    PostSendAmbiguous(RuntimeError),
+}
+
+impl RpcCallError {
+    fn into_runtime_error(self) -> RuntimeError {
+        match self {
+            Self::PreSend(e) | Self::ServerRejected(e) | Self::PostSendAmbiguous(e) => e,
+        }
+    }
+}
+
 impl CodexAdapter {
     /// Validates `config` and constructs a new [`CodexAdapter`].
     pub fn new(config: CodexAdapterConfig) -> Result<Self, RuntimeError> {
@@ -189,15 +203,16 @@ impl CodexAdapter {
 
     /// Executes a single JSON-RPC request on the cached (or freshly opened) WebSocket connection.
     ///
-    /// Returns `(Ok(result_value))` on JSON-RPC `result`, or `Err((sent_over_wire, error))` so
-    /// callers like `launch` can distinguish pre-send connection errors from post-send ambiguity.
+    /// Distinguishes pre-send errors and explicit matched-`rpc_id` JSON-RPC rejections from
+    /// post-send transport/timeout/framing errors so `launch` can fail closed with
+    /// [`RuntimeError::AmbiguousLaunch`] whenever a remote thread may already have started.
     async fn rpc_call(
         &self,
         method: &'static str,
         params: Value,
         force_reconnect: bool,
         extra_secrets: &[&str],
-    ) -> Result<Value, (bool, RuntimeError)> {
+    ) -> Result<Value, RpcCallError> {
         let secrets = self.collect_secrets(extra_secrets);
         let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
@@ -207,13 +222,10 @@ impl CodexAdapter {
             "params": params,
         });
         let encoded = serde_json::to_string(&payload).map_err(|err| {
-            (
-                false,
-                RuntimeError::Protocol {
-                    runtime: RuntimeKind::Codex,
-                    message: redact_secrets(&err.to_string(), &secrets),
-                },
-            )
+            RpcCallError::PreSend(RuntimeError::Protocol {
+                runtime: RuntimeKind::Codex,
+                message: redact_secrets(&err.to_string(), &secrets),
+            })
         })?;
 
         let mut guard = self.connection.lock().await;
@@ -224,7 +236,7 @@ impl CodexAdapter {
             let fresh = self
                 .connect_fresh(extra_secrets)
                 .await
-                .map_err(|err| (false, err))?;
+                .map_err(RpcCallError::PreSend)?;
             *guard = Some(fresh);
         }
 
@@ -238,56 +250,56 @@ impl CodexAdapter {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 *guard = None;
-                return Err((
-                    false,
-                    RuntimeError::Transport {
-                        runtime: RuntimeKind::Codex,
-                        message: redact_secrets(&err.to_string(), &secrets),
-                    },
-                ));
+                return Err(RpcCallError::PreSend(RuntimeError::Transport {
+                    runtime: RuntimeKind::Codex,
+                    message: redact_secrets(&err.to_string(), &secrets),
+                }));
             }
             Err(_) => {
                 *guard = None;
                 // A send timeout may occur after bytes were already handed to the kernel socket.
-                return Err((
-                    true,
-                    RuntimeError::Timeout {
-                        runtime: RuntimeKind::Codex,
-                        operation: method,
-                    },
-                ));
+                return Err(RpcCallError::PostSendAmbiguous(RuntimeError::Timeout {
+                    runtime: RuntimeKind::Codex,
+                    operation: method,
+                }));
             }
         }
 
         let read_result = timeout(self.config.request_timeout, async {
             while let Some(frame) = stream.next().await {
-                let msg = frame.map_err(|err| RuntimeError::Transport {
-                    runtime: RuntimeKind::Codex,
-                    message: redact_secrets(&err.to_string(), &secrets),
+                let msg = frame.map_err(|err| {
+                    RpcCallError::PostSendAmbiguous(RuntimeError::Transport {
+                        runtime: RuntimeKind::Codex,
+                        message: redact_secrets(&err.to_string(), &secrets),
+                    })
                 })?;
                 match msg {
                     Message::Text(text) => {
-                        let parsed: RpcResponse =
-                            serde_json::from_str(text.as_str()).map_err(|err| {
-                                RuntimeError::Protocol {
-                                    runtime: RuntimeKind::Codex,
-                                    message: redact_secrets(&err.to_string(), &secrets),
-                                }
-                            })?;
-                        if parsed.id.as_ref().and_then(Value::as_u64) != Some(rpc_id) {
-                            // Unsolicited notification or server-initiated request (e.g. string id); skip.
+                        let parsed: Value = serde_json::from_str(text.as_str()).map_err(|err| {
+                            RpcCallError::PostSendAmbiguous(RuntimeError::Protocol {
+                                runtime: RuntimeKind::Codex,
+                                message: redact_secrets(&err.to_string(), &secrets),
+                            })
+                        })?;
+                        if parsed.get("id").and_then(Value::as_u64) != Some(rpc_id) {
+                            // Unsolicited notification or server-initiated request (arbitrary
+                            // shape or string id); skip without failing this RPC.
                             continue;
                         }
-                        if let Some(rpc_err) = parsed.error {
-                            return Err(RuntimeError::Protocol {
+                        if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+                            let msg = if let Ok(rpc_err) =
+                                serde_json::from_value::<RpcErrorBody>(err_val.clone())
+                            {
+                                format!("rpc error {}: {}", rpc_err.code, rpc_err.message)
+                            } else {
+                                format!("rpc error: {err_val}")
+                            };
+                            return Err(RpcCallError::ServerRejected(RuntimeError::Protocol {
                                 runtime: RuntimeKind::Codex,
-                                message: redact_secrets(
-                                    &format!("rpc error {}: {}", rpc_err.code, rpc_err.message),
-                                    &secrets,
-                                ),
-                            });
+                                message: redact_secrets(&msg, &secrets),
+                            }));
                         }
-                        return Ok(parsed.result.unwrap_or(Value::Null));
+                        return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
                     }
                     Message::Ping(data) => {
                         let _ = stream.send(Message::Pong(data)).await;
@@ -297,38 +309,37 @@ impl CodexAdapter {
                         let reason = frame
                             .map(|f| f.reason.to_string())
                             .unwrap_or_else(|| "peer closed websocket".to_string());
-                        return Err(RuntimeError::Transport {
+                        return Err(RpcCallError::PostSendAmbiguous(RuntimeError::Transport {
                             runtime: RuntimeKind::Codex,
                             message: redact_secrets(&reason, &secrets),
-                        });
+                        }));
                     }
                     Message::Binary(_) | Message::Frame(_) => {}
                 }
             }
-            Err(RuntimeError::Transport {
+            Err(RpcCallError::PostSendAmbiguous(RuntimeError::Transport {
                 runtime: RuntimeKind::Codex,
                 message: "websocket stream ended before RPC response".to_string(),
-            })
+            }))
         })
         .await;
 
         match read_result {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => {
-                // Drop the pooled socket on transport OR protocol/desync errors so unread
+                // Drop the pooled socket on transport OR framing/desync errors so unread
                 // responses for `rpc_id` cannot poison subsequent RPC calls.
-                *guard = None;
-                Err((true, err))
+                if !matches!(err, RpcCallError::ServerRejected(_)) {
+                    *guard = None;
+                }
+                Err(err)
             }
             Err(_) => {
                 *guard = None;
-                Err((
-                    true,
-                    RuntimeError::Timeout {
-                        runtime: RuntimeKind::Codex,
-                        operation: method,
-                    },
-                ))
+                Err(RpcCallError::PostSendAmbiguous(RuntimeError::Timeout {
+                    runtime: RuntimeKind::Codex,
+                    operation: method,
+                }))
             }
         }
     }
@@ -408,18 +419,13 @@ impl RuntimeAdapter for CodexAdapter {
             .await
         {
             Ok(val) => val,
-            Err((true, err))
-                if matches!(
-                    err,
-                    RuntimeError::Transport { .. } | RuntimeError::Timeout { .. }
-                ) =>
-            {
+            Err(RpcCallError::PostSendAmbiguous(err)) => {
                 return Err(RuntimeError::AmbiguousLaunch {
                     runtime: RuntimeKind::Codex,
                     message: err.to_string(),
                 });
             }
-            Err((_, err)) => return Err(err),
+            Err(err) => return Err(err.into_runtime_error()),
         };
 
         let parsed: CodexLaunchResult =
@@ -487,7 +493,11 @@ impl RuntimeAdapter for CodexAdapter {
             "execution_id": handle.execution_id,
         });
 
-        match self.rpc_call("thread/status", params, false, &[]).await {
+        match self
+            .rpc_call("thread/status", params, false, &[])
+            .await
+            .map_err(RpcCallError::into_runtime_error)
+        {
             Ok(val) => {
                 let status = parse_status_value(val)?;
                 if status.is_terminal() {
@@ -498,15 +508,15 @@ impl RuntimeAdapter for CodexAdapter {
                 }
                 Ok(status)
             }
-            Err((_, RuntimeError::Transport { message, .. })) => {
+            Err(RuntimeError::Transport { message, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
             }
-            Err((_, RuntimeError::Timeout { operation, .. })) => {
+            Err(RuntimeError::Timeout { operation, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected {
                     reason: format!("codex `{operation}` timed out"),
                 })
             }
-            Err((_, err)) => Err(err),
+            Err(err) => Err(err),
         }
     }
 
@@ -527,7 +537,7 @@ impl RuntimeAdapter for CodexAdapter {
         let val = self
             .rpc_call("thread/checkpoint", params, false, &[])
             .await
-            .map_err(|(_, err)| err)?;
+            .map_err(RpcCallError::into_runtime_error)?;
         let ack: CodexCheckpointResult =
             serde_json::from_value(val).map_err(|err| RuntimeError::Protocol {
                 runtime: RuntimeKind::Codex,
@@ -563,7 +573,11 @@ impl RuntimeAdapter for CodexAdapter {
             "reason": reason,
         });
 
-        match self.rpc_call("thread/interrupt", params, false, &[]).await {
+        match self
+            .rpc_call("thread/interrupt", params, false, &[])
+            .await
+            .map_err(RpcCallError::into_runtime_error)
+        {
             Ok(val) => {
                 let Ok(parsed) = serde_json::from_value::<CodexCancelResult>(val) else {
                     return Ok(RuntimeStopVerification::Unknown {
@@ -585,7 +599,7 @@ impl RuntimeAdapter for CodexAdapter {
                 }
                 Ok(verification)
             }
-            Err((_, err)) => Ok(RuntimeStopVerification::Unknown {
+            Err(err) => Ok(RuntimeStopVerification::Unknown {
                 reason: err.to_string(),
             }),
         }
@@ -603,7 +617,11 @@ impl RuntimeAdapter for CodexAdapter {
             "execution_id": handle.execution_id,
         });
 
-        match self.rpc_call("thread/reattach", params, true, &[]).await {
+        match self
+            .rpc_call("thread/reattach", params, true, &[])
+            .await
+            .map_err(RpcCallError::into_runtime_error)
+        {
             Ok(val) => {
                 let status = parse_status_value(val)?;
                 if status.is_terminal() {
@@ -614,24 +632,17 @@ impl RuntimeAdapter for CodexAdapter {
                 }
                 Ok(status)
             }
-            Err((_, RuntimeError::Transport { message, .. })) => {
+            Err(RuntimeError::Transport { message, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
             }
-            Err((_, RuntimeError::Timeout { operation, .. })) => {
+            Err(RuntimeError::Timeout { operation, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected {
                     reason: format!("codex `{operation}` timed out during reattach"),
                 })
             }
-            Err((_, err)) => Err(err),
+            Err(err) => Err(err),
         }
     }
-}
-
-#[derive(Deserialize)]
-struct RpcResponse {
-    id: Option<Value>,
-    result: Option<Value>,
-    error: Option<RpcErrorBody>,
 }
 
 #[derive(Deserialize)]

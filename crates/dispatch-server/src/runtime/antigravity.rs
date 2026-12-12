@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use dispatch_core::{AgentId, ExecutionId, RuntimeKind};
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
 use tokio::sync::Mutex;
 
 pub use super::antigravity_transport::{
@@ -246,9 +246,23 @@ impl RuntimeAdapter for AntigravityAdapter {
         };
 
         if validate_session_id(RuntimeKind::Antigravity, &receipt.process_id).is_err() {
+            // Attempt to kill the just-spawned process so it cannot run orphaned. Only release
+            // the agent occupancy slot if termination is confirmed.
+            if matches!(
+                self.transport.force_kill(&receipt.process_id).await,
+                Ok(ForceKillResult::ConfirmedKilled { .. })
+            ) {
+                self.release_agent_if_owned(&req.agent_id, &req.execution_id, None)
+                    .await;
+                return Err(RuntimeError::Protocol {
+                    runtime: RuntimeKind::Antigravity,
+                    message: "transport returned invalid process_id after spawn (process killed)"
+                        .to_string(),
+                });
+            }
             return Err(RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Antigravity,
-                message: "transport returned invalid process_id after spawn".to_string(),
+                message: "transport returned invalid process_id after spawn and kill could not be confirmed".to_string(),
             });
         }
 
@@ -446,5 +460,24 @@ impl RuntimeAdapter for AntigravityAdapter {
             .await;
         }
         Ok(status)
+    }
+
+    async fn release_reconciled_slot(
+        &self,
+        execution_id: &ExecutionId,
+        agent_id: &AgentId,
+        _host_id: Option<&HostId>,
+    ) {
+        let mut guard = self.state.lock().await;
+        if guard
+            .by_agent
+            .get(agent_id)
+            .is_some_and(|slot| &slot.execution_id == execution_id)
+        {
+            guard.by_agent.remove(agent_id);
+        }
+        guard
+            .idempotency
+            .retain(|_, handle| &handle.execution_id != execution_id);
     }
 }

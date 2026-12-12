@@ -17,6 +17,7 @@ use dispatch_core::{
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use thiserror::Error;
+use tokio::sync::OnceCell;
 
 use super::types::RuntimeSessionHandle;
 use crate::db::{DbError, WorkRepository};
@@ -135,6 +136,12 @@ pub trait ExecutionRuntimeStore: Send + Sync {
         execution_id: &ExecutionId,
     ) -> Result<(), RuntimeStoreError>;
 
+    /// Loads a single persisted runtime session metadata record by execution ID when present.
+    async fn get_runtime_session(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<PersistedRuntimeSession>, RuntimeStoreError>;
+
     /// Lists all persisted runtime session metadata records for startup rehydration.
     async fn list_runtime_sessions(
         &self,
@@ -149,10 +156,15 @@ pub trait ExecutionRuntimeStore: Send + Sync {
 }
 
 /// PostgreSQL-backed [`ExecutionRuntimeStore`] wrapping [`WorkRepository`].
+///
+/// Runtime session metadata (`handle_json` and guardrail timer anchors) is durably persisted in
+/// the PostgreSQL `runtime_sessions` table (lazily ensured with `CREATE TABLE IF NOT EXISTS` on
+/// first access) so coordinator restarts recover handles, `started_at`, `last_activity_at`,
+/// `last_accounted_at`, and `next_checkpoint_secs` without losing state.
 #[derive(Debug, Clone)]
 pub struct PostgresExecutionRuntimeStore {
     repo: WorkRepository,
-    sessions: Arc<Mutex<BTreeMap<ExecutionId, PersistedRuntimeSession>>>,
+    runtime_sessions_schema_ready: Arc<OnceCell<()>>,
 }
 
 impl PostgresExecutionRuntimeStore {
@@ -160,7 +172,7 @@ impl PostgresExecutionRuntimeStore {
     pub fn new(repo: WorkRepository) -> Self {
         Self {
             repo,
-            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            runtime_sessions_schema_ready: Arc::new(OnceCell::new()),
         }
     }
 
@@ -168,6 +180,60 @@ impl PostgresExecutionRuntimeStore {
     pub fn repo(&self) -> &WorkRepository {
         &self.repo
     }
+
+    async fn ensure_runtime_sessions_table(&self) -> Result<(), RuntimeStoreError> {
+        self.runtime_sessions_schema_ready
+            .get_or_try_init(|| async {
+                let result = sqlx::query(
+                    r#"
+                    CREATE TABLE IF NOT EXISTS runtime_sessions (
+                        execution_id TEXT PRIMARY KEY REFERENCES execution_runs (id) ON DELETE CASCADE,
+                        handle_json JSONB NOT NULL,
+                        started_at TIMESTAMPTZ NOT NULL,
+                        last_activity_at TIMESTAMPTZ NOT NULL,
+                        last_accounted_at TIMESTAMPTZ NOT NULL,
+                        next_checkpoint_secs BIGINT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    "#,
+                )
+                .execute(self.repo.pool())
+                .await;
+
+                match result {
+                    Ok(_) => Ok(()),
+                    Err(sqlx::Error::Database(db_err))
+                        if matches!(db_err.code().as_deref(), Some("23505" | "42P07")) =>
+                    {
+                        // Concurrent first-time CREATE TABLE IF NOT EXISTS race on PostgreSQL.
+                        Ok(())
+                    }
+                    Err(err) => Err(RuntimeStoreError::from(DbError::from(err))),
+                }
+            })
+            .await
+            .map(|_| ())
+    }
+}
+
+fn decode_runtime_session_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<PersistedRuntimeSession, RuntimeStoreError> {
+    let handle_value: serde_json::Value = row.try_get("handle_json").map_err(DbError::from)?;
+    let handle: RuntimeSessionHandle =
+        serde_json::from_value(handle_value).map_err(DbError::from)?;
+    let started_at: DateTime<Utc> = row.try_get("started_at").map_err(DbError::from)?;
+    let last_activity_at: DateTime<Utc> = row.try_get("last_activity_at").map_err(DbError::from)?;
+    let last_accounted_at: DateTime<Utc> =
+        row.try_get("last_accounted_at").map_err(DbError::from)?;
+    let next_checkpoint_secs: i64 = row.try_get("next_checkpoint_secs").map_err(DbError::from)?;
+    Ok(PersistedRuntimeSession {
+        handle,
+        started_at,
+        last_activity_at,
+        last_accounted_at,
+        next_checkpoint_secs,
+    })
 }
 
 #[async_trait]
@@ -304,10 +370,38 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
         &self,
         session: &PersistedRuntimeSession,
     ) -> Result<(), RuntimeStoreError> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session.handle.execution_id.clone(), session.clone());
+        self.ensure_runtime_sessions_table().await?;
+        let handle_json = serde_json::to_value(&session.handle).map_err(DbError::from)?;
+        sqlx::query(
+            r#"
+            INSERT INTO runtime_sessions (
+                execution_id,
+                handle_json,
+                started_at,
+                last_activity_at,
+                last_accounted_at,
+                next_checkpoint_secs,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, NOW())
+            ON CONFLICT (execution_id) DO UPDATE SET
+                handle_json = EXCLUDED.handle_json,
+                started_at = EXCLUDED.started_at,
+                last_activity_at = EXCLUDED.last_activity_at,
+                last_accounted_at = EXCLUDED.last_accounted_at,
+                next_checkpoint_secs = EXCLUDED.next_checkpoint_secs,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(session.handle.execution_id.as_str())
+        .bind(handle_json)
+        .bind(session.started_at)
+        .bind(session.last_activity_at)
+        .bind(session.last_accounted_at)
+        .bind(session.next_checkpoint_secs)
+        .execute(self.repo.pool())
+        .await
+        .map_err(DbError::from)?;
         Ok(())
     }
 
@@ -315,23 +409,64 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
         &self,
         execution_id: &ExecutionId,
     ) -> Result<(), RuntimeStoreError> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(execution_id);
+        self.ensure_runtime_sessions_table().await?;
+        sqlx::query(
+            r#"
+            DELETE FROM runtime_sessions
+            WHERE execution_id = $1
+            "#,
+        )
+        .bind(execution_id.as_str())
+        .execute(self.repo.pool())
+        .await
+        .map_err(DbError::from)?;
         Ok(())
+    }
+
+    async fn get_runtime_session(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<PersistedRuntimeSession>, RuntimeStoreError> {
+        self.ensure_runtime_sessions_table().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT
+                handle_json,
+                started_at,
+                last_activity_at,
+                last_accounted_at,
+                next_checkpoint_secs
+            FROM runtime_sessions
+            WHERE execution_id = $1
+            "#,
+        )
+        .bind(execution_id.as_str())
+        .fetch_optional(self.repo.pool())
+        .await
+        .map_err(DbError::from)?;
+        row.as_ref().map(decode_runtime_session_row).transpose()
     }
 
     async fn list_runtime_sessions(
         &self,
     ) -> Result<Vec<PersistedRuntimeSession>, RuntimeStoreError> {
-        Ok(self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect())
+        self.ensure_runtime_sessions_table().await?;
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                handle_json,
+                started_at,
+                last_activity_at,
+                last_accounted_at,
+                next_checkpoint_secs
+            FROM runtime_sessions
+            ORDER BY started_at ASC, execution_id ASC
+            "#,
+        )
+        .fetch_all(self.repo.pool())
+        .await
+        .map_err(DbError::from)?;
+        rows.iter().map(decode_runtime_session_row).collect()
     }
 
     async fn get_execution_started_at(
@@ -370,6 +505,7 @@ struct InMemoryStoreInner {
     stopped_goals: BTreeMap<GoalId, StopControl>,
     stopped_tickets: BTreeMap<TicketId, StopControl>,
     fail_next_usage_delta: bool,
+    fail_next_save_session: bool,
 }
 
 /// Deterministic in-memory [`ExecutionRuntimeStore`] for offline tests, mirroring PostgreSQL
@@ -399,6 +535,25 @@ impl InMemoryExecutionRuntimeStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .fail_next_usage_delta = true;
+    }
+
+    /// Forces the next `save_runtime_session` call to fail with a transient conflict error
+    /// (for testing fail-closed launch handling when session persistence fails).
+    pub fn fail_next_save_session(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_next_save_session = true;
+    }
+
+    /// Overrides the persisted `execution_runs.started_at` timestamp for an execution (useful for
+    /// deterministic restart-rehydration tests when no `runtime_sessions` row exists).
+    pub fn set_execution_started_at(&self, execution_id: &ExecutionId, started_at: DateTime<Utc>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .execution_started_at
+            .insert(execution_id.clone(), started_at);
     }
 
     /// Registers an agent binding for durable rehydration validation.
@@ -807,6 +962,12 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
         session: &PersistedRuntimeSession,
     ) -> Result<(), RuntimeStoreError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.fail_next_save_session {
+            guard.fail_next_save_session = false;
+            return Err(RuntimeStoreError::Conflict(
+                "injected transient runtime session persistence error".to_string(),
+            ));
+        }
         guard
             .execution_started_at
             .insert(session.handle.execution_id.clone(), session.started_at);
@@ -826,6 +987,19 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
             .sessions
             .remove(execution_id);
         Ok(())
+    }
+
+    async fn get_runtime_session(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<PersistedRuntimeSession>, RuntimeStoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get(execution_id)
+            .cloned())
     }
 
     async fn list_runtime_sessions(

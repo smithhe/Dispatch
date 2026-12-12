@@ -20,13 +20,14 @@ use dispatch_core::{
     Team, TeamId, TerminalOutcome, TicketId,
 };
 use dispatch_server::runtime::{
-    AntigravityAdapter, AntigravityAdapterConfig, CheckpointAck, CodexAdapter, CodexAdapterConfig,
-    CursorCloudAdapter, CursorCloudAdapterConfig, ExecutionRuntimeStore, ExecutionSupervisor,
-    ForceKillResult, HermesAdapter, HermesAdapterConfig, InMemoryExecutionRuntimeStore,
-    ManualClock, McpBridgeConfig, MockAcpProcessTransport, MockProcessBehavior, ProcessProbeState,
-    RuntimeAdapter, RuntimeError, RuntimeLaunchRequest, RuntimeRegistry, RuntimeSecret,
-    RuntimeSessionStatus, RuntimeStopVerification, SupervisorConfig, SupervisorError,
-    SupervisorEvent,
+    AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig, CheckpointAck, CodexAdapter,
+    CodexAdapterConfig, CursorCloudAdapter, CursorCloudAdapterConfig, ExecutionRuntimeStore,
+    ExecutionSupervisor, ForceKillResult, GracefulCancelResult, HermesAdapter, HermesAdapterConfig,
+    InMemoryExecutionRuntimeStore, ManualClock, McpBridgeConfig, MockAcpProcessTransport,
+    MockProcessBehavior, ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, RuntimeAdapter,
+    RuntimeClock, RuntimeError, RuntimeLaunchRequest, RuntimeRegistry, RuntimeSecret,
+    RuntimeSessionStatus, RuntimeStopVerification, StdAcpProcessTransport, SupervisorConfig,
+    SupervisorError, SupervisorEvent,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -2815,5 +2816,819 @@ async fn supervisor_cancels_in_flight_launch_race_and_enforces_unsupported_check
             .unwrap()
             .outcome(),
         ExecutionOutcome::Cancelled
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Round 2 hardening regression tests (bounded drain, non-blocking stdin
+//    cancel, restart state-dir recovery, WS post-send ambiguity, rehydration
+//    fallback timestamps, fail-closed session persistence, pending usage retry,
+//    tick_all resilience, manual hold reconciliation + slot release, and
+//    whitespace/unknown stop payload hardening)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_restart_state_dir() {
+    let domain = TestDomain::new();
+
+    // (a) 256 KiB newline-free stdout followed by a valid JSON-RPC heartbeat line must drain
+    //     without unbounded allocation or pipe deadlock, and (b) wedged child ignoring stdin
+    //     must still be cancelled cleanly via SIGTERM without blocking on stdin writes.
+    let script = "head -c 262144 /dev/zero | tr '\\0' 'Z'; \
+                  printf '\\n{\"jsonrpc\":\"2.0\",\"method\":\"session/heartbeat\",\"params\":{\"detail\":\"bounded-ok\"}}\\n'; \
+                  sleep 60";
+    let adapter = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), script.to_string(), "--".to_string()],
+        cancel_grace_period: Duration::from_millis(80),
+        cancel_poll_interval: Duration::from_millis(20),
+    })
+    .unwrap();
+
+    let req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-bounded-stdin").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-bounded-stdin").unwrap(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Verify bounded stdout drain and non-blocking stdin cancel",
+    );
+    let receipt = adapter.launch(req).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Hammer stdin with checkpoints while child ignores stdin; cancel MUST still finish promptly!
+    for i in 0..24 {
+        let _ = adapter
+            .request_checkpoint(&receipt.handle, &format!("ckpt-flood-{i}"))
+            .await;
+    }
+    let stop = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.cancel(&receipt.handle, "stop wedged stdin child"),
+    )
+    .await
+    .expect("cancel must not block on wedged stdin")
+    .unwrap();
+    assert!(stop.is_confirmed_stopped());
+
+    // (c) Restart recovery with `StdAcpProcessTransport::with_state_dir`: spawn via transport #1,
+    //     drop transport #1 (simulating coordinator restart), then probe & terminate the surviving
+    //     process group via a brand-new transport #2 pointing at the same `state_dir`.
+    let state_dir = tempfile::tempdir().unwrap();
+    let transport_before_restart = Arc::new(StdAcpProcessTransport::with_state_dir(
+        state_dir.path().to_path_buf(),
+    ));
+    let adapter_before = AntigravityAdapter::new(
+        AntigravityAdapterConfig {
+            binary: "/bin/sh".to_string(),
+            base_args: vec!["-c".to_string(), "sleep 60".to_string(), "--".to_string()],
+            cancel_grace_period: Duration::from_millis(80),
+            cancel_poll_interval: Duration::from_millis(20),
+        },
+        transport_before_restart,
+    )
+    .unwrap();
+
+    let restart_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-std-restart").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-std-restart").unwrap(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Survive coordinator restart",
+    );
+    let restart_receipt = adapter_before.launch(restart_req).await.unwrap();
+    drop(adapter_before);
+
+    let transport_after_restart = Arc::new(StdAcpProcessTransport::with_state_dir(
+        state_dir.path().to_path_buf(),
+    ));
+    let adapter_after = AntigravityAdapter::new(
+        AntigravityAdapterConfig {
+            binary: "/bin/sh".to_string(),
+            base_args: vec!["-c".to_string(), "sleep 60".to_string(), "--".to_string()],
+            cancel_grace_period: Duration::from_millis(80),
+            cancel_poll_interval: Duration::from_millis(20),
+        },
+        transport_after_restart,
+    )
+    .unwrap();
+
+    assert_eq!(
+        adapter_after
+            .reattach(&restart_receipt.handle)
+            .await
+            .unwrap(),
+        RuntimeSessionStatus::Running
+    );
+    let restart_stop = adapter_after
+        .cancel(&restart_receipt.handle, "stop after restart")
+        .await
+        .unwrap();
+    assert!(restart_stop.is_confirmed_stopped());
+}
+
+#[tokio::test]
+async fn codex_ws_post_send_malformed_frame_is_ambiguous_while_rpc_error_rolls_back_cleanly() {
+    let domain = TestDomain::new();
+
+    // 1) Server emits non-JSON garbage after receiving `thread/start` -> AmbiguousLaunch -> UnknownHold.
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = bad_listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(
+            stream,
+            |_req: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> { Ok(resp) },
+        )
+        .await
+        .unwrap();
+        if let Some(Ok(Message::Text(_))) = ws.next().await {
+            let _ = ws.send(Message::Text("not-valid-json{{{".into())).await;
+        }
+    });
+
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(&store, &["ticket-ws-ambig", "ticket-ws-err"]);
+    let mut reg_ambig = RuntimeRegistry::new();
+    reg_ambig.register(Arc::new(
+        CodexAdapter::new(CodexAdapterConfig::new(format!("ws://{bad_addr}"))).unwrap(),
+    ));
+    let sup_ambig = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(reg_ambig),
+        Arc::clone(&store) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_ambig = domain.subtask("ticket-ws-ambig");
+    let exec_ambig = ExecutionId::new("exec-ws-ambig").unwrap();
+    let req_ambig = RuntimeLaunchRequest::new(
+        exec_ambig.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_ambig.ticket_id().clone(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "Malformed post-send WS response",
+    );
+    let err = sup_ambig
+        .launch_execution(&sub_ambig, &domain.agent_codex, &domain.roster, req_ambig)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SupervisorError::Runtime(RuntimeError::AmbiguousLaunch {
+            runtime: RuntimeKind::Codex,
+            ..
+        })
+    ));
+    assert_eq!(
+        sup_ambig
+            .execution_record(&exec_ambig)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::UnknownHold
+    );
+    assert!(sup_ambig.is_agent_locked(&domain.agent_codex).await);
+
+    // 2) Server returns explicit JSON-RPC error matching `rpc_id` -> Protocol error -> clean rollback!
+    //    Also emits an unrelated notification frame with a weird shape first to verify skipping.
+    let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = err_listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(
+            stream,
+            |_req: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> { Ok(resp) },
+        )
+        .await
+        .unwrap();
+        if let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(text.as_str()).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            // Unrelated notification whose `error` field is a string (would break strict RpcResponse parsing).
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "method": "telemetry/notice", "error": "not-an-rpc-error-object" })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            let _ = ws
+                .send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32001, "message": "quota rejected before start" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+        }
+    });
+
+    let mut reg_err = RuntimeRegistry::new();
+    reg_err.register(Arc::new(
+        CodexAdapter::new(CodexAdapterConfig::new(format!("ws://{err_addr}"))).unwrap(),
+    ));
+    let store2 = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(&store2, &["ticket-ws-err"]);
+    let sup_err = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(reg_err),
+        Arc::clone(&store2) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    let sub_err = domain.subtask("ticket-ws-err");
+    let exec_err = ExecutionId::new("exec-ws-err").unwrap();
+    let req_err = RuntimeLaunchRequest::new(
+        exec_err.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_err.ticket_id().clone(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "Explicit RPC error",
+    );
+    let rpc_err = sup_err
+        .launch_execution(&sub_err, &domain.agent_codex, &domain.roster, req_err)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rpc_err,
+        SupervisorError::Runtime(RuntimeError::Protocol { .. })
+    ));
+    assert!(!sup_err.is_agent_locked(&domain.agent_codex).await);
+    assert_eq!(
+        store2.get_execution(&exec_err).unwrap().outcome(),
+        ExecutionOutcome::Failed
+    );
+}
+
+#[tokio::test]
+async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas_and_manual_reconcile()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-reh-fallback",
+            "ticket-save-fail",
+            "ticket-pending-delta",
+        ],
+    );
+
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+    let mut registry = RuntimeRegistry::new();
+    registry.register(Arc::clone(&agy_adapter) as _);
+    let registry = Arc::new(registry);
+
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::clone(&registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // (a) Fail-closed launch when `save_runtime_session` fails: newly launched session MUST be
+    //     cancelled honestly and error surfaced to caller.
+    store.fail_next_save_session();
+    let sub_save = domain.subtask("ticket-save-fail");
+    let exec_save = ExecutionId::new("exec-save-fail").unwrap();
+    let req_save = RuntimeLaunchRequest::new(
+        exec_save.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_save.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Session save failure must cancel honestly",
+    );
+    assert!(
+        supervisor
+            .launch_execution(
+                &sub_save,
+                &domain.agent_antigravity,
+                &domain.roster,
+                req_save
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.get_execution(&exec_save).unwrap().outcome(),
+        ExecutionOutcome::Cancelled
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    // (b) Fallback `attach_rehydrated_session` when `runtime_sessions` row is absent and
+    //     `execution_runs.started_at` is 30m in the past: MUST NOT immediately stall-kill, and
+    //     MUST still enforce the original 90m hard safety ceiling (60m later).
+    let sub_fb = domain.subtask("ticket-reh-fallback");
+    let exec_fb = ExecutionId::new("exec-reh-fallback").unwrap();
+    let req_fb = RuntimeLaunchRequest::new(
+        exec_fb.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_fb.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Rehydration fallback test",
+    );
+    let fb_receipt = supervisor
+        .launch_execution(&sub_fb, &domain.agent_antigravity, &domain.roster, req_fb)
+        .await
+        .unwrap();
+    let original_start = clock.now_utc();
+    // Delete the persisted `runtime_sessions` row and advance clock 30m to simulate fallback path.
+    store.delete_runtime_session(&exec_fb).await.unwrap();
+    store.set_execution_started_at(&exec_fb, original_start);
+    clock.advance(Duration::from_secs(1800));
+
+    let restarted = ExecutionSupervisor::new(
+        Arc::clone(&registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(restarted.rehydrate_from_store(false).await.unwrap(), 1);
+    restarted
+        .attach_rehydrated_session(fb_receipt.handle.clone())
+        .await
+        .unwrap();
+
+    // Immediately ticking after restart MUST be Healthy (not Stalled!).
+    assert_eq!(
+        restarted.tick_execution(&exec_fb).await.unwrap(),
+        ExecutionGuardrailStatus::Healthy
+    );
+
+    // Advance 60 more minutes with heartbeats -> hits 90m from original `started_at`!
+    for step in 1..=12 {
+        clock.advance(Duration::from_secs(300));
+        restarted
+            .record_heartbeat(&exec_fb, Some(&format!("fb-hb-{step}")))
+            .await
+            .unwrap();
+        let st = restarted.tick_execution(&exec_fb).await.unwrap();
+        if step == 12 {
+            assert_eq!(st, ExecutionGuardrailStatus::HardCeilingReached);
+        }
+    }
+    assert_eq!(
+        restarted
+            .execution_record(&exec_fb)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Cancelled
+    );
+
+    // (c) Pending usage deltas retry queue: when `record_goal_usage_delta` fails during stop,
+    //     the stop still succeeds immediately AND the 120s delta is queued and flushed on retry!
+    let baseline_active = store
+        .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+        .unwrap()
+        .active_secs;
+    let sub_pd = domain.subtask("ticket-pending-delta");
+    let exec_pd = ExecutionId::new("exec-pending-delta").unwrap();
+    let req_pd = RuntimeLaunchRequest::new(
+        exec_pd.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_pd.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Pending delta test",
+    );
+    restarted
+        .launch_execution(&sub_pd, &domain.agent_antigravity, &domain.roster, req_pd)
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(120));
+    store.fail_next_usage_delta();
+
+    let stop_out = restarted
+        .stop_ticket(&domain.org_id, sub_pd.ticket_id(), "stop with db blip")
+        .await
+        .unwrap();
+    assert_eq!(stop_out.confirmed_cancelled, vec![exec_pd]);
+    assert_eq!(restarted.pending_usage_delta_count().await, 1);
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        baseline_active
+    );
+
+    let flushed = restarted.flush_pending_usage_deltas().await;
+    assert_eq!(flushed, 1);
+    assert_eq!(restarted.pending_usage_delta_count().await, 0);
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        baseline_active + 120
+    );
+}
+
+#[tokio::test]
+async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_hermes_ambiguous_slot() {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-inflight",
+            "ticket-hermes-ambig-1",
+            "ticket-hermes-ambig-2",
+        ],
+    );
+
+    // 1) `tick_all` skips an in-flight `adapter.launch` without failing with `SessionNotFound`.
+    let launch_entered = Arc::new(tokio::sync::Notify::new());
+    let allow_launch_finish = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(GatedLaunchAdapter {
+        launch_entered: Arc::clone(&launch_entered),
+        allow_launch_finish: Arc::clone(&allow_launch_finish),
+        cancel_calls: Arc::new(AtomicUsize::new(0)),
+        unsupported_checkpoint: AtomicBool::new(false),
+    });
+
+    // 2) Hermes server whose first launch returns 200 with invalid JSON (-> AmbiguousLaunch,
+    //    leaving `by_host` occupied) and whose second launch succeeds cleanly!
+    let launch_attempt = Arc::new(AtomicUsize::new(0));
+    let attempt_clone = Arc::clone(&launch_attempt);
+    let hermes_router = Router::new().route(
+        "/v1/profiles/launch",
+        post(move || {
+            let attempt = attempt_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    (StatusCode::OK, "truncated-json{{{".to_string())
+                } else {
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "session_id": "hermes-recovered-sess",
+                            "deduplicated": false,
+                            "status": { "state": "running" }
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, hermes_router).await;
+    });
+    let hermes_adapter =
+        Arc::new(HermesAdapter::new(HermesAdapterConfig::new(format!("http://{addr}"))).unwrap());
+
+    let mut registry = RuntimeRegistry::new();
+    registry
+        .register(gated)
+        .register(Arc::clone(&hermes_adapter) as _);
+    let supervisor = Arc::new(
+        ExecutionSupervisor::with_tokio_clock(
+            Arc::new(registry),
+            Arc::clone(&store) as _,
+            SupervisorConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    // Start gated launch so lock is acquired in `state.locks` while `state.sessions` has no entry yet.
+    let sub_if = domain.subtask("ticket-inflight");
+    let exec_if = ExecutionId::new("exec-inflight-1").unwrap();
+    let req_if = RuntimeLaunchRequest::new(
+        exec_if.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_if.ticket_id().clone(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "In-flight tick_all test",
+    );
+    let sup_clone = Arc::clone(&supervisor);
+    let roster_clone = domain.roster.clone();
+    let agent_clone = domain.agent_codex.clone();
+    let sub_clone = sub_if.clone();
+    let handle = tokio::spawn(async move {
+        sup_clone
+            .launch_execution(&sub_clone, &agent_clone, &roster_clone, req_if)
+            .await
+    });
+    launch_entered.notified().await;
+    // `tick_all` MUST succeed and skip the in-flight launch rather than failing with SessionNotFound.
+    let ticked = supervisor.tick_all().await.unwrap();
+    assert!(ticked.is_empty());
+    allow_launch_finish.notify_one();
+    handle.await.unwrap().unwrap();
+
+    // Trigger Hermes AmbiguousLaunch -> supervisor UnknownHold + Hermes `by_host` occupied.
+    let sub_h1 = domain.subtask("ticket-hermes-ambig-1");
+    let exec_h1 = ExecutionId::new("exec-hermes-ambig-1").unwrap();
+    let req_h1 = RuntimeLaunchRequest::new(
+        exec_h1.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_h1.ticket_id().clone(),
+        domain.agent_hermes_a.clone(),
+        Some(domain.host_shared.clone()),
+        RuntimeKind::Hermes,
+        "Ambiguous Hermes launch",
+    );
+    assert!(matches!(
+        supervisor
+            .launch_execution(&sub_h1, &domain.agent_hermes_a, &domain.roster, req_h1)
+            .await
+            .unwrap_err(),
+        SupervisorError::Runtime(RuntimeError::AmbiguousLaunch {
+            runtime: RuntimeKind::Hermes,
+            ..
+        })
+    ));
+    assert!(
+        hermes_adapter
+            .active_execution_on_host(&domain.host_shared)
+            .await
+            .is_some()
+    );
+
+    // Manually reconcile the UnknownHold -> releases BOTH supervisor lock AND Hermes `by_host` slot!
+    let reconciled = supervisor
+        .reconcile_unknown_hold_manually(
+            &exec_h1,
+            RuntimeKind::Hermes,
+            TerminalOutcome::Failed,
+            "verified remote host never created profile",
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconciled.outcome(), ExecutionOutcome::Failed);
+    assert!(!supervisor.is_host_locked(&domain.host_shared).await);
+    assert!(
+        hermes_adapter
+            .active_execution_on_host(&domain.host_shared)
+            .await
+            .is_none()
+    );
+
+    // Subsequent launch on the same shared host succeeds immediately!
+    let sub_h2 = domain.subtask("ticket-hermes-ambig-2");
+    let exec_h2 = ExecutionId::new("exec-hermes-ambig-2").unwrap();
+    let req_h2 = RuntimeLaunchRequest::new(
+        exec_h2,
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_h2.ticket_id().clone(),
+        domain.agent_hermes_b.clone(),
+        Some(domain.host_shared.clone()),
+        RuntimeKind::Hermes,
+        "Recovered Hermes launch",
+    );
+    let receipt = supervisor
+        .launch_execution(&sub_h2, &domain.agent_hermes_b, &domain.roster, req_h2)
+        .await
+        .unwrap();
+    assert_eq!(receipt.handle.session_id, "hermes-recovered-sess");
+}
+
+struct BadPidTransport {
+    force_kills: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AcpProcessTransport for BadPidTransport {
+    async fn spawn(&self, _spec: ProcessLaunchSpec) -> Result<ProcessSpawnReceipt, RuntimeError> {
+        Ok(ProcessSpawnReceipt {
+            process_id: "../bad-pid".to_string(),
+            deduplicated: false,
+            initial_status: RuntimeSessionStatus::Running,
+        })
+    }
+
+    async fn probe_status(&self, _process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
+        Ok(ProcessProbeState::Running)
+    }
+
+    async fn reattach(&self, _process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
+        Ok(ProcessProbeState::Running)
+    }
+
+    async fn request_checkpoint(
+        &self,
+        _process_id: &str,
+        _reason: &str,
+    ) -> Result<CheckpointAck, RuntimeError> {
+        Ok(CheckpointAck::Unsupported)
+    }
+
+    async fn request_graceful_cancel(
+        &self,
+        _process_id: &str,
+        _reason: &str,
+    ) -> Result<GracefulCancelResult, RuntimeError> {
+        Ok(GracefulCancelResult::AlreadyExited { detail: None })
+    }
+
+    async fn force_kill(&self, _process_id: &str) -> Result<ForceKillResult, RuntimeError> {
+        self.force_kills.fetch_add(1, Ordering::SeqCst);
+        Ok(ForceKillResult::ConfirmedKilled { detail: None })
+    }
+}
+
+#[tokio::test]
+async fn stop_verification_handles_whitespace_detail_and_unknown_tokens_and_agy_kills_invalid_pid()
+{
+    let domain = TestDomain::new();
+
+    // 1) Cursor stop endpoint returning contradictory `confirmed_stopped: true` + `status: "cancelling"`
+    //    or unknown status token + whitespace-only `detail` must fail closed to `Unknown` AND
+    //    `ExecutionSupervisor::stop_ticket` must cleanly enter `UnknownHold` without `EmptyReason`!
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_clone = Arc::clone(&mode);
+    let router = Router::new()
+        .route(
+            "/v1/agents/tasks",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "task_id": "cursor-ws-detail-task",
+                        "state": "running"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/agents/tasks/{tid}/stop",
+            post(move || {
+                let m = mode_clone.load(Ordering::SeqCst);
+                async move {
+                    match m {
+                        0 => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "confirmed_stopped": true,
+                                "status": "cancelling",
+                                "detail": "   \t  "
+                            })),
+                        ),
+                        1 => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "confirmed_stopped": true,
+                                "status": "unrecognized_vendor_state",
+                                "detail": "   "
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "confirmed_stopped": false,
+                                "status": "running",
+                                "detail": "   "
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cursor_adapter = Arc::new(
+        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+            format!("http://{addr}"),
+            RuntimeSecret::new("cur_ws_detail_key"),
+        ))
+        .unwrap(),
+    );
+
+    let handle = dispatch_server::runtime::RuntimeSessionHandle {
+        session_id: "cursor-ws-detail-task".to_string(),
+        execution_id: ExecutionId::new("exec-ws-detail-probe").unwrap(),
+        ticket_id: TicketId::new("ticket-ws-detail").unwrap(),
+        agent_id: domain.agent_cursor.clone(),
+        host_id: None,
+        runtime_kind: RuntimeKind::CursorCloud,
+        idempotency_key: "exec:exec-ws-detail-probe:ticket:ticket-ws-detail".to_string(),
+        profile: None,
+    };
+    mode.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        cursor_adapter.cancel(&handle, "stop").await.unwrap(),
+        RuntimeStopVerification::Unknown { .. }
+    ));
+    mode.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        cursor_adapter.cancel(&handle, "stop").await.unwrap(),
+        RuntimeStopVerification::Unknown { .. }
+    ));
+
+    // Mode 2: StillRunning with whitespace-only detail -> supervisor enters UnknownHold cleanly!
+    mode.store(2, Ordering::SeqCst);
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(&store, &["ticket-ws-detail"]);
+    let mut registry = RuntimeRegistry::new();
+    registry.register(cursor_adapter);
+    let supervisor = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(registry),
+        Arc::clone(&store) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    let sub = domain.subtask("ticket-ws-detail");
+    let exec_id = ExecutionId::new("exec-ws-detail-sup").unwrap();
+    let req = RuntimeLaunchRequest::new(
+        exec_id.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub.ticket_id().clone(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Whitespace detail stop test",
+    );
+    supervisor
+        .launch_execution(&sub, &domain.agent_cursor, &domain.roster, req)
+        .await
+        .unwrap();
+    let stop_out = supervisor
+        .stop_ticket(&domain.org_id, sub.ticket_id(), "stop whitespace detail")
+        .await
+        .unwrap();
+    assert_eq!(stop_out.entered_unknown_hold, vec![exec_id.clone()]);
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_id)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::UnknownHold
+    );
+
+    // 2) AntigravityAdapter force-kills a spawned process if the transport returns an invalid PID
+    //    and cleanly releases the per-agent occupancy slot when kill is confirmed.
+    let bad_transport = Arc::new(BadPidTransport {
+        force_kills: AtomicUsize::new(0),
+    });
+    let agy_adapter = AntigravityAdapter::new(
+        AntigravityAdapterConfig::default(),
+        Arc::clone(&bad_transport) as _,
+    )
+    .unwrap();
+    let bad_pid_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-bad-pid").unwrap(),
+        domain.org_id,
+        domain.goal_id,
+        TicketId::new("ticket-bad-pid").unwrap(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Invalid process id cleanup",
+    );
+    let err = agy_adapter.launch(bad_pid_req).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::Protocol { .. }));
+    assert_eq!(bad_transport.force_kills.load(Ordering::SeqCst), 1);
+    assert!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await
+            .is_none()
     );
 }

@@ -159,6 +159,7 @@ pub(super) struct SupervisedSession {
     pub(super) disconnected: bool,
     pub(super) seen_event_ids: HashSet<String>,
     pub(super) tick_lock: Arc<Mutex<()>>,
+    pub(super) accounting_lock: Arc<Mutex<()>>,
 }
 
 impl SupervisedSession {
@@ -177,6 +178,7 @@ pub(super) struct SupervisorState {
     pub(super) locks: ExecutionLocks,
     pub(super) sessions: BTreeMap<ExecutionId, SupervisedSession>,
     pub(super) idempotency_to_exec: BTreeMap<String, ExecutionId>,
+    pub(super) pending_usage_deltas: Vec<(OrgId, GoalId, GoalUsage)>,
     pub(super) events: Vec<SupervisorEvent>,
 }
 
@@ -186,6 +188,7 @@ impl SupervisorState {
             locks: ExecutionLocks::new(),
             sessions: BTreeMap::new(),
             idempotency_to_exec: BTreeMap::new(),
+            pending_usage_deltas: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -203,6 +206,7 @@ pub struct ExecutionSupervisor {
     pub(super) clock: Arc<dyn RuntimeClock>,
     pub(super) config: SupervisorConfig,
     pub(super) state: Mutex<SupervisorState>,
+    pub(super) pending_usage_flush_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for ExecutionSupervisor {
@@ -229,6 +233,7 @@ impl ExecutionSupervisor {
             clock,
             config,
             state: Mutex::new(SupervisorState::new()),
+            pending_usage_flush_lock: Mutex::new(()),
         })
     }
 
@@ -298,6 +303,11 @@ impl ExecutionSupervisor {
             .collect()
     }
 
+    /// Returns the number of failed active-time usage deltas currently queued for retry.
+    pub async fn pending_usage_delta_count(&self) -> usize {
+        self.state.lock().await.pending_usage_deltas.len()
+    }
+
     /// Rehydrates [`ExecutionLocks`] and persisted runtime session handles/timestamps from durable
     /// storage on coordinator startup, preserving original `started_at` and guardrail windows.
     ///
@@ -347,6 +357,7 @@ impl ExecutionSupervisor {
                         disconnected: false,
                         seen_event_ids: HashSet::new(),
                         tick_lock: Arc::new(Mutex::new(())),
+                        accounting_lock: Arc::new(Mutex::new(())),
                     },
                 );
             }
@@ -354,9 +365,14 @@ impl ExecutionSupervisor {
         Ok(active_count)
     }
 
-    /// Attaches a recovered [`RuntimeSessionHandle`] to a rehydrated active/held execution,
-    /// preserving any durable `started_at` timestamp from storage so guardrail ceilings are not
-    /// reset across restarts.
+    /// Attaches a recovered [`RuntimeSessionHandle`] to a rehydrated active/held execution.
+    ///
+    /// If a persisted runtime session record exists in storage, its exact `started_at`,
+    /// `last_activity_at`, `last_accounted_at`, and `next_checkpoint_secs` are restored.
+    /// Otherwise (falling back to `execution_runs.started_at`), the original `started_at` is
+    /// preserved for the 90m hard safety ceiling while `last_activity_at` and `last_accounted_at`
+    /// start at `now` so long-running executions are neither immediately stall-killed nor
+    /// double-billed on restart.
     pub async fn attach_rehydrated_session(
         &self,
         handle: RuntimeSessionHandle,
@@ -379,13 +395,31 @@ impl ExecutionSupervisor {
             record.org_id().clone()
         };
 
+        if let Some(persisted) = self.store.get_runtime_session(&handle.execution_id).await? {
+            return self
+                .attach_rehydrated_session_inner(
+                    handle,
+                    persisted.started_at,
+                    persisted.last_activity_at,
+                    persisted.last_accounted_at,
+                    Some(persisted.next_checkpoint_secs),
+                )
+                .await;
+        }
+
         let started_at = self
             .store
             .get_execution_started_at(&org_id, &handle.execution_id)
             .await?
             .unwrap_or(now);
-        self.attach_rehydrated_session_with_timestamps(handle, started_at, started_at, started_at)
-            .await
+        let post_restart = now.max(started_at);
+        self.attach_rehydrated_session_with_timestamps(
+            handle,
+            started_at,
+            post_restart,
+            post_restart,
+        )
+        .await
     }
 
     /// Attaches a recovered [`RuntimeSessionHandle`] with explicit persisted timestamps so
@@ -397,8 +431,26 @@ impl ExecutionSupervisor {
         last_activity_at: DateTime<Utc>,
         last_accounted_at: DateTime<Utc>,
     ) -> Result<(), SupervisorError> {
-        let persisted = {
-            let mut state = self.state.lock().await;
+        self.attach_rehydrated_session_inner(
+            handle,
+            started_at,
+            last_activity_at,
+            last_accounted_at,
+            None,
+        )
+        .await
+    }
+
+    async fn attach_rehydrated_session_inner(
+        &self,
+        handle: RuntimeSessionHandle,
+        started_at: DateTime<Utc>,
+        last_activity_at: DateTime<Utc>,
+        last_accounted_at: DateTime<Utc>,
+        explicit_next_checkpoint_secs: Option<i64>,
+    ) -> Result<(), SupervisorError> {
+        let (record, next_checkpoint_secs) = {
+            let state = self.state.lock().await;
             let record = state
                 .locks
                 .execution(&handle.execution_id)
@@ -412,30 +464,46 @@ impl ExecutionSupervisor {
                 }
                 .into());
             }
-            let elapsed_accounted = (last_accounted_at - started_at).num_seconds().max(0);
-            let soft = self.config.execution_guardrails.soft_checkpoint_secs();
-            let completed_checkpoints = elapsed_accounted / soft;
-            let next_checkpoint_secs = (completed_checkpoints + 1).saturating_mul(soft);
-            let session = SupervisedSession {
-                handle: handle.clone(),
-                org_id: record.org_id().clone(),
-                goal_id: record.goal_id().clone(),
-                started_at,
-                last_activity_at,
-                last_accounted_at,
-                next_checkpoint_secs,
-                disconnected: false,
-                seen_event_ids: HashSet::new(),
-                tick_lock: Arc::new(Mutex::new(())),
-            };
-            let persisted = session.to_persisted();
-            state
-                .idempotency_to_exec
-                .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
-            state.sessions.insert(handle.execution_id.clone(), session);
-            persisted
+            let next_checkpoint_secs = explicit_next_checkpoint_secs.unwrap_or_else(|| {
+                let elapsed_accounted = (last_accounted_at - started_at).num_seconds().max(0);
+                let soft = self.config.execution_guardrails.soft_checkpoint_secs();
+                let completed_checkpoints = elapsed_accounted / soft;
+                (completed_checkpoints + 1).saturating_mul(soft)
+            });
+            (record, next_checkpoint_secs)
         };
-        let _ = self.store.save_runtime_session(&persisted).await;
+
+        let session = SupervisedSession {
+            handle: handle.clone(),
+            org_id: record.org_id().clone(),
+            goal_id: record.goal_id().clone(),
+            started_at,
+            last_activity_at,
+            last_accounted_at,
+            next_checkpoint_secs,
+            disconnected: false,
+            seen_event_ids: HashSet::new(),
+            tick_lock: Arc::new(Mutex::new(())),
+            accounting_lock: Arc::new(Mutex::new(())),
+        };
+        let persisted = session.to_persisted();
+        self.store.save_runtime_session(&persisted).await?;
+
+        let mut state = self.state.lock().await;
+        if let Some(current) = state.locks.execution(&handle.execution_id)
+            && !current.outcome().holds_ownership_lock()
+        {
+            return Err(ExecutionError::InvalidTransition {
+                execution_id: handle.execution_id.clone(),
+                from: current.outcome(),
+                to: ExecutionOutcome::Running,
+            }
+            .into());
+        }
+        state
+            .idempotency_to_exec
+            .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
+        state.sessions.insert(handle.execution_id.clone(), session);
         Ok(())
     }
 
@@ -551,6 +619,10 @@ impl ExecutionSupervisor {
             }
         }
 
+        // Flush any queued active-time usage deltas from earlier transient DB errors before
+        // checking goal-wide guardrail budgets so active time caps stay accurate.
+        let _ = self.flush_pending_usage_deltas().await;
+
         // Pre-launch goal-wide guardrail check (4h active / 15 attempts / 3 review rounds).
         // Fails closed BEFORE acquiring execution locks or contacting any runtime.
         let current_usage = self
@@ -587,9 +659,25 @@ impl ExecutionSupervisor {
 
         if let Err(err) = self.store.insert_execution_run(&record).await {
             let mut state = self.state.lock().await;
-            let _ = state
+            match state
                 .locks
-                .finish(record.execution_id(), TerminalOutcome::Failed);
+                .execution(record.execution_id())
+                .map(ExecutionRecord::outcome)
+            {
+                Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
+                    let _ = state
+                        .locks
+                        .finish(record.execution_id(), TerminalOutcome::Failed);
+                }
+                Some(ExecutionOutcome::UnknownHold) => {
+                    let _ = state.locks.reconcile_hold(
+                        record.execution_id(),
+                        TerminalOutcome::Failed,
+                        "execution insert failed before launch",
+                    );
+                }
+                _ => {}
+            }
             return Err(err.into());
         }
 
@@ -666,6 +754,7 @@ impl ExecutionSupervisor {
                         disconnected: false,
                         seen_event_ids: HashSet::new(),
                         tick_lock: Arc::new(Mutex::new(())),
+                        accounting_lock: Arc::new(Mutex::new(())),
                     };
                     let persisted = session.to_persisted();
                     state
@@ -689,7 +778,25 @@ impl ExecutionSupervisor {
                     (persisted, stop_race)
                 };
 
-                let _ = self.store.save_runtime_session(&persisted).await;
+                if let Err(err) = self.store.save_runtime_session(&persisted).await {
+                    // Fail closed: never leave an unpersisted live runtime session running
+                    // invisibly across restarts. Cancel honestly (transitioning to `UnknownHold`
+                    // if stop confirmation fails) and surface the persistence error.
+                    tracing::error!(
+                        execution_id = %exec_id,
+                        error = %err,
+                        "failed to persist runtime session metadata after launch; cancelling honestly"
+                    );
+                    let _ = self
+                        .cancel_execution_honestly(
+                            &exec_id,
+                            StopScope::Ticket,
+                            "failed to persist runtime session metadata",
+                            now,
+                        )
+                        .await;
+                    return Err(err.into());
+                }
 
                 if needs_stop_now {
                     // A concurrent Stop Ticket / Stop Goal fired while `adapter.launch` was in

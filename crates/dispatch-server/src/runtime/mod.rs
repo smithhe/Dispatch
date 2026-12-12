@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dispatch_core::RuntimeKind;
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
 use url::{Host, Url};
 
 pub use antigravity::{
@@ -91,6 +91,17 @@ pub trait RuntimeAdapter: Send + Sync {
         &self,
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError>;
+
+    /// Releases adapter-level occupancy locks (such as per-agent or shared-host slots) once the
+    /// coordinator explicitly reconciles an `UnknownHold` execution (for example after an
+    /// `AmbiguousLaunch` that never returned a [`RuntimeSessionHandle`]).
+    async fn release_reconciled_slot(
+        &self,
+        _execution_id: &ExecutionId,
+        _agent_id: &AgentId,
+        _host_id: Option<&HostId>,
+    ) {
+    }
 }
 
 /// Registry mapping [`RuntimeKind`] variants to concrete [`RuntimeAdapter`] implementations.
@@ -421,9 +432,9 @@ pub(crate) fn build_session_url(
 
 /// Evaluates a remote cancel/stop response with strict fail-closed precedence:
 /// - `confirmed_stopped == Some(false)` ALWAYS prevents returning `ConfirmedStopped`.
-/// - Contradictory fields (e.g., `confirmed_stopped: false` with `status: "stopped"`, or
-///   `confirmed_stopped: true` with `verification: "still_running"`) fail closed to
-///   `StillRunning` or `Unknown`.
+/// - Active/in-progress states (`still_running`, `running`, `stopping`, `queued`, `cancelling`,
+///   `pending`) and unrecognized status/verification tokens fail closed to `StillRunning` or
+///   `Unknown` whenever fields contradict `confirmed_stopped == Some(true)`.
 pub(crate) fn evaluate_stop_verification(
     confirmed_stopped: Option<bool>,
     verification: Option<&str>,
@@ -431,13 +442,24 @@ pub(crate) fn evaluate_stop_verification(
     detail: Option<String>,
     fallback_unknown: &str,
 ) -> RuntimeStopVerification {
-    let says_stopped = matches!(
-        verification,
-        Some("confirmed_stopped" | "stopped" | "cancelled")
-    ) || matches!(status, Some("stopped" | "cancelled"));
-    let says_running = matches!(verification, Some("still_running"))
-        || matches!(status, Some("running" | "stopping"));
-    let says_unknown = matches!(verification, Some("unknown")) || matches!(status, Some("unknown"));
+    let detail = detail.filter(|s| !s.trim().is_empty());
+
+    let classify = |raw: Option<&str>| -> (bool, bool, bool) {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => (false, false, false),
+            Some("confirmed_stopped" | "stopped" | "cancelled") => (true, false, false),
+            Some(
+                "still_running" | "running" | "stopping" | "queued" | "cancelling" | "pending",
+            ) => (false, true, false),
+            Some(_) => (false, false, true),
+        }
+    };
+
+    let (v_stopped, v_running, v_unknown) = classify(verification);
+    let (s_stopped, s_running, s_unknown) = classify(status);
+    let says_stopped = v_stopped || s_stopped;
+    let says_running = v_running || s_running;
+    let says_unknown = v_unknown || s_unknown;
 
     // Fail closed if `confirmed_stopped` explicitly says false.
     if confirmed_stopped == Some(false) {
@@ -451,7 +473,7 @@ pub(crate) fn evaluate_stop_verification(
         return RuntimeStopVerification::StillRunning { detail };
     }
 
-    // Fail closed if any field reports unknown or contradicts confirmed_stopped=true.
+    // Fail closed if any field reports unknown/unrecognized or contradicts confirmed_stopped=true.
     if says_unknown {
         return RuntimeStopVerification::Unknown {
             reason: detail.unwrap_or_else(|| fallback_unknown.to_string()),

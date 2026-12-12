@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dispatch_core::{ExecutionId, HostId, RuntimeKind};
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -735,6 +735,31 @@ impl RuntimeAdapter for HermesAdapter {
             .await;
         }
         Ok(status)
+    }
+
+    async fn release_reconciled_slot(
+        &self,
+        execution_id: &ExecutionId,
+        _agent_id: &AgentId,
+        host_id: Option<&HostId>,
+    ) {
+        let mut guard = self.state.lock().await;
+        if let Some(host_id) = host_id {
+            if guard
+                .by_host
+                .get(host_id)
+                .is_some_and(|slot| &slot.execution_id == execution_id)
+            {
+                guard.by_host.remove(host_id);
+            }
+        } else {
+            guard
+                .by_host
+                .retain(|_, slot| &slot.execution_id != execution_id);
+        }
+        guard
+            .idempotency
+            .retain(|_, handle| &handle.execution_id != execution_id);
     }
 }
 

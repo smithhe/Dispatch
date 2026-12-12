@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -12,11 +14,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{AgentId, ExecutionId, RuntimeKind, TicketId};
 use rand::RngCore as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::redact_secrets;
 use super::types::{CheckpointAck, RuntimeError, RuntimeSessionStatus};
+use super::{redact_secrets, validate_session_id};
 
 /// Explicit allowlist of non-secret environment variables inherited by worker processes when
 /// spawning via [`StdAcpProcessTransport`] after `Command::env_clear()`.
@@ -37,7 +40,10 @@ const SAFE_INHERITED_ENV_ALLOWLIST: &[&str] = &[
 /// process group to terminate before reporting `StillAlive`.
 const FORCE_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCE_KILL_REAP_POLL: Duration = Duration::from_millis(25);
+/// Strict upper bound on buffered bytes per stdout line (prevents OOM on newline-free output).
 const MAX_DRAIN_LINE_BYTES: usize = 16 * 1024;
+/// Bounded queue depth for asynchronous non-blocking child `stdin` writes.
+const STDIN_QUEUE_CAPACITY: usize = 16;
 
 /// Process launch specification passed to [`AcpProcessTransport::spawn`].
 #[derive(Clone)]
@@ -170,28 +176,65 @@ pub trait AcpProcessTransport: Send + Sync {
 
 type SharedHeartbeat = Arc<StdMutex<Option<(DateTime<Utc>, Option<String>)>>>;
 
-struct ManagedChild {
-    child: Child,
+/// Persisted OS process-group anchor written to `state_dir` (when configured) so a restarted
+/// coordinator can safely probe, cancel, or force-kill surviving worker process groups while
+/// guarding against OS PID reuse via process start-time ticks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedProcessRecord {
+    leader_pid: u32,
     pgid: u32,
+    start_ticks: Option<u64>,
+}
+
+/// Per-child handle separating non-blocking `stdin` dispatch from the `Child` reap lock so a
+/// wedged worker with a full `stdin` pipe can NEVER block `probe_status`, `SIGTERM`, or
+/// `force_kill`.
+struct ManagedEntry {
+    pgid: u32,
+    child: StdMutex<Child>,
+    stdin_tx: StdMutex<Option<SyncSender<String>>>,
     last_heartbeat: SharedHeartbeat,
+}
+
+impl ManagedEntry {
+    fn try_send_stdin(&self, line: String) -> Result<(), &'static str> {
+        let guard = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref tx) = *guard else {
+            return Err("worker stdin is closed");
+        };
+        match tx.try_send(line) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("worker stdin queue is full"),
+            Err(TrySendError::Disconnected(_)) => Err("worker stdin writer exited"),
+        }
+    }
+
+    fn close_stdin(&self) {
+        *self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Production [`AcpProcessTransport`] backed by `std::process::Command` / `std::process::Child`
 /// executed on Tokio's blocking pool with zero unsafe code:
 /// - Clears inherited coordinator environment variables and copies only a safe allowlist.
-/// - Drains `stdout` and `stderr` continuously in background reader threads (parsing ACP
-///   heartbeats from `stdout`) so child pipes never deadlock when output exceeds OS buffers.
-/// - Isolates each worker in its own Unix process group (`CommandExt::process_group(0)`) so
-///   graceful/forced termination signals the entire process group and verifies zero survivors.
-/// - Uses per-child locks and bounded reap waits so one wedged child never blocks other workers.
+/// - Drains `stdout` (strictly bounded per line to prevent OOM on newline-free streams) and
+///   `stderr` continuously in background reader threads while parsing ACP heartbeats.
+/// - Decouples `stdin` writes onto a bounded per-child writer thread so a wedged worker with a
+///   full pipe buffer can never deadlock `probe_status`, `SIGTERM`, or `force_kill`.
+/// - Isolates each worker in its own Unix process group (`CommandExt::process_group(0)`),
+///   signals `-pgid` on cancel/kill, fails closed on probe errors, and optionally persists
+///   PID/PGID + process start-time ticks to `state_dir` for post-restart recovery.
 #[derive(Default)]
 pub struct StdAcpProcessTransport {
-    children: Arc<StdMutex<HashMap<String, Arc<StdMutex<ManagedChild>>>>>,
+    children: Arc<StdMutex<HashMap<String, Arc<ManagedEntry>>>>,
+    state_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for StdAcpProcessTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StdAcpProcessTransport").finish()
+        f.debug_struct("StdAcpProcessTransport")
+            .field("state_dir", &self.state_dir)
+            .finish()
     }
 }
 
@@ -201,7 +244,17 @@ impl StdAcpProcessTransport {
         Self::default()
     }
 
-    fn get_child(&self, process_id: &str) -> Option<Arc<StdMutex<ManagedChild>>> {
+    /// Creates a process transport that persists OS PID/PGID and process start-time metadata
+    /// under `state_dir` so surviving local worker process groups can be safely reattached and
+    /// terminated across coordinator restarts.
+    pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            children: Arc::new(StdMutex::new(HashMap::new())),
+            state_dir: Some(state_dir.into()),
+        }
+    }
+
+    fn get_child(&self, process_id: &str) -> Option<Arc<ManagedEntry>> {
         self.children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -210,10 +263,17 @@ impl StdAcpProcessTransport {
     }
 
     fn remove_child(&self, process_id: &str) {
-        self.children
+        if let Some(entry) = self
+            .children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(process_id);
+            .remove(process_id)
+        {
+            entry.close_stdin();
+        }
+        if let Some(ref dir) = self.state_dir {
+            remove_process_state_file(dir, process_id);
+        }
     }
 }
 
@@ -228,43 +288,197 @@ fn generate_unique_process_id(execution_id: &ExecutionId) -> String {
     format!("agy-{exec_prefix}-{hex}")
 }
 
+fn process_state_file_path(state_dir: &Path, process_id: &str) -> Option<PathBuf> {
+    if validate_session_id(RuntimeKind::Antigravity, process_id).is_err() {
+        return None;
+    }
+    Some(state_dir.join(format!("{process_id}.json")))
+}
+
+fn save_process_state_file(
+    state_dir: &Path,
+    process_id: &str,
+    record: &PersistedProcessRecord,
+) -> std::io::Result<()> {
+    let Some(path) = process_state_file_path(state_dir, process_id) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(state_dir)?;
+    let data = serde_json::to_vec(record)
+        .map_err(|err| std::io::Error::other(format!("serialize process record: {err}")))?;
+    let tmp = state_dir.join(format!(".{process_id}.tmp"));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn load_process_state_file(state_dir: &Path, process_id: &str) -> Option<PersistedProcessRecord> {
+    let path = process_state_file_path(state_dir, process_id)?;
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn remove_process_state_file(state_dir: &Path, process_id: &str) {
+    if let Some(path) = process_state_file_path(state_dir, process_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Reads Linux `/proc/<pid>/stat` returning `(state, pgrp, starttime_ticks)` to detect both
+/// zombie/dead processes and OS PID reuse across coordinator restarts without unsafe code.
+#[cfg(target_os = "linux")]
+fn read_linux_proc_stat(pid: u32) -> Option<(char, u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 2 (`comm`) is enclosed in `(...)` and may contain spaces or parentheses; locate the
+    // final `)` and then index fields starting from field 3 (`state` = index 0).
+    let after_comm = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    // Field 5 (`pgrp`) is index 2 (5 - 3).
+    let pgrp = fields.get(2)?.parse::<u32>().ok()?;
+    // Field 22 (`starttime`) is index 19 (22 - 3).
+    let start_ticks = fields.get(19)?.parse::<u64>().ok()?;
+    Some((state, pgrp, start_ticks))
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_start_ticks(pid: u32) -> Option<u64> {
+    read_linux_proc_stat(pid).map(|(_, _, ticks)| ticks)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_start_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Checks whether any non-zombie process still belongs to `pgid` on Linux.
+#[cfg(target_os = "linux")]
+fn has_live_process_in_group(pgid: u32) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if let Some((state, proc_pgrp, _)) = read_linux_proc_stat(pid)
+            && proc_pgrp == pgid
+            && !matches!(state, 'Z' | 'X')
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+enum RestartProbe {
+    Running,
+    Exited,
+    PidReused,
+    Unknown(String),
+}
+
+fn probe_persisted_process(record: &PersistedProcessRecord) -> RestartProbe {
+    #[cfg(target_os = "linux")]
+    if let (Some(expected), Some((state, _, actual))) =
+        (record.start_ticks, read_linux_proc_stat(record.leader_pid))
+    {
+        if expected != actual {
+            return match signal_process_group(record.pgid, "0") {
+                Some(false) => RestartProbe::Exited,
+                Some(true) => RestartProbe::PidReused,
+                None => RestartProbe::Unknown(format!(
+                    "failed to probe process group {} after PID reuse check",
+                    record.pgid
+                )),
+            };
+        }
+        if matches!(state, 'Z' | 'X') {
+            return match has_live_process_in_group(record.pgid) {
+                Some(true) => RestartProbe::Running,
+                Some(false) => RestartProbe::Exited,
+                None => RestartProbe::Unknown(format!(
+                    "failed to verify descendants in process group {}",
+                    record.pgid
+                )),
+            };
+        }
+        return RestartProbe::Running;
+    }
+
+    match signal_process_group(record.pgid, "0") {
+        Some(true) => RestartProbe::Running,
+        Some(false) => RestartProbe::Exited,
+        None => RestartProbe::Unknown(format!("failed to probe process group {}", record.pgid)),
+    }
+}
+
+/// Continuously drains `stdout` using bounded `fill_buf()` / `consume()` reads so heap memory is
+/// strictly capped at `MAX_DRAIN_LINE_BYTES` even on gigabytes of newline-free worker output.
 fn spawn_stdout_drain_thread(stdout: std::process::ChildStdout, last_heartbeat: SharedHeartbeat) {
     let _ = std::thread::Builder::new()
         .name("dispatch-agy-stdout".to_string())
         .spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = Vec::with_capacity(1024);
+            let mut reader = BufReader::with_capacity(4096, stdout);
+            let mut line_buf = Vec::with_capacity(1024);
+            let mut discarding_oversized = false;
+
             loop {
-                buf.clear();
-                let read = reader.read_until(b'\n', &mut buf);
-                match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if buf.len() <= MAX_DRAIN_LINE_BYTES
-                            && let Ok(line) = std::str::from_utf8(&buf)
-                            && let Ok(parsed) = serde_json::from_str::<Value>(line.trim())
-                        {
-                            let is_heartbeat = matches!(
-                                parsed.get("method").and_then(Value::as_str),
-                                Some("session/heartbeat" | "heartbeat" | "session/progress")
-                            ) || matches!(
-                                parsed.get("state").and_then(Value::as_str),
-                                Some("heartbeat")
-                            );
-                            if is_heartbeat {
-                                let detail = parsed
-                                    .pointer("/params/detail")
-                                    .or_else(|| parsed.get("detail"))
-                                    .and_then(Value::as_str)
-                                    .map(|s| s.chars().take(256).collect());
-                                *last_heartbeat.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some((Utc::now(), detail));
-                            }
+                let available = match reader.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(chunk) => chunk,
+                };
+
+                let consumed = if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                    let segment = &available[..nl_pos];
+                    if !discarding_oversized
+                        && line_buf.len().saturating_add(segment.len()) <= MAX_DRAIN_LINE_BYTES
+                    {
+                        line_buf.extend_from_slice(segment);
+                        try_record_heartbeat(&line_buf, &last_heartbeat);
+                    }
+                    line_buf.clear();
+                    discarding_oversized = false;
+                    nl_pos + 1
+                } else {
+                    if !discarding_oversized {
+                        if line_buf.len().saturating_add(available.len()) <= MAX_DRAIN_LINE_BYTES {
+                            line_buf.extend_from_slice(available);
+                        } else {
+                            line_buf.clear();
+                            discarding_oversized = true;
                         }
                     }
-                }
+                    available.len()
+                };
+
+                reader.consume(consumed);
             }
         });
+}
+
+fn try_record_heartbeat(raw_line: &[u8], last_heartbeat: &SharedHeartbeat) {
+    if let Ok(line) = std::str::from_utf8(raw_line)
+        && let Ok(parsed) = serde_json::from_str::<Value>(line.trim())
+    {
+        let is_heartbeat = matches!(
+            parsed.get("method").and_then(Value::as_str),
+            Some("session/heartbeat" | "heartbeat" | "session/progress")
+        ) || matches!(
+            parsed.get("state").and_then(Value::as_str),
+            Some("heartbeat")
+        );
+        if is_heartbeat {
+            let detail = parsed
+                .pointer("/params/detail")
+                .or_else(|| parsed.get("detail"))
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(256).collect());
+            *last_heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some((Utc::now(), detail));
+        }
+    }
 }
 
 fn spawn_stderr_drain_thread(mut stderr: std::process::ChildStderr) {
@@ -278,6 +492,20 @@ fn spawn_stderr_drain_thread(mut stderr: std::process::ChildStderr) {
                 }
             }
         });
+}
+
+fn spawn_stdin_writer_thread(mut stdin: std::process::ChildStdin) -> SyncSender<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(STDIN_QUEUE_CAPACITY);
+    let _ = std::thread::Builder::new()
+        .name("dispatch-agy-stdin".to_string())
+        .spawn(move || {
+            while let Ok(line) = rx.recv() {
+                if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+    tx
 }
 
 #[cfg(unix)]
@@ -310,6 +538,7 @@ fn signal_process_group(_pgid: u32, _signal: &'static str) -> Option<bool> {
 impl AcpProcessTransport for StdAcpProcessTransport {
     async fn spawn(&self, spec: ProcessLaunchSpec) -> Result<ProcessSpawnReceipt, RuntimeError> {
         let children = Arc::clone(&self.children);
+        let state_dir = self.state_dir.clone();
         let process_id = generate_unique_process_id(&spec.execution_id);
         let pid_key = process_id.clone();
 
@@ -329,8 +558,6 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
-            // Copy only explicit non-secret base environment variables so coordinator secrets
-            // (DATABASE_URL, OIDC credentials, API keys) are never inherited by worker processes.
             for allowed in SAFE_INHERITED_ENV_ALLOWLIST {
                 if let Some(val) = std::env::var_os(allowed) {
                     cmd.env(allowed, val);
@@ -346,8 +573,6 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt as _;
-                // Isolate the worker and all of its subprocesses in a dedicated process group
-                // whose PGID equals the direct child PID (100% safe std API).
                 cmd.process_group(0);
             }
 
@@ -356,6 +581,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 message: redact_secrets(&err.to_string(), &secret_refs),
             })?;
             let pgid = child.id();
+            let start_ticks = read_process_start_ticks(pgid);
 
             let last_heartbeat = Arc::new(StdMutex::new(None));
             if let Some(stdout) = child.stdout.take() {
@@ -364,33 +590,47 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(stderr) = child.stderr.take() {
                 spawn_stderr_drain_thread(stderr);
             }
+            let stdin_tx = child.stdin.take().map(spawn_stdin_writer_thread);
 
-            if let Some(stdin) = child.stdin.as_mut() {
-                let launch_msg = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "session/start",
-                    "params": {
-                        "idempotency_key": spec.idempotency_key,
-                        "execution_id": spec.execution_id,
-                        "ticket_id": spec.ticket_id,
-                        "agent_id": spec.agent_id,
-                        "prompt": spec.prompt,
-                    }
-                });
-                let _ = writeln!(stdin, "{launch_msg}");
-                let _ = stdin.flush();
-            }
-
-            let managed = Arc::new(StdMutex::new(ManagedChild {
-                child,
+            let entry = Arc::new(ManagedEntry {
                 pgid,
+                child: StdMutex::new(child),
+                stdin_tx: StdMutex::new(stdin_tx),
                 last_heartbeat,
-            }));
+            });
+
+            // Track the child BEFORE delivering the initial stdin frame so cancel/force_kill can
+            // always reach it even if the worker never reads stdin.
             children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(pid_key, managed);
+                .insert(pid_key.clone(), Arc::clone(&entry));
+
+            if let Some(ref dir) = state_dir {
+                let _ = save_process_state_file(
+                    dir,
+                    &pid_key,
+                    &PersistedProcessRecord {
+                        leader_pid: pgid,
+                        pgid,
+                        start_ticks,
+                    },
+                );
+            }
+
+            let launch_msg = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/start",
+                "params": {
+                    "idempotency_key": spec.idempotency_key,
+                    "execution_id": spec.execution_id,
+                    "ticket_id": spec.ticket_id,
+                    "agent_id": spec.agent_id,
+                    "prompt": spec.prompt,
+                }
+            });
+            let _ = entry.try_send_stdin(launch_msg.to_string());
 
             Ok(ProcessSpawnReceipt {
                 process_id,
@@ -406,55 +646,91 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     }
 
     async fn probe_status(&self, process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
-        let Some(entry) = self.get_child(process_id) else {
-            return Ok(ProcessProbeState::Unknown {
-                reason: format!("process `{process_id}` is not tracked by local transport"),
-            });
-        };
+        let entry = self.get_child(process_id);
         let transport_map = Arc::clone(&self.children);
+        let state_dir = self.state_dir.clone();
         let pid = process_id.to_string();
 
         tokio::task::spawn_blocking(move || {
-            let mut managed = entry.lock().unwrap_or_else(|e| e.into_inner());
-            match managed.child.try_wait() {
-                Ok(None) => {
-                    let hb = managed
-                        .last_heartbeat
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some((at, detail)) = hb {
-                        Ok(ProcessProbeState::Heartbeat { at, detail })
-                    } else {
-                        Ok(ProcessProbeState::Running)
+            if let Some(entry) = entry {
+                let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                return match child.try_wait() {
+                    Ok(None) => {
+                        let hb = entry
+                            .last_heartbeat
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some((at, detail)) = hb {
+                            Ok(ProcessProbeState::Heartbeat { at, detail })
+                        } else {
+                            Ok(ProcessProbeState::Running)
+                        }
                     }
-                }
-                Ok(Some(status)) => {
-                    // Check whether any orphan descendants remain in the process group before
-                    // declaring clean termination.
-                    let pgid = managed.pgid;
-                    drop(managed);
-                    if signal_process_group(pgid, "0") == Some(true) {
-                        return Ok(ProcessProbeState::Running);
+                    Ok(Some(status)) => {
+                        let pgid = entry.pgid;
+                        drop(child);
+                        match signal_process_group(pgid, "0") {
+                            Some(true) => Ok(ProcessProbeState::Running),
+                            None => Ok(ProcessProbeState::Unknown {
+                                reason: format!(
+                                    "failed to verify process group {pgid} exit for `{pid}`"
+                                ),
+                            }),
+                            Some(false) => {
+                                entry.close_stdin();
+                                transport_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&pid);
+                                if let Some(ref dir) = state_dir {
+                                    remove_process_state_file(dir, &pid);
+                                }
+                                if status.success() {
+                                    Ok(ProcessProbeState::ExitedSuccess {
+                                        summary: Some("process exited cleanly".to_string()),
+                                    })
+                                } else {
+                                    Ok(ProcessProbeState::ExitedFailure {
+                                        reason: format!("process exited with status {status}"),
+                                    })
+                                }
+                            }
+                        }
                     }
-                    transport_map
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&pid);
-                    if status.success() {
-                        Ok(ProcessProbeState::ExitedSuccess {
-                            summary: Some("process exited cleanly".to_string()),
-                        })
-                    } else {
-                        Ok(ProcessProbeState::ExitedFailure {
-                            reason: format!("process exited with status {status}"),
-                        })
-                    }
-                }
-                Err(err) => Ok(ProcessProbeState::Unknown {
-                    reason: format!("failed to probe process `{pid}`: {err}"),
-                }),
+                    Err(err) => Ok(ProcessProbeState::Unknown {
+                        reason: format!("failed to probe process `{pid}`: {err}"),
+                    }),
+                };
             }
+
+            // Coordinator restart recovery path: probe persisted PID/PGID with start-time check.
+            if let Some(ref dir) = state_dir
+                && let Some(record) = load_process_state_file(dir, &pid)
+            {
+                return match probe_persisted_process(&record) {
+                    RestartProbe::Running => Ok(ProcessProbeState::Running),
+                    RestartProbe::Exited => {
+                        remove_process_state_file(dir, &pid);
+                        Ok(ProcessProbeState::ExitedCancelled {
+                            reason: Some(
+                                "persisted local process group confirmed exited".to_string(),
+                            ),
+                        })
+                    }
+                    RestartProbe::PidReused => Ok(ProcessProbeState::Unknown {
+                        reason: format!(
+                            "leader PID {} for `{pid}` was reused by an unrelated process",
+                            record.leader_pid
+                        ),
+                    }),
+                    RestartProbe::Unknown(reason) => Ok(ProcessProbeState::Unknown { reason }),
+                };
+            }
+
+            Ok(ProcessProbeState::Unknown {
+                reason: format!("process `{pid}` is not tracked by local transport"),
+            })
         })
         .await
         .map_err(|err| RuntimeError::Transport {
@@ -473,33 +749,19 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 session_id: process_id.to_string(),
             });
         };
-        let pid = process_id.to_string();
-        let reason_owned = reason.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut managed = entry.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(stdin) = managed.child.stdin.as_mut() else {
-                return Ok(CheckpointAck::Unsupported);
-            };
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "method": "session/checkpoint",
-                "params": { "reason": reason_owned },
-            });
-            if writeln!(stdin, "{msg}").is_ok() && stdin.flush().is_ok() {
-                Ok(CheckpointAck::Accepted {
-                    checkpoint_id: format!("ckpt-{pid}"),
-                })
-            } else {
-                Ok(CheckpointAck::Deferred {
-                    reason: "failed to write ACP checkpoint frame to stdin".to_string(),
-                })
-            }
-        })
-        .await
-        .map_err(|err| RuntimeError::Transport {
-            runtime: RuntimeKind::Antigravity,
-            message: format!("checkpoint task failed: {err}"),
-        })?
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "session/checkpoint",
+            "params": { "reason": reason },
+        });
+        match entry.try_send_stdin(msg.to_string()) {
+            Ok(()) => Ok(CheckpointAck::Accepted {
+                checkpoint_id: format!("ckpt-{process_id}"),
+            }),
+            Err(reason) => Ok(CheckpointAck::Deferred {
+                reason: reason.to_string(),
+            }),
+        }
     }
 
     async fn request_graceful_cancel(
@@ -507,48 +769,103 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         process_id: &str,
         reason: &str,
     ) -> Result<GracefulCancelResult, RuntimeError> {
-        let Some(entry) = self.get_child(process_id) else {
-            return Ok(GracefulCancelResult::ProbeFailed {
-                reason: format!("process `{process_id}` is not tracked by local transport"),
-            });
-        };
+        let entry = self.get_child(process_id);
         let transport_map = Arc::clone(&self.children);
+        let state_dir = self.state_dir.clone();
         let pid = process_id.to_string();
         let reason_owned = reason.to_string();
+
         tokio::task::spawn_blocking(move || {
-            let mut managed = entry.lock().unwrap_or_else(|e| e.into_inner());
-            let pgid = managed.pgid;
-            match managed.child.try_wait() {
-                Ok(Some(status)) => {
-                    if signal_process_group(pgid, "0") != Some(true) {
-                        drop(managed);
-                        transport_map
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&pid);
-                        return Ok(GracefulCancelResult::AlreadyExited {
-                            detail: Some(format!("exited with {status}")),
-                        });
+            if let Some(entry) = entry {
+                let pgid = entry.pgid;
+                {
+                    let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            drop(child);
+                            match signal_process_group(pgid, "0") {
+                                Some(false) => {
+                                    entry.close_stdin();
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    if let Some(ref dir) = state_dir {
+                                        remove_process_state_file(dir, &pid);
+                                    }
+                                    return Ok(GracefulCancelResult::AlreadyExited {
+                                        detail: Some(format!("exited with {status}")),
+                                    });
+                                }
+                                Some(true) | None => {
+                                    // Descendants still alive or group probe failed: fall through
+                                    // and signal SIGTERM to the process group.
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return Ok(GracefulCancelResult::ProbeFailed {
+                                reason: format!("try_wait failed: {err}"),
+                            });
+                        }
                     }
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    return Ok(GracefulCancelResult::ProbeFailed {
-                        reason: format!("try_wait failed: {err}"),
-                    });
-                }
-            }
-            if let Some(stdin) = managed.child.stdin.as_mut() {
+
+                // Best-effort non-blocking ACP cancel frame over decoupled stdin channel; never
+                // holds the child lock and never blocks issuing SIGTERM to `-pgid`.
                 let msg = json!({
                     "jsonrpc": "2.0",
                     "method": "session/cancel",
                     "params": { "reason": reason_owned },
                 });
-                let _ = writeln!(stdin, "{msg}");
-                let _ = stdin.flush();
+                let _ = entry.try_send_stdin(msg.to_string());
+
+                return match signal_process_group(pgid, "TERM") {
+                    Some(_) => Ok(GracefulCancelResult::Signalled),
+                    None => Ok(GracefulCancelResult::ProbeFailed {
+                        reason: format!("failed to send SIGTERM to process group {pgid}"),
+                    }),
+                };
             }
-            let _ = signal_process_group(pgid, "TERM");
-            Ok(GracefulCancelResult::Signalled)
+
+            // Coordinator restart recovery path: signal persisted process group if start_ticks match.
+            if let Some(ref dir) = state_dir
+                && let Some(record) = load_process_state_file(dir, &pid)
+            {
+                return match probe_persisted_process(&record) {
+                    RestartProbe::Exited => {
+                        remove_process_state_file(dir, &pid);
+                        Ok(GracefulCancelResult::AlreadyExited {
+                            detail: Some(
+                                "persisted local process group already exited".to_string(),
+                            ),
+                        })
+                    }
+                    RestartProbe::Running => match signal_process_group(record.pgid, "TERM") {
+                        Some(_) => Ok(GracefulCancelResult::Signalled),
+                        None => Ok(GracefulCancelResult::ProbeFailed {
+                            reason: format!(
+                                "failed to send SIGTERM to persisted process group {}",
+                                record.pgid
+                            ),
+                        }),
+                    },
+                    RestartProbe::PidReused => Ok(GracefulCancelResult::ProbeFailed {
+                        reason: format!(
+                            "leader PID {} for `{pid}` was reused; refusing to signal",
+                            record.leader_pid
+                        ),
+                    }),
+                    RestartProbe::Unknown(reason) => {
+                        Ok(GracefulCancelResult::ProbeFailed { reason })
+                    }
+                };
+            }
+
+            Ok(GracefulCancelResult::ProbeFailed {
+                reason: format!("process `{pid}` is not tracked by local transport"),
+            })
         })
         .await
         .map_err(|err| RuntimeError::Transport {
@@ -558,72 +875,139 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     }
 
     async fn force_kill(&self, process_id: &str) -> Result<ForceKillResult, RuntimeError> {
-        let Some(entry) = self.get_child(process_id) else {
-            return Ok(ForceKillResult::Unknown {
-                reason: format!("process `{process_id}` is not tracked by local transport"),
-            });
-        };
+        let entry = self.get_child(process_id);
+        let state_dir = self.state_dir.clone();
         let pid = process_id.to_string();
 
         let result = tokio::task::spawn_blocking(move || {
-            let mut managed = entry.lock().unwrap_or_else(|e| e.into_inner());
-            let pgid = managed.pgid;
+            if let Some(entry) = entry {
+                entry.close_stdin();
+                let pgid = entry.pgid;
+                let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
 
-            // Terminate the entire process group first so spawned subprocesses cannot outlive
-            // the direct worker process.
-            let _ = signal_process_group(pgid, "KILL");
-            let _ = managed.child.kill();
+                let _ = signal_process_group(pgid, "KILL");
+                let _ = child.kill();
 
-            let deadline = Instant::now() + FORCE_KILL_REAP_TIMEOUT;
-            let mut leader_reaped = false;
-            let mut leader_detail = String::from("process group force-killed");
+                let deadline = Instant::now() + FORCE_KILL_REAP_TIMEOUT;
+                let mut leader_reaped = false;
+                let mut leader_detail = String::from("process group force-killed");
 
-            loop {
-                if !leader_reaped {
-                    match managed.child.try_wait() {
-                        Ok(Some(status)) => {
-                            leader_reaped = true;
-                            leader_detail = format!("process group force-killed ({status})");
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            return Ok(ForceKillResult::Unknown {
-                                reason: format!("try_wait after kill failed for `{pid}`: {err}"),
-                            });
+                loop {
+                    if !leader_reaped {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                leader_reaped = true;
+                                leader_detail = format!("process group force-killed ({status})");
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                return Ok(ForceKillResult::Unknown {
+                                    reason: format!(
+                                        "try_wait after kill failed for `{pid}`: {err}"
+                                    ),
+                                });
+                            }
                         }
                     }
-                }
 
-                let group_alive = match signal_process_group(pgid, "0") {
-                    Some(alive) => alive,
-                    None => {
-                        return Ok(ForceKillResult::Unknown {
-                            reason: format!(
-                                "unable to verify process group {pgid} termination for `{pid}`"
+                    let group_alive = match signal_process_group(pgid, "0") {
+                        Some(alive) => alive,
+                        None => {
+                            return Ok(ForceKillResult::Unknown {
+                                reason: format!(
+                                    "unable to verify process group {pgid} termination for `{pid}`"
+                                ),
+                            });
+                        }
+                    };
+
+                    if leader_reaped && !group_alive {
+                        return Ok(ForceKillResult::ConfirmedKilled {
+                            detail: Some(leader_detail),
+                        });
+                    }
+
+                    if Instant::now() >= deadline {
+                        return Ok(ForceKillResult::StillAlive {
+                            detail: Some(format!(
+                                "process `{pid}` (pgid {pgid}) or descendants still alive after bounded kill wait"
+                            )),
+                        });
+                    }
+
+                    if group_alive {
+                        let _ = signal_process_group(pgid, "KILL");
+                    }
+                    std::thread::sleep(FORCE_KILL_REAP_POLL);
+                }
+            }
+
+            // Coordinator restart recovery path: force-kill persisted process group safely.
+            if let Some(ref dir) = state_dir
+                && let Some(record) = load_process_state_file(dir, &pid)
+            {
+                match probe_persisted_process(&record) {
+                    RestartProbe::Exited => {
+                        return Ok(ForceKillResult::ConfirmedKilled {
+                            detail: Some(
+                                "persisted local process group already exited".to_string(),
                             ),
                         });
                     }
-                };
-
-                if leader_reaped && !group_alive {
-                    return Ok(ForceKillResult::ConfirmedKilled {
-                        detail: Some(leader_detail),
-                    });
+                    RestartProbe::PidReused => {
+                        return Ok(ForceKillResult::Unknown {
+                            reason: format!(
+                                "leader PID {} for `{pid}` was reused; refusing to force-kill",
+                                record.leader_pid
+                            ),
+                        });
+                    }
+                    RestartProbe::Unknown(reason) => {
+                        return Ok(ForceKillResult::Unknown { reason });
+                    }
+                    RestartProbe::Running => {}
                 }
 
-                if Instant::now() >= deadline {
-                    return Ok(ForceKillResult::StillAlive {
-                        detail: Some(format!(
-                            "process `{pid}` (pgid {pgid}) or descendants still alive after bounded kill wait"
-                        )),
-                    });
+                let deadline = Instant::now() + FORCE_KILL_REAP_TIMEOUT;
+                loop {
+                    let _ = signal_process_group(record.pgid, "KILL");
+                    match probe_persisted_process(&record) {
+                        RestartProbe::Exited => {
+                            return Ok(ForceKillResult::ConfirmedKilled {
+                                detail: Some(format!(
+                                    "persisted process group {} force-killed",
+                                    record.pgid
+                                )),
+                            });
+                        }
+                        RestartProbe::PidReused => {
+                            return Ok(ForceKillResult::Unknown {
+                                reason: format!(
+                                    "leader PID {} for `{pid}` was reused during force-kill",
+                                    record.leader_pid
+                                ),
+                            });
+                        }
+                        RestartProbe::Unknown(reason) => {
+                            return Ok(ForceKillResult::Unknown { reason });
+                        }
+                        RestartProbe::Running => {}
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(ForceKillResult::StillAlive {
+                            detail: Some(format!(
+                                "persisted process group {} still alive after bounded kill wait",
+                                record.pgid
+                            )),
+                        });
+                    }
+                    std::thread::sleep(FORCE_KILL_REAP_POLL);
                 }
-
-                if group_alive {
-                    let _ = signal_process_group(pgid, "KILL");
-                }
-                std::thread::sleep(FORCE_KILL_REAP_POLL);
             }
+
+            Ok(ForceKillResult::Unknown {
+                reason: format!("process `{pid}` is not tracked by local transport"),
+            })
         })
         .await
         .map_err(|err| RuntimeError::Transport {
