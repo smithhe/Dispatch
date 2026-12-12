@@ -442,20 +442,47 @@ pub enum CheckpointAck {
 
 /// Honest verification result of a runtime cancellation request.
 ///
-/// Dispatch ONLY transitions an execution to `Cancelled` and releases ownership locks when
-/// `ConfirmedStopped` is returned. `StillRunning` and `Unknown` retain locks (`UnknownHold`).
+/// Dispatch ONLY transitions an execution to a terminal state and releases ownership locks when
+/// [`Self::is_confirmed_stopped`] is `true` (`ConfirmedStopped` or `AlreadyTerminal`).
+/// `StillRunning` and `Unknown` retain locks (`UnknownHold`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verification", rename_all = "snake_case")]
 pub enum RuntimeStopVerification {
-    ConfirmedStopped { detail: Option<String> },
-    StillRunning { detail: Option<String> },
-    Unknown { reason: String },
+    ConfirmedStopped {
+        detail: Option<String>,
+    },
+    /// The runtime confirmed the execution had already terminated naturally (e.g., `Completed` or
+    /// `Failed`) before cancellation took effect, preserving its natural terminal outcome.
+    AlreadyTerminal {
+        outcome: TerminalOutcome,
+        detail: Option<String>,
+    },
+    StillRunning {
+        detail: Option<String>,
+    },
+    Unknown {
+        reason: String,
+    },
 }
 
 impl RuntimeStopVerification {
-    /// Returns `true` strictly when the runtime confirmed the execution has stopped.
+    /// Returns `true` strictly when the runtime confirmed the execution has stopped (either
+    /// cancelled or already naturally terminated).
     pub const fn is_confirmed_stopped(&self) -> bool {
-        matches!(self, Self::ConfirmedStopped { .. })
+        matches!(
+            self,
+            Self::ConfirmedStopped { .. } | Self::AlreadyTerminal { .. }
+        )
+    }
+
+    /// Returns the confirmed [`TerminalOutcome`] when stopped (`Cancelled` for `ConfirmedStopped`,
+    /// or the preserved natural outcome for `AlreadyTerminal`).
+    pub const fn confirmed_terminal_outcome(&self) -> Option<TerminalOutcome> {
+        match self {
+            Self::ConfirmedStopped { .. } => Some(TerminalOutcome::Cancelled),
+            Self::AlreadyTerminal { outcome, .. } => Some(*outcome),
+            Self::StillRunning { .. } | Self::Unknown { .. } => None,
+        }
     }
 }
 

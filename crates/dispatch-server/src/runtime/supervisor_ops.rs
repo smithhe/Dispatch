@@ -603,6 +603,17 @@ impl ExecutionSupervisor {
                                     "runtime confirmed cancellation during reconciliation",
                                 ),
                             )),
+                            Ok(RuntimeStopVerification::AlreadyTerminal { outcome, detail }) => {
+                                Some((
+                                    outcome,
+                                    non_empty_trimmed(
+                                        detail,
+                                        &format!(
+                                            "runtime confirmed natural terminal state during reconciliation: {outcome:?}"
+                                        ),
+                                    ),
+                                ))
+                            }
                             _ => None,
                         }
                     } else {
@@ -1089,16 +1100,24 @@ impl ExecutionSupervisor {
         let preconfirmed = cached_terminal.or(persisted_tombstone);
 
         let (verification, confirmed_override) = if let Some(confirmed) = preconfirmed {
-            let v = RuntimeStopVerification::ConfirmedStopped {
-                detail: Some(confirmed.note.clone()),
+            let v = match confirmed.outcome {
+                TerminalOutcome::Completed | TerminalOutcome::Failed => {
+                    RuntimeStopVerification::AlreadyTerminal {
+                        outcome: confirmed.outcome,
+                        detail: Some(confirmed.note.clone()),
+                    }
+                }
+                TerminalOutcome::Cancelled => RuntimeStopVerification::ConfirmedStopped {
+                    detail: Some(confirmed.note.clone()),
+                },
             };
             (v, Some(confirmed))
         } else {
             // Issue `adapter.cancel` FIRST regardless of store/usage-accounting availability so a
             // transient DB outage can NEVER block emergency runtime cancellation.
             let v = match maybe_handle {
-                Some(handle) => match self.registry.adapter(handle.runtime_kind) {
-                    Ok(adapter) => match adapter.cancel(&handle, reason).await {
+                Some(ref handle) => match self.registry.adapter(handle.runtime_kind) {
+                    Ok(adapter) => match adapter.cancel(handle, reason).await {
                         Ok(v) => v,
                         Err(err) => RuntimeStopVerification::Unknown {
                             reason: err.to_string(),
@@ -1113,20 +1132,50 @@ impl ExecutionSupervisor {
                         .to_string(),
                 },
             };
-            (v, None)
+            let natural_override = match &v {
+                RuntimeStopVerification::AlreadyTerminal { outcome, detail } => {
+                    let exited_at = if let Some(ref handle) = maybe_handle
+                        && let Ok(adapter) = self.registry.adapter(handle.runtime_kind)
+                    {
+                        adapter
+                            .cached_terminal_outcome(handle)
+                            .await
+                            .and_then(|(_, ts, _)| ts)
+                    } else {
+                        None
+                    };
+                    Some(ConfirmedTerminal {
+                        outcome: *outcome,
+                        note: non_empty_trimmed(
+                            detail.clone(),
+                            &format!("runtime confirmed natural terminal state: {outcome:?}"),
+                        ),
+                        confirmed_at: exited_at.map(|ts| ts.min(now)).unwrap_or(now),
+                    })
+                }
+                _ => None,
+            };
+            (v, natural_override)
         };
 
-        if let RuntimeStopVerification::ConfirmedStopped { detail } = &verification {
+        let confirmed_stop_detail = match &verification {
+            RuntimeStopVerification::ConfirmedStopped { detail } => {
+                Some((TerminalOutcome::Cancelled, detail.clone()))
+            }
+            RuntimeStopVerification::AlreadyTerminal { outcome, detail } => {
+                Some((*outcome, detail.clone()))
+            }
+            RuntimeStopVerification::StillRunning { .. }
+            | RuntimeStopVerification::Unknown { .. } => None,
+        };
+        if let Some((verification_outcome, detail)) = confirmed_stop_detail {
             // Atomically resolve the winning `ConfirmedTerminal` BEFORE accounting active time or
             // building the candidate DB record so a concurrent `poll_execution` that already
             // recorded `Completed`/`Failed` is preserved consistently across both usage billing
             // and persisted outcome.
             let fallback_confirmed = confirmed_override.unwrap_or_else(|| ConfirmedTerminal {
-                outcome: TerminalOutcome::Cancelled,
-                note: non_empty_trimmed(
-                    detail.clone(),
-                    "runtime confirmed stop for held execution",
-                ),
+                outcome: verification_outcome,
+                note: non_empty_trimmed(detail, "runtime confirmed stop for held execution"),
                 confirmed_at: now,
             });
             let confirmed = {
@@ -1341,7 +1390,8 @@ impl ExecutionSupervisor {
                             Some(unknown_reason.clone()),
                             "runtime stop confirmation unknown",
                         ),
-                        RuntimeStopVerification::ConfirmedStopped { .. } => unreachable!(),
+                        RuntimeStopVerification::ConfirmedStopped { .. }
+                        | RuntimeStopVerification::AlreadyTerminal { .. } => unreachable!(),
                     };
                     state
                         .locks

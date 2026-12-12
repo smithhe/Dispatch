@@ -6,6 +6,7 @@ use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -136,9 +137,16 @@ impl ProcessProbeState {
 /// Result of requesting graceful shutdown on a managed ACP process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GracefulCancelResult {
-    AlreadyExited { detail: Option<String> },
+    AlreadyExited {
+        /// Preserved natural terminal outcome when the process had already exited before `SIGTERM`
+        /// was delivered (`Completed` / `Failed`), or `Cancelled` / `None` otherwise.
+        outcome: Option<TerminalOutcome>,
+        detail: Option<String>,
+    },
     Signalled,
-    ProbeFailed { reason: String },
+    ProbeFailed {
+        reason: String,
+    },
 }
 
 /// Result of issuing a forced process kill after the grace period elapses.
@@ -219,6 +227,10 @@ struct ManagedEntry {
     child: StdMutex<Child>,
     stdin_tx: StdMutex<Option<SyncSender<String>>>,
     last_heartbeat: SharedHeartbeat,
+    /// Set to `true` once `SIGTERM` has been requested on this live process so a subsequent exit
+    /// during the cancel grace period (even with exit code 0) is recorded as `exited_cancelled`
+    /// rather than misclassified as a natural `Completed` exit.
+    cancel_requested: AtomicBool,
 }
 
 impl ManagedEntry {
@@ -258,6 +270,11 @@ pub struct StdAcpProcessTransport {
     verified_cancelling_pgids: VerifiedCancellingMap,
     verified_cancel_ttl: Duration,
     state_dir: Option<PathBuf>,
+    /// Leaf lock serializing persisted state-file tombstone updates (`mark_process_state_exited`)
+    /// and deletion (`cleanup_reconciled_state`) across concurrent `spawn_blocking` tasks so
+    /// first-writer-wins outcomes are never overwritten and deleted tombstones are never
+    /// resurrected.
+    state_file_lock: Arc<StdMutex<()>>,
     clock: Arc<dyn RuntimeClock>,
 }
 
@@ -268,6 +285,7 @@ impl Default for StdAcpProcessTransport {
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
             state_dir: None,
+            state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
         }
     }
@@ -297,6 +315,7 @@ impl StdAcpProcessTransport {
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
             state_dir: Some(state_dir.into()),
+            state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
         }
     }
@@ -377,23 +396,22 @@ fn remove_process_state_file(state_dir: &Path, process_id: &str) {
     }
 }
 
-/// Persists a terminal exit tombstone in `state_dir` while preserving any already-recorded
-/// `exited_outcome` and `exited_at` so later cancel/kill retries never clobber a natural
-/// `"exited_success"` or `"exited_failure"` outcome or overwrite the original confirmation time.
+/// Atomically persists a terminal exit tombstone in `state_dir` under `state_file_lock`,
+/// preserving any already-recorded `exited_outcome` and `exited_at` so later cancel/kill retries
+/// never clobber a natural `"exited_success"` or `"exited_failure"` outcome, and returning early
+/// if the state file was already deleted by `cleanup_reconciled_state` (never resurrecting an
+/// orphaned file).
 fn mark_process_state_exited(
+    state_file_lock: &StdMutex<()>,
     state_dir: &Path,
     process_id: &str,
     exited_outcome: &str,
     exited_at: DateTime<Utc>,
 ) {
-    let mut record =
-        load_process_state_file(state_dir, process_id).unwrap_or(PersistedProcessRecord {
-            leader_pid: 0,
-            pgid: 0,
-            start_ticks: None,
-            exited_outcome: None,
-            exited_at: None,
-        });
+    let _guard = state_file_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut record) = load_process_state_file(state_dir, process_id) else {
+        return;
+    };
     if record.exited_outcome.is_some() {
         return;
     }
@@ -858,6 +876,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 child: StdMutex::new(child),
                 stdin_tx: StdMutex::new(stdin_tx),
                 last_heartbeat,
+                cancel_requested: AtomicBool::new(false),
             });
 
             // Track the child BEFORE delivering the initial stdin frame so cancel/force_kill can
@@ -948,6 +967,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let transport_map = Arc::clone(&self.children);
         let verified_cancelling = Arc::clone(&self.verified_cancelling_pgids);
         let state_dir = self.state_dir.clone();
+        let state_file_lock = Arc::clone(&self.state_file_lock);
         let clock = Arc::clone(&self.clock);
         let pid = process_id.to_string();
 
@@ -969,7 +989,6 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     }
                     Ok(Some(status)) => {
                         let pgid = entry.pgid;
-                        drop(child);
                         match signal_process_group(pgid, "0") {
                             Some(true) => Ok(ProcessProbeState::Running),
                             None => Ok(ProcessProbeState::Unknown {
@@ -978,34 +997,51 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 ),
                             }),
                             Some(false) => {
-                                // Persist exit tombstone BEFORE removing from `children` so any
-                                // concurrent probe/reattach/cancel observes the exact outcome.
+                                let cancelled = entry.cancel_requested.load(Ordering::SeqCst);
+                                let (tombstone_label, probe_state) = if cancelled {
+                                    (
+                                        "exited_cancelled",
+                                        ProcessProbeState::ExitedCancelled {
+                                            reason: Some(format!(
+                                                "process exited after cancellation ({status})"
+                                            )),
+                                        },
+                                    )
+                                } else if status.success() {
+                                    (
+                                        "exited_success",
+                                        ProcessProbeState::ExitedSuccess {
+                                            summary: Some("process exited cleanly".to_string()),
+                                        },
+                                    )
+                                } else {
+                                    (
+                                        "exited_failure",
+                                        ProcessProbeState::ExitedFailure {
+                                            reason: format!("process exited with status {status}"),
+                                        },
+                                    )
+                                };
+                                // Persist exit tombstone while still holding `entry.child` (strict
+                                // lock order `entry.child -> state_file_lock`) and BEFORE removing
+                                // from `children`, so a racing `force_kill` cannot overwrite the
+                                // natural outcome.
                                 if let Some(ref dir) = state_dir {
                                     mark_process_state_exited(
+                                        &state_file_lock,
                                         dir,
                                         &pid,
-                                        if status.success() {
-                                            "exited_success"
-                                        } else {
-                                            "exited_failure"
-                                        },
+                                        tombstone_label,
                                         clock.now_utc(),
                                     );
                                 }
+                                drop(child);
                                 entry.close_stdin();
                                 transport_map
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&pid);
-                                if status.success() {
-                                    Ok(ProcessProbeState::ExitedSuccess {
-                                        summary: Some("process exited cleanly".to_string()),
-                                    })
-                                } else {
-                                    Ok(ProcessProbeState::ExitedFailure {
-                                        reason: format!("process exited with status {status}"),
-                                    })
-                                }
+                                Ok(probe_state)
                             }
                         }
                     }
@@ -1025,7 +1061,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 return match probe_persisted_process(&record) {
                     RestartProbe::Running => Ok(ProcessProbeState::Running),
                     RestartProbe::Exited => {
-                        mark_process_state_exited(dir, &pid, "exited_cancelled", clock.now_utc());
+                        mark_process_state_exited(
+                            &state_file_lock,
+                            dir,
+                            &pid,
+                            "exited_cancelled",
+                            clock.now_utc(),
+                        );
                         verified_cancelling
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1119,6 +1161,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let transport_map = Arc::clone(&self.children);
         let verified_cancelling = Arc::clone(&self.verified_cancelling_pgids);
         let state_dir = self.state_dir.clone();
+        let state_file_lock = Arc::clone(&self.state_file_lock);
         let clock = Arc::clone(&self.clock);
         let pid = process_id.to_string();
         let reason_owned = reason.to_string();
@@ -1130,27 +1173,34 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
                     match child.try_wait() {
                         Ok(Some(status)) => {
-                            drop(child);
                             match signal_process_group(pgid, "0") {
                                 Some(false) => {
+                                    let already_cancelled =
+                                        entry.cancel_requested.load(Ordering::SeqCst);
+                                    let (tombstone_label, outcome) = if already_cancelled {
+                                        ("exited_cancelled", TerminalOutcome::Cancelled)
+                                    } else if status.success() {
+                                        ("exited_success", TerminalOutcome::Completed)
+                                    } else {
+                                        ("exited_failure", TerminalOutcome::Failed)
+                                    };
                                     if let Some(ref dir) = state_dir {
                                         mark_process_state_exited(
+                                            &state_file_lock,
                                             dir,
                                             &pid,
-                                            if status.success() {
-                                                "exited_success"
-                                            } else {
-                                                "exited_failure"
-                                            },
+                                            tombstone_label,
                                             clock.now_utc(),
                                         );
                                     }
+                                    drop(child);
                                     entry.close_stdin();
                                     transport_map
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .remove(&pid);
                                     return Ok(GracefulCancelResult::AlreadyExited {
+                                        outcome: Some(outcome),
                                         detail: Some(format!("exited with {status}")),
                                     });
                                 }
@@ -1167,6 +1217,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             });
                         }
                     }
+                    // Mark cancellation requested while holding `entry.child` so subsequent
+                    // `probe_status` calls classify exits during the grace period as
+                    // `exited_cancelled` rather than natural `Completed`.
+                    entry.cancel_requested.store(true, Ordering::SeqCst);
                 }
 
                 // Best-effort non-blocking ACP cancel frame over decoupled stdin channel; never
@@ -1190,19 +1244,28 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(ref dir) = state_dir
                 && let Some(record) = load_process_state_file(dir, &pid)
             {
-                if record.exited_outcome.is_some() {
+                if let Some(ref exited) = record.exited_outcome {
+                    let (outcome, detail) = tombstone_to_terminal_outcome(exited);
                     return Ok(GracefulCancelResult::AlreadyExited {
-                        detail: Some("persisted local process group already exited".to_string()),
+                        outcome: Some(outcome),
+                        detail: Some(detail),
                     });
                 }
                 return match probe_persisted_process(&record) {
                     RestartProbe::Exited => {
-                        mark_process_state_exited(dir, &pid, "exited_cancelled", clock.now_utc());
+                        mark_process_state_exited(
+                            &state_file_lock,
+                            dir,
+                            &pid,
+                            "exited_cancelled",
+                            clock.now_utc(),
+                        );
                         verified_cancelling
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&pid);
                         Ok(GracefulCancelResult::AlreadyExited {
+                            outcome: Some(TerminalOutcome::Cancelled),
                             detail: Some(
                                 "persisted local process group already exited".to_string(),
                             ),
@@ -1260,6 +1323,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let verified_cancelling = Arc::clone(&self.verified_cancelling_pgids);
         let verified_cancel_ttl = self.verified_cancel_ttl;
         let state_dir = self.state_dir.clone();
+        let state_file_lock = Arc::clone(&self.state_file_lock);
         let clock = Arc::clone(&self.clock);
         let pid = process_id.to_string();
 
@@ -1267,9 +1331,16 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(entry) = entry {
                 let res = force_kill_managed_entry(&entry, &pid);
                 if matches!(res, ForceKillResult::ConfirmedKilled { .. }) {
-                    // Write tombstone BEFORE removing from `children`, inside `spawn_blocking`.
+                    // Write tombstone BEFORE removing from `children`, serialized under
+                    // `state_file_lock` inside `spawn_blocking`.
                     if let Some(ref dir) = state_dir {
-                        mark_process_state_exited(dir, &pid, "exited_cancelled", clock.now_utc());
+                        mark_process_state_exited(
+                            &state_file_lock,
+                            dir,
+                            &pid,
+                            "exited_cancelled",
+                            clock.now_utc(),
+                        );
                     }
                     entry.close_stdin();
                     transport_map
@@ -1299,7 +1370,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 }
                 match probe_persisted_process(&record) {
                     RestartProbe::Exited => {
-                        mark_process_state_exited(dir, &pid, "exited_cancelled", clock.now_utc());
+                        mark_process_state_exited(
+                            &state_file_lock,
+                            dir,
+                            &pid,
+                            "exited_cancelled",
+                            clock.now_utc(),
+                        );
                         verified_cancelling
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1353,6 +1430,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             match probe_live_group_members(record.pgid, ticks) {
                                 RestartProbe::Exited => {
                                     mark_process_state_exited(
+                                        &state_file_lock,
                                         dir,
                                         &pid,
                                         "exited_cancelled",
@@ -1399,6 +1477,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     match probe_verified_cancelling_group(&record) {
                         RestartProbe::Exited => {
                             mark_process_state_exited(
+                                &state_file_lock,
                                 dir,
                                 &pid,
                                 "exited_cancelled",
@@ -1463,8 +1542,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
 
     async fn cleanup_reconciled_state(&self, process_id: &str) {
         if let Some(dir) = self.state_dir.clone() {
+            let state_file_lock = Arc::clone(&self.state_file_lock);
             let pid = process_id.to_string();
             let _ = tokio::task::spawn_blocking(move || {
+                let _guard = state_file_lock.lock().unwrap_or_else(|e| e.into_inner());
                 remove_process_state_file(&dir, &pid);
             })
             .await;
@@ -1688,15 +1769,30 @@ impl AcpProcessTransport for MockAcpProcessTransport {
                 reason: err.clone(),
             });
         }
-        if matches!(
-            entry.state,
-            ProcessProbeState::ExitedSuccess { .. }
-                | ProcessProbeState::ExitedFailure { .. }
-                | ProcessProbeState::ExitedCancelled { .. }
-        ) {
-            return Ok(GracefulCancelResult::AlreadyExited {
-                detail: Some("process already exited".to_string()),
-            });
+        match &entry.state {
+            ProcessProbeState::ExitedSuccess { summary } => {
+                return Ok(GracefulCancelResult::AlreadyExited {
+                    outcome: Some(TerminalOutcome::Completed),
+                    detail: summary
+                        .clone()
+                        .or_else(|| Some("process already exited cleanly".to_string())),
+                });
+            }
+            ProcessProbeState::ExitedFailure { reason } => {
+                return Ok(GracefulCancelResult::AlreadyExited {
+                    outcome: Some(TerminalOutcome::Failed),
+                    detail: Some(reason.clone()),
+                });
+            }
+            ProcessProbeState::ExitedCancelled { reason } => {
+                return Ok(GracefulCancelResult::AlreadyExited {
+                    outcome: Some(TerminalOutcome::Cancelled),
+                    detail: reason
+                        .clone()
+                        .or_else(|| Some("process already exited".to_string())),
+                });
+            }
+            _ => {}
         }
         if entry.exits_gracefully_on_cancel {
             entry.state = ProcessProbeState::ExitedCancelled {

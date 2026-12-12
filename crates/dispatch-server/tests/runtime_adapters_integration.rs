@@ -3459,7 +3459,10 @@ impl AcpProcessTransport for BadPidTransport {
         _process_id: &str,
         _reason: &str,
     ) -> Result<GracefulCancelResult, RuntimeError> {
-        Ok(GracefulCancelResult::AlreadyExited { detail: None })
+        Ok(GracefulCancelResult::AlreadyExited {
+            outcome: None,
+            detail: None,
+        })
     }
 
     async fn force_kill(&self, _process_id: &str) -> Result<ForceKillResult, RuntimeError> {
@@ -5620,4 +5623,206 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
         .unwrap();
     assert_eq!(reconciled.outcome(), ExecutionOutcome::Cancelled);
     assert!(!sup_after.is_agent_locked(&domain.agent_codex).await);
+}
+
+// ---------------------------------------------------------------------------
+// 16. Round 9 hardening regression tests (unpolled natural exit preserved by
+//     stop_ticket/cancel, SIGTERM trap exit-0 classified as Cancelled both in
+//     memory and on disk, and post-cleanup force_kill never resurrects deleted
+//     state file)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cancelled_and_no_tombstone_resurrection()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-r9-unpolled-natural",
+            "ticket-r9-sigterm-exit0",
+            "ticket-r9-no-resurrect",
+        ],
+    );
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let state_dir = tempfile::tempdir().unwrap();
+
+    // 1) Worker exits naturally with code 0 BEFORE any `poll_execution` runs -> `stop_ticket`
+    //    hits DB outage -> BOTH in-memory retry AND on-disk tombstone preserve `Completed` (NOT
+    //    `Cancelled`), and tombstone is deleted once DB commits!
+    let fast_cfg = AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+        cancel_grace_period: Duration::from_millis(80),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    }
+    .with_state_dir(state_dir.path());
+    let fast_transport = Arc::new(
+        StdAcpProcessTransport::with_state_dir(state_dir.path())
+            .with_clock(Arc::clone(&clock) as _),
+    );
+    let fast_adapter =
+        Arc::new(AntigravityAdapter::new(fast_cfg, Arc::clone(&fast_transport) as _).unwrap());
+    let mut reg_fast = RuntimeRegistry::new();
+    reg_fast.register(fast_adapter);
+    let sup_fast = ExecutionSupervisor::new(
+        Arc::new(reg_fast),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_nat = domain.subtask("ticket-r9-unpolled-natural");
+    let exec_nat = ExecutionId::new("exec-r9-unpolled-natural").unwrap();
+    let r_nat = sup_fast
+        .launch_execution(
+            &sub_nat,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_nat.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_nat.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Unpolled natural exit before stop",
+            ),
+        )
+        .await
+        .unwrap();
+    let nat_tombstone = state_dir
+        .path()
+        .join(format!("{}.json", r_nat.handle.session_id));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    clock.advance(Duration::from_secs(15));
+
+    // Do NOT call `poll_execution`! Trigger `stop_ticket` with a DB blip so in-memory retry is
+    // exercised too.
+    store.fail_next_n_update_execution_runs(2);
+    let stop_nat = sup_fast
+        .stop_ticket(
+            &domain.org_id,
+            sub_nat.ticket_id(),
+            "stop after natural exit",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_nat.entered_unknown_hold, vec![exec_nat.clone()]);
+    let disk_cached = fast_transport
+        .cached_terminal_outcome(&r_nat.handle.session_id)
+        .await
+        .expect("tombstone must persist while DB write failed");
+    assert_eq!(disk_cached.0, TerminalOutcome::Completed);
+
+    // Reconciliation commits `Completed` (matching disk tombstone!) and cleans up tombstone.
+    let rec_nat = sup_fast.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_nat.reconciled,
+        vec![(exec_nat.clone(), TerminalOutcome::Completed)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_nat).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert!(!nat_tombstone.exists());
+
+    // 2) Post-cleanup `force_kill` / `probe_status` MUST NOT resurrect a deleted tombstone file!
+    let _ = fast_transport.force_kill(&r_nat.handle.session_id).await;
+    let _ = fast_transport.probe_status(&r_nat.handle.session_id).await;
+    assert!(
+        !nat_tombstone.exists(),
+        "deleted state file must never be resurrected by late force_kill/probe_status"
+    );
+
+    // 3) Live process catching SIGTERM and exiting with code 0 during grace period MUST be
+    //    recorded as `Cancelled` (both in-memory AND on-disk tombstone), NOT `Completed`!
+    let trap_cfg = AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec![
+            "-c".to_string(),
+            "trap 'exit 0' TERM; while true; do sleep 0.05; done".to_string(),
+            "--".to_string(),
+        ],
+        cancel_grace_period: Duration::from_millis(500),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    }
+    .with_state_dir(state_dir.path());
+    let trap_transport = Arc::new(
+        StdAcpProcessTransport::with_state_dir(state_dir.path())
+            .with_clock(Arc::clone(&clock) as _),
+    );
+    let trap_adapter =
+        Arc::new(AntigravityAdapter::new(trap_cfg, Arc::clone(&trap_transport) as _).unwrap());
+    let mut reg_trap = RuntimeRegistry::new();
+    reg_trap.register(trap_adapter);
+    let sup_trap = ExecutionSupervisor::new(
+        Arc::new(reg_trap),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_trap = domain.subtask("ticket-r9-sigterm-exit0");
+    let exec_trap = ExecutionId::new("exec-r9-sigterm-exit0").unwrap();
+    let r_trap = sup_trap
+        .launch_execution(
+            &sub_trap,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_trap.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_trap.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "SIGTERM trap exit-0 must remain Cancelled",
+            ),
+        )
+        .await
+        .unwrap();
+    let trap_tombstone = state_dir
+        .path()
+        .join(format!("{}.json", r_trap.handle.session_id));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Fail DB persistence during `stop_ticket` so we can inspect the on-disk tombstone too!
+    store.fail_next_n_update_execution_runs(2);
+    let stop_trap = sup_trap
+        .stop_ticket(
+            &domain.org_id,
+            sub_trap.ticket_id(),
+            "stop live trap worker",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_trap.entered_unknown_hold, vec![exec_trap.clone()]);
+    let trap_disk = trap_transport
+        .cached_terminal_outcome(&r_trap.handle.session_id)
+        .await
+        .expect("cancelled tombstone must exist on disk while DB write failed");
+    assert_eq!(
+        trap_disk.0,
+        TerminalOutcome::Cancelled,
+        "process exiting with code 0 after SIGTERM must write exited_cancelled tombstone"
+    );
+
+    let rec_trap = sup_trap.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_trap.reconciled,
+        vec![(exec_trap.clone(), TerminalOutcome::Cancelled)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_trap).unwrap().outcome(),
+        ExecutionOutcome::Cancelled
+    );
+    assert!(!trap_tombstone.exists());
 }

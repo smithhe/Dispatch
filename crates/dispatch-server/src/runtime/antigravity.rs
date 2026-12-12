@@ -397,7 +397,7 @@ impl RuntimeAdapter for AntigravityAdapter {
         };
 
         match graceful {
-            GracefulCancelResult::AlreadyExited { detail } => {
+            GracefulCancelResult::AlreadyExited { outcome, detail } => {
                 {
                     let mut guard = self.state.lock().await;
                     guard
@@ -410,7 +410,15 @@ impl RuntimeAdapter for AntigravityAdapter {
                     Some(&handle.idempotency_key),
                 )
                 .await;
-                return Ok(RuntimeStopVerification::ConfirmedStopped { detail });
+                return match outcome {
+                    Some(natural @ (TerminalOutcome::Completed | TerminalOutcome::Failed)) => {
+                        Ok(RuntimeStopVerification::AlreadyTerminal {
+                            outcome: natural,
+                            detail,
+                        })
+                    }
+                    _ => Ok(RuntimeStopVerification::ConfirmedStopped { detail }),
+                };
             }
             GracefulCancelResult::ProbeFailed { reason } => {
                 return Ok(RuntimeStopVerification::Unknown { reason });
