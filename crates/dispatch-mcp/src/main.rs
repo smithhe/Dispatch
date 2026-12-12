@@ -1,9 +1,10 @@
+#![deny(clippy::print_stdout)]
+
 use anyhow::Context;
-use dispatch_mcp::McpServer;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use dispatch_mcp::{DispatchMcpServer, McpConfig, serve_stdio};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     // MCP stdio servers must reserve stdout strictly for JSON-RPC frames.
     tracing_subscriber::fmt()
@@ -14,26 +15,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let server = McpServer::from_env();
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+    let config = McpConfig::from_env().context("failed to load dispatch-mcp configuration")?;
+    let max_frame_bytes = config.max_frame_bytes();
+    let server =
+        DispatchMcpServer::from_config(&config).context("failed to initialize dispatch-mcp")?;
 
-    while let Some(line) = lines.next_line().await.context("failed to read stdin")? {
-        if let Some(response) = server.handle_line(&line) {
-            let encoded = serde_json::to_string(&response)
-                .context("failed to serialize JSON-RPC response")?;
-            stdout
-                .write_all(encoded.as_bytes())
-                .await
-                .context("failed to write response")?;
-            stdout
-                .write_all(b"\n")
-                .await
-                .context("failed to write newline")?;
-            stdout.flush().await.context("failed to flush stdout")?;
-        }
-    }
-
-    Ok(())
+    serve_stdio(server, max_frame_bytes).await
 }
