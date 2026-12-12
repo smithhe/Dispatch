@@ -175,7 +175,6 @@ struct ExecutionFixture {
     tickets: Vec<TicketId>,
     subtasks: Vec<SubtaskScope>,
     foreign_subtask: SubtaskScope,
-    shared_host: HostId,
 }
 
 fn build_execution_fixture() -> ExecutionFixture {
@@ -197,22 +196,22 @@ fn build_execution_fixture() -> ExecutionFixture {
         .register_team(Team::new(team_b.clone(), org_b.clone(), "Beta Core", "BC").unwrap())
         .unwrap();
 
-    let shared_host = HostId::new("host_shared").unwrap();
-    let hermes_a = AgentId::new("hermes_a").unwrap();
-    let hermes_b = AgentId::new("hermes_b").unwrap();
+    let worker_host = HostId::new("host_worker_1").unwrap();
+    let antigravity_a = AgentId::new("antigravity_a").unwrap();
+    let antigravity_b = AgentId::new("antigravity_b").unwrap();
     let codex_1 = AgentId::new("codex_1").unwrap();
-    let codex_2 = AgentId::new("codex_2").unwrap();
+    let cursor_1 = AgentId::new("cursor_1").unwrap();
 
     roster
         .register_agent(
             Agent::new_with_host(
-                hermes_a.clone(),
+                antigravity_a.clone(),
                 org_a.clone(),
                 team_a.clone(),
-                "Hermes A",
+                "Antigravity A",
                 "worker",
-                RuntimeKind::Hermes,
-                shared_host.clone(),
+                RuntimeKind::Antigravity,
+                worker_host.clone(),
             )
             .unwrap(),
         )
@@ -220,13 +219,13 @@ fn build_execution_fixture() -> ExecutionFixture {
     roster
         .register_agent(
             Agent::new_with_host(
-                hermes_b.clone(),
+                antigravity_b.clone(),
                 org_a.clone(),
                 team_a.clone(),
-                "Hermes B",
+                "Antigravity B",
                 "worker",
-                RuntimeKind::Hermes,
-                shared_host.clone(),
+                RuntimeKind::Antigravity,
+                worker_host,
             )
             .unwrap(),
         )
@@ -247,10 +246,10 @@ fn build_execution_fixture() -> ExecutionFixture {
     roster
         .register_agent(
             Agent::new(
-                codex_2.clone(),
+                cursor_1.clone(),
                 org_a.clone(),
                 team_a,
-                "Codex 2",
+                "Cursor 1",
                 "worker",
                 RuntimeKind::CursorCloud,
             )
@@ -297,12 +296,11 @@ fn build_execution_fixture() -> ExecutionFixture {
 
     ExecutionFixture {
         roster,
-        agents: vec![hermes_a, hermes_b, codex_1, codex_2],
+        agents: vec![antigravity_a, antigravity_b, codex_1, cursor_1],
         goals: vec![goal_0, goal_1],
         tickets: vec![t0, t1, t2, t3],
         subtasks: vec![s0, s1, s2, s3],
         foreign_subtask: s_foreign,
-        shared_host,
     }
 }
 
@@ -312,7 +310,6 @@ struct ModelExec {
     ticket_id: TicketId,
     ancestor_ticket_ids: Vec<TicketId>,
     agent_id: AgentId,
-    host_id: Option<HostId>,
     outcome: ExecutionOutcome,
 }
 
@@ -337,12 +334,6 @@ impl ExecutionModel {
             .any(|e| e.outcome.holds_ownership_lock() && &e.ticket_id == ticket_id)
     }
 
-    fn is_host_locked(&self, host_id: &HostId) -> bool {
-        self.execs
-            .values()
-            .any(|e| e.outcome.holds_ownership_lock() && e.host_id.as_ref() == Some(host_id))
-    }
-
     fn should_acquire_succeed(
         &self,
         exec_id: &ExecutionId,
@@ -365,11 +356,6 @@ impl ExecutionModel {
         if self.is_ticket_locked(subtask.ticket_id()) || self.is_agent_locked(agent.id()) {
             return false;
         }
-        if let Some(host_id) = agent.host_id()
-            && self.is_host_locked(host_id)
-        {
-            return false;
-        }
         true
     }
 }
@@ -379,12 +365,10 @@ fn assert_execution_lock_invariants(
     known_execs: &[ExecutionId],
     agents: &[AgentId],
     tickets: &[TicketId],
-    shared_host: &HostId,
     model: &ExecutionModel,
 ) {
     let mut active_by_agent: BTreeMap<AgentId, ExecutionId> = BTreeMap::new();
     let mut active_by_ticket: BTreeMap<TicketId, ExecutionId> = BTreeMap::new();
-    let mut active_by_host: BTreeMap<HostId, ExecutionId> = BTreeMap::new();
 
     for exec_id in known_execs {
         let rec = locks
@@ -417,14 +401,6 @@ fn assert_execution_lock_invariants(
                 "duplicate active execution for ticket {}",
                 rec.ticket_id()
             );
-            if let Some(host_id) = rec.host_id() {
-                assert!(
-                    active_by_host
-                        .insert(host_id.clone(), exec_id.clone())
-                        .is_none(),
-                    "duplicate active execution on shared host {host_id}"
-                );
-            }
         }
     }
 
@@ -440,10 +416,6 @@ fn assert_execution_lock_invariants(
             active_by_ticket.get(ticket_id)
         );
     }
-    assert_eq!(
-        locks.active_execution_for_host(shared_host),
-        active_by_host.get(shared_host)
-    );
 }
 
 fn oracle_is_manager_of(parent: &[Option<usize>; 6], mgr: usize, sub: usize) -> bool {
@@ -497,7 +469,6 @@ proptest! {
             tickets,
             subtasks,
             foreign_subtask,
-            shared_host,
         } = build_execution_fixture();
         let mut locks = ExecutionLocks::new();
         let mut model = ExecutionModel::default();
@@ -545,7 +516,6 @@ proptest! {
                                     ticket_id: subtask.ticket_id().clone(),
                                     ancestor_ticket_ids: subtask.ancestor_ticket_ids().to_vec(),
                                     agent_id: agent_id.clone(),
-                                    host_id: agent.host_id().cloned(),
                                     outcome: ExecutionOutcome::Running,
                                 },
                             );
@@ -624,9 +594,6 @@ proptest! {
                             prop_assert_eq!(rec.stop_requested(), prev_stop);
                             prop_assert!(locks.is_agent_locked(rec.agent_id()));
                             prop_assert!(locks.is_ticket_locked(rec.ticket_id()));
-                            if let Some(host_id) = rec.host_id() {
-                                prop_assert!(locks.is_host_locked(host_id));
-                            }
                             model.execs.get_mut(&exec_id).unwrap().outcome =
                                 ExecutionOutcome::UnknownHold;
                         }
@@ -655,9 +622,6 @@ proptest! {
                             prop_assert_eq!(rec.outcome(), term_outcome);
                             prop_assert_ne!(locks.active_execution_for_agent(rec.agent_id()), Some(&exec_id));
                             prop_assert_ne!(locks.active_execution_for_ticket(rec.ticket_id()), Some(&exec_id));
-                            if let Some(host_id) = rec.host_id() {
-                                prop_assert_ne!(locks.active_execution_for_host(host_id), Some(&exec_id));
-                            }
                             model.execs.get_mut(&exec_id).unwrap().outcome = term_outcome;
                         }
                         Err(err) => {
@@ -685,9 +649,6 @@ proptest! {
                             prop_assert_eq!(rec.outcome(), term_outcome);
                             prop_assert_ne!(locks.active_execution_for_agent(rec.agent_id()), Some(&exec_id));
                             prop_assert_ne!(locks.active_execution_for_ticket(rec.ticket_id()), Some(&exec_id));
-                            if let Some(host_id) = rec.host_id() {
-                                prop_assert_ne!(locks.active_execution_for_host(host_id), Some(&exec_id));
-                            }
                             model.execs.get_mut(&exec_id).unwrap().outcome = term_outcome;
                         }
                         Err(err) => {
@@ -828,7 +789,6 @@ proptest! {
                 &known_execs,
                 &agents,
                 &tickets,
-                &shared_host,
                 &model,
             );
         }
@@ -1026,7 +986,7 @@ proptest! {
                     teams[o][t].clone(),
                     format!("Agent {i}"),
                     "worker",
-                    RuntimeKind::Hermes,
+                    RuntimeKind::Antigravity,
                     HostId::new(format!("host_{i}")).unwrap(),
                 )
                 .unwrap()

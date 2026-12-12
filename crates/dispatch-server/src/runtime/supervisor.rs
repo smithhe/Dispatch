@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use dispatch_core::{
     AgentId, ExecutionError, ExecutionGuardrails, ExecutionId, ExecutionLocks, ExecutionOutcome,
     ExecutionRecord, GoalGuardrailStatus, GoalGuardrails, GoalId, GoalLimitExceeded, GoalUsage,
-    GuardrailError, HostId, OrgId, OrgRoster, RuntimeKind, StopScope, SubtaskScope,
-    TerminalOutcome, TicketId,
+    GuardrailError, OrgId, OrgRoster, RuntimeKind, StopScope, SubtaskScope, TerminalOutcome,
+    TicketId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -324,11 +324,6 @@ impl ExecutionSupervisor {
     /// Returns whether `agent_id` currently holds an execution ownership lock.
     pub async fn is_agent_locked(&self, agent_id: &AgentId) -> bool {
         self.state.lock().await.locks.is_agent_locked(agent_id)
-    }
-
-    /// Returns whether `host_id` currently holds a shared-host ownership lock.
-    pub async fn is_host_locked(&self, host_id: &HostId) -> bool {
-        self.state.lock().await.locks.is_host_locked(host_id)
     }
 
     /// Returns whether `execution_id` is currently marked disconnected.

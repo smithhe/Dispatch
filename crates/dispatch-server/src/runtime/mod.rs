@@ -1,11 +1,10 @@
-//! First-class agent runtime adapters (`Codex`, `Hermes`, `CursorCloud`, `Antigravity`),
+//! First-class agent runtime adapters (`Codex`, `CursorCloud`, `Antigravity`),
 //! execution runtime persistence bridge, and execution guardrail & honest-stop supervisor.
 
 pub mod antigravity;
 pub mod antigravity_transport;
 pub mod codex;
 pub mod cursor_cloud;
-pub mod hermes;
 pub mod store;
 pub mod supervisor;
 mod supervisor_ops;
@@ -27,7 +26,6 @@ pub use antigravity::{
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
 pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig};
-pub use hermes::{HermesAdapter, HermesAdapterConfig};
 pub use store::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PersistedRuntimeSession,
     PostgresExecutionRuntimeStore, RuntimeStoreError,
@@ -51,7 +49,7 @@ pub(crate) const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 256;
 const MIN_MAX_RESPONSE_BYTES: usize = 1024;
 
-/// Abstraction over a concrete agent execution runtime (`Codex`, `Hermes`, `CursorCloud`,
+/// Abstraction over a concrete agent execution runtime (`Codex`, `CursorCloud`,
 /// or `Antigravity`).
 #[async_trait]
 pub trait RuntimeAdapter: Send + Sync {
@@ -93,7 +91,7 @@ pub trait RuntimeAdapter: Send + Sync {
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError>;
 
-    /// Releases adapter-level occupancy locks (such as per-agent or shared-host slots) once the
+    /// Releases adapter-level occupancy locks (such as per-agent slots) once the
     /// coordinator explicitly reconciles an `UnknownHold` execution (for example after an
     /// `AmbiguousLaunch` that never returned a [`RuntimeSessionHandle`]).
     async fn release_reconciled_slot(

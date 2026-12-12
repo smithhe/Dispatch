@@ -163,7 +163,7 @@ define_id!(
     "execution ID"
 );
 define_id!(
-    /// Strongly typed shared execution host identifier (e.g. a host shared across Hermes profiles).
+    /// Strongly typed execution host identifier (e.g. a dedicated host bound to an agent).
     HostId,
     "host ID"
 );

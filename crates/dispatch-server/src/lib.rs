@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(parsed["oidc_configured"], true);
         assert_eq!(parsed["object_store_backend"], "s3");
         assert_eq!(parsed["stages"].as_array().map(Vec::len), Some(6));
-        assert_eq!(parsed["runtimes"].as_array().map(Vec::len), Some(4));
+        assert_eq!(parsed["runtimes"].as_array().map(Vec::len), Some(3));
     }
 
     #[tokio::test]

@@ -670,12 +670,11 @@ impl WorkRepository {
     /// Inserts a new [`ExecutionRecord`] inside a transaction under deterministic top-down locks
     /// (`goals` -> `tickets` -> `agents`), verifying:
     /// - `ancestor_ticket_ids` exactly matches the authoritative `tickets.parent_ticket_id` chain.
-    /// - `agents.runtime_kind` mandatory `HostId` rules (`RuntimeKind::Hermes` requires `host_id`),
-    ///   exact `host_id == agents.host_id` on active inserts, and `agents.status == 'active'` for
-    ///   `Running` inserts.
+    /// - `agents.runtime_kind` validity, exact `host_id == agents.host_id` on active inserts,
+    ///   and `agents.status == 'active'` for `Running` inserts.
     /// - No active goal or ticket/ancestor `stop_controls` block a `Running` insert.
     /// - PostgreSQL partial unique indexes fail closed with [`DbError::ActiveExecutionConflict`] if
-    ///   the agent, ticket, or shared host already holds an active execution.
+    ///   the agent or ticket already holds an active execution.
     pub async fn insert_execution_run(&self, record: &ExecutionRecord) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
@@ -755,7 +754,7 @@ impl WorkRepository {
             )));
         }
 
-        // Lock agent (`FOR SHARE`) to validate runtime mandatory host, exact host binding on
+        // Lock agent (`FOR SHARE`) to validate runtime kind, exact host binding on
         // active runs, and active status on `Running` inserts.
         let agent_row = sqlx::query(
             r#"
@@ -777,20 +776,13 @@ impl WorkRepository {
             )));
         };
 
-        let runtime = runtime_kind_from_str(&agent_row.try_get::<String, _>("runtime_kind")?)?;
+        let _runtime = runtime_kind_from_str(&agent_row.try_get::<String, _>("runtime_kind")?)?;
         let agent_host = agent_row
             .try_get::<Option<String>, _>("host_id")?
             .map(HostId::new)
             .transpose()?;
         let agent_status = agent_status_from_str(&agent_row.try_get::<String, _>("status")?)?;
 
-        if runtime.requires_host() && record.host_id().is_none() {
-            return Err(ExecutionError::MissingRequiredHost {
-                agent_id: record.agent_id().clone(),
-                runtime,
-            }
-            .into());
-        }
         if record.outcome().holds_ownership_lock() && record.host_id() != agent_host.as_ref() {
             return Err(ExecutionError::AgentHostMismatch {
                 agent_id: record.agent_id().clone(),

@@ -1,4 +1,4 @@
-//! Deterministic offline integration tests for all four runtime adapters (`Codex`, `Hermes`,
+//! Deterministic offline integration tests for all three runtime adapters (`Codex`,
 //! `CursorCloud`, `Antigravity`), execution & goal guardrails, disconnect recovery, startup
 //! rehydration, honest `Stop Ticket` / `Stop Goal` + `UnknownHold` reconciliation, and secret
 //! redaction / TLS enforcement.
@@ -22,12 +22,12 @@ use dispatch_core::{
 use dispatch_server::runtime::{
     AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig, CheckpointAck, CodexAdapter,
     CodexAdapterConfig, CursorCloudAdapter, CursorCloudAdapterConfig, ExecutionRuntimeStore,
-    ExecutionSupervisor, ForceKillResult, GracefulCancelResult, HermesAdapter, HermesAdapterConfig,
-    InMemoryExecutionRuntimeStore, ManualClock, McpBridgeConfig, MockAcpProcessTransport,
-    MockProcessBehavior, ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, RuntimeAdapter,
-    RuntimeClock, RuntimeError, RuntimeLaunchRequest, RuntimeRegistry, RuntimeSecret,
-    RuntimeSessionStatus, RuntimeStopVerification, StdAcpProcessTransport, SupervisorConfig,
-    SupervisorError, SupervisorEvent,
+    ExecutionSupervisor, ForceKillResult, GracefulCancelResult, InMemoryExecutionRuntimeStore,
+    ManualClock, McpBridgeConfig, MockAcpProcessTransport, MockProcessBehavior, ProcessLaunchSpec,
+    ProcessProbeState, ProcessSpawnReceipt, RuntimeAdapter, RuntimeClock, RuntimeError,
+    RuntimeLaunchRequest, RuntimeRegistry, RuntimeSecret, RuntimeSessionStatus,
+    RuntimeStopVerification, StdAcpProcessTransport, SupervisorConfig, SupervisorError,
+    SupervisorEvent,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -48,10 +48,7 @@ struct TestDomain {
     goal_id: GoalId,
     goal_scope: GoalScope,
     roster: OrgRoster,
-    host_shared: HostId,
     agent_codex: AgentId,
-    agent_hermes_a: AgentId,
-    agent_hermes_b: AgentId,
     agent_cursor: AgentId,
     agent_antigravity: AgentId,
 }
@@ -62,11 +59,8 @@ impl TestDomain {
         let team_id = TeamId::new("team-eng").unwrap();
         let project_id = ProjectId::new("proj-core").unwrap();
         let goal_id = GoalId::new("goal-1").unwrap();
-        let host_shared = HostId::new("host-shared-1").unwrap();
 
         let agent_codex = AgentId::new("agent-codex").unwrap();
-        let agent_hermes_a = AgentId::new("agent-hermes-a").unwrap();
-        let agent_hermes_b = AgentId::new("agent-hermes-b").unwrap();
         let agent_cursor = AgentId::new("agent-cursor").unwrap();
         let agent_antigravity = AgentId::new("agent-antigravity").unwrap();
 
@@ -117,22 +111,6 @@ impl TestDomain {
             .unwrap();
         roster
             .register_agent(make_agent(
-                &agent_hermes_a,
-                "Hermes Profile A",
-                RuntimeKind::Hermes,
-                Some(host_shared.clone()),
-            ))
-            .unwrap();
-        roster
-            .register_agent(make_agent(
-                &agent_hermes_b,
-                "Hermes Profile B",
-                RuntimeKind::Hermes,
-                Some(host_shared.clone()),
-            ))
-            .unwrap();
-        roster
-            .register_agent(make_agent(
                 &agent_cursor,
                 "Cursor Cloud Worker",
                 RuntimeKind::CursorCloud,
@@ -165,10 +143,7 @@ impl TestDomain {
             goal_id,
             goal_scope,
             roster,
-            host_shared,
             agent_codex,
-            agent_hermes_a,
-            agent_hermes_b,
             agent_cursor,
             agent_antigravity,
         }
@@ -183,16 +158,6 @@ impl TestDomain {
         store.register_goal(self.org_id.clone(), self.goal_id.clone());
         for (id, rt, host) in [
             (&self.agent_codex, RuntimeKind::Codex, None),
-            (
-                &self.agent_hermes_a,
-                RuntimeKind::Hermes,
-                Some(self.host_shared.clone()),
-            ),
-            (
-                &self.agent_hermes_b,
-                RuntimeKind::Hermes,
-                Some(self.host_shared.clone()),
-            ),
             (&self.agent_cursor, RuntimeKind::CursorCloud, None),
             (&self.agent_antigravity, RuntimeKind::Antigravity, None),
         ] {
@@ -388,147 +353,6 @@ async fn spawn_mock_codex_ws(state: Arc<MockCodexState>) -> String {
     });
 
     format!("ws://{addr}")
-}
-
-// ---------------------------------------------------------------------------
-// Mock Hermes Gateway HTTP server
-// ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct MockHermesState {
-    launch_count: AtomicUsize,
-    cancel_count: AtomicUsize,
-    reattach_count: AtomicUsize,
-    fail_status_with_503: AtomicBool,
-    fail_cancel_with_503: AtomicBool,
-    statuses: Mutex<HashMap<String, Value>>,
-    sessions_by_key: Mutex<HashMap<String, String>>,
-}
-
-async fn spawn_mock_hermes_http(state: Arc<MockHermesState>) -> String {
-    async fn handle_launch(
-        State(st): State<Arc<MockHermesState>>,
-        Json(body): Json<Value>,
-    ) -> (StatusCode, Json<Value>) {
-        let key = body["idempotency_key"].as_str().unwrap().to_string();
-        let mut by_key = st.sessions_by_key.lock().await;
-        if let Some(existing) = by_key.get(&key) {
-            return (
-                StatusCode::OK,
-                Json(json!({
-                    "session_id": existing,
-                    "deduplicated": true,
-                    "status": { "state": "running" }
-                })),
-            );
-        }
-        let n = st.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
-        let sid = format!("hermes-sess-{n}");
-        by_key.insert(key, sid.clone());
-        st.statuses
-            .lock()
-            .await
-            .insert(sid.clone(), json!({ "state": "running" }));
-        (
-            StatusCode::OK,
-            Json(json!({
-                "session_id": sid,
-                "deduplicated": false,
-                "status": { "state": "running" }
-            })),
-        )
-    }
-
-    async fn handle_status(
-        State(st): State<Arc<MockHermesState>>,
-        Path(sid): Path<String>,
-    ) -> (StatusCode, Json<Value>) {
-        if st.fail_status_with_503.load(Ordering::SeqCst) {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "gateway partitioned" })),
-            );
-        }
-        let status = st
-            .statuses
-            .lock()
-            .await
-            .get(&sid)
-            .cloned()
-            .unwrap_or_else(|| json!({ "state": "running" }));
-        (StatusCode::OK, Json(status))
-    }
-
-    async fn handle_checkpoint(Path(sid): Path<String>) -> (StatusCode, Json<Value>) {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "ack": "accepted",
-                "checkpoint_id": format!("hermes-ckpt-{sid}"),
-            })),
-        )
-    }
-
-    async fn handle_cancel(
-        State(st): State<Arc<MockHermesState>>,
-        Path(sid): Path<String>,
-    ) -> (StatusCode, Json<Value>) {
-        st.cancel_count.fetch_add(1, Ordering::SeqCst);
-        if st.fail_cancel_with_503.load(Ordering::SeqCst) {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "host unreachable during cancel" })),
-            );
-        }
-        st.statuses
-            .lock()
-            .await
-            .insert(sid, json!({ "state": "cancelled", "reason": "stopped" }));
-        (
-            StatusCode::OK,
-            Json(json!({
-                "verification": "confirmed_stopped",
-                "confirmed_stopped": true,
-                "detail": "hermes profile stopped",
-            })),
-        )
-    }
-
-    async fn handle_reattach(
-        State(st): State<Arc<MockHermesState>>,
-        Path(sid): Path<String>,
-    ) -> (StatusCode, Json<Value>) {
-        st.reattach_count.fetch_add(1, Ordering::SeqCst);
-        if st.fail_status_with_503.load(Ordering::SeqCst) {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "still unreachable" })),
-            );
-        }
-        let status = st
-            .statuses
-            .lock()
-            .await
-            .get(&sid)
-            .cloned()
-            .unwrap_or_else(|| json!({ "state": "running" }));
-        (StatusCode::OK, Json(status))
-    }
-
-    let app = Router::new()
-        .route("/v1/profiles/launch", post(handle_launch))
-        .route("/v1/sessions/{sid}/status", get(handle_status))
-        .route("/v1/sessions/{sid}/checkpoint", post(handle_checkpoint))
-        .route("/v1/sessions/{sid}/cancel", post(handle_cancel))
-        .route("/v1/sessions/{sid}/reattach", post(handle_reattach))
-        .with_state(state);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
 }
 
 // ---------------------------------------------------------------------------
@@ -771,131 +595,7 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Hermes shared-host adapter tests (strict 1 active profile per HostId)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn hermes_adapter_enforces_single_active_profile_per_shared_host_and_recovers() {
-    let state = Arc::new(MockHermesState::default());
-    let base_url = spawn_mock_hermes_http(Arc::clone(&state)).await;
-    let adapter = HermesAdapter::new(
-        HermesAdapterConfig::new(base_url)
-            .with_auth_token(RuntimeSecret::new("hermes_gw_secret_123")),
-    )
-    .unwrap();
-
-    let domain = TestDomain::new();
-
-    // Missing host_id must fail closed.
-    let missing_host_req = RuntimeLaunchRequest::new(
-        ExecutionId::new("exec-hermes-nohost").unwrap(),
-        domain.org_id.clone(),
-        domain.goal_id.clone(),
-        TicketId::new("ticket-h0").unwrap(),
-        domain.agent_hermes_a.clone(),
-        None,
-        RuntimeKind::Hermes,
-        "Run without host",
-    );
-    let err = adapter.launch(missing_host_req).await.unwrap_err();
-    assert!(matches!(err, RuntimeError::MissingRequiredHost { .. }));
-
-    // Launch profile A on shared host.
-    let req_a = RuntimeLaunchRequest::new(
-        ExecutionId::new("exec-hermes-a").unwrap(),
-        domain.org_id.clone(),
-        domain.goal_id.clone(),
-        TicketId::new("ticket-ha").unwrap(),
-        domain.agent_hermes_a.clone(),
-        Some(domain.host_shared.clone()),
-        RuntimeKind::Hermes,
-        "Profile A work",
-    )
-    .with_profile("profile-alpha");
-
-    let receipt_a = adapter.launch(req_a.clone()).await.unwrap();
-    assert!(!receipt_a.deduplicated);
-    assert_eq!(
-        adapter.active_execution_on_host(&domain.host_shared).await,
-        Some(ExecutionId::new("exec-hermes-a").unwrap())
-    );
-
-    // Duplicate delivery of profile A deduplicates cleanly despite host being occupied.
-    let dup_a = adapter.launch(req_a).await.unwrap();
-    assert!(dup_a.deduplicated);
-    assert_eq!(state.launch_count.load(Ordering::SeqCst), 1);
-
-    // Second distinct profile B on the SAME shared host MUST be rejected before hitting gateway!
-    let req_b = RuntimeLaunchRequest::new(
-        ExecutionId::new("exec-hermes-b").unwrap(),
-        domain.org_id.clone(),
-        domain.goal_id.clone(),
-        TicketId::new("ticket-hb").unwrap(),
-        domain.agent_hermes_b.clone(),
-        Some(domain.host_shared.clone()),
-        RuntimeKind::Hermes,
-        "Profile B work",
-    )
-    .with_profile("profile-beta");
-    let conflict = adapter.launch(req_b.clone()).await.unwrap_err();
-    assert!(matches!(conflict, RuntimeError::SharedHostOccupied { .. }));
-    assert_eq!(state.launch_count.load(Ordering::SeqCst), 1);
-
-    // Gateway 503 during poll -> Disconnected without releasing host lock.
-    state.fail_status_with_503.store(true, Ordering::SeqCst);
-    let disconnected = adapter.poll_status(&receipt_a.handle).await.unwrap();
-    assert!(matches!(
-        disconnected,
-        RuntimeSessionStatus::Disconnected { .. }
-    ));
-    assert!(
-        adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_some()
-    );
-
-    // Gateway recovers -> reattach restores Running.
-    state.fail_status_with_503.store(false, Ordering::SeqCst);
-    let reattached = adapter.reattach(&receipt_a.handle).await.unwrap();
-    assert_eq!(reattached, RuntimeSessionStatus::Running);
-
-    // Unconfirmed cancel (503) returns Unknown and KEEPS host occupancy lock held!
-    state.fail_cancel_with_503.store(true, Ordering::SeqCst);
-    let unknown_stop = adapter.cancel(&receipt_a.handle, "stop").await.unwrap();
-    assert!(matches!(
-        unknown_stop,
-        RuntimeStopVerification::Unknown { .. }
-    ));
-    assert!(
-        adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_some()
-    );
-    assert!(matches!(
-        adapter.launch(req_b.clone()).await.unwrap_err(),
-        RuntimeError::SharedHostOccupied { .. }
-    ));
-
-    // Confirmed cancel releases shared host occupancy so profile B can now launch!
-    state.fail_cancel_with_503.store(false, Ordering::SeqCst);
-    let confirmed = adapter.cancel(&receipt_a.handle, "stop").await.unwrap();
-    assert!(confirmed.is_confirmed_stopped());
-    assert!(
-        adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_none()
-    );
-
-    let receipt_b = adapter.launch(req_b).await.unwrap();
-    assert!(!receipt_b.deduplicated);
-    assert_eq!(state.launch_count.load(Ordering::SeqCst), 2);
-}
-
-// ---------------------------------------------------------------------------
-// 3. Cursor Cloud outbound HTTPS adapter tests
+// 2. Cursor Cloud outbound HTTPS adapter tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1450,28 +1150,15 @@ async fn supervisor_fails_closed_before_launch_on_all_three_goal_guardrail_caps(
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_and_rehydration() {
+async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold_and_rehydration() {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
-    domain.register_store_fixtures(
-        &store,
-        &[
-            "ticket-codex",
-            "ticket-hermes",
-            "ticket-cursor",
-            "ticket-agy",
-        ],
-    );
+    domain.register_store_fixtures(&store, &["ticket-codex", "ticket-cursor", "ticket-agy"]);
 
-    // Spin up all 4 runtime adapters.
+    // Spin up all 3 runtime adapters.
     let codex_state = Arc::new(MockCodexState::default());
     let codex_ws = spawn_mock_codex_ws(Arc::clone(&codex_state)).await;
     let codex_adapter = Arc::new(CodexAdapter::new(CodexAdapterConfig::new(codex_ws)).unwrap());
-
-    let hermes_state = Arc::new(MockHermesState::default());
-    let hermes_url = spawn_mock_hermes_http(Arc::clone(&hermes_state)).await;
-    let hermes_adapter =
-        Arc::new(HermesAdapter::new(HermesAdapterConfig::new(hermes_url)).unwrap());
 
     let cursor_state = Arc::new(MockCursorState {
         expected_api_key: "cur_test_key".to_string(),
@@ -1498,7 +1185,6 @@ async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_
     let mut registry = RuntimeRegistry::new();
     registry
         .register(codex_adapter)
-        .register(Arc::clone(&hermes_adapter) as _)
         .register(cursor_adapter)
         .register(agy_adapter);
     let registry = Arc::new(registry);
@@ -1510,7 +1196,7 @@ async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_
     )
     .unwrap();
 
-    // Launch 4 concurrent active runs — one on each runtime!
+    // Launch 3 concurrent active runs — one on each runtime!
     let sub_codex = domain.subtask("ticket-codex");
     let exec_codex = ExecutionId::new("exec-all-codex").unwrap();
     let r_codex = supervisor
@@ -1532,30 +1218,9 @@ async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_
         .await
         .unwrap();
 
-    let sub_hermes = domain.subtask("ticket-hermes");
-    let exec_hermes = ExecutionId::new("exec-all-hermes").unwrap();
-    let r_hermes = supervisor
-        .launch_execution(
-            &sub_hermes,
-            &domain.agent_hermes_a,
-            &domain.roster,
-            RuntimeLaunchRequest::new(
-                exec_hermes.clone(),
-                domain.org_id.clone(),
-                domain.goal_id.clone(),
-                sub_hermes.ticket_id().clone(),
-                domain.agent_hermes_a.clone(),
-                Some(domain.host_shared.clone()),
-                RuntimeKind::Hermes,
-                "hermes job",
-            ),
-        )
-        .await
-        .unwrap();
-
     let sub_cursor = domain.subtask("ticket-cursor");
     let exec_cursor = ExecutionId::new("exec-all-cursor").unwrap();
-    let _r_cursor = supervisor
+    let r_cursor = supervisor
         .launch_execution(
             &sub_cursor,
             &domain.agent_cursor,
@@ -1615,21 +1280,25 @@ async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_
     assert!(!supervisor.is_session_disconnected(&exec_codex).await);
     let _ = r_codex;
 
-    // 2) Stop Ticket on CursorCloud -> confirmed stop releases Cursor locks immediately.
+    // 2) Stop Ticket on Antigravity -> confirmed stop releases Antigravity locks immediately.
     let ticket_stop = supervisor
-        .stop_ticket(&domain.org_id, sub_cursor.ticket_id(), "stop cursor ticket")
+        .stop_ticket(
+            &domain.org_id,
+            sub_agy.ticket_id(),
+            "stop antigravity ticket",
+        )
         .await
         .unwrap();
-    assert_eq!(ticket_stop.confirmed_cancelled, vec![exec_cursor.clone()]);
+    assert_eq!(ticket_stop.confirmed_cancelled, vec![exec_agy.clone()]);
     assert!(ticket_stop.entered_unknown_hold.is_empty());
-    assert!(!supervisor.is_ticket_locked(sub_cursor.ticket_id()).await);
-    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_ticket_locked(sub_agy.ticket_id()).await);
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
 
-    // 3) Partition Hermes host so its stop cannot be confirmed, then trigger Stop Goal!
-    hermes_state
-        .fail_cancel_with_503
+    // 3) Partition CursorCloud so its stop cannot be confirmed, then trigger Stop Goal!
+    cursor_state
+        .fail_stop_with_503
         .store(true, Ordering::SeqCst);
-    hermes_state
+    cursor_state
         .fail_status_with_503
         .store(true, Ordering::SeqCst);
 
@@ -1638,19 +1307,17 @@ async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_
         .await
         .unwrap();
 
-    // Codex and Antigravity confirmed stopped and released locks; Hermes entered UnknownHold and KEPT locks!
-    assert!(goal_stop.confirmed_cancelled.contains(&exec_codex));
-    assert!(goal_stop.confirmed_cancelled.contains(&exec_agy));
-    assert_eq!(goal_stop.entered_unknown_hold, vec![exec_hermes.clone()]);
+    // Codex confirmed stopped and released locks; CursorCloud entered UnknownHold and KEPT locks!
+    assert_eq!(goal_stop.confirmed_cancelled, vec![exec_codex.clone()]);
+    assert_eq!(goal_stop.entered_unknown_hold, vec![exec_cursor.clone()]);
 
     assert!(!supervisor.is_ticket_locked(sub_codex.ticket_id()).await);
-    assert!(!supervisor.is_ticket_locked(sub_agy.ticket_id()).await);
-    assert!(supervisor.is_ticket_locked(sub_hermes.ticket_id()).await);
-    assert!(supervisor.is_agent_locked(&domain.agent_hermes_a).await);
-    assert!(supervisor.is_host_locked(&domain.host_shared).await);
+    assert!(!supervisor.is_agent_locked(&domain.agent_codex).await);
+    assert!(supervisor.is_ticket_locked(sub_cursor.ticket_id()).await);
+    assert!(supervisor.is_agent_locked(&domain.agent_cursor).await);
     assert_eq!(
         supervisor
-            .execution_record(&exec_hermes)
+            .execution_record(&exec_cursor)
             .await
             .unwrap()
             .outcome(),
@@ -1668,50 +1335,43 @@ async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_
     assert_eq!(active_rehydrated, 1);
     assert_eq!(
         restarted.unknown_hold_executions().await,
-        vec![exec_hermes.clone()]
+        vec![exec_cursor.clone()]
     );
-    assert!(restarted.is_host_locked(&domain.host_shared).await);
+    assert!(restarted.is_agent_locked(&domain.agent_cursor).await);
 
-    // Re-attach recovered handle for Hermes UnknownHold execution.
+    // Re-attach recovered handle for CursorCloud UnknownHold execution.
     restarted
-        .attach_rehydrated_session(r_hermes.handle.clone())
+        .attach_rehydrated_session(r_cursor.handle.clone())
         .await
         .unwrap();
 
-    // While Hermes is STILL partitioned, reconcile_unknown_holds() must keep locks held!
+    // While CursorCloud is STILL partitioned, reconcile_unknown_holds() must keep locks held!
     let first_reconcile = restarted.reconcile_unknown_holds().await.unwrap();
     assert!(first_reconcile.reconciled.is_empty());
-    assert_eq!(first_reconcile.still_held, vec![exec_hermes.clone()]);
-    assert!(restarted.is_host_locked(&domain.host_shared).await);
+    assert_eq!(first_reconcile.still_held, vec![exec_cursor.clone()]);
+    assert!(restarted.is_agent_locked(&domain.agent_cursor).await);
 
-    // Network partition heals: Hermes responds cleanly and confirms stop on reconcile!
-    hermes_state
+    // Network partition heals: CursorCloud responds cleanly and confirms stop on reconcile!
+    cursor_state
         .fail_status_with_503
         .store(false, Ordering::SeqCst);
-    hermes_state
-        .fail_cancel_with_503
+    cursor_state
+        .fail_stop_with_503
         .store(false, Ordering::SeqCst);
 
     let second_reconcile = restarted.reconcile_unknown_holds().await.unwrap();
     assert_eq!(
         second_reconcile.reconciled,
-        vec![(exec_hermes.clone(), TerminalOutcome::Cancelled)]
+        vec![(exec_cursor.clone(), TerminalOutcome::Cancelled)]
     );
     assert!(second_reconcile.still_held.is_empty());
 
-    // Locks are now cleanly released in both supervisor and adapter!
-    assert!(!restarted.is_ticket_locked(sub_hermes.ticket_id()).await);
-    assert!(!restarted.is_agent_locked(&domain.agent_hermes_a).await);
-    assert!(!restarted.is_host_locked(&domain.host_shared).await);
-    assert!(
-        hermes_adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_none()
-    );
-    let persisted_hermes = store.get_execution(&exec_hermes).unwrap();
-    assert_eq!(persisted_hermes.outcome(), ExecutionOutcome::Cancelled);
-    assert!(persisted_hermes.reconciliation_note().is_some());
+    // Locks are now cleanly released!
+    assert!(!restarted.is_ticket_locked(sub_cursor.ticket_id()).await);
+    assert!(!restarted.is_agent_locked(&domain.agent_cursor).await);
+    let persisted_cursor = store.get_execution(&exec_cursor).unwrap();
+    assert_eq!(persisted_cursor.outcome(), ExecutionOutcome::Cancelled);
+    assert!(persisted_cursor.reconciliation_note().is_some());
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,7 +1382,6 @@ async fn honest_stop_ticket_and_stop_goal_across_all_four_runtimes_unknown_hold_
 async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors() {
     // Non-loopback plaintext ws:// and http:// MUST fail closed.
     assert!(CodexAdapter::new(CodexAdapterConfig::new("ws://remote.example:8080/ws")).is_err());
-    assert!(HermesAdapter::new(HermesAdapterConfig::new("http://10.20.30.40:8080")).is_err());
     assert!(
         CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
             "http://api.cursor.com",
@@ -1735,10 +1394,6 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
     let codex_cfg = CodexAdapterConfig::new("wss://codex.example.internal/ws")
         .with_auth_token(RuntimeSecret::new("codex_top_secret_42"));
     assert!(codex_cfg.validate().is_ok());
-
-    let hermes_cfg = HermesAdapterConfig::new("https://hermes.example.internal")
-        .with_auth_token(RuntimeSecret::new("hermes_top_secret_42"));
-    assert!(hermes_cfg.validate().is_ok());
 
     let cursor_cfg = CursorCloudAdapterConfig::new(
         "https://api.cursor.com",
@@ -1758,12 +1413,15 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
             .is_ok()
     );
     assert!(
-        HermesAdapterConfig::new("http://localhost:9002")
-            .validate()
-            .is_ok()
+        CursorCloudAdapterConfig::new(
+            "http://localhost:9002",
+            RuntimeSecret::new("cur_local_key"),
+        )
+        .validate()
+        .is_ok()
     );
     assert!(
-        HermesAdapterConfig::new("http://[::1]:9002")
+        CursorCloudAdapterConfig::new("http://[::1]:9002", RuntimeSecret::new("cur_local_key"))
             .validate()
             .is_ok()
     );
@@ -1787,10 +1445,9 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
     assert!(bad_mcp_req.validate().is_err());
 
     // Debug output MUST NEVER leak any secret.
-    let dbg_all = format!("{codex_cfg:?} {hermes_cfg:?} {cursor_cfg:?} {bad_mcp_req:?}");
+    let dbg_all = format!("{codex_cfg:?} {cursor_cfg:?} {bad_mcp_req:?}");
     for secret in [
         "codex_top_secret_42",
-        "hermes_top_secret_42",
         "cursor_top_secret_42",
         "worker_top_secret_42",
     ] {
@@ -3258,15 +2915,15 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
 }
 
 #[tokio::test]
-async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_hermes_ambiguous_slot() {
+async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous_slot() {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
     domain.register_store_fixtures(
         &store,
         &[
             "ticket-inflight",
-            "ticket-hermes-ambig-1",
-            "ticket-hermes-ambig-2",
+            "ticket-cursor-ambig-1",
+            "ticket-cursor-ambig-2",
         ],
     );
 
@@ -3280,12 +2937,12 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_hermes_am
         unsupported_checkpoint: AtomicBool::new(false),
     });
 
-    // 2) Hermes server whose first launch returns 200 with invalid JSON (-> AmbiguousLaunch,
-    //    leaving `by_host` occupied) and whose second launch succeeds cleanly!
+    // 2) CursorCloud server whose first launch returns 200 with invalid JSON (-> AmbiguousLaunch)
+    //    and whose second launch succeeds cleanly!
     let launch_attempt = Arc::new(AtomicUsize::new(0));
     let attempt_clone = Arc::clone(&launch_attempt);
-    let hermes_router = Router::new().route(
-        "/v1/profiles/launch",
+    let cursor_router = Router::new().route(
+        "/v1/agents/tasks",
         post(move || {
             let attempt = attempt_clone.fetch_add(1, Ordering::SeqCst);
             async move {
@@ -3295,7 +2952,7 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_hermes_am
                     (
                         StatusCode::OK,
                         json!({
-                            "session_id": "hermes-recovered-sess",
+                            "task_id": "cursor-recovered-sess",
                             "deduplicated": false,
                             "status": { "state": "running" }
                         })
@@ -3308,15 +2965,20 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_hermes_am
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, hermes_router).await;
+        let _ = axum::serve(listener, cursor_router).await;
     });
-    let hermes_adapter =
-        Arc::new(HermesAdapter::new(HermesAdapterConfig::new(format!("http://{addr}"))).unwrap());
+    let cursor_adapter = Arc::new(
+        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+            format!("http://{addr}"),
+            RuntimeSecret::new("cur_ambig_key"),
+        ))
+        .unwrap(),
+    );
 
     let mut registry = RuntimeRegistry::new();
     registry
         .register(gated)
-        .register(Arc::clone(&hermes_adapter) as _);
+        .register(Arc::clone(&cursor_adapter) as _);
     let supervisor = Arc::new(
         ExecutionSupervisor::with_tokio_clock(
             Arc::new(registry),
@@ -3355,73 +3017,64 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_hermes_am
     allow_launch_finish.notify_one();
     handle.await.unwrap().unwrap();
 
-    // Trigger Hermes AmbiguousLaunch -> supervisor UnknownHold + Hermes `by_host` occupied.
-    let sub_h1 = domain.subtask("ticket-hermes-ambig-1");
-    let exec_h1 = ExecutionId::new("exec-hermes-ambig-1").unwrap();
-    let req_h1 = RuntimeLaunchRequest::new(
-        exec_h1.clone(),
+    // Trigger CursorCloud AmbiguousLaunch -> supervisor UnknownHold holding agent & ticket locks.
+    let sub_c1 = domain.subtask("ticket-cursor-ambig-1");
+    let exec_c1 = ExecutionId::new("exec-cursor-ambig-1").unwrap();
+    let req_c1 = RuntimeLaunchRequest::new(
+        exec_c1.clone(),
         domain.org_id.clone(),
         domain.goal_id.clone(),
-        sub_h1.ticket_id().clone(),
-        domain.agent_hermes_a.clone(),
-        Some(domain.host_shared.clone()),
-        RuntimeKind::Hermes,
-        "Ambiguous Hermes launch",
+        sub_c1.ticket_id().clone(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Ambiguous CursorCloud launch",
     );
     assert!(matches!(
         supervisor
-            .launch_execution(&sub_h1, &domain.agent_hermes_a, &domain.roster, req_h1)
+            .launch_execution(&sub_c1, &domain.agent_cursor, &domain.roster, req_c1)
             .await
             .unwrap_err(),
         SupervisorError::Runtime(RuntimeError::AmbiguousLaunch {
-            runtime: RuntimeKind::Hermes,
+            runtime: RuntimeKind::CursorCloud,
             ..
         })
     ));
-    assert!(
-        hermes_adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_some()
-    );
+    assert!(supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(supervisor.is_ticket_locked(sub_c1.ticket_id()).await);
 
-    // Manually reconcile the UnknownHold -> releases BOTH supervisor lock AND Hermes `by_host` slot!
+    // Manually reconcile the UnknownHold -> releases supervisor locks!
     let reconciled = supervisor
         .reconcile_unknown_hold_manually(
-            &exec_h1,
-            RuntimeKind::Hermes,
+            &exec_c1,
+            RuntimeKind::CursorCloud,
             TerminalOutcome::Failed,
-            "verified remote host never created profile",
+            "verified remote runtime never created task",
         )
         .await
         .unwrap();
     assert_eq!(reconciled.outcome(), ExecutionOutcome::Failed);
-    assert!(!supervisor.is_host_locked(&domain.host_shared).await);
-    assert!(
-        hermes_adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_none()
-    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_ticket_locked(sub_c1.ticket_id()).await);
 
-    // Subsequent launch on the same shared host succeeds immediately!
-    let sub_h2 = domain.subtask("ticket-hermes-ambig-2");
-    let exec_h2 = ExecutionId::new("exec-hermes-ambig-2").unwrap();
-    let req_h2 = RuntimeLaunchRequest::new(
-        exec_h2,
+    // Subsequent launch on the same agent succeeds immediately!
+    let sub_c2 = domain.subtask("ticket-cursor-ambig-2");
+    let exec_c2 = ExecutionId::new("exec-cursor-ambig-2").unwrap();
+    let req_c2 = RuntimeLaunchRequest::new(
+        exec_c2,
         domain.org_id.clone(),
         domain.goal_id.clone(),
-        sub_h2.ticket_id().clone(),
-        domain.agent_hermes_b.clone(),
-        Some(domain.host_shared.clone()),
-        RuntimeKind::Hermes,
-        "Recovered Hermes launch",
+        sub_c2.ticket_id().clone(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Recovered CursorCloud launch",
     );
     let receipt = supervisor
-        .launch_execution(&sub_h2, &domain.agent_hermes_b, &domain.roster, req_h2)
+        .launch_execution(&sub_c2, &domain.agent_cursor, &domain.roster, req_c2)
         .await
         .unwrap();
-    assert_eq!(receipt.handle.session_id, "hermes-recovered-sess");
+    assert_eq!(receipt.handle.session_id, "cursor-recovered-sess");
 }
 
 struct BadPidTransport {
@@ -3662,23 +3315,28 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
         .unwrap(),
     );
 
-    // Hermes server returning 200 invalid JSON so launch enters AmbiguousLaunch + UnknownHold.
-    let hermes_router = Router::new().route(
-        "/v1/profiles/launch",
+    // CursorCloud server returning 200 invalid JSON so launch enters AmbiguousLaunch + UnknownHold.
+    let cursor_router = Router::new().route(
+        "/v1/agents/tasks",
         post(|| async { (StatusCode::OK, "truncated-json{{{".to_string()) }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, hermes_router).await;
+        let _ = axum::serve(listener, cursor_router).await;
     });
-    let hermes_adapter =
-        Arc::new(HermesAdapter::new(HermesAdapterConfig::new(format!("http://{addr}"))).unwrap());
+    let cursor_adapter = Arc::new(
+        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+            format!("http://{addr}"),
+            RuntimeSecret::new("cur_pbm_key"),
+        ))
+        .unwrap(),
+    );
 
     let mut registry = RuntimeRegistry::new();
     registry
         .register(Arc::clone(&agy_adapter) as _)
-        .register(Arc::clone(&hermes_adapter) as _);
+        .register(Arc::clone(&cursor_adapter) as _);
     let clock = Arc::new(ManualClock::new(anchor_time()));
     let supervisor = ExecutionSupervisor::new(
         Arc::new(registry),
@@ -3803,22 +3461,22 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
     );
 
     // 2) Manual `reconcile_unknown_hold_manually`: fail DB update -> returns Err while keeping
-    //    UnknownHold AND Hermes `by_host` slot intact so retry succeeds cleanly!
+    //    UnknownHold AND agent/ticket locks intact so retry succeeds cleanly!
     let sub_man = domain.subtask("ticket-pbm-manual");
     let exec_man = ExecutionId::new("exec-pbm-manual").unwrap();
     let _ = supervisor
         .launch_execution(
             &sub_man,
-            &domain.agent_hermes_a,
+            &domain.agent_cursor,
             &domain.roster,
             RuntimeLaunchRequest::new(
                 exec_man.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
                 sub_man.ticket_id().clone(),
-                domain.agent_hermes_a.clone(),
-                Some(domain.host_shared.clone()),
-                RuntimeKind::Hermes,
+                domain.agent_cursor.clone(),
+                None,
+                RuntimeKind::CursorCloud,
                 "Persist-before-mutate manual reconcile",
             ),
         )
@@ -3830,7 +3488,7 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
         supervisor
             .reconcile_unknown_hold_manually(
                 &exec_man,
-                RuntimeKind::Hermes,
+                RuntimeKind::CursorCloud,
                 TerminalOutcome::Failed,
                 "confirmed dead externally",
             )
@@ -3845,31 +3503,21 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
             .outcome(),
         ExecutionOutcome::UnknownHold
     );
-    assert!(supervisor.is_host_locked(&domain.host_shared).await);
-    assert!(
-        hermes_adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_some()
-    );
+    assert!(supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(supervisor.is_ticket_locked(sub_man.ticket_id()).await);
 
     let rec = supervisor
         .reconcile_unknown_hold_manually(
             &exec_man,
-            RuntimeKind::Hermes,
+            RuntimeKind::CursorCloud,
             TerminalOutcome::Failed,
             "confirmed dead externally",
         )
         .await
         .unwrap();
     assert_eq!(rec.outcome(), ExecutionOutcome::Failed);
-    assert!(!supervisor.is_host_locked(&domain.host_shared).await);
-    assert!(
-        hermes_adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_none()
-    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_ticket_locked(sub_man.ticket_id()).await);
 }
 
 #[tokio::test]
@@ -4165,22 +3813,27 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
         )
         .unwrap(),
     );
-    let hermes_router = Router::new().route(
-        "/v1/profiles/launch",
+    let cursor_router = Router::new().route(
+        "/v1/agents/tasks",
         post(|| async { (StatusCode::OK, "truncated-json{{{".to_string()) }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, hermes_router).await;
+        let _ = axum::serve(listener, cursor_router).await;
     });
-    let hermes_adapter =
-        Arc::new(HermesAdapter::new(HermesAdapterConfig::new(format!("http://{addr}"))).unwrap());
+    let cursor_adapter = Arc::new(
+        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+            format!("http://{addr}"),
+            RuntimeSecret::new("cur_r4_key"),
+        ))
+        .unwrap(),
+    );
 
     let mut registry = RuntimeRegistry::new();
     registry
         .register(Arc::clone(&agy_adapter) as _)
-        .register(Arc::clone(&hermes_adapter) as _);
+        .register(Arc::clone(&cursor_adapter) as _);
     let clock = Arc::new(ManualClock::new(anchor_time()));
     let supervisor = ExecutionSupervisor::new(
         Arc::new(registry),
@@ -4386,16 +4039,16 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     let _ = supervisor
         .launch_execution(
             &sub_man,
-            &domain.agent_hermes_a,
+            &domain.agent_cursor,
             &domain.roster,
             RuntimeLaunchRequest::new(
                 exec_man.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
                 sub_man.ticket_id().clone(),
-                domain.agent_hermes_a.clone(),
-                Some(domain.host_shared.clone()),
-                RuntimeKind::Hermes,
+                domain.agent_cursor.clone(),
+                None,
+                RuntimeKind::CursorCloud,
                 "InconsistentHoldReconciliation manual repair",
             ),
         )
@@ -4408,7 +4061,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     let rec_man = supervisor
         .reconcile_unknown_hold_manually(
             &exec_man,
-            RuntimeKind::Hermes,
+            RuntimeKind::CursorCloud,
             TerminalOutcome::Failed,
             "verified externally dead",
         )
@@ -4419,13 +4072,8 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
         store.get_execution(&exec_man).unwrap().outcome(),
         ExecutionOutcome::Failed
     );
-    assert!(!supervisor.is_host_locked(&domain.host_shared).await);
-    assert!(
-        hermes_adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_none()
-    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_ticket_locked(sub_man.ticket_id()).await);
 
     // 4) Committed-but-unapplied terminal DB row repair (`InvalidTransition` from already-terminal
     //    DB row): simulate DB already transitioned to `Cancelled` while in-memory is `UnknownHold`,
@@ -4435,16 +4083,16 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     let _ = supervisor
         .launch_execution(
             &sub_td,
-            &domain.agent_hermes_a,
+            &domain.agent_cursor,
             &domain.roster,
             RuntimeLaunchRequest::new(
                 exec_td.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
                 sub_td.ticket_id().clone(),
-                domain.agent_hermes_a.clone(),
-                Some(domain.host_shared.clone()),
-                RuntimeKind::Hermes,
+                domain.agent_cursor.clone(),
+                None,
+                RuntimeKind::CursorCloud,
                 "Committed-but-unapplied terminal drift",
             ),
         )
@@ -4473,20 +4121,15 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     let repaired_td = supervisor
         .reconcile_unknown_hold_manually(
             &exec_td,
-            RuntimeKind::Hermes,
+            RuntimeKind::CursorCloud,
             TerminalOutcome::Failed,
             "repairing committed terminal drift",
         )
         .await
         .unwrap();
     assert_eq!(repaired_td.outcome(), ExecutionOutcome::Cancelled);
-    assert!(!supervisor.is_host_locked(&domain.host_shared).await);
-    assert!(
-        hermes_adapter
-            .active_execution_on_host(&domain.host_shared)
-            .await
-            .is_none()
-    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_ticket_locked(sub_td.ticket_id()).await);
 }
 
 #[tokio::test]
@@ -6158,8 +5801,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
 // 17. Product-review hardening regression tests (final-attempt 45m soft
 //     checkpoint auto-continue, external StopControl stop_requested conflict
 //     self-healing, launch_execution pending-delta goal budget accounting,
-//     reconcile_unknown_hold_manually validation before billing, Hermes
-//     on_session_rehydrated host occupancy restoration, remote natural
+//     reconcile_unknown_hold_manually validation before billing, remote natural
 //     terminal stop verification, and PostgresExecutionRuntimeStore live test)
 // ---------------------------------------------------------------------------
 
@@ -6530,115 +6172,14 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
 }
 
 #[tokio::test]
-async fn product_review_rehydration_restores_hermes_host_occupancy_and_remote_natural_terminal_stop()
- {
+async fn product_review_remote_natural_terminal_stop() {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
-    domain.register_store_fixtures(
-        &store,
-        &[
-            "ticket-pr-hermes-rehyd-1",
-            "ticket-pr-hermes-rehyd-2",
-            "ticket-pr-cursor-natural-stop",
-        ],
-    );
+    domain.register_store_fixtures(&store, &["ticket-pr-cursor-natural-stop"]);
 
-    // 1) Hermes shared-host occupancy MUST be restored automatically by
-    //    `ExecutionSupervisor::rehydrate_from_store` via `RuntimeAdapter::on_session_rehydrated`,
-    //    rejecting a second launch on the same shared host even on a brand-new `HermesAdapter`!
-    let hermes_router = Router::new().route(
-        "/v1/profiles/launch",
-        post(|| async {
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "session_id": "hermes-rehyd-sess-1",
-                    "status": { "state": "running" }
-                })),
-            )
-        }),
-    );
-    let hermes_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let hermes_addr = hermes_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(hermes_listener, hermes_router).await;
-    });
-
-    let hermes_before = Arc::new(
-        HermesAdapter::new(HermesAdapterConfig::new(format!("http://{hermes_addr}"))).unwrap(),
-    );
-    let mut reg_before = RuntimeRegistry::new();
-    reg_before.register(Arc::clone(&hermes_before) as _);
-    let sup_before = ExecutionSupervisor::with_tokio_clock(
-        Arc::new(reg_before),
-        Arc::clone(&store) as _,
-        SupervisorConfig::default(),
-    )
-    .unwrap();
-
-    let sub_h1 = domain.subtask("ticket-pr-hermes-rehyd-1");
-    let exec_h1 = ExecutionId::new("exec-pr-hermes-rehyd-1").unwrap();
-    sup_before
-        .launch_execution(
-            &sub_h1,
-            &domain.agent_hermes_a,
-            &domain.roster,
-            RuntimeLaunchRequest::new(
-                exec_h1.clone(),
-                domain.org_id.clone(),
-                domain.goal_id.clone(),
-                sub_h1.ticket_id().clone(),
-                domain.agent_hermes_a.clone(),
-                Some(domain.host_shared.clone()),
-                RuntimeKind::Hermes,
-                "Hermes active session before restart",
-            ),
-        )
-        .await
-        .unwrap();
-    drop(sup_before);
-    drop(hermes_before);
-
-    // Fresh coordinator + fresh HermesAdapter pointing at same store.
-    let hermes_after = Arc::new(
-        HermesAdapter::new(HermesAdapterConfig::new(format!("http://{hermes_addr}"))).unwrap(),
-    );
-    let mut reg_after = RuntimeRegistry::new();
-    reg_after.register(Arc::clone(&hermes_after) as _);
-    let sup_after = ExecutionSupervisor::with_tokio_clock(
-        Arc::new(reg_after),
-        Arc::clone(&store) as _,
-        SupervisorConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
-    assert_eq!(
-        hermes_after
-            .active_execution_on_host(&domain.host_shared)
-            .await,
-        Some(exec_h1.clone())
-    );
-
-    // Direct adapter launch on the same shared host MUST fail closed with `SharedHostOccupied`!
-    let second_req = RuntimeLaunchRequest::new(
-        ExecutionId::new("exec-pr-hermes-rehyd-2").unwrap(),
-        domain.org_id.clone(),
-        domain.goal_id.clone(),
-        TicketId::new("ticket-pr-hermes-rehyd-2").unwrap(),
-        domain.agent_hermes_b.clone(),
-        Some(domain.host_shared.clone()),
-        RuntimeKind::Hermes,
-        "Second Hermes run on already-occupied shared host after restart",
-    );
-    assert!(matches!(
-        hermes_after.launch(second_req).await.unwrap_err(),
-        RuntimeError::SharedHostOccupied { ref host_id, ref held_by }
-            if host_id == &domain.host_shared && held_by == &exec_h1
-    ));
-
-    // 2) Remote CursorCloud `/stop` returning `status: "completed"` maps to
-    //    `RuntimeStopVerification::AlreadyTerminal { outcome: Completed }` instead of trapping
-    //    in `UnknownHold` or clobbering to `Cancelled`!
+    // Remote CursorCloud `/stop` returning `status: "completed"` maps to
+    // `RuntimeStopVerification::AlreadyTerminal { outcome: Completed }` instead of trapping
+    // in `UnknownHold` or clobbering to `Cancelled`!
     let cursor_router = Router::new()
         .route(
             "/v1/agents/tasks",

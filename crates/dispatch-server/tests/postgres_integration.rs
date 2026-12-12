@@ -172,7 +172,7 @@ async fn migrations_are_idempotent_on_fresh_database() {
 }
 
 #[tokio::test]
-async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclicity() {
+async fn roster_repository_enforces_runtime_check_cross_org_isolation_and_acyclicity() {
     let Some(db) = TestDb::setup().await else {
         return;
     };
@@ -229,7 +229,7 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
     ));
 
     let mgr_id = AgentId::new("agent_mgr").unwrap();
-    let hermes_id = AgentId::new("agent_hermes").unwrap();
+    let worker_id = AgentId::new("agent_antigravity").unwrap();
     let host_id = HostId::new("host_worker_1").unwrap();
 
     let manager = Agent::new(
@@ -243,13 +243,13 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
     .unwrap()
     .with_permissions([ActionType::ManageTickets, ActionType::ReadRepo]);
 
-    let hermes_worker = Agent::new_with_host(
-        hermes_id.clone(),
+    let antigravity_worker = Agent::new_with_host(
+        worker_id.clone(),
         org_a.clone(),
         team_a.clone(),
-        "Hermes Worker",
+        "Antigravity Worker",
         "builder",
-        RuntimeKind::Hermes,
+        RuntimeKind::Antigravity,
         host_id.clone(),
     )
     .unwrap()
@@ -259,15 +259,40 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
     .with_permissions([ActionType::ReadRepo, ActionType::RunTests]);
 
     roster_repo.create_agent(&manager).await.unwrap();
-    roster_repo.create_agent(&hermes_worker).await.unwrap();
+    roster_repo.create_agent(&antigravity_worker).await.unwrap();
 
-    // Clearing host_id on a Hermes agent violates DB CHECK constraint.
-    assert!(matches!(
+    // Migration 0006 rejects the removed legacy `'hermes'` runtime_kind at the DB CHECK constraint.
+    let legacy_runtime_err = sqlx::query(
+        r#"
+        INSERT INTO agents (id, org_id, team_id, name, role, runtime_kind, host_id)
+        VALUES ('agent_legacy_rejected', $1, $2, 'Legacy Worker', 'builder', 'hermes', $3)
+        "#,
+    )
+    .bind(org_a.as_str())
+    .bind(team_a.as_str())
+    .bind(host_id.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("agents_runtime_kind_check must reject legacy runtime_kind");
+    let db_err = legacy_runtime_err
+        .as_database_error()
+        .expect("expected PostgreSQL database error");
+    assert_eq!(db_err.code().as_deref(), Some("23514"));
+    assert_eq!(db_err.constraint(), Some("agents_runtime_kind_check"));
+
+    // Clearing and re-binding optional host_id succeeds cleanly on supported runtimes.
+    assert!(
         roster_repo
-            .update_agent_host(&org_a, &hermes_id, None)
-            .await,
-        Err(DbError::Conflict(_))
-    ));
+            .update_agent_host(&org_a, &worker_id, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        roster_repo
+            .update_agent_host(&org_a, &worker_id, Some(&host_id))
+            .await
+            .unwrap()
+    );
 
     // Cross-org reads and mutations must be isolated.
     assert!(
@@ -279,14 +304,14 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
     );
     assert!(
         roster_repo
-            .get_agent(&org_b, &hermes_id)
+            .get_agent(&org_b, &worker_id)
             .await
             .unwrap()
             .is_none()
     );
     assert!(
         !roster_repo
-            .update_agent_status(&org_b, &hermes_id, AgentStatus::Disabled)
+            .update_agent_status(&org_b, &worker_id, AgentStatus::Disabled)
             .await
             .unwrap()
     );
@@ -300,7 +325,7 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
 
     // Setting manager to create a reporting cycle fails closed transactionally.
     let cycle_err = roster_repo
-        .set_agent_manager(&org_a, &mgr_id, Some(&hermes_id))
+        .set_agent_manager(&org_a, &mgr_id, Some(&worker_id))
         .await
         .expect_err("reporting cycle must be rejected");
     assert!(matches!(cycle_err, DbError::Roster(_)));
@@ -308,21 +333,21 @@ async fn roster_repository_enforces_hermes_host_cross_org_isolation_and_acyclici
     // Updating status and hydrating the full OrgRoster succeeds.
     assert!(
         roster_repo
-            .update_agent_status(&org_a, &hermes_id, AgentStatus::Paused)
+            .update_agent_status(&org_a, &worker_id, AgentStatus::Paused)
             .await
             .unwrap()
     );
     let hydrated = roster_repo.load_org_roster(&org_a).await.unwrap();
     assert_eq!(
-        hydrated.agent(&hermes_id).unwrap().status(),
+        hydrated.agent(&worker_id).unwrap().status(),
         AgentStatus::Paused
     );
     assert_eq!(
-        hydrated.agent(&hermes_id).unwrap().reports_to(),
+        hydrated.agent(&worker_id).unwrap().reports_to(),
         Some(&mgr_id)
     );
     assert_eq!(
-        hydrated.agent(&hermes_id).unwrap().host_id(),
+        hydrated.agent(&worker_id).unwrap().host_id(),
         Some(&host_id)
     );
 
@@ -1335,9 +1360,9 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let t_root = TicketId::new("ticket_exec_root").unwrap();
     let t_child = TicketId::new("ticket_exec_child").unwrap();
     let t_free = TicketId::new("ticket_exec_free").unwrap();
-    let host_shared = HostId::new("host_hermes_shared").unwrap();
-    let hermes_a = AgentId::new("agent_hermes_a").unwrap();
-    let hermes_b = AgentId::new("agent_hermes_b").unwrap();
+    let host_worker = HostId::new("host_worker_shared").unwrap();
+    let antigravity_a = AgentId::new("agent_antigravity_a").unwrap();
+    let antigravity_b = AgentId::new("agent_antigravity_b").unwrap();
     let codex_1 = AgentId::new("agent_codex_1").unwrap();
 
     repos
@@ -1352,23 +1377,23 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         .unwrap();
     for agent in [
         Agent::new_with_host(
-            hermes_a.clone(),
+            antigravity_a.clone(),
             org_id.clone(),
             team_id.clone(),
-            "Hermes A",
+            "Antigravity A",
             "builder",
-            RuntimeKind::Hermes,
-            host_shared.clone(),
+            RuntimeKind::Antigravity,
+            host_worker.clone(),
         )
         .unwrap(),
         Agent::new_with_host(
-            hermes_b.clone(),
+            antigravity_b.clone(),
             org_id.clone(),
             team_id.clone(),
-            "Hermes B",
+            "Antigravity B",
             "builder",
-            RuntimeKind::Hermes,
-            host_shared.clone(),
+            RuntimeKind::Antigravity,
+            host_worker.clone(),
         )
         .unwrap(),
         Agent::new(
@@ -1429,15 +1454,15 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             .unwrap();
     }
 
-    // 1. Insert a completed historical run on t_root / hermes_a / host_shared (must NOT block new runs).
+    // 1. Insert a completed historical run on t_root / antigravity_a / host_worker (must NOT block new runs).
     let archived_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_archived_1").unwrap(),
         org_id.clone(),
         goal_active.clone(),
         t_root.clone(),
         vec![],
-        hermes_a.clone(),
-        Some(host_shared.clone()),
+        antigravity_a.clone(),
+        Some(host_worker.clone()),
         ExecutionOutcome::Completed,
         None,
         None,
@@ -1450,15 +1475,15 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         .await
         .unwrap();
 
-    // 2. Insert an active UnknownHold run on t_free / hermes_a / host_shared.
+    // 2. Insert an active UnknownHold run on t_free / antigravity_a / host_worker.
     let active_hold = ExecutionRecord::from_persisted(
         ExecutionId::new("run_hold_1").unwrap(),
         org_id.clone(),
         goal_active.clone(),
         t_free.clone(),
         vec![],
-        hermes_a.clone(),
-        Some(host_shared.clone()),
+        antigravity_a.clone(),
+        Some(host_worker.clone()),
         ExecutionOutcome::UnknownHold,
         Some(StopScope::Ticket),
         Some("worker disconnected during cancel".into()),
@@ -1473,35 +1498,57 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
 
     // 2b. update_agent_host rejects mutating host_id while an agent owns an active/held run
     //     so startup rehydration cannot be poisoned with AgentHostMismatch.
-    let new_host = HostId::new("host_hermes_relocated").unwrap();
+    let new_host = HostId::new("host_worker_relocated").unwrap();
     assert!(matches!(
         repos
             .roster()
-            .update_agent_host(&org_id, &hermes_a, Some(&new_host))
+            .update_agent_host(&org_id, &antigravity_a, Some(&new_host))
             .await,
         Err(DbError::Conflict(_))
     ));
 
-    // 3. Partial unique index rejects a second active run on the SAME shared host (hermes_b).
-    let conflict_host = ExecutionRecord::from_persisted(
-        ExecutionId::new("run_conflict_host").unwrap(),
+    // 3. A distinct agent bound to the same optional host_id CAN run concurrently on another ticket
+    //    (migration 0006 dropped the legacy shared-host unique index).
+    let concurrent_host_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_concurrent_host").unwrap(),
         org_id.clone(),
         goal_active.clone(),
         t_root.clone(),
         vec![],
-        hermes_b.clone(),
-        Some(host_shared.clone()),
+        antigravity_b.clone(),
+        Some(host_worker.clone()),
         ExecutionOutcome::Running,
         None,
         None,
         None,
     )
     .unwrap();
-    assert!(matches!(
-        repos.work().insert_execution_run(&conflict_host).await,
-        Err(DbError::ActiveExecutionConflict { constraint })
-            if constraint == "idx_execution_runs_active_host"
-    ));
+    repos
+        .work()
+        .insert_execution_run(&concurrent_host_run)
+        .await
+        .unwrap();
+    let concurrent_host_done = ExecutionRecord::from_persisted(
+        concurrent_host_run.execution_id().clone(),
+        org_id.clone(),
+        goal_active.clone(),
+        t_root.clone(),
+        vec![],
+        antigravity_b.clone(),
+        Some(host_worker.clone()),
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        repos
+            .work()
+            .update_execution_run(&concurrent_host_done)
+            .await
+            .unwrap()
+    );
 
     // 4. Partial unique index rejects a second active run on the SAME ticket (codex_1 on t_free).
     let conflict_ticket = ExecutionRecord::from_persisted(
@@ -1564,34 +1611,14 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             if constraint == "idx_execution_runs_active_agent"
     ));
 
-    // 4a2. insert_execution_run enforces Hermes mandatory host_id, exact agent host match, and active agent status.
-    let hermes_no_host = ExecutionRecord::from_persisted(
-        ExecutionId::new("run_hermes_no_host").unwrap(),
+    // 4a2. insert_execution_run enforces exact agent host match and active agent status.
+    let agent_wrong_host = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_agent_wrong_host").unwrap(),
         org_id.clone(),
         goal_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
-        hermes_b.clone(),
-        None,
-        ExecutionOutcome::Running,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    assert!(matches!(
-        repos.work().insert_execution_run(&hermes_no_host).await,
-        Err(DbError::Execution(
-            dispatch_core::ExecutionError::MissingRequiredHost { .. }
-        ))
-    ));
-    let hermes_wrong_host = ExecutionRecord::from_persisted(
-        ExecutionId::new("run_hermes_wrong_host").unwrap(),
-        org_id.clone(),
-        goal_active.clone(),
-        t_child.clone(),
-        vec![t_root.clone()],
-        hermes_b.clone(),
+        antigravity_b.clone(),
         Some(HostId::new("host_other").unwrap()),
         ExecutionOutcome::Running,
         None,
@@ -1600,16 +1627,16 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     )
     .unwrap();
     assert!(matches!(
-        repos.work().insert_execution_run(&hermes_wrong_host).await,
+        repos.work().insert_execution_run(&agent_wrong_host).await,
         Err(DbError::Execution(
             dispatch_core::ExecutionError::AgentHostMismatch { .. }
         ))
     ));
-    // Pause hermes_b -> Running insert must be rejected with AgentNotActive, then re-activate.
+    // Pause antigravity_b -> Running insert must be rejected with AgentNotActive, then re-activate.
     assert!(
         repos
             .roster()
-            .update_agent_status(&org_id, &hermes_b, AgentStatus::Paused)
+            .update_agent_status(&org_id, &antigravity_b, AgentStatus::Paused)
             .await
             .unwrap()
     );
@@ -1619,8 +1646,8 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         goal_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
-        hermes_b.clone(),
-        Some(host_shared.clone()),
+        antigravity_b.clone(),
+        Some(host_worker.clone()),
         ExecutionOutcome::Running,
         None,
         None,
@@ -1636,7 +1663,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     assert!(
         repos
             .roster()
-            .update_agent_status(&org_id, &hermes_b, AgentStatus::Active)
+            .update_agent_status(&org_id, &antigravity_b, AgentStatus::Active)
             .await
             .unwrap()
     );
@@ -1757,8 +1784,8 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         goal_active.clone(),
         t_free.clone(),
         vec![],
-        hermes_a.clone(),
-        Some(host_shared.clone()),
+        antigravity_a.clone(),
+        Some(host_worker.clone()),
         ExecutionOutcome::Completed,
         None,
         None,
@@ -1878,22 +1905,18 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     assert!(active_only_locks.is_ticket_stopped(&t_child));
 
     let mut locks: ExecutionLocks = repos.work().rehydrate_execution_locks(true).await.unwrap();
-    assert_eq!(locks.executions().count(), 5);
+    assert_eq!(locks.executions().count(), 6);
     assert_eq!(locks.active_executions().len(), 1);
     assert_eq!(
         locks.execution(valid_child_run.execution_id()),
         Some(&valid_child_run)
     );
     assert_eq!(
-        locks.active_execution_for_agent(&hermes_a),
+        locks.active_execution_for_agent(&antigravity_a),
         Some(active_hold.execution_id())
     );
     assert_eq!(
         locks.active_execution_for_ticket(&t_free),
-        Some(active_hold.execution_id())
-    );
-    assert_eq!(
-        locks.active_execution_for_host(&host_shared),
         Some(active_hold.execution_id())
     );
     // Archived completed run on t_root did not lock t_root, while durable ticket stop on t_root
@@ -1969,8 +1992,8 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         goal_active.clone(),
         t_free.clone(),
         vec![],
-        hermes_a.clone(),
-        Some(host_shared.clone()),
+        antigravity_a.clone(),
+        Some(host_worker.clone()),
         ExecutionOutcome::Running,
         None,
         None,
@@ -1982,24 +2005,24 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         Err(DbError::Execution(_))
     ));
 
-    // Once `hermes_a` has no active or held executions, updating its host_id succeeds cleanly.
+    // Once `antigravity_a` has no active or held executions, updating its host_id succeeds cleanly.
     assert!(
         repos
             .roster()
-            .update_agent_host(&org_id, &hermes_a, Some(&new_host))
+            .update_agent_host(&org_id, &antigravity_a, Some(&new_host))
             .await
             .unwrap()
     );
 
-    // Now a fresh active run on `host_shared` (using `hermes_b` on `t_free`) succeeds!
+    // Now a fresh active run on `t_free` (using `antigravity_b`) succeeds!
     let fresh_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_after_reconcile").unwrap(),
         org_id,
         goal_active,
         t_free,
         vec![],
-        hermes_b,
-        Some(host_shared),
+        antigravity_b,
+        Some(host_worker),
         ExecutionOutcome::Running,
         None,
         None,

@@ -610,7 +610,7 @@ export interface components {
          * @description First-class agent execution runtimes supported by Dispatch.
          * @enum {string}
          */
-        RuntimeKind: "codex" | "hermes" | "cursor_cloud" | "antigravity";
+        RuntimeKind: "codex" | "cursor_cloud" | "antigravity";
         /**
          * @description Transport mechanism used to present an owner session.
          * @enum {string}
