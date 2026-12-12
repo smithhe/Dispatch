@@ -1,13 +1,24 @@
 use crate::domain::RuntimeKind;
 
-/// Direct production proof over `crates/dispatch-core/src/domain.rs::RuntimeKind::requires_host`.
+/// Direct production proof over `crates/dispatch-core/src/domain.rs::RuntimeKind::ALL`.
 #[kani::proof]
-fn verify_runtime_kind_requires_host_exhaustive() {
-    let idx: u8 = kani::any();
-    kani::assume((idx as usize) < RuntimeKind::ALL.len());
-    let rt = RuntimeKind::ALL[idx as usize];
+fn verify_runtime_kind_all_variants_exhaustive() {
+    assert!(RuntimeKind::ALL.len() == 3);
 
-    assert!(rt.requires_host() == matches!(rt, RuntimeKind::Hermes));
+    let i: u8 = kani::any();
+    let j: u8 = kani::any();
+    kani::assume((i as usize) < RuntimeKind::ALL.len());
+    kani::assume((j as usize) < RuntimeKind::ALL.len());
+
+    let rt = RuntimeKind::ALL[i as usize];
+    assert!(matches!(
+        rt,
+        RuntimeKind::Codex | RuntimeKind::CursorCloud | RuntimeKind::Antigravity
+    ));
+
+    if i != j {
+        assert!(RuntimeKind::ALL[i as usize] != RuntimeKind::ALL[j as usize]);
+    }
 }
 
 const MAX_SLOTS: usize = 3;
@@ -31,11 +42,9 @@ struct SlotTable {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AcquireError {
-    MissingRequiredHost,
     DuplicateExecId,
     AgentBusy,
     TicketBusy,
-    SharedHostLocked,
     CapacityFull,
 }
 
@@ -67,20 +76,6 @@ impl SlotTable {
         while i < MAX_SLOTS {
             if let Some(slot) = self.entries[i] {
                 if slot.ticket_id == ticket_id {
-                    count += 1;
-                }
-            }
-            i += 1;
-        }
-        count
-    }
-
-    fn count_host_slots(&self, host_id: u8) -> usize {
-        let mut count = 0;
-        let mut i = 0;
-        while i < MAX_SLOTS {
-            if let Some(slot) = self.entries[i] {
-                if slot.host_id == Some(host_id) {
                     count += 1;
                 }
             }
@@ -136,11 +131,6 @@ impl SlotTable {
         if self.count_agent_slots(req.agent_id) > 0 {
             return Err(AcquireError::AgentBusy);
         }
-        if let Some(hid) = req.host_id {
-            if self.count_host_slots(hid) > 0 {
-                return Err(AcquireError::SharedHostLocked);
-            }
-        }
         let mut i = 0;
         while i < MAX_SLOTS {
             if self.entries[i].is_none() {
@@ -155,19 +145,17 @@ impl SlotTable {
         Err(AcquireError::CapacityFull)
     }
 
-    /// Mirrors `ExecutionRequest::for_subtask_and_agent` + `ExecutionLocks::acquire_slot`:
-    /// rejects `RuntimeKind::Hermes` without an explicit `HostId` fail-closed.
+    /// Mirrors `ExecutionRequest::for_subtask_and_agent` + `ExecutionLocks::acquire_slot`
+    /// across all three supported runtimes (`Codex`, `CursorCloud`, `Antigravity`), where
+    /// `host_id` is optional metadata rather than a shared-host mutex.
     fn try_acquire_runtime(
         &mut self,
         agent_id: u8,
         ticket_id: u8,
-        runtime: RuntimeKind,
+        _runtime: RuntimeKind,
         host_id: Option<u8>,
         exec_id: u8,
     ) -> Result<(), AcquireError> {
-        if runtime.requires_host() && host_id.is_none() {
-            return Err(AcquireError::MissingRequiredHost);
-        }
         self.try_acquire(ActiveSlot {
             agent_id,
             ticket_id,
@@ -208,62 +196,57 @@ fn any_opt_host() -> Option<u8> {
 
 #[kani::proof]
 #[kani::unwind(5)]
-fn verify_hermes_mandatory_host_and_shared_host_serialization() {
+fn verify_three_runtime_slot_ownership_and_optional_host() {
     let host_a: u8 = kani::any();
-    let host_b: u8 = kani::any();
+    let rt1 = any_runtime();
+    let rt2 = any_runtime();
+    let rt3 = any_runtime();
 
     let mut table = SlotTable::empty();
-    let e0: u8 = kani::any();
     let e1: u8 = kani::any();
     let e2: u8 = kani::any();
     let e3: u8 = kani::any();
-    kani::assume(e0 != e1 && e0 != e2 && e0 != e3 && e1 != e2 && e1 != e3 && e2 != e3);
+    let e4: u8 = kani::any();
+    kani::assume(e1 != e2 && e1 != e3 && e1 != e4 && e2 != e3 && e2 != e4 && e3 != e4);
 
-    // Hermes without an explicit HostId MUST fail closed without acquiring any slot.
-    assert!(
-        table.try_acquire_runtime(1, 10, RuntimeKind::Hermes, None, e0)
-            == Err(AcquireError::MissingRequiredHost)
-    );
-    assert!(table.count_agent_slots(1) == 0);
-    assert!(table.count_ticket_slots(10) == 0);
-
-    // First Hermes run acquires shared host `host_a`.
+    // Any of the 3 runtimes may acquire a slot with an explicit optional HostId.
     assert!(
         table
-            .try_acquire_runtime(1, 10, RuntimeKind::Hermes, Some(host_a), e1)
+            .try_acquire_runtime(1, 10, rt1, Some(host_a), e1)
             .is_ok()
     );
+    assert!(table.count_agent_slots(1) == 1);
+    assert!(table.count_ticket_slots(10) == 1);
 
-    // Second Hermes agent on the SAME shared host MUST be rejected.
+    // Same ticket on a different agent MUST fail closed.
     assert!(
-        table.try_acquire_runtime(2, 11, RuntimeKind::Hermes, Some(host_a), e2)
-            == Err(AcquireError::SharedHostLocked)
+        table.try_acquire_runtime(2, 10, rt2, Some(host_a), e2) == Err(AcquireError::TicketBusy)
     );
-    assert!(table.count_host_slots(host_a) == 1);
-    assert!(table.count_agent_slots(2) == 0);
+    // Same agent on a different ticket MUST fail closed.
+    assert!(table.try_acquire_runtime(1, 11, rt1, None, e2) == Err(AcquireError::AgentBusy));
 
-    // Non-Hermes runtime pinned to the SAME shared host is also serialized.
-    let rt = any_runtime();
-    kani::assume(rt != RuntimeKind::Hermes);
+    // A distinct agent on a distinct ticket MAY share the same optional host_id concurrently.
     assert!(
-        table.try_acquire_runtime(3, 12, rt, Some(host_a), e3)
-            == Err(AcquireError::SharedHostLocked)
+        table
+            .try_acquire_runtime(2, 11, rt2, Some(host_a), e2)
+            .is_ok()
     );
+    assert!(table.count_agent_slots(2) == 1);
+    assert!(table.count_ticket_slots(11) == 1);
 
-    // Distinct Hermes agent on a DIFFERENT shared host succeeds concurrently.
-    if host_b != host_a {
-        assert!(
-            table
-                .try_acquire_runtime(2, 11, RuntimeKind::Hermes, Some(host_b), e2)
-                .is_ok()
-        );
-        assert!(table.count_host_slots(host_a) == 1);
-        assert!(table.count_host_slots(host_b) == 1);
-    }
-
-    // Isolated non-Hermes runtime without a shared host runs concurrently.
-    assert!(table.try_acquire_runtime(3, 12, rt, None, e3).is_ok());
+    // Any runtime without a host_id also runs concurrently on a distinct agent and ticket.
+    assert!(table.try_acquire_runtime(3, 12, rt3, None, e3).is_ok());
     assert!(table.count_agent_slots(3) == 1);
+    assert!(table.count_ticket_slots(12) == 1);
+
+    // Reusing an existing execution ID is rejected fail-closed.
+    assert!(table.try_acquire_runtime(4, 13, rt1, None, e1) == Err(AcquireError::DuplicateExecId));
+    // Releasing slot 1 frees agent 1 and ticket 10 without touching slot 2 on the same host.
+    assert!(table.release_keyed(1, e1));
+    assert!(table.count_agent_slots(1) == 0);
+    assert!(table.count_ticket_slots(10) == 0);
+    assert!(table.count_agent_slots(2) == 1);
+    assert!(table.try_acquire_runtime(1, 10, rt1, None, e4).is_ok());
 }
 
 #[kani::proof]
@@ -292,17 +275,14 @@ fn verify_busy_agent_ticket_and_exec_id_rejected() {
         assert!(res == Err(AcquireError::TicketBusy));
     } else if second.agent_id == first.agent_id {
         assert!(res == Err(AcquireError::AgentBusy));
-    } else if matches!((first.host_id, second.host_id), (Some(h1), Some(h2)) if h1 == h2) {
-        assert!(res == Err(AcquireError::SharedHostLocked));
     } else {
         assert!(res.is_ok());
     }
 
-    // Invariant: no agent, ticket, or shared host ever holds > 1 active slot.
+    // Invariant: no agent or ticket ever holds > 1 active slot.
     let probe_id: u8 = kani::any::<u8>() & 0b11;
     assert!(table.count_agent_slots(probe_id) <= 1);
     assert!(table.count_ticket_slots(probe_id) <= 1);
-    assert!(table.count_host_slots(probe_id) <= 1);
 }
 
 #[kani::proof]
@@ -318,7 +298,7 @@ fn verify_keyed_release_isolation() {
     let s2 = ActiveSlot {
         agent_id: 2,
         ticket_id: 20,
-        host_id: Some(2),
+        host_id: Some(1),
         exec_id: 200,
     };
     assert!(table.try_acquire(s1).is_ok());
@@ -328,7 +308,6 @@ fn verify_keyed_release_isolation() {
     let rel_exec: u8 = kani::any();
     let before_s2_agent = table.count_agent_slots(2);
     let before_s2_ticket = table.count_ticket_slots(20);
-    let before_s2_host = table.count_host_slots(2);
 
     let released = table.release_keyed(rel_agent, rel_exec);
     let expected_released =
@@ -339,23 +318,20 @@ fn verify_keyed_release_isolation() {
     if !(rel_agent == 2 && rel_exec == 200) {
         assert!(table.count_agent_slots(2) == before_s2_agent);
         assert!(table.count_ticket_slots(20) == before_s2_ticket);
-        assert!(table.count_host_slots(2) == before_s2_host);
         assert!(table.has_exec_id(200));
     }
     // Wrong exec_id or wrong agent_id for slot 1 cannot evict slot 1.
     if !(rel_agent == 1 && rel_exec == 100) {
         assert!(table.count_agent_slots(1) == 1);
         assert!(table.count_ticket_slots(10) == 1);
-        assert!(table.count_host_slots(1) == 1);
     }
-    // On a matching release: all freed agent/ticket/host locks drop to 0, duplicate release is a
+    // On a matching release: freed agent and ticket locks drop to 0, duplicate release is a
     // no-op, reusing the released `exec_id` remains permanently rejected (matching
     // `ExecutionLocks::executions`), and re-acquiring the freed slot with a fresh `exec_id` succeeds.
     if released {
-        let (freed_ticket, freed_host) = if rel_agent == 1 { (10, 1) } else { (20, 2) };
+        let freed_ticket = if rel_agent == 1 { 10 } else { 20 };
         assert!(table.count_agent_slots(rel_agent) == 0);
         assert!(table.count_ticket_slots(freed_ticket) == 0);
-        assert!(table.count_host_slots(freed_host) == 0);
         assert!(!table.has_exec_id(rel_exec));
         assert!(!table.release_keyed(rel_agent, rel_exec));
         let reuse = table.try_acquire(ActiveSlot {
@@ -368,7 +344,7 @@ fn verify_keyed_release_isolation() {
         let reacquire = table.try_acquire(ActiveSlot {
             agent_id: rel_agent,
             ticket_id: freed_ticket,
-            host_id: Some(freed_host),
+            host_id: Some(1),
             exec_id: 250,
         });
         assert!(reacquire.is_ok());

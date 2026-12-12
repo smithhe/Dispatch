@@ -8,24 +8,12 @@ use utoipa::ToSchema;
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
     Codex,
-    Hermes,
     CursorCloud,
     Antigravity,
 }
 
 impl RuntimeKind {
-    pub const ALL: [Self; 4] = [
-        Self::Codex,
-        Self::Hermes,
-        Self::CursorCloud,
-        Self::Antigravity,
-    ];
-
-    /// Returns true when agents running on this runtime require an explicit [`crate::HostId`]
-    /// so shared-host execution serialization cannot be bypassed.
-    pub const fn requires_host(self) -> bool {
-        matches!(self, Self::Hermes)
-    }
+    pub const ALL: [Self; 3] = [Self::Codex, Self::CursorCloud, Self::Antigravity];
 }
 
 /// Consolidated pull-request review verdicts.
@@ -182,12 +170,12 @@ impl ExecutionOutcome {
     ];
 
     /// Returns true when Dispatch may safely release the agent's active execution slot
-    /// and any shared-host lock.
+    /// and ticket ownership lock.
     pub const fn allows_slot_release(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
-    /// Returns true when the execution still holds its agent and shared-host ownership locks.
+    /// Returns true when the execution still holds its agent and ticket ownership locks.
     pub const fn holds_ownership_lock(self) -> bool {
         !self.allows_slot_release()
     }
@@ -245,9 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn all_four_runtimes_serialize_cleanly() {
+    fn all_three_runtimes_serialize_cleanly() {
         let json = serde_json::to_string(&RuntimeKind::ALL).expect("serialize runtimes");
-        assert_eq!(json, r#"["codex","hermes","cursor_cloud","antigravity"]"#);
+        assert_eq!(json, r#"["codex","cursor_cloud","antigravity"]"#);
     }
 
     #[test]

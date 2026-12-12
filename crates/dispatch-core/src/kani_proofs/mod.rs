@@ -8,7 +8,7 @@
 //!   `TargetEnvironment::allows_action`, `ExecutionGuardrails`, `GoalGuardrails`,
 //!   `ReviewPolicy`, and `TicketWorkflow`.
 //! - Bounded state-machine proofs verify all five core Dispatch invariant
-//!   families (shared-host slot mutex & mandatory Hermes `HostId`,
+//!   families (per-agent & per-ticket slot mutex across the 3 execution runtimes,
 //!   `UnknownHold`/`Cancelling` outcome hold & monotonic `stop_requested`,
 //!   `Stop Goal` & `OrgId`/`EnvironmentTier` 3-axis scope narrowing,
 //!   `OrgRoster` delegation eligibility & confused-deputy guard, and

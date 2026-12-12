@@ -54,11 +54,6 @@ pub enum ExecutionError {
         agent_id: AgentId,
         status: AgentStatus,
     },
-    #[error("agent {agent_id} with runtime {runtime:?} requires a host_id before dispatch")]
-    MissingRequiredHost {
-        agent_id: AgentId,
-        runtime: RuntimeKind,
-    },
     #[error("ticket {ticket_id} is already bound to goal {expected_goal_id}, not {actual_goal_id}")]
     TicketGoalMismatch {
         ticket_id: TicketId,
@@ -92,11 +87,6 @@ pub enum ExecutionError {
     #[error("agent {agent_id} already holds an active or held execution slot: {held_by}")]
     AgentSlotOccupied {
         agent_id: AgentId,
-        held_by: ExecutionId,
-    },
-    #[error("shared host {host_id} is currently locked by execution {held_by}")]
-    SharedHostLocked {
-        host_id: HostId,
         held_by: ExecutionId,
     },
     #[error("invalid execution transition for {execution_id}: cannot move from {from:?} to {to:?}")]
@@ -192,8 +182,8 @@ pub struct ExecutionRequest {
 
 impl ExecutionRequest {
     /// Builds an authoritative execution request from a validated [`SubtaskScope`] and roster
-    /// [`Agent`], enforcing same-organization binding, active agent status, and mandatory host
-    /// binding while deriving all identifiers directly from domain state.
+    /// [`Agent`], enforcing same-organization binding and active agent status while deriving all
+    /// identifiers directly from domain state.
     pub fn for_subtask_and_agent(
         execution_id: ExecutionId,
         subtask: &SubtaskScope,
@@ -211,12 +201,6 @@ impl ExecutionRequest {
             return Err(ExecutionError::AgentNotActive {
                 agent_id: agent.id().clone(),
                 status: agent.status(),
-            });
-        }
-        if agent.runtime().requires_host() && agent.host_id().is_none() {
-            return Err(ExecutionError::MissingRequiredHost {
-                agent_id: agent.id().clone(),
-                runtime: agent.runtime(),
             });
         }
         Ok(Self {
@@ -496,8 +480,8 @@ impl ExecutionRecord {
     }
 }
 
-/// Persisted durable agent identity, runtime, and shared-host binding used to validate
-/// [`ExecutionLocks::from_persisted`] against Hermes mandatory-host and org-isolation rules.
+/// Persisted durable agent identity, runtime, and optional host binding used to validate
+/// [`ExecutionLocks::from_persisted`] against host-binding and org-isolation rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedAgentBinding {
     pub agent_id: AgentId,
@@ -530,16 +514,15 @@ pub struct PersistedExecutionState {
     pub stopped_tickets: Vec<(TicketId, StopControl)>,
 }
 
-/// Pure domain state machine enforcing execution ownership locks, shared-host serialization,
-/// `Stop Ticket` / `Stop Goal` controls, and honest outcome transitions.
+/// Pure domain state machine enforcing execution ownership locks, `Stop Ticket` / `Stop Goal`
+/// controls, and honest outcome transitions.
 ///
 /// Core safety invariants:
 /// - At most one active/held execution per `AgentId`.
 /// - At most one active/held execution per `TicketId` (preventing concurrent or unconfirmed
 ///   redispatch on another agent while a prior run is `Running`, `Cancelling`, or `UnknownHold`).
-/// - At most one active/held execution per shared `HostId` (e.g. Hermes profiles on one host).
-/// - `Cancelling` and `UnknownHold` NEVER release agent, ticket, or host ownership locks and
-///   NEVER auto-replay.
+/// - `Cancelling` and `UnknownHold` NEVER release agent or ticket ownership locks and NEVER
+///   auto-replay.
 /// - Only confirmed terminal outcomes (`Completed`, `Failed`, `Cancelled`) release locks.
 /// - `Stop Goal` blocks all child/subtask dispatches under that goal and transitions `Running`
 ///   work cleanly to `Cancelling`.
@@ -549,7 +532,6 @@ pub struct ExecutionLocks {
     executions: BTreeMap<ExecutionId, ExecutionRecord>,
     agent_locks: BTreeMap<AgentId, ExecutionId>,
     ticket_locks: BTreeMap<TicketId, ExecutionId>,
-    host_locks: BTreeMap<HostId, ExecutionId>,
     goal_orgs: BTreeMap<GoalId, OrgId>,
     ticket_orgs: BTreeMap<TicketId, OrgId>,
     ticket_goals: BTreeMap<TicketId, GoalId>,
@@ -571,10 +553,10 @@ impl ExecutionLocks {
     ///
     /// - Reconstructs `goal_orgs`, `ticket_orgs`, `ticket_goals`, `ticket_parents`,
     ///   `stopped_goals`, and `stopped_tickets` (leaving ephemeral `stopped_ticket_trees` empty).
-    /// - Indexes `agent_locks`, `ticket_locks`, and `host_locks` strictly for non-terminal
+    /// - Indexes `agent_locks` and `ticket_locks` strictly for non-terminal
     ///   (`Running`, `Cancelling`, `UnknownHold`) executions while retaining any archived
     ///   terminal execution records in `executions` without blocking active slots.
-    /// - Fails closed on duplicate execution IDs, duplicate active agent/ticket/host locks,
+    /// - Fails closed on duplicate execution IDs, duplicate active agent/ticket locks,
     ///   cross-org or cross-goal conflicts, parent mismatches, parent cycles, or mismatched
     ///   stop-control scopes.
     pub fn from_persisted(state: PersistedExecutionState) -> Result<Self, ExecutionError> {
@@ -583,12 +565,6 @@ impl ExecutionLocks {
         let mut agent_orgs: BTreeMap<AgentId, OrgId> = BTreeMap::new();
 
         for binding in state.agents {
-            if binding.runtime.requires_host() && binding.host_id.is_none() {
-                return Err(ExecutionError::MissingRequiredHost {
-                    agent_id: binding.agent_id,
-                    runtime: binding.runtime,
-                });
-            }
             if let Some(existing) = agent_bindings.get(&binding.agent_id) {
                 if existing.org_id != binding.org_id {
                     return Err(ExecutionError::AgentOrgMismatch {
@@ -801,20 +777,15 @@ impl ExecutionLocks {
                     actual_org_id: record.org_id,
                 });
             }
-            if let Some(agent) = agent_bindings.get(&record.agent_id) {
-                if agent.runtime.requires_host() && record.host_id.is_none() {
-                    return Err(ExecutionError::MissingRequiredHost {
-                        agent_id: record.agent_id,
-                        runtime: agent.runtime,
-                    });
-                }
-                if record.outcome.holds_ownership_lock() && record.host_id != agent.host_id {
-                    return Err(ExecutionError::AgentHostMismatch {
-                        agent_id: record.agent_id,
-                        expected_host_id: agent.host_id.clone(),
-                        actual_host_id: record.host_id,
-                    });
-                }
+            if let Some(agent) = agent_bindings.get(&record.agent_id)
+                && record.outcome.holds_ownership_lock()
+                && record.host_id != agent.host_id
+            {
+                return Err(ExecutionError::AgentHostMismatch {
+                    agent_id: record.agent_id,
+                    expected_host_id: agent.host_id.clone(),
+                    actual_host_id: record.host_id,
+                });
             }
             if let Some(existing_goal_org) = locks.goal_orgs.get(&record.goal_id)
                 && existing_goal_org != &record.org_id
@@ -903,14 +874,6 @@ impl ExecutionLocks {
                         held_by: held_by.clone(),
                     });
                 }
-                if let Some(ref host_id) = record.host_id
-                    && let Some(held_by) = locks.host_locks.get(host_id)
-                {
-                    return Err(ExecutionError::SharedHostLocked {
-                        host_id: host_id.clone(),
-                        held_by: held_by.clone(),
-                    });
-                }
             }
 
             locks
@@ -946,11 +909,6 @@ impl ExecutionLocks {
                 locks
                     .agent_locks
                     .insert(record.agent_id.clone(), record.execution_id.clone());
-                if let Some(ref host_id) = record.host_id {
-                    locks
-                        .host_locks
-                        .insert(host_id.clone(), record.execution_id.clone());
-                }
             }
 
             agent_orgs
@@ -1314,8 +1272,8 @@ impl ExecutionLocks {
     }
 
     /// Resolves the agent authoritatively from `roster`, validates same-organization binding,
-    /// active status, mandatory host binding, hierarchy consistency, active stop controls, and
-    /// ownership lock availability before acquiring agent, ticket, and shared-host locks.
+    /// active status, hierarchy consistency, active stop controls, and ownership lock availability
+    /// before acquiring agent and ticket locks.
     ///
     /// Side-effect-free on error: if this method returns `Err(...)`, no lock table,
     /// `ticket_goals`, `ticket_parents`, or existing execution record is mutated. Callers that
@@ -1398,14 +1356,6 @@ impl ExecutionLocks {
                 held_by: held_by.clone(),
             });
         }
-        if let Some(ref host_id) = request.host_id
-            && let Some(held_by) = self.host_locks.get(host_id)
-        {
-            return Err(ExecutionError::SharedHostLocked {
-                host_id: host_id.clone(),
-                held_by: held_by.clone(),
-            });
-        }
 
         // All preconditions passed (including verifying org bindings and that neither the ticket
         // nor any ancestor is stopped), so committing bindings/edges cannot trigger stop
@@ -1436,9 +1386,6 @@ impl ExecutionLocks {
             .insert(request.ticket_id.clone(), exec_id.clone());
         self.agent_locks
             .insert(request.agent_id.clone(), exec_id.clone());
-        if let Some(ref host_id) = request.host_id {
-            self.host_locks.insert(host_id.clone(), exec_id.clone());
-        }
 
         let record = ExecutionRecord {
             execution_id: exec_id.clone(),
@@ -1558,7 +1505,7 @@ impl ExecutionLocks {
     }
 
     /// Confirms a terminal outcome (`Completed`, `Failed`, or `Cancelled`) for a `Running` or
-    /// `Cancelling` execution, releasing its agent, ticket, and shared-host locks.
+    /// `Cancelling` execution, releasing its agent and ticket locks.
     ///
     /// Executions in `UnknownHold` are rejected here and must go through [`Self::reconcile_hold`].
     pub fn finish(
@@ -1567,7 +1514,7 @@ impl ExecutionLocks {
         terminal: TerminalOutcome,
     ) -> Result<(), ExecutionError> {
         let outcome = ExecutionOutcome::from(terminal);
-        let (agent_id, ticket_id, host_id) = {
+        let (agent_id, ticket_id) = {
             let record = self
                 .executions
                 .get_mut(execution_id)
@@ -1576,11 +1523,7 @@ impl ExecutionLocks {
             match record.outcome {
                 ExecutionOutcome::Running | ExecutionOutcome::Cancelling => {
                     record.outcome = outcome;
-                    (
-                        record.agent_id.clone(),
-                        record.ticket_id.clone(),
-                        record.host_id.clone(),
-                    )
+                    (record.agent_id.clone(), record.ticket_id.clone())
                 }
                 ExecutionOutcome::UnknownHold => {
                     return Err(ExecutionError::RequiresExplicitReconciliation(
@@ -1597,7 +1540,7 @@ impl ExecutionLocks {
             }
         };
 
-        self.release_locks(execution_id, &agent_id, &ticket_id, host_id.as_ref());
+        self.release_locks(execution_id, &agent_id, &ticket_id);
         Ok(())
     }
 
@@ -1617,7 +1560,7 @@ impl ExecutionLocks {
         }
 
         let outcome = ExecutionOutcome::from(terminal);
-        let (agent_id, ticket_id, host_id) = {
+        let (agent_id, ticket_id) = {
             let record = self
                 .executions
                 .get_mut(execution_id)
@@ -1631,14 +1574,10 @@ impl ExecutionLocks {
             }
             record.outcome = outcome;
             record.reconciliation_note = Some(resolution_note);
-            (
-                record.agent_id.clone(),
-                record.ticket_id.clone(),
-                record.host_id.clone(),
-            )
+            (record.agent_id.clone(), record.ticket_id.clone())
         };
 
-        self.release_locks(execution_id, &agent_id, &ticket_id, host_id.as_ref());
+        self.release_locks(execution_id, &agent_id, &ticket_id);
         Ok(())
     }
 
@@ -2020,10 +1959,6 @@ impl ExecutionLocks {
         &self.ticket_locks
     }
 
-    pub fn host_locks(&self) -> &BTreeMap<HostId, ExecutionId> {
-        &self.host_locks
-    }
-
     pub fn goal_orgs(&self) -> &BTreeMap<GoalId, OrgId> {
         &self.goal_orgs
     }
@@ -2056,20 +1991,12 @@ impl ExecutionLocks {
         self.ticket_locks.get(ticket_id)
     }
 
-    pub fn active_execution_for_host(&self, host_id: &HostId) -> Option<&ExecutionId> {
-        self.host_locks.get(host_id)
-    }
-
     pub fn is_agent_locked(&self, agent_id: &AgentId) -> bool {
         self.agent_locks.contains_key(agent_id)
     }
 
     pub fn is_ticket_locked(&self, ticket_id: &TicketId) -> bool {
         self.ticket_locks.contains_key(ticket_id)
-    }
-
-    pub fn is_host_locked(&self, host_id: &HostId) -> bool {
-        self.host_locks.contains_key(host_id)
     }
 
     pub fn is_goal_stopped(&self, goal_id: &GoalId) -> bool {
@@ -2128,18 +2055,12 @@ impl ExecutionLocks {
         execution_id: &ExecutionId,
         agent_id: &AgentId,
         ticket_id: &TicketId,
-        host_id: Option<&HostId>,
     ) {
         if self.agent_locks.get(agent_id) == Some(execution_id) {
             self.agent_locks.remove(agent_id);
         }
         if self.ticket_locks.get(ticket_id) == Some(execution_id) {
             self.ticket_locks.remove(ticket_id);
-        }
-        if let Some(host_id) = host_id
-            && self.host_locks.get(host_id) == Some(execution_id)
-        {
-            self.host_locks.remove(host_id);
         }
     }
 }
@@ -2169,10 +2090,14 @@ mod tests {
                 .register_team(Team::new(team.clone(), org.clone(), "Core", "CORE").unwrap())
                 .unwrap();
 
-            let shared_host = HostId::new("host_shared").unwrap();
+            let shared_host = HostId::new("host_worker_1").unwrap();
             for (id, runtime, host) in [
-                ("hermes_a", RuntimeKind::Hermes, Some(shared_host.clone())),
-                ("hermes_b", RuntimeKind::Hermes, Some(shared_host)),
+                (
+                    "antigravity_a",
+                    RuntimeKind::Antigravity,
+                    Some(shared_host.clone()),
+                ),
+                ("antigravity_b", RuntimeKind::Antigravity, Some(shared_host)),
                 ("codex_1", RuntimeKind::Codex, None),
                 ("codex_free", RuntimeKind::Codex, None),
                 ("agent_1", RuntimeKind::Codex, None),
@@ -2237,7 +2162,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_single_slot_per_agent_ticket_and_serialized_shared_host_locks() {
+    fn enforces_single_slot_per_agent_and_ticket_while_allowing_concurrent_agents_on_same_host() {
         let fx = TestFixture::new();
         let g1 = fx.goal("g1");
         let t1 = fx.subtask(&g1, "t1");
@@ -2249,26 +2174,26 @@ mod tests {
             .acquire_slot_verified(
                 ExecutionId::new("run_1").unwrap(),
                 &t1,
-                &AgentId::new("hermes_a").unwrap(),
+                &AgentId::new("antigravity_a").unwrap(),
                 &fx.roster,
             )
-            .expect("first run acquires agent + ticket + shared host");
+            .expect("first run acquires agent + ticket slots");
 
         // Same agent cannot acquire a second concurrent slot.
         assert_eq!(
             locks.acquire_slot_verified(
                 ExecutionId::new("run_2").unwrap(),
                 &t2,
-                &AgentId::new("hermes_a").unwrap(),
+                &AgentId::new("antigravity_a").unwrap(),
                 &fx.roster,
             ),
             Err(ExecutionError::AgentSlotOccupied {
-                agent_id: AgentId::new("hermes_a").unwrap(),
+                agent_id: AgentId::new("antigravity_a").unwrap(),
                 held_by: ExecutionId::new("run_1").unwrap(),
             })
         );
 
-        // Same ticket cannot be dispatched onto a different agent/host while `run_1` holds it.
+        // Same ticket cannot be dispatched onto a different agent while `run_1` holds it.
         assert_eq!(
             locks.acquire_slot_verified(
                 ExecutionId::new("run_dup_ticket").unwrap(),
@@ -2282,21 +2207,17 @@ mod tests {
             })
         );
 
-        // Different Hermes profile on the same shared host is serialized behind `run_1`.
-        assert_eq!(
-            locks.acquire_slot_verified(
+        // Distinct agent bound to the same optional HostId can run concurrently on another ticket.
+        locks
+            .acquire_slot_verified(
                 ExecutionId::new("run_3").unwrap(),
                 &t2,
-                &AgentId::new("hermes_b").unwrap(),
+                &AgentId::new("antigravity_b").unwrap(),
                 &fx.roster,
-            ),
-            Err(ExecutionError::SharedHostLocked {
-                host_id: HostId::new("host_shared").unwrap(),
-                held_by: ExecutionId::new("run_1").unwrap(),
-            })
-        );
+            )
+            .expect("distinct agent on same host runs concurrently");
 
-        // Agent on a different host (or cloud without shared host) proceeds concurrently.
+        // Agent without a host binding also proceeds concurrently.
         locks
             .acquire_slot_verified(
                 ExecutionId::new("run_4").unwrap(),
@@ -2306,23 +2227,22 @@ mod tests {
             )
             .expect("independent agent runs concurrently");
 
-        // Finishing `run_1` as Failed releases agent, ticket, and host locks.
+        // Finishing `run_1` as Failed releases agent and ticket locks.
         locks
             .finish(&ExecutionId::new("run_1").unwrap(), TerminalOutcome::Failed)
             .expect("failed releases lock");
-        assert!(!locks.is_agent_locked(&AgentId::new("hermes_a").unwrap()));
+        assert!(!locks.is_agent_locked(&AgentId::new("antigravity_a").unwrap()));
         assert!(!locks.is_ticket_locked(&TicketId::new("t1").unwrap()));
-        assert!(!locks.is_host_locked(&HostId::new("host_shared").unwrap()));
 
-        // Now `hermes_b` can acquire the shared host lock for `t1`.
+        // Now `antigravity_a` can acquire a fresh execution on `t1`.
         locks
             .acquire_slot_verified(
                 ExecutionId::new("run_5").unwrap(),
                 &t1,
-                &AgentId::new("hermes_b").unwrap(),
+                &AgentId::new("antigravity_a").unwrap(),
                 &fx.roster,
             )
-            .expect("shared host and ticket now available");
+            .expect("agent and ticket now available");
     }
 
     #[test]
@@ -2334,22 +2254,20 @@ mod tests {
 
         let mut locks = ExecutionLocks::new();
         let run1 = ExecutionId::new("run_1").unwrap();
-        let agent = AgentId::new("hermes_a").unwrap();
+        let agent = AgentId::new("antigravity_a").unwrap();
         let ticket = TicketId::new("t1").unwrap();
-        let host = HostId::new("host_shared").unwrap();
 
         locks
             .acquire_slot_verified(run1.clone(), &t1, &agent, &fx.roster)
             .unwrap();
 
-        // Transition to Cancelling: agent, ticket, and host locks stay held; no auto-replay.
+        // Transition to Cancelling: agent and ticket locks stay held; no auto-replay.
         assert_eq!(
             locks.request_cancel(&run1, StopScope::Ticket).unwrap(),
             ExecutionOutcome::Cancelling
         );
         assert!(locks.is_agent_locked(&agent));
         assert!(locks.is_ticket_locked(&ticket));
-        assert!(locks.is_host_locked(&host));
         assert!(!locks.can_auto_replay(&run1));
 
         // Another agent cannot redispatch `t1` while `run_1` is still Cancelling.
@@ -2372,18 +2290,17 @@ mod tests {
             .unwrap();
         assert!(locks.is_agent_locked(&agent));
         assert!(locks.is_ticket_locked(&ticket));
-        assert!(locks.is_host_locked(&host));
         assert!(!locks.can_auto_replay(&run1));
 
-        // Neither sibling Hermes profile on shared host nor another agent for `t1` may start.
+        // Neither the same agent on another ticket nor another agent on `t1` may start.
         assert!(matches!(
             locks.acquire_slot_verified(
                 ExecutionId::new("run_2").unwrap(),
                 &t2,
-                &AgentId::new("hermes_b").unwrap(),
+                &agent,
                 &fx.roster,
             ),
-            Err(ExecutionError::SharedHostLocked { .. })
+            Err(ExecutionError::AgentSlotOccupied { .. })
         ));
         assert!(matches!(
             locks.acquire_slot_verified(
@@ -2416,7 +2333,6 @@ mod tests {
         );
         assert!(!locks.is_agent_locked(&agent));
         assert!(!locks.is_ticket_locked(&ticket));
-        assert!(!locks.is_host_locked(&host));
     }
 
     #[test]
@@ -3158,7 +3074,7 @@ mod tests {
             .acquire_slot_verified(
                 run_id.clone(),
                 &t1,
-                &AgentId::new("hermes_a").unwrap(),
+                &AgentId::new("antigravity_a").unwrap(),
                 &fx.roster,
             )
             .unwrap();
@@ -3180,9 +3096,8 @@ mod tests {
             locks.execution(&run_id).unwrap().stop_requested(),
             Some(StopScope::Ticket)
         );
-        assert!(locks.is_agent_locked(&AgentId::new("hermes_a").unwrap()));
+        assert!(locks.is_agent_locked(&AgentId::new("antigravity_a").unwrap()));
         assert!(locks.is_ticket_locked(&TicketId::new("t_hold_cancel").unwrap()));
-        assert!(locks.is_host_locked(&HostId::new("host_shared").unwrap()));
 
         // Upgrading to Goal scope upgrades stop_requested; subsequent Ticket does not downgrade.
         assert_eq!(
@@ -3200,24 +3115,6 @@ mod tests {
         assert_eq!(
             locks.execution(&run_id).unwrap().stop_requested(),
             Some(StopScope::Goal)
-        );
-    }
-
-    #[test]
-    fn hostless_hermes_agent_cannot_be_constructed_or_bypass_shared_host_locks() {
-        assert_eq!(
-            Agent::new(
-                AgentId::new("hermes_unhosted").unwrap(),
-                OrgId::new("org_1").unwrap(),
-                TeamId::new("team_1").unwrap(),
-                "Unhosted Hermes",
-                "engineer",
-                RuntimeKind::Hermes,
-            ),
-            Err(crate::org::RosterError::MissingRequiredHost {
-                agent_id: AgentId::new("hermes_unhosted").unwrap(),
-                runtime: RuntimeKind::Hermes,
-            })
         );
     }
 
@@ -3261,7 +3158,7 @@ mod tests {
             .acquire_slot_verified(
                 ExecutionId::new("run_live").unwrap(),
                 &fx.subtask(&g1, "t_busy"),
-                &AgentId::new("hermes_a").unwrap(),
+                &AgentId::new("antigravity_a").unwrap(),
                 &fx.roster,
             )
             .unwrap();
@@ -3402,32 +3299,17 @@ mod tests {
             locks.acquire_slot_verified(
                 ExecutionId::new("run_agent_busy").unwrap(),
                 &child,
-                &AgentId::new("hermes_a").unwrap(),
+                &AgentId::new("antigravity_a").unwrap(),
                 &fx.roster,
             ),
             Err(ExecutionError::AgentSlotOccupied {
-                agent_id: AgentId::new("hermes_a").unwrap(),
+                agent_id: AgentId::new("antigravity_a").unwrap(),
                 held_by: ExecutionId::new("run_live").unwrap(),
             })
         );
         assert_eq!(locks, snap);
 
-        // 3. Shared host locked leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
-        assert_eq!(
-            locks.acquire_slot_verified(
-                ExecutionId::new("run_host_busy").unwrap(),
-                &child,
-                &AgentId::new("hermes_b").unwrap(),
-                &fx.roster,
-            ),
-            Err(ExecutionError::SharedHostLocked {
-                host_id: HostId::new("host_shared").unwrap(),
-                held_by: ExecutionId::new("run_live").unwrap(),
-            })
-        );
-        assert_eq!(locks, snap);
-
-        // 4. Goal stopped leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
+        // 3. Goal stopped leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
         locks
             .stop_goal(g1.goal_id().clone(), "halt goal for test")
             .unwrap();
@@ -4393,19 +4275,18 @@ mod tests {
 
         let run_stale = ExecutionId::new("run_stale").unwrap();
         let run_live = ExecutionId::new("run_live").unwrap();
-        let hermes_a = AgentId::new("hermes_a").unwrap();
-        let hermes_b = AgentId::new("hermes_b").unwrap();
-        let host = HostId::new("host_shared").unwrap();
+        let agent_a = AgentId::new("antigravity_a").unwrap();
+        let agent_b = AgentId::new("antigravity_b").unwrap();
 
         locks
-            .acquire_slot_verified(run_stale.clone(), &t1, &hermes_a, &fx.roster)
+            .acquire_slot_verified(run_stale.clone(), &t1, &agent_a, &fx.roster)
             .unwrap();
         locks
             .finish(&run_stale, TerminalOutcome::Completed)
             .unwrap();
 
         locks
-            .acquire_slot_verified(run_live.clone(), &t1, &hermes_b, &fx.roster)
+            .acquire_slot_verified(run_live.clone(), &t1, &agent_b, &fx.roster)
             .unwrap();
 
         // Duplicate finish or reconcile on `run_stale` is rejected and never evicts `run_live`.
@@ -4426,13 +4307,12 @@ mod tests {
         );
 
         // Even direct internal `release_locks` with a mismatched `exec_id` cannot evict `run_live`.
-        locks.release_locks(&run_stale, &hermes_b, t1.ticket_id(), Some(&host));
-        assert_eq!(locks.active_execution_for_agent(&hermes_b), Some(&run_live));
+        locks.release_locks(&run_stale, &agent_b, t1.ticket_id());
+        assert_eq!(locks.active_execution_for_agent(&agent_b), Some(&run_live));
         assert_eq!(
             locks.active_execution_for_ticket(t1.ticket_id()),
             Some(&run_live)
         );
-        assert_eq!(locks.active_execution_for_host(&host), Some(&run_live));
     }
 
     #[test]
@@ -4443,11 +4323,10 @@ mod tests {
         let mut locks = ExecutionLocks::new();
 
         let run_id = ExecutionId::new("run_mono").unwrap();
-        let hermes_a = AgentId::new("hermes_a").unwrap();
-        let host = HostId::new("host_shared").unwrap();
+        let agent_a = AgentId::new("antigravity_a").unwrap();
 
         locks
-            .acquire_slot_verified(run_id.clone(), &t1, &hermes_a, &fx.roster)
+            .acquire_slot_verified(run_id.clone(), &t1, &agent_a, &fx.roster)
             .unwrap();
         assert_eq!(locks.execution(&run_id).unwrap().stop_requested(), None);
 
@@ -4473,9 +4352,8 @@ mod tests {
             locks.execution(&run_id).unwrap().stop_requested(),
             Some(StopScope::Ticket)
         );
-        assert!(locks.is_agent_locked(&hermes_a));
+        assert!(locks.is_agent_locked(&agent_a));
         assert!(locks.is_ticket_locked(t1.ticket_id()));
-        assert!(locks.is_host_locked(&host));
         assert!(!locks.can_auto_replay(&run_id));
 
         // Goal stop upgrades Ticket -> Goal while staying UnknownHold; Ticket never downgrades it.
@@ -4509,9 +4387,8 @@ mod tests {
         assert_eq!(record.outcome(), ExecutionOutcome::Failed);
         assert_eq!(record.stop_requested(), Some(StopScope::Goal));
         assert!(!locks.can_auto_replay(&run_id));
-        assert!(!locks.is_agent_locked(&hermes_a));
+        assert!(!locks.is_agent_locked(&agent_a));
         assert!(!locks.is_ticket_locked(t1.ticket_id()));
-        assert!(!locks.is_host_locked(&host));
     }
 
     #[test]
@@ -4521,9 +4398,9 @@ mod tests {
         let root_ticket = TicketId::new("t_root").unwrap();
         let child_ticket = TicketId::new("t_child").unwrap();
         let stopped_ticket = TicketId::new("t_stopped").unwrap();
-        let hermes_a = AgentId::new("hermes_a").unwrap();
+        let agent_a = AgentId::new("antigravity_a").unwrap();
         let codex_1 = AgentId::new("codex_1").unwrap();
-        let host = HostId::new("host_shared").unwrap();
+        let host = HostId::new("host_worker_1").unwrap();
 
         let completed_run = ExecutionRecord::from_persisted(
             ExecutionId::new("run_archived").unwrap(),
@@ -4531,7 +4408,7 @@ mod tests {
             goal.clone(),
             root_ticket.clone(),
             vec![],
-            hermes_a.clone(),
+            agent_a.clone(),
             Some(host.clone()),
             ExecutionOutcome::Completed,
             None,
@@ -4546,8 +4423,8 @@ mod tests {
             goal.clone(),
             child_ticket.clone(),
             vec![root_ticket.clone()],
-            hermes_a.clone(),
-            Some(host.clone()),
+            agent_a.clone(),
+            Some(host),
             ExecutionOutcome::UnknownHold,
             Some(StopScope::Ticket),
             Some("network timeout during worker poll".into()),
@@ -4593,17 +4470,13 @@ mod tests {
             locks.execution(completed_run.execution_id()),
             Some(&completed_run)
         );
-        // Active run occupies agent, child ticket, and shared host; archived completed run does NOT lock root_ticket.
+        // Active run occupies agent and child ticket; archived completed run does NOT lock root_ticket.
         assert_eq!(
-            locks.active_execution_for_agent(&hermes_a),
+            locks.active_execution_for_agent(&agent_a),
             Some(active_run.execution_id())
         );
         assert_eq!(
             locks.active_execution_for_ticket(&child_ticket),
-            Some(active_run.execution_id())
-        );
-        assert_eq!(
-            locks.active_execution_for_host(&host),
             Some(active_run.execution_id())
         );
         assert!(!locks.is_ticket_locked(&root_ticket));
@@ -4627,7 +4500,7 @@ mod tests {
         let t2 = TicketId::new("t2").unwrap();
         let agent_a = AgentId::new("agent_a").unwrap();
         let agent_b = AgentId::new("agent_b").unwrap();
-        let host = HostId::new("host_shared").unwrap();
+        let host = HostId::new("host_worker_1").unwrap();
 
         // Cycle in persisted ticket_parents
         let cycle_err = ExecutionLocks::from_persisted(PersistedExecutionState {
@@ -4654,7 +4527,7 @@ mod tests {
             ExecutionError::TicketParentCycle { .. }
         ));
 
-        // Duplicate active host lock across two agents
+        // Concurrent active runs on the same optional host across two distinct agents/tickets succeed
         let run1 = ExecutionRecord::from_persisted(
             ExecutionId::new("run_1").unwrap(),
             org.clone(),
@@ -4676,19 +4549,19 @@ mod tests {
             t2.clone(),
             vec![],
             agent_b.clone(),
-            Some(host.clone()),
+            Some(host),
             ExecutionOutcome::Cancelling,
             Some(StopScope::Ticket),
             None,
             None,
         )
         .unwrap();
-        let host_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+        let concurrent_host_locks = ExecutionLocks::from_persisted(PersistedExecutionState {
             executions: vec![run1, run2],
             ..Default::default()
         })
-        .expect_err("duplicate active shared-host lock must fail closed");
-        assert!(matches!(host_err, ExecutionError::SharedHostLocked { .. }));
+        .expect("distinct agents on same host may run concurrently");
+        assert_eq!(concurrent_host_locks.active_executions().len(), 2);
 
         // Mismatched stop scope
         let scope_err = ExecutionLocks::from_persisted(PersistedExecutionState {
@@ -5009,7 +4882,7 @@ mod tests {
         let t_child = TicketId::new("t_fp_child").unwrap();
         let agent_a = AgentId::new("agent_fp_a").unwrap();
         let agent_b = AgentId::new("agent_fp_b").unwrap();
-        let hermes_a = AgentId::new("hermes_fp_a").unwrap();
+        let hosted_agent = AgentId::new("antigravity_fp_a").unwrap();
         let host_1 = HostId::new("host_fp_1").unwrap();
         let host_2 = HostId::new("host_fp_2").unwrap();
 
@@ -5231,50 +5104,21 @@ mod tests {
             }
         );
 
-        // 7. Hermes missing required host_id
-        let hermes_missing_host_err = ExecutionLocks::from_persisted(PersistedExecutionState {
-            agents: vec![PersistedAgentBinding {
-                agent_id: hermes_a.clone(),
-                org_id: org_a.clone(),
-                runtime: RuntimeKind::Hermes,
-                host_id: Some(host_1.clone()),
-            }],
-            executions: vec![mk_exec(
-                "run_hermes_no_host",
-                &org_a,
-                &goal_a,
-                &t1,
-                vec![],
-                &hermes_a,
-                None,
-                ExecutionOutcome::Running,
-            )],
-            ..Default::default()
-        })
-        .expect_err("Hermes run without host_id must fail");
-        assert_eq!(
-            hermes_missing_host_err,
-            ExecutionError::MissingRequiredHost {
-                agent_id: hermes_a.clone(),
-                runtime: RuntimeKind::Hermes,
-            }
-        );
-
-        // 8. Active execution host_id mismatch against persisted agent host_id
+        // 7. Active execution host_id mismatch against persisted agent host_id
         let host_mismatch_err = ExecutionLocks::from_persisted(PersistedExecutionState {
             agents: vec![PersistedAgentBinding {
-                agent_id: hermes_a.clone(),
+                agent_id: hosted_agent.clone(),
                 org_id: org_a.clone(),
-                runtime: RuntimeKind::Hermes,
+                runtime: RuntimeKind::Antigravity,
                 host_id: Some(host_1.clone()),
             }],
             executions: vec![mk_exec(
-                "run_hermes_wrong_host",
+                "run_agent_wrong_host",
                 &org_a,
                 &goal_a,
                 &t1,
                 vec![],
-                &hermes_a,
+                &hosted_agent,
                 Some(host_2.clone()),
                 ExecutionOutcome::Running,
             )],
@@ -5284,7 +5128,7 @@ mod tests {
         assert_eq!(
             host_mismatch_err,
             ExecutionError::AgentHostMismatch {
-                agent_id: hermes_a,
+                agent_id: hosted_agent,
                 expected_host_id: Some(host_1),
                 actual_host_id: Some(host_2),
             }

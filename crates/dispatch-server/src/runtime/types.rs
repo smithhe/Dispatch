@@ -215,11 +215,11 @@ pub struct RuntimeLaunchRequest {
     pub ticket_id: TicketId,
     /// Persistent agent assigned to execute this run.
     pub agent_id: AgentId,
-    /// Optional execution host identifier (mandatory for shared-host runtimes such as Hermes).
+    /// Optional execution host identifier (for agents pinned to a dedicated host).
     pub host_id: Option<HostId>,
     /// Target runtime adapter kind.
     pub runtime_kind: RuntimeKind,
-    /// Optional runtime profile identifier (e.g., Hermes profile name on a shared host).
+    /// Optional runtime profile identifier.
     pub profile: Option<String>,
     /// Task prompt or instruction payload for the agent session.
     pub prompt: String,
@@ -500,16 +500,6 @@ pub enum RuntimeError {
     },
     #[error("no runtime adapter registered for {0:?}")]
     AdapterNotRegistered(RuntimeKind),
-    #[error("runtime {runtime:?} requires an explicit host_id for agent {agent_id}")]
-    MissingRequiredHost {
-        agent_id: AgentId,
-        runtime: RuntimeKind,
-    },
-    #[error("shared host {host_id} is already occupied by active execution {held_by}")]
-    SharedHostOccupied {
-        host_id: HostId,
-        held_by: ExecutionId,
-    },
     #[error("agent {agent_id} already has an active run: {held_by}")]
     AgentOccupied {
         agent_id: AgentId,

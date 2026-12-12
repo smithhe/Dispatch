@@ -642,7 +642,6 @@
         "description": "First-class agent execution runtimes supported by Dispatch.",
         "enum": [
           "codex",
-          "hermes",
           "cursor_cloud",
           "antigravity"
         ],

@@ -95,13 +95,6 @@ pub enum RosterError {
         agent_id: AgentId,
         action: ActionType,
     },
-    #[error(
-        "agent {agent_id} with runtime {runtime:?} requires a host_id for shared-host serialization"
-    )]
-    MissingRequiredHost {
-        agent_id: AgentId,
-        runtime: RuntimeKind,
-    },
 }
 
 fn validate_non_empty(field: &'static str, value: &str) -> Result<(), RosterError> {
@@ -328,11 +321,7 @@ impl TryFrom<RawAgent> for Agent {
 }
 
 impl Agent {
-    /// Constructs an agent for runtimes that do not require a shared-host binding.
-    ///
-    /// Returns [`RosterError::MissingRequiredHost`] if `runtime.requires_host()` is true
-    /// (use [`Self::new_with_host`] instead), guaranteeing every constructed `Agent` satisfies
-    /// serialization round-trip invariants.
+    /// Constructs an agent without an explicit execution host binding.
     pub fn new(
         id: AgentId,
         org_id: OrgId,
@@ -341,16 +330,10 @@ impl Agent {
         role: impl Into<String>,
         runtime: RuntimeKind,
     ) -> Result<Self, RosterError> {
-        if runtime.requires_host() {
-            return Err(RosterError::MissingRequiredHost {
-                agent_id: id,
-                runtime,
-            });
-        }
         Self::build(id, org_id, team_id, name, role, runtime, None)
     }
 
-    /// Constructs an agent explicitly bound to `host_id` (required for [`RuntimeKind::Hermes`]).
+    /// Constructs an agent explicitly bound to `host_id`.
     pub fn new_with_host(
         id: AgentId,
         org_id: OrgId,
@@ -569,12 +552,6 @@ impl OrgRoster {
     }
 
     pub fn register_agent(&mut self, agent: Agent) -> Result<(), RosterError> {
-        if agent.runtime.requires_host() && agent.host_id.is_none() {
-            return Err(RosterError::MissingRequiredHost {
-                agent_id: agent.id,
-                runtime: agent.runtime,
-            });
-        }
         if self.agents.contains_key(&agent.id) {
             return Err(RosterError::DuplicateAgent(agent.id));
         }
@@ -674,8 +651,7 @@ impl OrgRoster {
         Ok(())
     }
 
-    /// Updates an agent's shared-host binding, enforcing that runtimes requiring a host
-    /// (such as [`RuntimeKind::Hermes`]) cannot clear `host_id` to `None`.
+    /// Updates an agent's optional execution host binding.
     pub fn set_agent_host(
         &mut self,
         agent_id: &AgentId,
@@ -685,12 +661,6 @@ impl OrgRoster {
             .agents
             .get_mut(agent_id)
             .ok_or_else(|| RosterError::AgentNotFound(agent_id.clone()))?;
-        if agent.runtime.requires_host() && host_id.is_none() {
-            return Err(RosterError::MissingRequiredHost {
-                agent_id: agent.id.clone(),
-                runtime: agent.runtime,
-            });
-        }
         agent.host_id = host_id;
         Ok(())
     }
@@ -983,7 +953,7 @@ mod tests {
             team_id,
             "Build Worker",
             "engineer",
-            RuntimeKind::Hermes,
+            RuntimeKind::Antigravity,
             HostId::new("host_alpha").unwrap(),
         )
         .unwrap()
@@ -1181,7 +1151,7 @@ mod tests {
             "organizations": [{"id": "org_1", "name": "Org", "slug": "org"}],
             "teams": [{"id": "team_1", "org_id": "org_1", "name": "Team", "key": "T"}],
             "agents": [
-                {"id": "sub", "org_id": "org_1", "team_id": "team_1", "name": "Sub", "role": "eng", "runtime": "hermes", "host_id": "host_1", "reports_to": "mgr"},
+                {"id": "sub", "org_id": "org_1", "team_id": "team_1", "name": "Sub", "role": "eng", "runtime": "antigravity", "host_id": "host_1", "reports_to": "mgr"},
                 {"id": "mgr", "org_id": "org_1", "team_id": "team_1", "name": "Mgr", "role": "lead", "runtime": "codex"}
             ]
         }"#;
@@ -1195,32 +1165,6 @@ mod tests {
         let serialized = serde_json::to_string(&roster).expect("serialize roster");
         let roundtripped: OrgRoster = serde_json::from_str(&serialized).expect("roundtrip roster");
         assert_eq!(roundtripped, roster);
-
-        // Hermes agents without a host_id are rejected at construction AND deserialization.
-        let hostless_hermes = r#"{
-            "id": "sub_no_host",
-            "org_id": "org_1",
-            "team_id": "team_1",
-            "name": "Sub",
-            "role": "eng",
-            "runtime": "hermes"
-        }"#;
-        assert!(serde_json::from_str::<Agent>(hostless_hermes).is_err());
-
-        assert_eq!(
-            Agent::new(
-                AgentId::new("hermes_no_host").unwrap(),
-                OrgId::new("org_1").unwrap(),
-                TeamId::new("team_1").unwrap(),
-                "Hermes No Host",
-                "engineer",
-                RuntimeKind::Hermes,
-            ),
-            Err(RosterError::MissingRequiredHost {
-                agent_id: AgentId::new("hermes_no_host").unwrap(),
-                runtime: RuntimeKind::Hermes,
-            })
-        );
 
         // Unknown fields on Organization, Team, Agent, and OrgRoster are rejected.
         let unknown_agent_field = r#"{
@@ -1501,15 +1445,7 @@ mod tests {
             Err(RosterError::AgentNotFound(unknown.clone()))
         );
 
-        // `set_agent_host` enforces mandatory HostId on Hermes while permitting reassignment
-        // and permitting Optional HostId on non-Hermes runtimes.
-        assert_eq!(
-            roster.set_agent_host(&worker_id, None),
-            Err(RosterError::MissingRequiredHost {
-                agent_id: worker_id.clone(),
-                runtime: RuntimeKind::Hermes,
-            })
-        );
+        // `set_agent_host` permits assigning, reassigning, and clearing optional HostId on any runtime.
         assert_eq!(
             roster.agent(&worker_id).unwrap().host_id(),
             Some(&HostId::new("host_alpha").unwrap())
@@ -1518,11 +1454,15 @@ mod tests {
         let host_beta = HostId::new("host_beta").unwrap();
         roster
             .set_agent_host(&worker_id, Some(host_beta.clone()))
-            .expect("reassign Hermes host");
+            .expect("reassign agent host");
         assert_eq!(
             roster.agent(&worker_id).unwrap().host_id(),
             Some(&host_beta)
         );
+        roster
+            .set_agent_host(&worker_id, None)
+            .expect("clear optional host on Antigravity agent");
+        assert_eq!(roster.agent(&worker_id).unwrap().host_id(), None);
 
         roster
             .set_agent_host(&lead_id, Some(host_beta.clone()))

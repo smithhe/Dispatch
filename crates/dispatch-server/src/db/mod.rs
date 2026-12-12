@@ -260,9 +260,7 @@ pub(crate) fn map_write_error(err: sqlx::Error) -> DbError {
         let name = constraint_name(&err).unwrap_or("unique_constraint");
         if matches!(
             name,
-            "idx_execution_runs_active_agent"
-                | "idx_execution_runs_active_ticket"
-                | "idx_execution_runs_active_host"
+            "idx_execution_runs_active_agent" | "idx_execution_runs_active_ticket"
         ) {
             return DbError::ActiveExecutionConflict {
                 constraint: name.to_string(),
@@ -284,7 +282,6 @@ pub(crate) fn map_write_error(err: sqlx::Error) -> DbError {
 pub(crate) const fn runtime_kind_to_str(kind: RuntimeKind) -> &'static str {
     match kind {
         RuntimeKind::Codex => "codex",
-        RuntimeKind::Hermes => "hermes",
         RuntimeKind::CursorCloud => "cursor_cloud",
         RuntimeKind::Antigravity => "antigravity",
     }
@@ -293,7 +290,6 @@ pub(crate) const fn runtime_kind_to_str(kind: RuntimeKind) -> &'static str {
 pub(crate) fn runtime_kind_from_str(raw: &str) -> Result<RuntimeKind, DbError> {
     match raw {
         "codex" => Ok(RuntimeKind::Codex),
-        "hermes" => Ok(RuntimeKind::Hermes),
         "cursor_cloud" => Ok(RuntimeKind::CursorCloud),
         "antigravity" => Ok(RuntimeKind::Antigravity),
         other => Err(DbError::InvalidData(format!(
