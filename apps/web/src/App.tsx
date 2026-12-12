@@ -274,7 +274,7 @@ export function App() {
                   <span className="pill">
                     {serverMeta
                       ? `${serverMeta.runtimes.length} Runtimes`
-                      : "4 Runtimes"}
+                      : "3 Runtimes"}
                   </span>
                   {searchQuery.trim() ? (
                     <span className="pill">Filter: {searchQuery.trim()}</span>

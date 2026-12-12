@@ -1145,7 +1145,7 @@ async fn supervisor_fails_closed_before_launch_on_all_three_goal_guardrail_caps(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Honest Stop Ticket & Stop Goal across ALL 4 runtimes + UnknownHold +
+// 6. Honest Stop Ticket & Stop Goal across ALL 3 runtimes + UnknownHold +
 //    Startup Rehydration + reconcile_unknown_holds()
 // ---------------------------------------------------------------------------
 
@@ -2914,6 +2914,79 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     );
 }
 
+/// Wrapper around [`MockAcpProcessTransport`] that can inject [`RuntimeError::AmbiguousLaunch`]
+/// on `spawn`, leaving [`AntigravityAdapter`]'s per-agent occupancy slot held until explicit
+/// manual reconciliation.
+struct AmbiguousSpawnTransport {
+    inner: Arc<MockAcpProcessTransport>,
+    fail_next_spawn_ambiguous: AtomicBool,
+}
+
+impl AmbiguousSpawnTransport {
+    fn new(inner: Arc<MockAcpProcessTransport>, fail_next_spawn_ambiguous: bool) -> Self {
+        Self {
+            inner,
+            fail_next_spawn_ambiguous: AtomicBool::new(fail_next_spawn_ambiguous),
+        }
+    }
+
+    fn arm_ambiguous_spawn(&self) {
+        self.fail_next_spawn_ambiguous.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl AcpProcessTransport for AmbiguousSpawnTransport {
+    async fn spawn(&self, spec: ProcessLaunchSpec) -> Result<ProcessSpawnReceipt, RuntimeError> {
+        if self.fail_next_spawn_ambiguous.swap(false, Ordering::SeqCst) {
+            return Err(RuntimeError::AmbiguousLaunch {
+                runtime: RuntimeKind::Antigravity,
+                message: "spawn confirmation lost after child launch".to_string(),
+            });
+        }
+        self.inner.spawn(spec).await
+    }
+
+    async fn probe_status(&self, process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
+        self.inner.probe_status(process_id).await
+    }
+
+    async fn reattach(&self, process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
+        self.inner.reattach(process_id).await
+    }
+
+    async fn request_checkpoint(
+        &self,
+        process_id: &str,
+        reason: &str,
+    ) -> Result<CheckpointAck, RuntimeError> {
+        self.inner.request_checkpoint(process_id, reason).await
+    }
+
+    async fn request_graceful_cancel(
+        &self,
+        process_id: &str,
+        reason: &str,
+    ) -> Result<GracefulCancelResult, RuntimeError> {
+        self.inner.request_graceful_cancel(process_id, reason).await
+    }
+
+    async fn force_kill(&self, process_id: &str) -> Result<ForceKillResult, RuntimeError> {
+        self.inner.force_kill(process_id).await
+    }
+
+    async fn cleanup_reconciled_state(&self, process_id: &str) {
+        self.inner.cleanup_reconciled_state(process_id).await;
+    }
+
+    async fn cached_terminal_outcome(
+        &self,
+        process_id: &str,
+    ) -> Option<(TerminalOutcome, Option<DateTime<Utc>>, String)> {
+        self.inner.cached_terminal_outcome(process_id).await
+    }
+}
+
 #[tokio::test]
 async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous_slot() {
     let domain = TestDomain::new();
@@ -2922,8 +2995,8 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous
         &store,
         &[
             "ticket-inflight",
-            "ticket-cursor-ambig-1",
-            "ticket-cursor-ambig-2",
+            "ticket-agy-ambig-1",
+            "ticket-agy-ambig-2",
         ],
     );
 
@@ -2937,48 +3010,22 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous
         unsupported_checkpoint: AtomicBool::new(false),
     });
 
-    // 2) CursorCloud server whose first launch returns 200 with invalid JSON (-> AmbiguousLaunch)
-    //    and whose second launch succeeds cleanly!
-    let launch_attempt = Arc::new(AtomicUsize::new(0));
-    let attempt_clone = Arc::clone(&launch_attempt);
-    let cursor_router = Router::new().route(
-        "/v1/agents/tasks",
-        post(move || {
-            let attempt = attempt_clone.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if attempt == 0 {
-                    (StatusCode::OK, "truncated-json{{{".to_string())
-                } else {
-                    (
-                        StatusCode::OK,
-                        json!({
-                            "task_id": "cursor-recovered-sess",
-                            "deduplicated": false,
-                            "status": { "state": "running" }
-                        })
-                        .to_string(),
-                    )
-                }
-            }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, cursor_router).await;
-    });
-    let cursor_adapter = Arc::new(
-        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
-            format!("http://{addr}"),
-            RuntimeSecret::new("cur_ambig_key"),
-        ))
+    // 2) Antigravity transport whose first spawn returns AmbiguousLaunch (leaving `by_agent`
+    //    occupied) and whose second spawn succeeds cleanly!
+    let mock_transport = Arc::new(MockAcpProcessTransport::new());
+    let ambig_transport = Arc::new(AmbiguousSpawnTransport::new(mock_transport, true));
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::clone(&ambig_transport) as _,
+        )
         .unwrap(),
     );
 
     let mut registry = RuntimeRegistry::new();
     registry
         .register(gated)
-        .register(Arc::clone(&cursor_adapter) as _);
+        .register(Arc::clone(&agy_adapter) as _);
     let supervisor = Arc::new(
         ExecutionSupervisor::with_tokio_clock(
             Arc::new(registry),
@@ -3017,64 +3064,82 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous
     allow_launch_finish.notify_one();
     handle.await.unwrap().unwrap();
 
-    // Trigger CursorCloud AmbiguousLaunch -> supervisor UnknownHold holding agent & ticket locks.
-    let sub_c1 = domain.subtask("ticket-cursor-ambig-1");
-    let exec_c1 = ExecutionId::new("exec-cursor-ambig-1").unwrap();
-    let req_c1 = RuntimeLaunchRequest::new(
-        exec_c1.clone(),
+    // Trigger Antigravity AmbiguousLaunch -> supervisor UnknownHold + adapter `by_agent` occupied.
+    let sub_a1 = domain.subtask("ticket-agy-ambig-1");
+    let exec_a1 = ExecutionId::new("exec-agy-ambig-1").unwrap();
+    let req_a1 = RuntimeLaunchRequest::new(
+        exec_a1.clone(),
         domain.org_id.clone(),
         domain.goal_id.clone(),
-        sub_c1.ticket_id().clone(),
-        domain.agent_cursor.clone(),
+        sub_a1.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
         None,
-        RuntimeKind::CursorCloud,
-        "Ambiguous CursorCloud launch",
+        RuntimeKind::Antigravity,
+        "Ambiguous Antigravity launch",
     );
     assert!(matches!(
         supervisor
-            .launch_execution(&sub_c1, &domain.agent_cursor, &domain.roster, req_c1)
+            .launch_execution(&sub_a1, &domain.agent_antigravity, &domain.roster, req_a1)
             .await
             .unwrap_err(),
         SupervisorError::Runtime(RuntimeError::AmbiguousLaunch {
-            runtime: RuntimeKind::CursorCloud,
+            runtime: RuntimeKind::Antigravity,
             ..
         })
     ));
-    assert!(supervisor.is_agent_locked(&domain.agent_cursor).await);
-    assert!(supervisor.is_ticket_locked(sub_c1.ticket_id()).await);
+    assert!(supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    assert!(supervisor.is_ticket_locked(sub_a1.ticket_id()).await);
+    assert_eq!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_a1.clone())
+    );
 
-    // Manually reconcile the UnknownHold -> releases supervisor locks!
+    // Manually reconcile the UnknownHold -> releases BOTH supervisor locks AND adapter `by_agent`!
     let reconciled = supervisor
         .reconcile_unknown_hold_manually(
-            &exec_c1,
-            RuntimeKind::CursorCloud,
+            &exec_a1,
+            RuntimeKind::Antigravity,
             TerminalOutcome::Failed,
-            "verified remote runtime never created task",
+            "verified local worker never started process",
         )
         .await
         .unwrap();
     assert_eq!(reconciled.outcome(), ExecutionOutcome::Failed);
-    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
-    assert!(!supervisor.is_ticket_locked(sub_c1.ticket_id()).await);
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    assert!(!supervisor.is_ticket_locked(sub_a1.ticket_id()).await);
+    assert!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await
+            .is_none()
+    );
 
     // Subsequent launch on the same agent succeeds immediately!
-    let sub_c2 = domain.subtask("ticket-cursor-ambig-2");
-    let exec_c2 = ExecutionId::new("exec-cursor-ambig-2").unwrap();
-    let req_c2 = RuntimeLaunchRequest::new(
-        exec_c2,
+    let sub_a2 = domain.subtask("ticket-agy-ambig-2");
+    let exec_a2 = ExecutionId::new("exec-agy-ambig-2").unwrap();
+    let req_a2 = RuntimeLaunchRequest::new(
+        exec_a2.clone(),
         domain.org_id.clone(),
         domain.goal_id.clone(),
-        sub_c2.ticket_id().clone(),
-        domain.agent_cursor.clone(),
+        sub_a2.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
         None,
-        RuntimeKind::CursorCloud,
-        "Recovered CursorCloud launch",
+        RuntimeKind::Antigravity,
+        "Recovered Antigravity launch",
     );
     let receipt = supervisor
-        .launch_execution(&sub_c2, &domain.agent_cursor, &domain.roster, req_c2)
+        .launch_execution(&sub_a2, &domain.agent_antigravity, &domain.roster, req_a2)
         .await
         .unwrap();
-    assert_eq!(receipt.handle.session_id, "cursor-recovered-sess");
+    assert_eq!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_a2)
+    );
+    assert!(!receipt.handle.session_id.is_empty());
 }
 
 struct BadPidTransport {
@@ -3303,6 +3368,7 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
     domain.register_store_fixtures(&store, &["ticket-pbm-auto", "ticket-pbm-manual"]);
 
     let transport = Arc::new(MockAcpProcessTransport::new());
+    let ambig_transport = Arc::new(AmbiguousSpawnTransport::new(Arc::clone(&transport), false));
     let agy_adapter = Arc::new(
         AntigravityAdapter::new(
             AntigravityAdapterConfig {
@@ -3310,33 +3376,13 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
                 cancel_poll_interval: Duration::from_millis(10),
                 ..AntigravityAdapterConfig::default()
             },
-            Arc::clone(&transport) as _,
+            Arc::clone(&ambig_transport) as _,
         )
         .unwrap(),
     );
 
-    // CursorCloud server returning 200 invalid JSON so launch enters AmbiguousLaunch + UnknownHold.
-    let cursor_router = Router::new().route(
-        "/v1/agents/tasks",
-        post(|| async { (StatusCode::OK, "truncated-json{{{".to_string()) }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, cursor_router).await;
-    });
-    let cursor_adapter = Arc::new(
-        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
-            format!("http://{addr}"),
-            RuntimeSecret::new("cur_pbm_key"),
-        ))
-        .unwrap(),
-    );
-
     let mut registry = RuntimeRegistry::new();
-    registry
-        .register(Arc::clone(&agy_adapter) as _)
-        .register(Arc::clone(&cursor_adapter) as _);
+    registry.register(Arc::clone(&agy_adapter) as _);
     let clock = Arc::new(ManualClock::new(anchor_time()));
     let supervisor = ExecutionSupervisor::new(
         Arc::new(registry),
@@ -3461,34 +3507,41 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
     );
 
     // 2) Manual `reconcile_unknown_hold_manually`: fail DB update -> returns Err while keeping
-    //    UnknownHold AND agent/ticket locks intact so retry succeeds cleanly!
+    //    UnknownHold AND Antigravity `by_agent` slot intact so retry succeeds cleanly!
+    ambig_transport.arm_ambiguous_spawn();
     let sub_man = domain.subtask("ticket-pbm-manual");
     let exec_man = ExecutionId::new("exec-pbm-manual").unwrap();
     let _ = supervisor
         .launch_execution(
             &sub_man,
-            &domain.agent_cursor,
+            &domain.agent_antigravity,
             &domain.roster,
             RuntimeLaunchRequest::new(
                 exec_man.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
                 sub_man.ticket_id().clone(),
-                domain.agent_cursor.clone(),
+                domain.agent_antigravity.clone(),
                 None,
-                RuntimeKind::CursorCloud,
+                RuntimeKind::Antigravity,
                 "Persist-before-mutate manual reconcile",
             ),
         )
         .await
         .unwrap_err();
+    assert_eq!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_man.clone())
+    );
 
     store.fail_next_update_execution_run();
     assert!(
         supervisor
             .reconcile_unknown_hold_manually(
                 &exec_man,
-                RuntimeKind::CursorCloud,
+                RuntimeKind::Antigravity,
                 TerminalOutcome::Failed,
                 "confirmed dead externally",
             )
@@ -3503,21 +3556,33 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
             .outcome(),
         ExecutionOutcome::UnknownHold
     );
-    assert!(supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(supervisor.is_agent_locked(&domain.agent_antigravity).await);
     assert!(supervisor.is_ticket_locked(sub_man.ticket_id()).await);
+    assert_eq!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_man.clone())
+    );
 
     let rec = supervisor
         .reconcile_unknown_hold_manually(
             &exec_man,
-            RuntimeKind::CursorCloud,
+            RuntimeKind::Antigravity,
             TerminalOutcome::Failed,
             "confirmed dead externally",
         )
         .await
         .unwrap();
     assert_eq!(rec.outcome(), ExecutionOutcome::Failed);
-    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
     assert!(!supervisor.is_ticket_locked(sub_man.ticket_id()).await);
+    assert!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -3802,6 +3867,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     );
 
     let transport = Arc::new(MockAcpProcessTransport::new());
+    let ambig_transport = Arc::new(AmbiguousSpawnTransport::new(Arc::clone(&transport), false));
     let agy_adapter = Arc::new(
         AntigravityAdapter::new(
             AntigravityAdapterConfig {
@@ -3809,31 +3875,13 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
                 cancel_poll_interval: Duration::from_millis(10),
                 ..AntigravityAdapterConfig::default()
             },
-            Arc::clone(&transport) as _,
+            Arc::clone(&ambig_transport) as _,
         )
-        .unwrap(),
-    );
-    let cursor_router = Router::new().route(
-        "/v1/agents/tasks",
-        post(|| async { (StatusCode::OK, "truncated-json{{{".to_string()) }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, cursor_router).await;
-    });
-    let cursor_adapter = Arc::new(
-        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
-            format!("http://{addr}"),
-            RuntimeSecret::new("cur_r4_key"),
-        ))
         .unwrap(),
     );
 
     let mut registry = RuntimeRegistry::new();
-    registry
-        .register(Arc::clone(&agy_adapter) as _)
-        .register(Arc::clone(&cursor_adapter) as _);
+    registry.register(Arc::clone(&agy_adapter) as _);
     let clock = Arc::new(ManualClock::new(anchor_time()));
     let supervisor = ExecutionSupervisor::new(
         Arc::new(registry),
@@ -4032,23 +4080,25 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
 
     // 3) `InconsistentHoldReconciliation` self-healing (manual): AmbiguousLaunch DB write fails
-    //    leaving DB `Running` while memory is `UnknownHold` -> manual reconciliation self-heals!
+    //    leaving DB `Running` while memory is `UnknownHold` -> manual reconciliation self-heals
+    //    and releases Antigravity `by_agent` slot!
+    ambig_transport.arm_ambiguous_spawn();
     let sub_man = domain.subtask("ticket-r4-inconsistent-manual");
     let exec_man = ExecutionId::new("exec-r4-inconsistent-manual").unwrap();
     store.fail_next_update_execution_run();
     let _ = supervisor
         .launch_execution(
             &sub_man,
-            &domain.agent_cursor,
+            &domain.agent_antigravity,
             &domain.roster,
             RuntimeLaunchRequest::new(
                 exec_man.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
                 sub_man.ticket_id().clone(),
-                domain.agent_cursor.clone(),
+                domain.agent_antigravity.clone(),
                 None,
-                RuntimeKind::CursorCloud,
+                RuntimeKind::Antigravity,
                 "InconsistentHoldReconciliation manual repair",
             ),
         )
@@ -4058,10 +4108,16 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
         store.get_execution(&exec_man).unwrap().outcome(),
         ExecutionOutcome::Running
     );
+    assert_eq!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_man.clone())
+    );
     let rec_man = supervisor
         .reconcile_unknown_hold_manually(
             &exec_man,
-            RuntimeKind::CursorCloud,
+            RuntimeKind::Antigravity,
             TerminalOutcome::Failed,
             "verified externally dead",
         )
@@ -4072,32 +4128,45 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
         store.get_execution(&exec_man).unwrap().outcome(),
         ExecutionOutcome::Failed
     );
-    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
     assert!(!supervisor.is_ticket_locked(sub_man.ticket_id()).await);
+    assert!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await
+            .is_none()
+    );
 
     // 4) Committed-but-unapplied terminal DB row repair (`InvalidTransition` from already-terminal
     //    DB row): simulate DB already transitioned to `Cancelled` while in-memory is `UnknownHold`,
-    //    and verify `reconcile_unknown_hold_manually` repairs in-memory locks & releases slots!
+    //    and verify `reconcile_unknown_hold_manually` repairs in-memory locks & releases adapter slot!
+    ambig_transport.arm_ambiguous_spawn();
     let sub_td = domain.subtask("ticket-r4-terminal-drift");
     let exec_td = ExecutionId::new("exec-r4-terminal-drift").unwrap();
     let _ = supervisor
         .launch_execution(
             &sub_td,
-            &domain.agent_cursor,
+            &domain.agent_antigravity,
             &domain.roster,
             RuntimeLaunchRequest::new(
                 exec_td.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
                 sub_td.ticket_id().clone(),
-                domain.agent_cursor.clone(),
+                domain.agent_antigravity.clone(),
                 None,
-                RuntimeKind::CursorCloud,
+                RuntimeKind::Antigravity,
                 "Committed-but-unapplied terminal drift",
             ),
         )
         .await
         .unwrap_err();
+    assert_eq!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_td.clone())
+    );
     let persisted_hold = store.get_execution(&exec_td).unwrap();
     let committed_terminal = dispatch_core::ExecutionRecord::from_persisted(
         persisted_hold.execution_id().clone(),
@@ -4121,15 +4190,21 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     let repaired_td = supervisor
         .reconcile_unknown_hold_manually(
             &exec_td,
-            RuntimeKind::CursorCloud,
+            RuntimeKind::Antigravity,
             TerminalOutcome::Failed,
             "repairing committed terminal drift",
         )
         .await
         .unwrap();
     assert_eq!(repaired_td.outcome(), ExecutionOutcome::Cancelled);
-    assert!(!supervisor.is_agent_locked(&domain.agent_cursor).await);
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
     assert!(!supervisor.is_ticket_locked(sub_td.ticket_id()).await);
+    assert!(
+        agy_adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -5801,7 +5876,8 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
 // 17. Product-review hardening regression tests (final-attempt 45m soft
 //     checkpoint auto-continue, external StopControl stop_requested conflict
 //     self-healing, launch_execution pending-delta goal budget accounting,
-//     reconcile_unknown_hold_manually validation before billing, remote natural
+//     reconcile_unknown_hold_manually validation before billing, Antigravity
+//     on_session_rehydrated agent occupancy restoration, remote natural
 //     terminal stop verification, and PostgresExecutionRuntimeStore live test)
 // ---------------------------------------------------------------------------
 
@@ -6172,14 +6248,105 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
 }
 
 #[tokio::test]
-async fn product_review_remote_natural_terminal_stop() {
+async fn product_review_rehydration_restores_antigravity_agent_occupancy_and_remote_natural_terminal_stop()
+ {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
-    domain.register_store_fixtures(&store, &["ticket-pr-cursor-natural-stop"]);
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-pr-agy-rehyd-1",
+            "ticket-pr-agy-rehyd-2",
+            "ticket-pr-cursor-natural-stop",
+        ],
+    );
 
-    // Remote CursorCloud `/stop` returning `status: "completed"` maps to
-    // `RuntimeStopVerification::AlreadyTerminal { outcome: Completed }` instead of trapping
-    // in `UnknownHold` or clobbering to `Cancelled`!
+    // 1) Antigravity per-agent occupancy MUST be restored automatically by
+    //    `ExecutionSupervisor::rehydrate_from_store` via `RuntimeAdapter::on_session_rehydrated`,
+    //    rejecting a second launch for the same agent even on a brand-new `AntigravityAdapter`!
+    let agy_before = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::new(MockAcpProcessTransport::new()),
+        )
+        .unwrap(),
+    );
+    let mut reg_before = RuntimeRegistry::new();
+    reg_before.register(Arc::clone(&agy_before) as _);
+    let sup_before = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(reg_before),
+        Arc::clone(&store) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_a1 = domain.subtask("ticket-pr-agy-rehyd-1");
+    let exec_a1 = ExecutionId::new("exec-pr-agy-rehyd-1").unwrap();
+    sup_before
+        .launch_execution(
+            &sub_a1,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_a1.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_a1.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Antigravity active session before restart",
+            ),
+        )
+        .await
+        .unwrap();
+    drop(sup_before);
+    drop(agy_before);
+
+    // Fresh coordinator + fresh AntigravityAdapter pointing at the same store.
+    let agy_after = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::new(MockAcpProcessTransport::new()),
+        )
+        .unwrap(),
+    );
+    let mut reg_after = RuntimeRegistry::new();
+    reg_after.register(Arc::clone(&agy_after) as _);
+    let sup_after = ExecutionSupervisor::with_tokio_clock(
+        Arc::new(reg_after),
+        Arc::clone(&store) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
+    assert_eq!(
+        agy_after
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await,
+        Some(exec_a1.clone())
+    );
+
+    // Direct adapter launch for the same agent MUST fail closed with `AgentOccupied`!
+    let second_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-pr-agy-rehyd-2").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-pr-agy-rehyd-2").unwrap(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Second Antigravity run on already-occupied agent after restart",
+    );
+    assert!(matches!(
+        agy_after.launch(second_req).await.unwrap_err(),
+        RuntimeError::AgentOccupied { ref agent_id, ref held_by }
+            if agent_id == &domain.agent_antigravity && held_by == &exec_a1
+    ));
+
+    // 2) Remote CursorCloud `/stop` returning `status: "completed"` maps to
+    //    `RuntimeStopVerification::AlreadyTerminal { outcome: Completed }` instead of trapping
+    //    in `UnknownHold` or clobbering to `Cancelled`!
     let cursor_router = Router::new()
         .route(
             "/v1/agents/tasks",

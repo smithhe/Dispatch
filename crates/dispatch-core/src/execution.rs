@@ -1272,8 +1272,8 @@ impl ExecutionLocks {
     }
 
     /// Resolves the agent authoritatively from `roster`, validates same-organization binding,
-    /// active status, mandatory host binding, hierarchy consistency, active stop controls, and
-    /// ownership lock availability before acquiring agent, ticket, and shared-host locks.
+    /// active status, hierarchy consistency, active stop controls, and ownership lock availability
+    /// before acquiring agent and ticket locks.
     ///
     /// Side-effect-free on error: if this method returns `Err(...)`, no lock table,
     /// `ticket_goals`, `ticket_parents`, or existing execution record is mutated. Callers that
@@ -1505,7 +1505,7 @@ impl ExecutionLocks {
     }
 
     /// Confirms a terminal outcome (`Completed`, `Failed`, or `Cancelled`) for a `Running` or
-    /// `Cancelling` execution, releasing its agent, ticket, and shared-host locks.
+    /// `Cancelling` execution, releasing its agent and ticket locks.
     ///
     /// Executions in `UnknownHold` are rejected here and must go through [`Self::reconcile_hold`].
     pub fn finish(

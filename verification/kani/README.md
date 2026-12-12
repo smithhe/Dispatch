@@ -68,7 +68,8 @@ Total: **26 `#[kani::proof]` harnesses**, **5,960 CBMC property checks** (all PA
 | Bounded kernel | `review_gate` | `verify_per_reviewer_quorum_deduplication` | `5` | 351 | `6.38s` |
 | Bounded kernel | `review_gate` | `verify_same_sha_revert_stays_locked` | `5` | 415 | `2.28s` |
 | Bounded kernel | `review_gate` | `verify_rc_on_b_revert_to_a_recovers_without_deadlock` | `5` | 429 | `8.32s` |
-| Bounded kernel | `review_gate` | `verify_symbolic_sticky_rc_clearing_and_policy_equivalence` | `5` | 517 | `20.37s` |
+| Bounded kernel | `review_gate` | `verify_symbolic_sticky_rc_clearing_and_policy_equivalence` | `5` | 517 | `28.78s` |
+| Bounded kernel | `review_gate` | `verify_dismissed_review_never_resurrects_superseded_approval` | `5` | 391 | `4.59s` |
 
 ## Invariants Verified
 
