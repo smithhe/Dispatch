@@ -25,6 +25,11 @@ pub use types::*;
 /// Maximum allowed raw payload size accepted on `POST /api/v1/worker/tasks/{ticket_id}/artifacts` (1 MiB).
 pub const MAX_WORKER_ARTIFACT_BODY_BYTES: usize = 1024 * 1024;
 
+/// Uniform conflict message returned for cross-org, unbound, or wrong-ticket PR review gates so
+/// callers cannot distinguish cross-org PR registration from same-org ticket binding conflicts.
+pub(super) const REVIEW_GATE_CONFLICT_MSG: &str =
+    "pull request review gate is unavailable or bound to a different ticket";
+
 /// Secret-free errors produced by worker API handlers and [`WorkerService`].
 #[derive(Debug, Error)]
 pub enum WorkerError {

@@ -24,7 +24,7 @@ use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactR
 use super::backend::{ActiveExecutionSnapshot, WorkerBackend, WorkerProgressEntry};
 use super::types::*;
 use super::validation::*;
-use super::{MAX_WORKER_ARTIFACT_BODY_BYTES, WorkerError};
+use super::{MAX_WORKER_ARTIFACT_BODY_BYTES, REVIEW_GATE_CONFLICT_MSG, WorkerError};
 
 /// Core orchestration service backing `/api/v1/worker/tasks/{ticket_id}/*`.
 #[derive(Clone)]
@@ -707,9 +707,7 @@ impl WorkerService {
         let (gate, created, head_advanced) = match existing {
             Some(stored) => {
                 if stored.ticket_id.as_ref() != Some(&ticket.id) {
-                    return Err(WorkerError::Conflict(
-                        "pull request review gate is unbound or bound to a different ticket",
-                    ));
+                    return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
                 }
                 let (updated, changed) = self
                     .backend

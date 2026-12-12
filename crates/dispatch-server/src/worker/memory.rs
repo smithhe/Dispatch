@@ -1,6 +1,6 @@
 //! In-memory [`WorkerBackend`] implementation for local development and integration tests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use async_trait::async_trait;
@@ -18,10 +18,39 @@ use crate::db::{
     PersistedStopControls, TicketRecord,
 };
 
-use super::WorkerError;
 use super::backend::{
     ActiveExecutionSnapshot, StoredReviewGate, WorkerBackend, WorkerProgressEntry,
 };
+use super::{REVIEW_GATE_CONFLICT_MSG, WorkerError};
+
+/// Maximum number of progress `idempotency_key` entries retained per organization in memory.
+const MAX_PROGRESS_IDEMPOTENCY_KEYS_PER_ORG: usize = 4_096;
+
+#[derive(Default)]
+struct OrgProgressIdempotency {
+    keys: HashSet<(TicketId, String)>,
+    order: VecDeque<(TicketId, String)>,
+}
+
+impl OrgProgressIdempotency {
+    fn contains(&self, ticket_id: &TicketId, key: &str) -> bool {
+        self.keys.contains(&(ticket_id.clone(), key.to_string()))
+    }
+
+    fn insert(&mut self, ticket_id: TicketId, key: String) {
+        let item = (ticket_id, key);
+        if self.keys.contains(&item) {
+            return;
+        }
+        while self.order.len() >= MAX_PROGRESS_IDEMPOTENCY_KEYS_PER_ORG {
+            if let Some(evicted) = self.order.pop_front() {
+                self.keys.remove(&evicted);
+            }
+        }
+        self.keys.insert(item.clone());
+        self.order.push_back(item);
+    }
+}
 
 #[derive(Default)]
 struct MemoryState {
@@ -37,7 +66,7 @@ struct MemoryState {
     decision_cards: HashMap<(OrgId, DecisionCardId), DecisionCard>,
     pending_questions: HashMap<(OrgId, String), PendingQuestionRecord>,
     progress_entries: Vec<WorkerProgressEntry>,
-    progress_idempotency_keys: HashSet<(OrgId, Option<ExecutionId>, TicketId, String)>,
+    progress_idempotency: HashMap<OrgId, OrgProgressIdempotency>,
     artifacts: HashMap<(OrgId, String), ArtifactReference>,
     review_gates: HashMap<(RepoIdentifier, i64), (OrgId, Option<TicketId>, ReviewGate)>,
 }
@@ -443,19 +472,16 @@ impl WorkerBackend for InMemoryWorkerBackend {
         entry: WorkerProgressEntry,
     ) -> Result<GoalUsage, WorkerError> {
         let mut guard = self.inner.write().await;
-        if let Some(ref key) = entry.idempotency_key {
-            let dedupe_key = (
-                org_id.clone(),
-                entry.execution_id.clone(),
-                entry.ticket_id.clone(),
-                key.clone(),
-            );
-            if guard.progress_idempotency_keys.contains(&dedupe_key) {
-                let Some(goal) = guard.goals.get(&(org_id.clone(), goal_id.clone())) else {
-                    return Err(WorkerError::NotFound);
-                };
-                return Ok(goal.usage);
-            }
+        if let Some(ref key) = entry.idempotency_key
+            && guard
+                .progress_idempotency
+                .get(org_id)
+                .is_some_and(|bucket| bucket.contains(&entry.ticket_id, key))
+        {
+            let Some(goal) = guard.goals.get(&(org_id.clone(), goal_id.clone())) else {
+                return Err(WorkerError::NotFound);
+            };
+            return Ok(goal.usage);
         }
         let Some(goal) = guard.goals.get_mut(&(org_id.clone(), goal_id.clone())) else {
             return Err(WorkerError::NotFound);
@@ -480,12 +506,11 @@ impl WorkerBackend for InMemoryWorkerBackend {
                 .saturating_add(entry.elapsed_secs_delta);
         }
         if let Some(ref key) = entry.idempotency_key {
-            guard.progress_idempotency_keys.insert((
-                org_id.clone(),
-                entry.execution_id.clone(),
-                entry.ticket_id.clone(),
-                key.clone(),
-            ));
+            guard
+                .progress_idempotency
+                .entry(org_id.clone())
+                .or_default()
+                .insert(entry.ticket_id.clone(), key.clone());
         }
         guard.progress_entries.push(entry);
         Ok(updated_usage)
@@ -633,9 +658,7 @@ impl WorkerBackend for InMemoryWorkerBackend {
             return Ok(None);
         };
         if gate_org != org_id {
-            return Err(WorkerError::Conflict(
-                "pull request review gate is unavailable or bound to a different ticket",
-            ));
+            return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
         }
         Ok(Some(StoredReviewGate {
             gate: gate.clone(),
@@ -652,7 +675,7 @@ impl WorkerBackend for InMemoryWorkerBackend {
         let mut guard = self.inner.write().await;
         let key = (gate.pr().repository().clone(), gate.pr().number());
         if guard.review_gates.contains_key(&key) {
-            return Err(WorkerError::Conflict("review gate already exists"));
+            return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
         }
         guard
             .review_gates
@@ -673,14 +696,10 @@ impl WorkerBackend for InMemoryWorkerBackend {
             return Err(WorkerError::NotFound);
         };
         if gate_org != org_id {
-            return Err(WorkerError::Conflict(
-                "pull request review gate is unavailable or bound to a different ticket",
-            ));
+            return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
         }
         if bound_ticket.as_ref() != Some(ticket_id) {
-            return Err(WorkerError::Conflict(
-                "pull request review gate is unbound or bound to a different ticket",
-            ));
+            return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
         }
         let changed = gate
             .advance_head(new_head_sha)

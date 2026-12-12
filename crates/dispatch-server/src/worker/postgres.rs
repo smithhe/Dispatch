@@ -2,7 +2,8 @@
 //! multi-table transactions.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -13,7 +14,7 @@ use dispatch_core::{
     TargetEnvironment, TicketId,
 };
 use sqlx::Row;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock, futures::OwnedNotified};
 
 use crate::db::{
     ArtifactReference, DbError, GoalRecord, PendingQuestionRecord, PersistedStopControls,
@@ -22,83 +23,248 @@ use crate::db::{
     review_verdict_from_str, stop_scope_from_str, ticket_kind_to_str,
 };
 
-use super::WorkerError;
 use super::backend::{
     ActiveExecutionSnapshot, StoredReviewGate, WorkerBackend, WorkerProgressEntry,
 };
+use super::{REVIEW_GATE_CONFLICT_MSG, WorkerError};
 
 /// Entry count threshold at which [`PostgresWorkerBackend`] sweeps completed executions from
 /// [`ReportedElapsedCache`] against PostgreSQL `execution_runs`.
 const REPORTED_ELAPSED_PRUNE_THRESHOLD: usize = 4_096;
 
-/// Maximum number of recent progress `idempotency_key` values retained per active execution.
-const MAX_IDEMPOTENCY_KEYS_PER_EXECUTION: usize = 256;
+/// Maximum number of committed progress `idempotency_key` values retained per organization.
+const MAX_PROGRESS_IDEMPOTENCY_KEYS_PER_ORG: usize = 4_096;
 
-/// Maximum number of recent progress `idempotency_key` values retained for ticket-only heartbeats
-/// (when no `execution_id` is active).
-const MAX_TICKET_IDEMPOTENCY_KEYS: usize = 1_024;
-
-#[derive(Debug)]
-struct BoundedKeyRing<K> {
-    set: HashSet<K>,
-    order: VecDeque<K>,
-}
-
-impl<K> Default for BoundedKeyRing<K> {
-    fn default() -> Self {
-        Self {
-            set: HashSet::new(),
-            order: VecDeque::new(),
-        }
-    }
-}
-
-impl<K: Eq + std::hash::Hash + Clone> BoundedKeyRing<K> {
-    fn is_empty(&self) -> bool {
-        self.set.is_empty()
-    }
-
-    /// Inserts `key` if absent, returning `true` when newly inserted or `false` on duplicate.
-    fn insert(&mut self, key: K, max_len: usize) -> bool {
-        if self.set.contains(&key) {
-            return false;
-        }
-        if max_len == 0 {
-            return true;
-        }
-        while self.order.len() >= max_len {
-            if let Some(evicted) = self.order.pop_front() {
-                self.set.remove(&evicted);
-            }
-        }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
-        true
-    }
-
-    fn remove(&mut self, key: &K) {
-        if self.set.remove(key)
-            && let Some(pos) = self.order.iter().position(|existing| existing == key)
-        {
-            self.order.remove(pos);
-        }
-    }
+#[derive(Debug, Clone)]
+enum IdempotencyEntry {
+    InFlight(Arc<Notify>),
+    Committed(GoalUsage),
 }
 
 #[derive(Debug, Default)]
-struct ExecutionProgressState {
-    elapsed_secs: i64,
-    idempotency_keys: BoundedKeyRing<String>,
+struct OrgIdempotencyBucket {
+    entries: HashMap<(TicketId, String), IdempotencyEntry>,
+    committed_order: VecDeque<(TicketId, String)>,
 }
 
-/// In-process cache tracking cumulative worker-reported elapsed seconds and bounded heartbeat
-/// `idempotency_key` deduplication sets per active execution so execution guardrails stay aligned
-/// with [`super::InMemoryWorkerBackend`] without growing unboundedly as executions complete and
-/// without ever evicting live active executions.
+enum IdempotencyAcquire {
+    Acquired(IdempotencyGuard),
+    AlreadyCommitted(GoalUsage),
+    WaitForInFlight(Pin<Box<OwnedNotified>>),
+}
+
+/// Synchronous, tenant-partitioned, cancellation-safe progress idempotency coordinator.
+///
+/// Keys are scoped uniformly by `(OrgId, TicketId, idempotency_key)` and decoupled from
+/// [`ReportedElapsedCache`] so execution completion or `execution_id` transitions
+/// (`Some(exec_id)` -> `None`) never break replay deduplication, and one tenant cannot evict
+/// another tenant's keys.
+///
+/// Protected by a synchronous [`std::sync::Mutex`] that is never held across `.await` points so
+/// [`IdempotencyGuard::drop`] can release `InFlight` ownership and wake waiting duplicates
+/// deterministically even when an async request future is cancelled or panicked mid-await.
+#[derive(Debug)]
+struct ProgressIdempotencyStore {
+    buckets: Mutex<HashMap<OrgId, OrgIdempotencyBucket>>,
+    max_keys_per_org: usize,
+}
+
+impl Default for ProgressIdempotencyStore {
+    fn default() -> Self {
+        Self::with_max_keys_per_org(MAX_PROGRESS_IDEMPOTENCY_KEYS_PER_ORG)
+    }
+}
+
+impl ProgressIdempotencyStore {
+    fn with_max_keys_per_org(max_keys_per_org: usize) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            max_keys_per_org: max_keys_per_org.max(1),
+        }
+    }
+
+    fn try_acquire(
+        self: &Arc<Self>,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        key: &str,
+    ) -> IdempotencyAcquire {
+        let mut guard = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let bucket = guard.entry(org_id.clone()).or_default();
+        let entry_key = (ticket_id.clone(), key.to_string());
+        match bucket.entries.get(&entry_key) {
+            Some(IdempotencyEntry::Committed(usage)) => {
+                IdempotencyAcquire::AlreadyCommitted(*usage)
+            }
+            Some(IdempotencyEntry::InFlight(notify)) => {
+                // Register waiter interest via `enable()` BEFORE dropping the mutex so a leader
+                // finishing `commit()` or `Drop` cannot race ahead with a lost wakeup.
+                let mut notified = Box::pin(Arc::clone(notify).notified_owned());
+                notified.as_mut().enable();
+                IdempotencyAcquire::WaitForInFlight(notified)
+            }
+            None => {
+                let notify = Arc::new(Notify::new());
+                bucket
+                    .entries
+                    .insert(entry_key, IdempotencyEntry::InFlight(Arc::clone(&notify)));
+                IdempotencyAcquire::Acquired(IdempotencyGuard {
+                    store: Arc::clone(self),
+                    org_id: org_id.clone(),
+                    ticket_id: ticket_id.clone(),
+                    key: key.to_string(),
+                    notify,
+                    committed: false,
+                })
+            }
+        }
+    }
+
+    async fn acquire_or_wait(
+        self: &Arc<Self>,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        key: &str,
+    ) -> Result<IdempotencyGuard, GoalUsage> {
+        loop {
+            match self.try_acquire(org_id, ticket_id, key) {
+                IdempotencyAcquire::Acquired(guard) => return Ok(guard),
+                IdempotencyAcquire::AlreadyCommitted(usage) => return Err(usage),
+                IdempotencyAcquire::WaitForInFlight(notified) => {
+                    notified.await;
+                }
+            }
+        }
+    }
+
+    fn finish_commit(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        key: &str,
+        expected_notify: &Arc<Notify>,
+        usage: GoalUsage,
+    ) {
+        let notify_to_wake = {
+            let mut guard = self
+                .buckets
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let entry_key = (ticket_id.clone(), key.to_string());
+            let mut to_wake = None;
+            if let Some(bucket) = guard.get_mut(org_id) {
+                let matches_owner = matches!(
+                    bucket.entries.get(&entry_key),
+                    Some(IdempotencyEntry::InFlight(existing))
+                        if Arc::ptr_eq(existing, expected_notify)
+                );
+                if matches_owner {
+                    if let Some(IdempotencyEntry::InFlight(notify)) = bucket
+                        .entries
+                        .insert(entry_key.clone(), IdempotencyEntry::Committed(usage))
+                    {
+                        to_wake = Some(notify);
+                    }
+                    bucket.committed_order.push_back(entry_key);
+                    while bucket.committed_order.len() > self.max_keys_per_org {
+                        if let Some(evicted) = bucket.committed_order.pop_front()
+                            && matches!(
+                                bucket.entries.get(&evicted),
+                                Some(IdempotencyEntry::Committed(_))
+                            )
+                        {
+                            bucket.entries.remove(&evicted);
+                        }
+                    }
+                }
+            }
+            to_wake
+        };
+        if let Some(notify) = notify_to_wake {
+            notify.notify_waiters();
+        }
+    }
+
+    fn abort_in_flight(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        key: &str,
+        expected_notify: &Arc<Notify>,
+    ) {
+        let notify_to_wake = {
+            let mut guard = self
+                .buckets
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let entry_key = (ticket_id.clone(), key.to_string());
+            let mut to_wake = None;
+            if let Some(bucket) = guard.get_mut(org_id) {
+                let matches_owner = matches!(
+                    bucket.entries.get(&entry_key),
+                    Some(IdempotencyEntry::InFlight(existing))
+                        if Arc::ptr_eq(existing, expected_notify)
+                );
+                if matches_owner
+                    && let Some(IdempotencyEntry::InFlight(notify)) =
+                        bucket.entries.remove(&entry_key)
+                {
+                    to_wake = Some(notify);
+                }
+            }
+            to_wake
+        };
+        if let Some(notify) = notify_to_wake {
+            notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII guard for an in-flight heartbeat `idempotency_key`.
+///
+/// Dropping the guard without calling [`Self::commit`] (due to error, panic, or async task
+/// cancellation) synchronously removes the `InFlight` entry and wakes any waiting duplicate
+/// callers so a retry can claim ownership cleanly.
+struct IdempotencyGuard {
+    store: Arc<ProgressIdempotencyStore>,
+    org_id: OrgId,
+    ticket_id: TicketId,
+    key: String,
+    notify: Arc<Notify>,
+    committed: bool,
+}
+
+impl IdempotencyGuard {
+    fn commit(mut self, usage: GoalUsage) {
+        self.committed = true;
+        self.store.finish_commit(
+            &self.org_id,
+            &self.ticket_id,
+            &self.key,
+            &self.notify,
+            usage,
+        );
+    }
+}
+
+impl Drop for IdempotencyGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.store
+                .abort_in_flight(&self.org_id, &self.ticket_id, &self.key, &self.notify);
+        }
+    }
+}
+
+/// In-process cache tracking cumulative worker-reported elapsed seconds per active execution so
+/// execution guardrails stay aligned with [`super::InMemoryWorkerBackend`] without growing
+/// unboundedly as executions complete and without ever evicting live active executions.
 #[derive(Debug)]
 struct ReportedElapsedCache {
-    entries: HashMap<(OrgId, ExecutionId), ExecutionProgressState>,
-    ticket_idempotency_keys: BoundedKeyRing<(OrgId, TicketId, String)>,
+    entries: HashMap<(OrgId, ExecutionId), i64>,
     next_prune_at: usize,
 }
 
@@ -106,7 +272,6 @@ impl Default for ReportedElapsedCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
-            ticket_idempotency_keys: BoundedKeyRing::default(),
             next_prune_at: REPORTED_ELAPSED_PRUNE_THRESHOLD,
         }
     }
@@ -116,63 +281,12 @@ impl ReportedElapsedCache {
     fn get(&self, org_id: &OrgId, execution_id: &ExecutionId) -> i64 {
         self.entries
             .get(&(org_id.clone(), execution_id.clone()))
-            .map(|state| state.elapsed_secs)
+            .copied()
             .unwrap_or(0)
     }
 
     fn remove(&mut self, org_id: &OrgId, execution_id: &ExecutionId) {
         self.entries.remove(&(org_id.clone(), execution_id.clone()));
-    }
-
-    /// Reserves an optional heartbeat `idempotency_key` prior to mutating PostgreSQL.
-    /// Returns `false` if the key was already recorded (duplicate replay).
-    fn reserve_idempotency_key(
-        &mut self,
-        org_id: &OrgId,
-        execution_id: Option<&ExecutionId>,
-        ticket_id: &TicketId,
-        key: &str,
-    ) -> bool {
-        if let Some(exec_id) = execution_id {
-            let state = self
-                .entries
-                .entry((org_id.clone(), exec_id.clone()))
-                .or_default();
-            state
-                .idempotency_keys
-                .insert(key.to_string(), MAX_IDEMPOTENCY_KEYS_PER_EXECUTION)
-        } else {
-            self.ticket_idempotency_keys.insert(
-                (org_id.clone(), ticket_id.clone(), key.to_string()),
-                MAX_TICKET_IDEMPOTENCY_KEYS,
-            )
-        }
-    }
-
-    /// Releases a previously reserved `idempotency_key` if the PostgreSQL transaction failed
-    /// before commit so a subsequent retry is not suppressed.
-    fn rollback_idempotency_key(
-        &mut self,
-        org_id: &OrgId,
-        execution_id: Option<&ExecutionId>,
-        ticket_id: &TicketId,
-        key: &str,
-    ) {
-        if let Some(exec_id) = execution_id {
-            let entry_key = (org_id.clone(), exec_id.clone());
-            if let Some(state) = self.entries.get_mut(&entry_key) {
-                state.idempotency_keys.remove(&key.to_string());
-                if state.elapsed_secs == 0 && state.idempotency_keys.is_empty() {
-                    self.entries.remove(&entry_key);
-                }
-            }
-        } else {
-            self.ticket_idempotency_keys.remove(&(
-                org_id.clone(),
-                ticket_id.clone(),
-                key.to_string(),
-            ));
-        }
     }
 
     fn record_delta(
@@ -182,10 +296,11 @@ impl ReportedElapsedCache {
         delta_secs: i64,
         prune_threshold: usize,
     ) -> Option<Vec<(OrgId, ExecutionId)>> {
-        if delta_secs > 0 {
-            let state = self.entries.entry((org_id, execution_id)).or_default();
-            state.elapsed_secs = state.elapsed_secs.saturating_add(delta_secs);
+        if delta_secs <= 0 {
+            return None;
         }
+        let counter = self.entries.entry((org_id, execution_id)).or_insert(0);
+        *counter = counter.saturating_add(delta_secs);
         if self.entries.len() >= self.next_prune_at {
             // Bump threshold temporarily while a DB sweep is in flight so concurrent heartbeats
             // do not stampede PostgreSQL with duplicate prune queries.
@@ -229,6 +344,7 @@ impl ReportedElapsedCache {
 pub struct PostgresWorkerBackend {
     repos: Repositories,
     reported_elapsed: Arc<RwLock<ReportedElapsedCache>>,
+    progress_idempotency: Arc<ProgressIdempotencyStore>,
 }
 
 impl PostgresWorkerBackend {
@@ -236,6 +352,7 @@ impl PostgresWorkerBackend {
         Self {
             repos,
             reported_elapsed: Arc::new(RwLock::new(ReportedElapsedCache::default())),
+            progress_idempotency: Arc::new(ProgressIdempotencyStore::default()),
         }
     }
 
@@ -490,139 +607,129 @@ impl WorkerBackend for PostgresWorkerBackend {
         goal_id: &GoalId,
         entry: WorkerProgressEntry,
     ) -> Result<GoalUsage, WorkerError> {
-        if let Some(ref idempotency_key) = entry.idempotency_key {
-            let is_new = self.reported_elapsed.write().await.reserve_idempotency_key(
-                org_id,
-                entry.execution_id.as_ref(),
-                &entry.ticket_id,
-                idempotency_key,
-            );
-            if !is_new {
-                let row = sqlx::query(
-                    r#"
-                    SELECT active_secs, attempts, review_rounds
-                    FROM goals
-                    WHERE org_id = $1 AND id = $2
-                    "#,
-                )
-                .bind(org_id.as_str())
-                .bind(goal_id.as_str())
-                .fetch_optional(self.repos.pool())
+        let idempotency_guard = if let Some(ref idempotency_key) = entry.idempotency_key {
+            match self
+                .progress_idempotency
+                .acquire_or_wait(org_id, &entry.ticket_id, idempotency_key)
                 .await
-                .map_err(|err| map_db_error(DbError::from(err)))?
-                .ok_or(WorkerError::NotFound)?;
+            {
+                Ok(guard) => Some(guard),
+                Err(_committed_usage) => {
+                    // Leader has already committed; load fresh post-commit `GoalUsage` so we
+                    // never return stale pre-commit `active_secs` or miss subsequent increments.
+                    let row = sqlx::query(
+                        r#"
+                        SELECT active_secs, attempts, review_rounds
+                        FROM goals
+                        WHERE org_id = $1 AND id = $2
+                        "#,
+                    )
+                    .bind(org_id.as_str())
+                    .bind(goal_id.as_str())
+                    .fetch_optional(self.repos.pool())
+                    .await
+                    .map_err(|err| map_db_error(DbError::from(err)))?
+                    .ok_or(WorkerError::NotFound)?;
 
-                return Ok(GoalUsage {
-                    active_secs: row
-                        .try_get("active_secs")
-                        .map_err(|err| map_db_error(DbError::from(err)))?,
-                    attempts: row
-                        .try_get("attempts")
-                        .map_err(|err| map_db_error(DbError::from(err)))?,
-                    review_rounds: row
-                        .try_get("review_rounds")
-                        .map_err(|err| map_db_error(DbError::from(err)))?,
-                });
+                    return Ok(GoalUsage {
+                        active_secs: row
+                            .try_get("active_secs")
+                            .map_err(|err| map_db_error(DbError::from(err)))?,
+                        attempts: row
+                            .try_get("attempts")
+                            .map_err(|err| map_db_error(DbError::from(err)))?,
+                        review_rounds: row
+                            .try_get("review_rounds")
+                            .map_err(|err| map_db_error(DbError::from(err)))?,
+                    });
+                }
             }
-        }
+        } else {
+            None
+        };
 
-        let tx_result: Result<(GoalUsage, bool), WorkerError> = async {
-            let mut tx = self
-                .repos
-                .pool()
-                .begin()
-                .await
-                .map_err(|err| map_db_error(DbError::from(err)))?;
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|err| map_db_error(DbError::from(err)))?;
 
-            // Lock and update `goals` BEFORE `execution_runs` to match the global
-            // `goals -> tickets -> execution_runs` lock hierarchy in `WorkRepository`
-            // (`set_goal_stop` / `set_ticket_stop`) and prevent AB-BA deadlocks (`40P01`).
-            let row = sqlx::query(
+        // Lock and update `goals` BEFORE `execution_runs` to match the global
+        // `goals -> tickets -> execution_runs` lock hierarchy in `WorkRepository`
+        // (`set_goal_stop` / `set_ticket_stop`) and prevent AB-BA deadlocks (`40P01`).
+        let row = sqlx::query(
+            r#"
+            UPDATE goals
+            SET
+                active_secs = active_secs + $3,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            RETURNING active_secs, attempts, review_rounds
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(goal_id.as_str())
+        .bind(entry.elapsed_secs_delta)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(map_write_error(err)))?
+        .ok_or(WorkerError::NotFound)?;
+
+        let usage = GoalUsage {
+            active_secs: row
+                .try_get("active_secs")
+                .map_err(|err| map_db_error(DbError::from(err)))?,
+            attempts: row
+                .try_get("attempts")
+                .map_err(|err| map_db_error(DbError::from(err)))?,
+            review_rounds: row
+                .try_get("review_rounds")
+                .map_err(|err| map_db_error(DbError::from(err)))?,
+        };
+
+        let mut execution_still_active = false;
+        if let Some(ref execution_id) = entry.execution_id {
+            let outcome_row = sqlx::query(
                 r#"
-                UPDATE goals
-                SET
-                    active_secs = active_secs + $3,
-                    updated_at = NOW()
+                UPDATE execution_runs
+                SET updated_at = $3
                 WHERE org_id = $1 AND id = $2
-                RETURNING active_secs, attempts, review_rounds
+                RETURNING outcome
                 "#,
             )
             .bind(org_id.as_str())
-            .bind(goal_id.as_str())
-            .bind(entry.elapsed_secs_delta)
+            .bind(execution_id.as_str())
+            .bind(entry.recorded_at)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|err| map_db_error(map_write_error(err)))?
-            .ok_or(WorkerError::NotFound)?;
-
-            let usage = GoalUsage {
-                active_secs: row
-                    .try_get("active_secs")
-                    .map_err(|err| map_db_error(DbError::from(err)))?,
-                attempts: row
-                    .try_get("attempts")
-                    .map_err(|err| map_db_error(DbError::from(err)))?,
-                review_rounds: row
-                    .try_get("review_rounds")
-                    .map_err(|err| map_db_error(DbError::from(err)))?,
-            };
-
-            let mut execution_still_active = false;
-            if let Some(ref execution_id) = entry.execution_id {
-                let outcome_row = sqlx::query(
-                    r#"
-                    UPDATE execution_runs
-                    SET updated_at = $3
-                    WHERE org_id = $1 AND id = $2
-                    RETURNING outcome
-                    "#,
-                )
-                .bind(org_id.as_str())
-                .bind(execution_id.as_str())
-                .bind(entry.recorded_at)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|err| map_db_error(map_write_error(err)))?;
-                if let Some(row) = outcome_row {
-                    let outcome: String = row
-                        .try_get("outcome")
-                        .map_err(|err| map_db_error(DbError::from(err)))?;
-                    execution_still_active =
-                        matches!(outcome.as_str(), "running" | "cancelling" | "unknown_hold");
-                }
+            .map_err(|err| map_db_error(map_write_error(err)))?;
+            if let Some(row) = outcome_row {
+                let outcome: String = row
+                    .try_get("outcome")
+                    .map_err(|err| map_db_error(DbError::from(err)))?;
+                execution_still_active =
+                    matches!(outcome.as_str(), "running" | "cancelling" | "unknown_hold");
             }
-
-            tx.commit()
-                .await
-                .map_err(|err| map_db_error(DbError::from(err)))?;
-            Ok((usage, execution_still_active))
         }
-        .await;
 
-        let (usage, execution_still_active) = match tx_result {
-            Ok(result) => result,
-            Err(err) => {
-                if let Some(ref idempotency_key) = entry.idempotency_key {
-                    self.reported_elapsed
-                        .write()
-                        .await
-                        .rollback_idempotency_key(
-                            org_id,
-                            entry.execution_id.as_ref(),
-                            &entry.ticket_id,
-                            idempotency_key,
-                        );
-                }
-                return Err(err);
-            }
-        };
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+
+        // Transition `InFlight -> Committed` and wake any waiting duplicates strictly AFTER
+        // PostgreSQL commit succeeds. If any earlier step returned `Err` or this future was
+        // cancelled/dropped mid-await, `IdempotencyGuard::drop` releases `InFlight` synchronously.
+        if let Some(guard) = idempotency_guard {
+            guard.commit(usage);
+        }
 
         let prune_candidates = if let Some(ref execution_id) = entry.execution_id {
             let mut guard = self.reported_elapsed.write().await;
             if !execution_still_active {
                 guard.remove(org_id, execution_id);
                 None
-            } else if entry.elapsed_secs_delta > 0 || entry.idempotency_key.is_some() {
+            } else if entry.elapsed_secs_delta > 0 {
                 guard.record_delta(
                     org_id.clone(),
                     execution_id.clone(),
@@ -1036,9 +1143,7 @@ impl WorkerBackend for PostgresWorkerBackend {
         )
         .map_err(|_| WorkerError::Internal)?;
         if &stored_org != org_id {
-            return Err(WorkerError::Conflict(
-                "pull request review gate is unavailable or bound to a different ticket",
-            ));
+            return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
         }
         let ticket_id = owner_row
             .try_get::<Option<String>, _>("ticket_id")
@@ -1118,17 +1223,13 @@ impl WorkerBackend for PostgresWorkerBackend {
             .try_get("org_id")
             .map_err(|err| map_db_error(DbError::from(err)))?;
         if stored_org != org_id.as_str() {
-            return Err(WorkerError::Conflict(
-                "pull request review gate is unavailable or bound to a different ticket",
-            ));
+            return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
         }
         let stored_ticket: Option<String> = row
             .try_get("ticket_id")
             .map_err(|err| map_db_error(DbError::from(err)))?;
         if stored_ticket.as_deref() != Some(ticket_id.as_str()) {
-            return Err(WorkerError::Conflict(
-                "pull request review gate is unbound or bound to a different ticket",
-            ));
+            return Err(WorkerError::Conflict(REVIEW_GATE_CONFLICT_MSG));
         }
 
         let mut gate = hydrate_review_gate_in_tx(&mut tx, &row, pr)
@@ -1441,26 +1542,13 @@ mod tests {
     fn reported_elapsed_cache_prunes_completed_without_evicting_active_or_concurrent_entries() {
         let mut cache = ReportedElapsedCache {
             entries: HashMap::new(),
-            ticket_idempotency_keys: BoundedKeyRing::default(),
             next_prune_at: 2,
         };
         let org_a = OrgId::new("org_a").expect("valid org id");
         let org_b = OrgId::new("org_b").expect("valid org id");
-        let ticket_a = TicketId::new("tkt_a").expect("valid ticket id");
         let live_hard_ceiling = ExecutionId::new("exe_live_ceiling").expect("valid exec id");
         let completed = ExecutionId::new("exe_completed").expect("valid exec id");
         let concurrent_new = ExecutionId::new("exe_concurrent_new").expect("valid exec id");
-
-        assert!(cache.reserve_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-1"));
-        assert!(!cache.reserve_idempotency_key(
-            &org_a,
-            Some(&live_hard_ceiling),
-            &ticket_a,
-            "hb-1"
-        ));
-        assert!(cache.reserve_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-2"));
-        cache.rollback_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-2");
-        assert!(cache.reserve_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-2"));
 
         assert!(
             cache
@@ -1484,20 +1572,85 @@ mod tests {
 
         let removed = cache.prune_inactive(&checked, &active, 2);
         assert_eq!(removed, 1);
-        // Live run (even though untouched since hitting hard ceiling) is preserved along with its keys.
         assert_eq!(cache.get(&org_a, &live_hard_ceiling), 7_500);
-        assert!(!cache.reserve_idempotency_key(
-            &org_a,
-            Some(&live_hard_ceiling),
-            &ticket_a,
-            "hb-1"
-        ));
-        // Completed run from another org is reclaimed.
         assert_eq!(cache.get(&org_b, &completed), 0);
-        // Concurrently inserted run not in the checked snapshot is preserved.
         assert_eq!(cache.get(&org_a, &concurrent_new), 30);
 
         cache.remove(&org_a, &concurrent_new);
         assert_eq!(cache.get(&org_a, &concurrent_new), 0);
+    }
+
+    #[tokio::test]
+    async fn progress_idempotency_store_releases_on_drop_and_waits_for_in_flight_commit() {
+        let store = Arc::new(ProgressIdempotencyStore::with_max_keys_per_org(2));
+        let org_a = OrgId::new("org_a").expect("valid org id");
+        let org_b = OrgId::new("org_b").expect("valid org id");
+        let ticket_a = TicketId::new("tkt_a").expect("valid ticket id");
+        let ticket_b = TicketId::new("tkt_b").expect("valid ticket id");
+
+        // (a) Dropping/cancelling an in-flight guard wakes waiters and lets a retry claim ownership.
+        let leader_guard = store
+            .acquire_or_wait(&org_a, &ticket_a, "hb-cancel")
+            .await
+            .expect("initial acquire must succeed");
+
+        let waiter_store = Arc::clone(&store);
+        let waiter_org = org_a.clone();
+        let waiter_ticket = ticket_a.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_store
+                .acquire_or_wait(&waiter_org, &waiter_ticket, "hb-cancel")
+                .await
+        });
+        tokio::task::yield_now().await;
+        // Simulate cancellation of the leader future by dropping the guard without committing.
+        drop(leader_guard);
+
+        let retry_guard = waiter
+            .await
+            .expect("waiter task joined")
+            .expect("retry must acquire ownership after leader cancellation");
+        let committed_usage = GoalUsage {
+            active_secs: 75,
+            attempts: 1,
+            review_rounds: 0,
+        };
+        retry_guard.commit(committed_usage);
+
+        // (b) Concurrent duplicate awaits in-flight leader until commit and receives committed usage.
+        let leader_guard = store
+            .acquire_or_wait(&org_a, &ticket_a, "hb-concurrent")
+            .await
+            .expect("leader acquires concurrent key");
+        let dup_store = Arc::clone(&store);
+        let dup_org = org_a.clone();
+        let dup_ticket = ticket_a.clone();
+        let dup = tokio::spawn(async move {
+            dup_store
+                .acquire_or_wait(&dup_org, &dup_ticket, "hb-concurrent")
+                .await
+        });
+        tokio::task::yield_now().await;
+        let expected_usage = GoalUsage {
+            active_secs: 120,
+            attempts: 1,
+            review_rounds: 0,
+        };
+        leader_guard.commit(expected_usage);
+        let dup_outcome = dup.await.expect("dup task joined");
+        assert!(matches!(dup_outcome, Err(usage) if usage == expected_usage));
+
+        // (c) Tenant partitioning: noisy org_b filling its ring never evicts org_a's keys.
+        for i in 0..4 {
+            let g = store
+                .acquire_or_wait(&org_b, &ticket_b, &format!("noisy-{i}"))
+                .await
+                .expect("org_b key acquired");
+            g.commit(GoalUsage::default());
+        }
+        assert!(matches!(
+            store.acquire_or_wait(&org_a, &ticket_a, "hb-cancel").await,
+            Err(usage) if usage == committed_usage
+        ));
     }
 }

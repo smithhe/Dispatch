@@ -544,6 +544,55 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     assert_eq!(replay["goal_usage"]["active_secs"], 145);
     assert_eq!(replay["directives"]["should_stop"], false);
 
+    // Retrying the same idempotency_key after the active execution completes (Some(exec_id) -> None)
+    // still deduplicates on (org_id, ticket_id, idempotency_key) without double-counting.
+    let completed_exec = ExecutionRecord::from_persisted(
+        h.execution_id.clone(),
+        h.org_id.clone(),
+        h.goal_id.clone(),
+        h.ticket_id.clone(),
+        Vec::new(),
+        h.worker_id.clone(),
+        None,
+        ExecutionOutcome::Completed,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    h.backend.seed_execution(completed_exec, Utc::now()).await;
+    let (status, post_exec_replay) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "Retry after execution completed",
+            "elapsed_secs_delta": 25,
+            "idempotency_key": "hb-req-001"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(post_exec_replay["goal_usage"]["active_secs"], 145);
+
+    // Restore running execution for subsequent stop-directive assertions.
+    let running_exec = ExecutionRecord::from_persisted(
+        h.execution_id.clone(),
+        h.org_id.clone(),
+        h.goal_id.clone(),
+        h.ticket_id.clone(),
+        Vec::new(),
+        h.worker_id.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    h.backend.seed_execution(running_exec, Utc::now()).await;
+
     // Invalid idempotency_key (blank / whitespace) rejected with 400.
     let (status, _) = send_json(
         &h.app,
@@ -1038,6 +1087,10 @@ async fn pull_request_endpoint_validates_policy_scope_and_advances_review_gate_g
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "conflict");
+    assert_eq!(
+        body["message"],
+        "pull request review gate is unavailable or bound to a different ticket"
+    );
 }
 
 #[test]
@@ -1245,6 +1298,49 @@ async fn council_round_1_hardening_regression_checks() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "conflict");
+    let unbound_conflict_msg = body["message"].as_str().unwrap().to_string();
+    assert_eq!(
+        unbound_conflict_msg,
+        "pull request review gate is unavailable or bound to a different ticket"
+    );
+
+    // Cross-org PR gate conflict returns the exact same generic message (no cross-org oracle).
+    let cross_org_pr = PullRequestRef::new(
+        RepoIdentifier::parse("example-org/dispatch-demo").unwrap(),
+        60,
+    )
+    .unwrap();
+    let cross_org_gate = ReviewGate::new(
+        cross_org_pr,
+        "worker:other_agent",
+        sha1.clone(),
+        ReviewPolicy::default(),
+    )
+    .unwrap();
+    h.backend
+        .seed_review_gate(
+            OrgId::new("org_foreign").unwrap(),
+            Some(TicketId::new("tkt_foreign").unwrap()),
+            cross_org_gate,
+        )
+        .await;
+    let (status, cross_org_body) = send_json(
+        &h.app,
+        Method::POST,
+        &pr_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 60,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/60"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(cross_org_body["error"], "conflict");
+    assert_eq!(cross_org_body["message"], unbound_conflict_msg);
 
     // 4. Gate with 1 active approval + 1 ChangesRequested reports accurate active_approvals == 1.
     let mixed_pr = PullRequestRef::new(

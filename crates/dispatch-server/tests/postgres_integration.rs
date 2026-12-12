@@ -3641,7 +3641,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
             .await
             .unwrap();
         assert_eq!(replay_usage.active_secs, first_usage.active_secs);
-        pg_worker_backend
+        let done_usage = pg_worker_backend
             .record_progress(
                 &org_a,
                 &race_goal_id,
@@ -3652,7 +3652,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
                     note: "run about to complete".into(),
                     elapsed_secs_delta: 30,
                     percent_complete: Some(100),
-                    idempotency_key: None,
+                    idempotency_key: Some("pg-done-hb-1".into()),
                     recorded_at: now,
                 },
             )
@@ -3694,6 +3694,148 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
             .unwrap()
             .expect("live execution still active");
         assert_eq!(active_snap.reported_elapsed_secs, 45);
+
+        // Retrying the same idempotency_key AFTER execution completion and ReportedElapsedCache
+        // pruning (Some(done_exec_id) -> None) still deduplicates without double-counting.
+        let post_completion_replay = pg_worker_backend
+            .record_progress(
+                &org_a,
+                &race_goal_id,
+                WorkerProgressEntry {
+                    ticket_id: race_parent_id.clone(),
+                    execution_id: None,
+                    agent_id: peer_a.clone(),
+                    note: "retry after execution completed".into(),
+                    elapsed_secs_delta: 30,
+                    percent_complete: Some(100),
+                    idempotency_key: Some("pg-done-hb-1".into()),
+                    recorded_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_completion_replay.active_secs, done_usage.active_secs);
+
+        // 5d. Cancellation safety: aborting an in-flight `record_progress` future blocked on
+        //     `goals` releases `InFlight` via RAII Drop so a retry applies the delta cleanly.
+        let mut lock_tx = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM goals WHERE org_id = $1 AND id = $2 FOR UPDATE")
+            .bind(org_a.as_str())
+            .bind(race_goal_id.as_str())
+            .fetch_one(&mut *lock_tx)
+            .await
+            .unwrap();
+
+        let cancel_backend = pg_worker_backend.clone();
+        let cancel_org = org_a.clone();
+        let cancel_goal = race_goal_id.clone();
+        let cancel_ticket = race_parent_id.clone();
+        let cancel_agent = peer_a.clone();
+        let cancelled_task = tokio::spawn(async move {
+            cancel_backend
+                .record_progress(
+                    &cancel_org,
+                    &cancel_goal,
+                    WorkerProgressEntry {
+                        ticket_id: cancel_ticket,
+                        execution_id: None,
+                        agent_id: cancel_agent,
+                        note: "cancelled in-flight heartbeat".into(),
+                        elapsed_secs_delta: 50,
+                        percent_complete: None,
+                        idempotency_key: Some("pg-cancel-1".into()),
+                        recorded_at: now,
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancelled_task.abort();
+        let _ = cancelled_task.await;
+        lock_tx.rollback().await.unwrap();
+
+        let retry_after_cancel = pg_worker_backend
+            .record_progress(
+                &org_a,
+                &race_goal_id,
+                WorkerProgressEntry {
+                    ticket_id: race_parent_id.clone(),
+                    execution_id: None,
+                    agent_id: peer_a.clone(),
+                    note: "retry after cancelled leader".into(),
+                    elapsed_secs_delta: 50,
+                    percent_complete: None,
+                    idempotency_key: Some("pg-cancel-1".into()),
+                    recorded_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_after_cancel.active_secs, done_usage.active_secs + 50);
+
+        // 5e. Concurrent duplicate key awaits leader commit and never observes pre-commit usage.
+        let mut lock_tx2 = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM goals WHERE org_id = $1 AND id = $2 FOR UPDATE")
+            .bind(org_a.as_str())
+            .bind(race_goal_id.as_str())
+            .fetch_one(&mut *lock_tx2)
+            .await
+            .unwrap();
+
+        let expected_after_concurrent = retry_after_cancel.active_secs + 40;
+        let b1 = pg_worker_backend.clone();
+        let b2 = pg_worker_backend.clone();
+        let o1 = org_a.clone();
+        let o2 = org_a.clone();
+        let g1 = race_goal_id.clone();
+        let g2 = race_goal_id.clone();
+        let t1 = race_parent_id.clone();
+        let t2 = race_parent_id.clone();
+        let a1 = peer_a.clone();
+        let a2 = peer_a.clone();
+
+        let leader = tokio::spawn(async move {
+            b1.record_progress(
+                &o1,
+                &g1,
+                WorkerProgressEntry {
+                    ticket_id: t1,
+                    execution_id: None,
+                    agent_id: a1,
+                    note: "concurrent leader".into(),
+                    elapsed_secs_delta: 40,
+                    percent_complete: None,
+                    idempotency_key: Some("pg-concurrent-1".into()),
+                    recorded_at: now,
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let follower = tokio::spawn(async move {
+            b2.record_progress(
+                &o2,
+                &g2,
+                WorkerProgressEntry {
+                    ticket_id: t2,
+                    execution_id: None,
+                    agent_id: a2,
+                    note: "concurrent follower".into(),
+                    elapsed_secs_delta: 40,
+                    percent_complete: None,
+                    idempotency_key: Some("pg-concurrent-1".into()),
+                    recorded_at: now,
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        lock_tx2.rollback().await.unwrap();
+
+        let leader_usage = leader.await.unwrap().unwrap();
+        let follower_usage = follower.await.unwrap().unwrap();
+        assert_eq!(leader_usage.active_secs, expected_after_concurrent);
+        assert_eq!(follower_usage.active_secs, expected_after_concurrent);
     }
 
     // 6. Artifact upload redacts secrets and persists `artifact_references`.
