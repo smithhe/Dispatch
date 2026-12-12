@@ -1285,46 +1285,72 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         Some(false) => {
                             // Re-check whether the process group finished exiting between
                             // `try_wait`/`kill -0` and `kill -TERM` so natural exits are
-                            // preserved immediately.
-                            if let Ok(Some(status)) = child.try_wait()
-                                && signal_process_group(pgid, "0") == Some(false)
-                            {
-                                let already_cancelled =
-                                    entry.cancel_requested.load(Ordering::SeqCst);
-                                let (tombstone_label, outcome) = if already_cancelled {
-                                    ("exited_cancelled", TerminalOutcome::Cancelled)
-                                } else if status.success() {
-                                    ("exited_success", TerminalOutcome::Completed)
-                                } else {
-                                    ("exited_failure", TerminalOutcome::Failed)
-                                };
-                                if let Some(ref dir) = state_dir {
-                                    mark_process_state_exited(
-                                        &state_file_lock,
-                                        dir,
-                                        &pid,
-                                        tombstone_label,
-                                        clock.now_utc(),
-                                    );
+                            // preserved immediately, while propagating probe errors as
+                            // `ProbeFailed` instead of escalating to `force_kill`.
+                            match child.try_wait() {
+                                Ok(Some(status)) => match signal_process_group(pgid, "0") {
+                                    Some(false) => {
+                                        let already_cancelled =
+                                            entry.cancel_requested.load(Ordering::SeqCst);
+                                        let (tombstone_label, outcome) = if already_cancelled {
+                                            ("exited_cancelled", TerminalOutcome::Cancelled)
+                                        } else if status.success() {
+                                            ("exited_success", TerminalOutcome::Completed)
+                                        } else {
+                                            ("exited_failure", TerminalOutcome::Failed)
+                                        };
+                                        if let Some(ref dir) = state_dir {
+                                            mark_process_state_exited(
+                                                &state_file_lock,
+                                                dir,
+                                                &pid,
+                                                tombstone_label,
+                                                clock.now_utc(),
+                                            );
+                                        }
+                                        drop(child);
+                                        entry.close_stdin();
+                                        transport_map
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(&pid);
+                                        return Ok(GracefulCancelResult::AlreadyExited {
+                                            outcome: Some(outcome),
+                                            detail: Some(format!("exited with {status}")),
+                                        });
+                                    }
+                                    Some(true) => {
+                                        // Descendants remain alive: leave `cancel_requested`
+                                        // untouched (any natural exit during the grace loop stays
+                                        // `AlreadyTerminal`) and escalate via `Signalled`.
+                                        drop(child);
+                                        return Ok(GracefulCancelResult::Signalled);
+                                    }
+                                    None => {
+                                        drop(child);
+                                        return Ok(GracefulCancelResult::ProbeFailed {
+                                            reason: format!(
+                                                "failed to verify process group {pgid} exit for `{pid}`"
+                                            ),
+                                        });
+                                    }
+                                },
+                                Ok(None) => {
+                                    // Leader remains alive (e.g., changed PGID, `EPERM`, or
+                                    // non-Unix stub): leave `cancel_requested` untouched (any
+                                    // natural exit during the grace loop stays `AlreadyTerminal`),
+                                    // and return `Signalled` so `AntigravityAdapter::cancel` can
+                                    // escalate to `force_kill` (`child.kill()`).
+                                    drop(child);
+                                    return Ok(GracefulCancelResult::Signalled);
                                 }
-                                drop(child);
-                                entry.close_stdin();
-                                transport_map
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&pid);
-                                return Ok(GracefulCancelResult::AlreadyExited {
-                                    outcome: Some(outcome),
-                                    detail: Some(format!("exited with {status}")),
-                                });
+                                Err(err) => {
+                                    drop(child);
+                                    return Ok(GracefulCancelResult::ProbeFailed {
+                                        reason: format!("try_wait failed: {err}"),
+                                    });
+                                }
                             }
-                            // Leader or descendants remain alive (e.g., changed PGID, `EPERM`, or
-                            // non-Unix stub): leave `cancel_requested` untouched (any natural exit
-                            // during the grace loop stays `AlreadyTerminal`), and return
-                            // `Signalled` so `AntigravityAdapter::cancel` can escalate to
-                            // `force_kill` (`child.kill()`).
-                            drop(child);
-                            return Ok(GracefulCancelResult::Signalled);
                         }
                         None => {
                             drop(child);
