@@ -9,6 +9,7 @@ pub mod linear_subscriptions;
 pub mod linear_sync;
 pub mod openapi;
 pub mod storage;
+pub mod worker;
 
 use std::sync::Arc;
 
@@ -28,35 +29,58 @@ use utoipa::ToSchema;
 
 use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
+use crate::storage::ArtifactStore;
+use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub auth: AuthService,
     pub db: Option<Repositories>,
+    pub worker: WorkerService,
+}
+
+fn init_artifact_store(config: &ServerConfig) -> Option<Arc<ArtifactStore>> {
+    match ArtifactStore::from_config(&config.object_store) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                backend = ?config.object_store.backend,
+                "failed to initialize artifact store; worker artifact uploads will return 503"
+            );
+            None
+        }
+    }
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         let config = Arc::new(config);
         let auth = AuthService::in_memory(Arc::clone(&config));
+        let artifacts = init_artifact_store(&config);
+        let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
         Self {
             config,
             auth,
             db: None,
+            worker,
         }
     }
 
     pub fn with_auth(config: Arc<ServerConfig>, auth: AuthService) -> Self {
+        let artifacts = init_artifact_store(&config);
+        let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
         Self {
             config,
             auth,
             db: None,
+            worker,
         }
     }
 
     /// Constructs [`AppState`] backed by a PostgreSQL [`sqlx::PgPool`], wiring
-    /// [`PostgresSessionStore`] and [`PostgresWorkerTokenStore`] into [`AuthService`].
+    /// [`PostgresSessionStore`], [`PostgresWorkerTokenStore`], and [`PostgresWorkerBackend`].
     pub fn with_postgres(config: Arc<ServerConfig>, pool: sqlx::PgPool) -> Self {
         let repos = Repositories::new(pool.clone());
         let auth = AuthService::new(
@@ -66,11 +90,31 @@ impl AppState {
             AuthPolicy::default(),
             system_clock(),
         );
+        let artifacts = init_artifact_store(&config);
+        let worker = WorkerService::new(
+            Arc::new(PostgresWorkerBackend::new(repos.clone())),
+            artifacts,
+        );
         Self {
             config,
             auth,
             db: Some(repos),
+            worker,
         }
+    }
+
+    /// Replaces the worker persistence backend while keeping the configured artifact store.
+    pub fn with_worker_backend(mut self, backend: Arc<dyn WorkerBackend>) -> Self {
+        let artifacts = self.worker.artifacts().cloned();
+        self.worker = WorkerService::new(backend, artifacts);
+        self
+    }
+
+    /// Replaces the artifact store used by worker artifact uploads.
+    pub fn with_artifact_store(mut self, artifacts: Arc<ArtifactStore>) -> Self {
+        let backend = Arc::clone(self.worker.backend());
+        self.worker = WorkerService::new(backend, Some(artifacts));
+        self
     }
 }
 
@@ -141,6 +185,41 @@ define_api_routes!(
         auth::handlers::revoke_worker_token
     ),
     (get, "/api/v1/worker/me", auth::handlers::worker_me),
+    (
+        get,
+        "/api/v1/worker/tasks/{ticket_id}/context",
+        worker::handlers::get_task_context
+    ),
+    (
+        post,
+        "/api/v1/worker/tasks/{ticket_id}/progress",
+        worker::handlers::report_progress
+    ),
+    (
+        post,
+        "/api/v1/worker/tasks/{ticket_id}/questions",
+        worker::handlers::ask_question
+    ),
+    (
+        post,
+        "/api/v1/worker/tasks/{ticket_id}/consultations",
+        worker::handlers::consult_agent
+    ),
+    (
+        post,
+        "/api/v1/worker/tasks/{ticket_id}/child-tickets",
+        worker::handlers::create_child_ticket
+    ),
+    (
+        post,
+        "/api/v1/worker/tasks/{ticket_id}/artifacts",
+        worker::handlers::upload_artifact
+    ),
+    (
+        post,
+        "/api/v1/worker/tasks/{ticket_id}/pull-requests",
+        worker::handlers::report_pull_request
+    ),
 );
 
 /// Builds the Axum router, failing closed if any configured CORS web origin is invalid.

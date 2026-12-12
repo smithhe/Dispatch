@@ -1,0 +1,667 @@
+//! In-memory [`WorkerBackend`] implementation for local development and integration tests.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use dispatch_core::{
+    Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionRecord, GitCommitSha,
+    GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy,
+    PullRequestRef, RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, SubtaskScope,
+    Team, TicketId,
+};
+use tokio::sync::RwLock;
+
+use crate::db::{
+    ArtifactReference, GoalRecord, PendingQuestionRecord, PendingQuestionStatus,
+    PersistedStopControls, TicketRecord,
+};
+
+use super::WorkerError;
+use super::backend::{
+    ActiveExecutionSnapshot, StoredReviewGate, WorkerBackend, WorkerProgressEntry,
+};
+
+#[derive(Default)]
+struct MemoryState {
+    roster: OrgRoster,
+    project_policies: HashMap<(OrgId, ProjectId), ProjectPolicy>,
+    goals: HashMap<(OrgId, GoalId), GoalRecord>,
+    goal_scopes: HashMap<(OrgId, GoalId), GoalScope>,
+    tickets: HashMap<(OrgId, TicketId), TicketRecord>,
+    subtask_scopes: HashMap<(OrgId, TicketId), SubtaskScope>,
+    executions: HashMap<(OrgId, ExecutionId), ActiveExecutionSnapshot>,
+    goal_stops: HashMap<(OrgId, GoalId), StopControl>,
+    ticket_stops: HashMap<(OrgId, TicketId), StopControl>,
+    decision_cards: HashMap<(OrgId, DecisionCardId), DecisionCard>,
+    pending_questions: HashMap<(OrgId, String), PendingQuestionRecord>,
+    progress_entries: Vec<WorkerProgressEntry>,
+    artifacts: HashMap<(OrgId, String), ArtifactReference>,
+    review_gates: HashMap<(RepoIdentifier, i64), (OrgId, Option<TicketId>, ReviewGate)>,
+}
+
+/// Reference in-memory [`WorkerBackend`] used by `AppState::new` and offline test harnesses.
+#[derive(Default)]
+pub struct InMemoryWorkerBackend {
+    inner: RwLock<MemoryState>,
+}
+
+impl fmt::Debug for InMemoryWorkerBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryWorkerBackend")
+            .finish_non_exhaustive()
+    }
+}
+
+impl InMemoryWorkerBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn seed_organization(&self, org: Organization) -> Result<(), RosterError> {
+        self.inner.write().await.roster.register_organization(org)
+    }
+
+    pub async fn seed_team(&self, team: Team) -> Result<(), RosterError> {
+        self.inner.write().await.roster.register_team(team)
+    }
+
+    pub async fn seed_agent(&self, agent: Agent) -> Result<(), RosterError> {
+        self.inner.write().await.roster.register_agent(agent)
+    }
+
+    pub async fn seed_project_policy(&self, policy: ProjectPolicy) {
+        self.inner
+            .write()
+            .await
+            .project_policies
+            .insert((policy.org_id.clone(), policy.project_id.clone()), policy);
+    }
+
+    pub async fn seed_goal(&self, goal: GoalRecord) {
+        self.inner
+            .write()
+            .await
+            .goals
+            .insert((goal.org_id.clone(), goal.id.clone()), goal);
+    }
+
+    pub async fn seed_goal_scope(&self, scope: GoalScope) {
+        self.inner
+            .write()
+            .await
+            .goal_scopes
+            .insert((scope.org_id().clone(), scope.goal_id().clone()), scope);
+    }
+
+    pub async fn seed_ticket(&self, ticket: TicketRecord) {
+        self.inner
+            .write()
+            .await
+            .tickets
+            .insert((ticket.org_id.clone(), ticket.id.clone()), ticket);
+    }
+
+    pub async fn seed_subtask_scope(&self, scope: SubtaskScope) {
+        self.inner
+            .write()
+            .await
+            .subtask_scopes
+            .insert((scope.org_id().clone(), scope.ticket_id().clone()), scope);
+    }
+
+    pub async fn seed_execution(&self, record: ExecutionRecord, started_at: DateTime<Utc>) {
+        let key = (record.org_id().clone(), record.execution_id().clone());
+        self.inner.write().await.executions.insert(
+            key,
+            ActiveExecutionSnapshot {
+                record,
+                started_at,
+                reported_elapsed_secs: 0,
+            },
+        );
+    }
+
+    pub async fn set_goal_stop(
+        &self,
+        org_id: OrgId,
+        goal_id: GoalId,
+        control: StopControl,
+    ) -> Result<(), WorkerError> {
+        if control.scope() != StopScope::Goal {
+            return Err(WorkerError::BadRequest("expected goal stop scope"));
+        }
+        self.inner
+            .write()
+            .await
+            .goal_stops
+            .insert((org_id, goal_id), control);
+        Ok(())
+    }
+
+    pub async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> bool {
+        self.inner
+            .write()
+            .await
+            .goal_stops
+            .remove(&(org_id.clone(), goal_id.clone()))
+            .is_some()
+    }
+
+    pub async fn set_ticket_stop(
+        &self,
+        org_id: OrgId,
+        ticket_id: TicketId,
+        control: StopControl,
+    ) -> Result<(), WorkerError> {
+        if control.scope() != StopScope::Ticket {
+            return Err(WorkerError::BadRequest("expected ticket stop scope"));
+        }
+        self.inner
+            .write()
+            .await
+            .ticket_stops
+            .insert((org_id, ticket_id), control);
+        Ok(())
+    }
+
+    pub async fn clear_ticket_stop(&self, org_id: &OrgId, ticket_id: &TicketId) -> bool {
+        self.inner
+            .write()
+            .await
+            .ticket_stops
+            .remove(&(org_id.clone(), ticket_id.clone()))
+            .is_some()
+    }
+
+    /// Test/inspection helper returning all recorded progress entries.
+    pub async fn progress_entries(&self) -> Vec<WorkerProgressEntry> {
+        self.inner.read().await.progress_entries.clone()
+    }
+
+    /// Test/inspection helper returning persisted decision cards for an organization.
+    pub async fn decision_cards(&self, org_id: &OrgId) -> Vec<DecisionCard> {
+        self.inner
+            .read()
+            .await
+            .decision_cards
+            .iter()
+            .filter(|((oid, _), _)| oid == org_id)
+            .map(|(_, card)| card.clone())
+            .collect()
+    }
+
+    /// Test/inspection helper seeding a review gate with an explicit optional ticket binding.
+    pub async fn seed_review_gate(
+        &self,
+        org_id: OrgId,
+        ticket_id: Option<TicketId>,
+        gate: ReviewGate,
+    ) {
+        let key = (gate.pr().repository().clone(), gate.pr().number());
+        self.inner
+            .write()
+            .await
+            .review_gates
+            .insert(key, (org_id, ticket_id, gate));
+    }
+
+    /// Test/inspection helper returning persisted artifact references for an organization.
+    pub async fn artifact_references(&self, org_id: &OrgId) -> Vec<ArtifactReference> {
+        self.inner
+            .read()
+            .await
+            .artifacts
+            .iter()
+            .filter(|((oid, _), _)| oid == org_id)
+            .map(|(_, art)| art.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl WorkerBackend for InMemoryWorkerBackend {
+    async fn get_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<Agent>, WorkerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .roster
+            .agent(agent_id)
+            .filter(|agent| agent.org_id() == org_id)
+            .cloned())
+    }
+
+    async fn load_org_roster(&self, org_id: &OrgId) -> Result<OrgRoster, WorkerError> {
+        let guard = self.inner.read().await;
+        let Some(org) = guard.roster.organization(org_id).cloned() else {
+            return Err(WorkerError::NotFound);
+        };
+        let mut scoped = OrgRoster::new();
+        scoped
+            .register_organization(org)
+            .map_err(|_| WorkerError::Internal)?;
+
+        let mut seen_teams = std::collections::BTreeSet::new();
+        let mut agents_in_org = Vec::new();
+        for agent in guard.roster.agents() {
+            if agent.org_id() == org_id {
+                if seen_teams.insert(agent.team_id().clone())
+                    && let Some(team) = guard.roster.team(agent.team_id())
+                {
+                    scoped
+                        .register_team(team.clone())
+                        .map_err(|_| WorkerError::Internal)?;
+                }
+                agents_in_org.push(agent.clone());
+            }
+        }
+
+        // Insert agents without manager links first so ordering never fails, then attach managers.
+        let mut pending_managers = Vec::new();
+        for agent in agents_in_org {
+            let id = agent.id().clone();
+            let manager = agent.reports_to().cloned();
+            let base = match agent.host_id() {
+                Some(host) => Agent::new_with_host(
+                    agent.id().clone(),
+                    agent.org_id().clone(),
+                    agent.team_id().clone(),
+                    agent.name(),
+                    agent.role(),
+                    agent.runtime(),
+                    host.clone(),
+                ),
+                None => Agent::new(
+                    agent.id().clone(),
+                    agent.org_id().clone(),
+                    agent.team_id().clone(),
+                    agent.name(),
+                    agent.role(),
+                    agent.runtime(),
+                ),
+            }
+            .map_err(|_| WorkerError::Internal)?
+            .with_credentials(agent.credential_grants().iter().cloned())
+            .with_permissions(agent.execution_permissions().iter().copied())
+            .with_status(agent.status());
+
+            scoped
+                .register_agent(base)
+                .map_err(|_| WorkerError::Internal)?;
+            if let Some(mgr) = manager {
+                pending_managers.push((id, mgr));
+            }
+        }
+        for (agent_id, manager_id) in pending_managers {
+            scoped
+                .set_manager(&agent_id, Some(manager_id))
+                .map_err(|_| WorkerError::Internal)?;
+        }
+        Ok(scoped)
+    }
+
+    async fn get_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Option<TicketRecord>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .tickets
+            .get(&(org_id.clone(), ticket_id.clone()))
+            .cloned())
+    }
+
+    async fn get_goal(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<Option<GoalRecord>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .goals
+            .get(&(org_id.clone(), goal_id.clone()))
+            .cloned())
+    }
+
+    async fn get_project_policy(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectPolicy>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .project_policies
+            .get(&(org_id.clone(), project_id.clone()))
+            .cloned())
+    }
+
+    async fn get_goal_scope(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<Option<GoalScope>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .goal_scopes
+            .get(&(org_id.clone(), goal_id.clone()))
+            .cloned())
+    }
+
+    async fn get_subtask_scope(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Option<SubtaskScope>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .subtask_scopes
+            .get(&(org_id.clone(), ticket_id.clone()))
+            .cloned())
+    }
+
+    async fn get_active_execution_for_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Option<ActiveExecutionSnapshot>, WorkerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .executions
+            .values()
+            .find(|snap| {
+                snap.record.org_id() == org_id
+                    && snap.record.ticket_id() == ticket_id
+                    && snap.record.outcome().holds_ownership_lock()
+            })
+            .cloned())
+    }
+
+    async fn list_stop_controls(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<PersistedStopControls, WorkerError> {
+        let guard = self.inner.read().await;
+        let mut goals: Vec<_> = guard
+            .goal_stops
+            .iter()
+            .filter(|((oid, _), _)| oid == org_id)
+            .map(|((_, gid), ctrl)| (gid.clone(), ctrl.clone()))
+            .collect();
+        goals.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut tickets: Vec<_> = guard
+            .ticket_stops
+            .iter()
+            .filter(|((oid, _), _)| oid == org_id)
+            .map(|((_, tid), ctrl)| (tid.clone(), ctrl.clone()))
+            .collect();
+        tickets.sort_by(|a, b| a.0.cmp(&b.0));
+
+        Ok(PersistedStopControls { goals, tickets })
+    }
+
+    async fn list_pending_questions_for_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Vec<PendingQuestionRecord>, WorkerError> {
+        let guard = self.inner.read().await;
+        let mut items: Vec<_> = guard
+            .pending_questions
+            .values()
+            .filter(|q| {
+                &q.org_id == org_id
+                    && q.ticket_id.as_ref() == Some(ticket_id)
+                    && q.status == PendingQuestionStatus::Pending
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        Ok(items)
+    }
+
+    async fn record_progress(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+        entry: WorkerProgressEntry,
+    ) -> Result<GoalUsage, WorkerError> {
+        let mut guard = self.inner.write().await;
+        let Some(goal) = guard.goals.get_mut(&(org_id.clone(), goal_id.clone())) else {
+            return Err(WorkerError::NotFound);
+        };
+        if entry.elapsed_secs_delta > 0 {
+            goal.usage.active_secs = goal
+                .usage
+                .active_secs
+                .checked_add(entry.elapsed_secs_delta)
+                .ok_or(WorkerError::BadRequest(
+                    "elapsed_secs_delta overflows goal usage",
+                ))?;
+            goal.updated_at = entry.recorded_at;
+        }
+        let updated_usage = goal.usage;
+
+        if let Some(ref exec_id) = entry.execution_id
+            && let Some(snap) = guard.executions.get_mut(&(org_id.clone(), exec_id.clone()))
+        {
+            snap.reported_elapsed_secs = snap
+                .reported_elapsed_secs
+                .saturating_add(entry.elapsed_secs_delta);
+        }
+        guard.progress_entries.push(entry);
+        Ok(updated_usage)
+    }
+
+    async fn create_decision_card_and_question(
+        &self,
+        card: &DecisionCard,
+        question: &PendingQuestionRecord,
+    ) -> Result<(), WorkerError> {
+        let mut guard = self.inner.write().await;
+        let card_key = (card.org_id().clone(), card.id().clone());
+        let q_key = (question.org_id.clone(), question.id.clone());
+        if guard.decision_cards.contains_key(&card_key)
+            || guard.pending_questions.contains_key(&q_key)
+        {
+            return Err(WorkerError::Conflict("duplicate decision card or question"));
+        }
+        guard.decision_cards.insert(card_key, card.clone());
+        guard.pending_questions.insert(q_key, question.clone());
+        Ok(())
+    }
+
+    async fn create_child_ticket(
+        &self,
+        ticket: &TicketRecord,
+        parent_subtask_scope_to_materialize: Option<&SubtaskScope>,
+        child_subtask_scope: Option<&SubtaskScope>,
+    ) -> Result<(), WorkerError> {
+        let mut guard = self.inner.write().await;
+        let key = (ticket.org_id.clone(), ticket.id.clone());
+        if guard.tickets.contains_key(&key) {
+            return Err(WorkerError::Conflict("child ticket already exists"));
+        }
+
+        // Re-validate goal and parent narrowing under the write lock and never overwrite an
+        // existing parent scope (mirroring PostgreSQL `FOR SHARE` + `ON CONFLICT DO NOTHING`).
+        if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
+            let goal_key = (ticket.org_id.clone(), ticket.goal_id.clone());
+            let authoritative_goal =
+                guard
+                    .goal_scopes
+                    .get(&goal_key)
+                    .ok_or(WorkerError::ScopeViolation(
+                        "goal scope does not exist for child ticket",
+                    ))?;
+            if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+                parent_scope
+                    .scope()
+                    .validate_narrowing(authoritative_goal.scope())
+                    .map_err(|_| {
+                        WorkerError::ScopeViolation(
+                            "parent subtask scope widens beyond authoritative goal scope",
+                        )
+                    })?;
+            }
+            if let Some(child_scope) = child_subtask_scope {
+                child_scope
+                    .scope()
+                    .validate_narrowing(authoritative_goal.scope())
+                    .map_err(|_| {
+                        WorkerError::ScopeViolation(
+                            "child ticket scope widens beyond authoritative goal scope",
+                        )
+                    })?;
+                if let Some(parent_id) = ticket.parent_ticket_id.as_ref() {
+                    let parent_key = (ticket.org_id.clone(), parent_id.clone());
+                    if let Some(existing_parent) = guard.subtask_scopes.get(&parent_key) {
+                        existing_parent
+                            .scope()
+                            .validate_narrowing(authoritative_goal.scope())
+                            .map_err(|_| {
+                                WorkerError::ScopeViolation(
+                                    "authoritative parent subtask scope widens beyond goal scope",
+                                )
+                            })?;
+                        child_scope
+                            .validate_against_parent(existing_parent)
+                            .map_err(|_| {
+                                WorkerError::ScopeViolation(
+                                    "child ticket scope widens beyond authoritative parent subtask scope",
+                                )
+                            })?;
+                    } else if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+                        child_scope
+                            .validate_against_parent(parent_scope)
+                            .map_err(|_| {
+                                WorkerError::ScopeViolation(
+                                    "child ticket scope widens beyond parent scope",
+                                )
+                            })?;
+                    } else {
+                        return Err(WorkerError::ScopeViolation(
+                            "authoritative parent subtask scope not found",
+                        ));
+                    }
+                }
+            }
+        }
+
+        guard.tickets.insert(key, ticket.clone());
+        if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+            let parent_key = (
+                parent_scope.org_id().clone(),
+                parent_scope.ticket_id().clone(),
+            );
+            guard
+                .subtask_scopes
+                .entry(parent_key)
+                .or_insert_with(|| parent_scope.clone());
+        }
+        if let Some(child_scope) = child_subtask_scope {
+            guard.subtask_scopes.insert(
+                (
+                    child_scope.org_id().clone(),
+                    child_scope.ticket_id().clone(),
+                ),
+                child_scope.clone(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn create_artifact_reference(
+        &self,
+        artifact: &ArtifactReference,
+    ) -> Result<(), WorkerError> {
+        let mut guard = self.inner.write().await;
+        let key = (artifact.org_id.clone(), artifact.id.clone());
+        if guard.artifacts.contains_key(&key) {
+            return Err(WorkerError::Conflict("artifact reference already exists"));
+        }
+        guard.artifacts.insert(key, artifact.clone());
+        Ok(())
+    }
+
+    async fn get_review_gate(
+        &self,
+        org_id: &OrgId,
+        pr: &PullRequestRef,
+    ) -> Result<Option<StoredReviewGate>, WorkerError> {
+        let guard = self.inner.read().await;
+        let key = (pr.repository().clone(), pr.number());
+        let Some((gate_org, ticket_id, gate)) = guard.review_gates.get(&key) else {
+            return Ok(None);
+        };
+        if gate_org != org_id {
+            return Err(WorkerError::Conflict(
+                "pull request is already registered in another organization",
+            ));
+        }
+        Ok(Some(StoredReviewGate {
+            gate: gate.clone(),
+            ticket_id: ticket_id.clone(),
+        }))
+    }
+
+    async fn create_review_gate(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        gate: &ReviewGate,
+    ) -> Result<(), WorkerError> {
+        let mut guard = self.inner.write().await;
+        let key = (gate.pr().repository().clone(), gate.pr().number());
+        if guard.review_gates.contains_key(&key) {
+            return Err(WorkerError::Conflict("review gate already exists"));
+        }
+        guard
+            .review_gates
+            .insert(key, (org_id.clone(), Some(ticket_id.clone()), gate.clone()));
+        Ok(())
+    }
+
+    async fn advance_review_gate_head(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        pr: &PullRequestRef,
+        new_head_sha: GitCommitSha,
+    ) -> Result<(ReviewGate, bool), WorkerError> {
+        let mut guard = self.inner.write().await;
+        let key = (pr.repository().clone(), pr.number());
+        let Some((gate_org, bound_ticket, gate)) = guard.review_gates.get_mut(&key) else {
+            return Err(WorkerError::NotFound);
+        };
+        if gate_org != org_id {
+            return Err(WorkerError::Conflict(
+                "pull request is registered in another organization",
+            ));
+        }
+        if bound_ticket.as_ref() != Some(ticket_id) {
+            return Err(WorkerError::Conflict(
+                "pull request review gate is unbound or bound to a different ticket",
+            ));
+        }
+        let changed = gate
+            .advance_head(new_head_sha)
+            .map_err(|_| WorkerError::Conflict("failed to advance pull request head"))?;
+        Ok((gate.clone(), changed))
+    }
+}
