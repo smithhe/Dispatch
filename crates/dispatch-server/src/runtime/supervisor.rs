@@ -1,0 +1,649 @@
+//! Execution guardrail supervisor, disconnect recovery, startup lock rehydration,
+//! and honest `Stop Ticket` / `Stop Goal` + `UnknownHold` reconciliation engine.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use dispatch_core::{
+    AgentId, ExecutionError, ExecutionGuardrails, ExecutionId, ExecutionLocks, ExecutionOutcome,
+    ExecutionRecord, GoalGuardrailStatus, GoalGuardrails, GoalId, GoalLimitExceeded, GoalUsage,
+    GuardrailError, HostId, OrgId, OrgRoster, RuntimeKind, StopScope, SubtaskScope,
+    TerminalOutcome, TicketId,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::Mutex;
+
+use super::RuntimeRegistry;
+use super::store::{ExecutionRuntimeStore, RuntimeStoreError};
+use super::types::{
+    RuntimeClock, RuntimeError, RuntimeLaunchReceipt, RuntimeLaunchRequest, RuntimeSessionHandle,
+    RuntimeSessionStatus, RuntimeStopVerification, TokioClock,
+};
+
+/// Guardrail configuration for [`ExecutionSupervisor`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SupervisorConfig {
+    /// Per-execution timers (default: 10m stall / 45m soft checkpoint / 90m hard ceiling).
+    pub execution_guardrails: ExecutionGuardrails,
+    /// Goal-wide caps (default: 4h active / 15 attempts / 3 unsuccessful review rounds).
+    pub goal_guardrails: GoalGuardrails,
+}
+
+impl SupervisorConfig {
+    /// Validates both execution and goal guardrail policies.
+    pub fn validate(&self) -> Result<(), GuardrailError> {
+        self.execution_guardrails.validate()?;
+        self.goal_guardrails.validate()?;
+        Ok(())
+    }
+}
+
+/// Structured lifecycle, guardrail, disconnect, stop, and reconciliation events emitted by
+/// [`ExecutionSupervisor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SupervisorEvent {
+    ExecutionLaunched {
+        execution_id: ExecutionId,
+        ticket_id: TicketId,
+        goal_id: GoalId,
+        agent_id: AgentId,
+        runtime: RuntimeKind,
+        deduplicated: bool,
+    },
+    HeartbeatRecorded {
+        execution_id: ExecutionId,
+        at: DateTime<Utc>,
+    },
+    SessionDisconnected {
+        execution_id: ExecutionId,
+        reason: String,
+    },
+    SessionReattached {
+        execution_id: ExecutionId,
+        status: RuntimeSessionStatus,
+    },
+    StallCancelled {
+        execution_id: ExecutionId,
+        idle_secs: i64,
+        verification: RuntimeStopVerification,
+    },
+    CheckpointYielded {
+        execution_id: ExecutionId,
+        active_secs: i64,
+        continued: bool,
+        reason: String,
+    },
+    HardCeilingReached {
+        execution_id: ExecutionId,
+        active_secs: i64,
+        verification: RuntimeStopVerification,
+    },
+    GoalBudgetExhausted {
+        goal_id: GoalId,
+        reasons: Vec<GoalLimitExceeded>,
+        usage: GoalUsage,
+    },
+    StopRequested {
+        scope: StopScope,
+        target_id: String,
+        affected_executions: Vec<ExecutionId>,
+    },
+    ExecutionEnteredUnknownHold {
+        execution_id: ExecutionId,
+        reason: String,
+    },
+    ExecutionReconciled {
+        execution_id: ExecutionId,
+        outcome: TerminalOutcome,
+        note: String,
+    },
+    ExecutionFinished {
+        execution_id: ExecutionId,
+        outcome: TerminalOutcome,
+        elapsed_active_secs: i64,
+    },
+}
+
+/// Honest outcome of executing `Stop Ticket` or `Stop Goal` across active runtime sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorStopOutcome {
+    pub scope: StopScope,
+    pub target_id: String,
+    pub confirmed_cancelled: Vec<ExecutionId>,
+    pub entered_unknown_hold: Vec<ExecutionId>,
+    pub already_held_unknown: Vec<ExecutionId>,
+}
+
+/// Summary returned by [`ExecutionSupervisor::reconcile_unknown_holds`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownHoldReconciliationReport {
+    pub reconciled: Vec<(ExecutionId, TerminalOutcome)>,
+    pub still_held: Vec<ExecutionId>,
+}
+
+/// Errors produced by [`ExecutionSupervisor`].
+#[derive(Debug, Error)]
+pub enum SupervisorError {
+    #[error(transparent)]
+    Execution(#[from] ExecutionError),
+    #[error(transparent)]
+    Guardrail(#[from] GuardrailError),
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Store(#[from] RuntimeStoreError),
+    #[error("goal {goal_id} exhausted guardrail allowances: {reasons:?}")]
+    GoalBudgetExhausted {
+        goal_id: GoalId,
+        reasons: Vec<GoalLimitExceeded>,
+        usage: GoalUsage,
+    },
+    #[error("launch request does not match authoritative subtask or roster agent: {0}")]
+    RequestMismatch(String),
+    #[error("supervised session not found for execution {0}")]
+    SessionNotFound(ExecutionId),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SupervisedSession {
+    pub(super) handle: RuntimeSessionHandle,
+    pub(super) org_id: OrgId,
+    pub(super) goal_id: GoalId,
+    pub(super) started_at: DateTime<Utc>,
+    pub(super) last_activity_at: DateTime<Utc>,
+    pub(super) last_accounted_at: DateTime<Utc>,
+    pub(super) next_checkpoint_secs: i64,
+    pub(super) disconnected: bool,
+    pub(super) seen_event_ids: HashSet<String>,
+}
+
+pub(super) struct SupervisorState {
+    pub(super) locks: ExecutionLocks,
+    pub(super) sessions: BTreeMap<ExecutionId, SupervisedSession>,
+    pub(super) idempotency_to_exec: BTreeMap<String, ExecutionId>,
+    pub(super) events: Vec<SupervisorEvent>,
+}
+
+impl SupervisorState {
+    fn new() -> Self {
+        Self {
+            locks: ExecutionLocks::new(),
+            sessions: BTreeMap::new(),
+            idempotency_to_exec: BTreeMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    pub(super) fn emit(&mut self, event: SupervisorEvent) {
+        self.events.push(event);
+    }
+}
+
+/// Guardrail supervisor, honest-stop coordinator, and disconnect-recovery engine driving all
+/// registered [`super::RuntimeAdapter`] implementations.
+pub struct ExecutionSupervisor {
+    pub(super) registry: Arc<RuntimeRegistry>,
+    pub(super) store: Arc<dyn ExecutionRuntimeStore>,
+    pub(super) clock: Arc<dyn RuntimeClock>,
+    pub(super) config: SupervisorConfig,
+    pub(super) state: Mutex<SupervisorState>,
+}
+
+impl std::fmt::Debug for ExecutionSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionSupervisor")
+            .field("config", &self.config)
+            .field("registry", &self.registry)
+            .finish()
+    }
+}
+
+impl ExecutionSupervisor {
+    /// Creates a new supervisor backed by `registry`, `store`, `clock`, and `config`.
+    pub fn new(
+        registry: Arc<RuntimeRegistry>,
+        store: Arc<dyn ExecutionRuntimeStore>,
+        clock: Arc<dyn RuntimeClock>,
+        config: SupervisorConfig,
+    ) -> Result<Self, SupervisorError> {
+        config.validate()?;
+        Ok(Self {
+            registry,
+            store,
+            clock,
+            config,
+            state: Mutex::new(SupervisorState::new()),
+        })
+    }
+
+    /// Creates a supervisor using the default [`TokioClock`] and `config`.
+    pub fn with_tokio_clock(
+        registry: Arc<RuntimeRegistry>,
+        store: Arc<dyn ExecutionRuntimeStore>,
+        config: SupervisorConfig,
+    ) -> Result<Self, SupervisorError> {
+        Self::new(registry, store, Arc::new(TokioClock::new()), config)
+    }
+
+    /// Returns a cloned snapshot of all emitted [`SupervisorEvent`] records.
+    pub async fn events(&self) -> Vec<SupervisorEvent> {
+        self.state.lock().await.events.clone()
+    }
+
+    /// Clears recorded supervisor events (convenient in multi-phase tests).
+    pub async fn clear_events(&self) {
+        self.state.lock().await.events.clear();
+    }
+
+    /// Returns a snapshot of an [`ExecutionRecord`] from the supervisor's [`ExecutionLocks`].
+    pub async fn execution_record(&self, execution_id: &ExecutionId) -> Option<ExecutionRecord> {
+        self.state
+            .lock()
+            .await
+            .locks
+            .execution(execution_id)
+            .cloned()
+    }
+
+    /// Returns whether `ticket_id` currently holds an execution ownership lock.
+    pub async fn is_ticket_locked(&self, ticket_id: &TicketId) -> bool {
+        self.state.lock().await.locks.is_ticket_locked(ticket_id)
+    }
+
+    /// Returns whether `agent_id` currently holds an execution ownership lock.
+    pub async fn is_agent_locked(&self, agent_id: &AgentId) -> bool {
+        self.state.lock().await.locks.is_agent_locked(agent_id)
+    }
+
+    /// Returns whether `host_id` currently holds a shared-host ownership lock.
+    pub async fn is_host_locked(&self, host_id: &HostId) -> bool {
+        self.state.lock().await.locks.is_host_locked(host_id)
+    }
+
+    /// Returns whether `execution_id` is currently marked disconnected.
+    pub async fn is_session_disconnected(&self, execution_id: &ExecutionId) -> bool {
+        self.state
+            .lock()
+            .await
+            .sessions
+            .get(execution_id)
+            .is_some_and(|s| s.disconnected)
+    }
+
+    /// Returns all execution IDs currently held in [`ExecutionOutcome::UnknownHold`].
+    pub async fn unknown_hold_executions(&self) -> Vec<ExecutionId> {
+        self.state
+            .lock()
+            .await
+            .locks
+            .held_executions()
+            .into_iter()
+            .map(|r| r.execution_id().clone())
+            .collect()
+    }
+
+    /// Rehydrates [`ExecutionLocks`] from durable storage on coordinator startup.
+    ///
+    /// Returns the number of active/held executions recovered (`Running`, `Cancelling`, or
+    /// `UnknownHold`).
+    pub async fn rehydrate_from_store(
+        &self,
+        include_terminal_history: bool,
+    ) -> Result<usize, SupervisorError> {
+        let rehydrated = self
+            .store
+            .rehydrate_execution_locks(include_terminal_history)
+            .await?;
+        let active_count = rehydrated.active_executions().len();
+        let active_ids: HashSet<ExecutionId> = rehydrated
+            .active_executions()
+            .into_iter()
+            .map(|r| r.execution_id().clone())
+            .collect();
+
+        let mut state = self.state.lock().await;
+        state.locks = rehydrated;
+        state.sessions.retain(|id, _| active_ids.contains(id));
+        state
+            .idempotency_to_exec
+            .retain(|_, exec_id| active_ids.contains(exec_id));
+        Ok(active_count)
+    }
+
+    /// Attaches a recovered [`RuntimeSessionHandle`] to a rehydrated active/held execution so it
+    /// can be probed, reattached, stopped, or reconciled after coordinator restart.
+    pub async fn attach_rehydrated_session(
+        &self,
+        handle: RuntimeSessionHandle,
+    ) -> Result<(), SupervisorError> {
+        let now = self.clock.now_utc();
+        let mut state = self.state.lock().await;
+        let record = state
+            .locks
+            .execution(&handle.execution_id)
+            .ok_or_else(|| ExecutionError::ExecutionNotFound(handle.execution_id.clone()))?
+            .clone();
+        if !record.outcome().holds_ownership_lock() {
+            return Err(ExecutionError::InvalidTransition {
+                execution_id: handle.execution_id.clone(),
+                from: record.outcome(),
+                to: ExecutionOutcome::Running,
+            }
+            .into());
+        }
+        state
+            .idempotency_to_exec
+            .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
+        state.sessions.insert(
+            handle.execution_id.clone(),
+            SupervisedSession {
+                handle,
+                org_id: record.org_id().clone(),
+                goal_id: record.goal_id().clone(),
+                started_at: now,
+                last_activity_at: now,
+                last_accounted_at: now,
+                next_checkpoint_secs: self.config.execution_guardrails.soft_checkpoint_secs(),
+                disconnected: false,
+                seen_event_ids: HashSet::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Records an unsuccessful review-and-fix round against the goal's cumulative usage counter.
+    pub async fn record_unsuccessful_review_round(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<GoalUsage, SupervisorError> {
+        let updated = self
+            .store
+            .record_goal_usage_delta(
+                org_id,
+                goal_id,
+                GoalUsage {
+                    active_secs: 0,
+                    attempts: 0,
+                    review_rounds: 1,
+                },
+            )
+            .await?;
+        Ok(updated)
+    }
+
+    /// Evaluates goal-wide guardrails (fail-closed BEFORE lock acquisition), acquires authoritative
+    /// execution ownership locks, persists the run, and launches the target runtime adapter.
+    pub async fn launch_execution(
+        &self,
+        subtask: &SubtaskScope,
+        agent_id: &AgentId,
+        roster: &OrgRoster,
+        req: RuntimeLaunchRequest,
+    ) -> Result<RuntimeLaunchReceipt, SupervisorError> {
+        req.validate()?;
+        if &req.org_id != subtask.org_id()
+            || &req.goal_id != subtask.goal_id()
+            || &req.ticket_id != subtask.ticket_id()
+            || &req.agent_id != agent_id
+        {
+            return Err(SupervisorError::RequestMismatch(
+                "request identifiers do not match authoritative subtask/agent".to_string(),
+            ));
+        }
+
+        let agent = roster
+            .agent(agent_id)
+            .ok_or_else(|| ExecutionError::AgentNotFound(agent_id.clone()))?;
+        if agent.runtime() != req.runtime_kind {
+            return Err(RuntimeError::RuntimeMismatch {
+                expected: agent.runtime(),
+                actual: req.runtime_kind,
+            }
+            .into());
+        }
+        if agent.host_id() != req.host_id.as_ref() {
+            return Err(ExecutionError::AgentHostMismatch {
+                agent_id: agent_id.clone(),
+                expected_host_id: agent.host_id().cloned(),
+                actual_host_id: req.host_id.clone(),
+            }
+            .into());
+        }
+
+        // Duplicate-delivery idempotency check BEFORE goal budget/lock acquisition.
+        {
+            let mut state = self.state.lock().await;
+            if let Some(existing_exec_id) =
+                state.idempotency_to_exec.get(&req.idempotency_key).cloned()
+                && let Some(session) = state.sessions.get(&existing_exec_id)
+            {
+                let initial_status = match state
+                    .locks
+                    .execution(&existing_exec_id)
+                    .map(ExecutionRecord::outcome)
+                {
+                    Some(ExecutionOutcome::UnknownHold) => RuntimeSessionStatus::Unknown {
+                        reason: "execution is held in unknown_hold pending reconciliation"
+                            .to_string(),
+                    },
+                    _ if session.disconnected => RuntimeSessionStatus::Disconnected {
+                        reason: "session currently disconnected".to_string(),
+                    },
+                    _ => RuntimeSessionStatus::Running,
+                };
+                let receipt = RuntimeLaunchReceipt {
+                    handle: session.handle.clone(),
+                    deduplicated: true,
+                    launched_at: session.started_at,
+                    initial_status,
+                };
+                state.emit(SupervisorEvent::ExecutionLaunched {
+                    execution_id: receipt.handle.execution_id.clone(),
+                    ticket_id: receipt.handle.ticket_id.clone(),
+                    goal_id: req.goal_id,
+                    agent_id: receipt.handle.agent_id.clone(),
+                    runtime: receipt.handle.runtime_kind,
+                    deduplicated: true,
+                });
+                return Ok(receipt);
+            }
+        }
+
+        // Pre-launch goal-wide guardrail check (4h active / 15 attempts / 3 review rounds).
+        // Fails closed BEFORE acquiring execution locks or contacting any runtime.
+        let current_usage = self
+            .store
+            .get_goal_usage(subtask.org_id(), subtask.goal_id())
+            .await?;
+        if let GoalGuardrailStatus::Exceeded { reasons } =
+            self.config.goal_guardrails.evaluate(current_usage)?
+        {
+            self.state
+                .lock()
+                .await
+                .emit(SupervisorEvent::GoalBudgetExhausted {
+                    goal_id: subtask.goal_id().clone(),
+                    reasons: reasons.clone(),
+                    usage: current_usage,
+                });
+            return Err(SupervisorError::GoalBudgetExhausted {
+                goal_id: subtask.goal_id().clone(),
+                reasons,
+                usage: current_usage,
+            });
+        }
+
+        let adapter = self.registry.adapter(req.runtime_kind)?;
+
+        let record = {
+            let mut state = self.state.lock().await;
+            state
+                .locks
+                .acquire_slot_verified(req.execution_id.clone(), subtask, agent_id, roster)?
+                .clone()
+        };
+
+        if let Err(err) = self.store.insert_execution_run(&record).await {
+            let mut state = self.state.lock().await;
+            let _ = state
+                .locks
+                .finish(record.execution_id(), TerminalOutcome::Failed);
+            return Err(err.into());
+        }
+
+        self.store
+            .record_goal_usage_delta(
+                record.org_id(),
+                record.goal_id(),
+                GoalUsage {
+                    active_secs: 0,
+                    attempts: 1,
+                    review_rounds: 0,
+                },
+            )
+            .await?;
+
+        let exec_id = req.execution_id.clone();
+        let org_id = req.org_id.clone();
+        let goal_id = req.goal_id.clone();
+        let idempotency_key = req.idempotency_key.clone();
+
+        match adapter.launch(req).await {
+            Ok(receipt) => {
+                let now = self.clock.now_utc();
+                let mut state = self.state.lock().await;
+                state
+                    .idempotency_to_exec
+                    .insert(idempotency_key, exec_id.clone());
+                state.sessions.insert(
+                    exec_id.clone(),
+                    SupervisedSession {
+                        handle: receipt.handle.clone(),
+                        org_id,
+                        goal_id: goal_id.clone(),
+                        started_at: now,
+                        last_activity_at: now,
+                        last_accounted_at: now,
+                        next_checkpoint_secs: self
+                            .config
+                            .execution_guardrails
+                            .soft_checkpoint_secs(),
+                        disconnected: false,
+                        seen_event_ids: HashSet::new(),
+                    },
+                );
+                state.emit(SupervisorEvent::ExecutionLaunched {
+                    execution_id: exec_id,
+                    ticket_id: receipt.handle.ticket_id.clone(),
+                    goal_id,
+                    agent_id: receipt.handle.agent_id.clone(),
+                    runtime: receipt.handle.runtime_kind,
+                    deduplicated: receipt.deduplicated,
+                });
+                Ok(receipt)
+            }
+            Err(RuntimeError::AmbiguousLaunch { runtime, message }) => {
+                let hold_reason = format!("ambiguous {runtime:?} launch: {message}");
+                let updated = {
+                    let mut state = self.state.lock().await;
+                    let _ = state.locks.mark_unknown_hold(&exec_id, hold_reason.clone());
+                    state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
+                        execution_id: exec_id.clone(),
+                        reason: hold_reason.clone(),
+                    });
+                    state.locks.execution(&exec_id).cloned()
+                };
+                if let Some(rec) = updated {
+                    let _ = self.store.update_execution_run(&rec).await;
+                }
+                Err(RuntimeError::AmbiguousLaunch { runtime, message }.into())
+            }
+            Err(err) => {
+                let updated = {
+                    let mut state = self.state.lock().await;
+                    let _ = state.locks.finish(&exec_id, TerminalOutcome::Failed);
+                    state.locks.execution(&exec_id).cloned()
+                };
+                if let Some(rec) = updated {
+                    let _ = self.store.update_execution_run(&rec).await;
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Records a runtime heartbeat/progress event with optional idempotent event-ID deduplication.
+    ///
+    /// Returns `Ok(true)` if the event was newly applied, or `Ok(false)` if deduplicated.
+    pub async fn record_heartbeat(
+        &self,
+        execution_id: &ExecutionId,
+        event_id: Option<&str>,
+    ) -> Result<bool, SupervisorError> {
+        let now = self.clock.now_utc();
+        let mut state = self.state.lock().await;
+        let session = state
+            .sessions
+            .get_mut(execution_id)
+            .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?;
+
+        if let Some(id) = event_id
+            && !session.seen_event_ids.insert(id.to_string())
+        {
+            return Ok(false);
+        }
+        session.last_activity_at = now;
+        session.disconnected = false;
+        state.emit(SupervisorEvent::HeartbeatRecorded {
+            execution_id: execution_id.clone(),
+            at: now,
+        });
+        Ok(true)
+    }
+
+    /// Polls the runtime adapter for `execution_id`, updating disconnect/activity state or
+    /// finalizing confirmed terminal outcomes without spuriously cancelling disconnected runs.
+    pub async fn poll_execution(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<RuntimeSessionStatus, SupervisorError> {
+        let handle = {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .get(execution_id)
+                .map(|s| s.handle.clone())
+                .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?
+        };
+        let adapter = self.registry.adapter(handle.runtime_kind)?;
+        let status = adapter.poll_status(&handle).await?;
+        self.apply_observed_status(execution_id, &status, false)
+            .await?;
+        Ok(status)
+    }
+
+    /// Re-attaches and probes a disconnected (or active) execution via `adapter.reattach` without
+    /// spuriously terminating an authorized in-flight run.
+    pub async fn reattach_execution(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<RuntimeSessionStatus, SupervisorError> {
+        let handle = {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .get(execution_id)
+                .map(|s| s.handle.clone())
+                .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?
+        };
+        let adapter = self.registry.adapter(handle.runtime_kind)?;
+        let status = adapter.reattach(&handle).await?;
+        self.apply_observed_status(execution_id, &status, true)
+            .await?;
+        Ok(status)
+    }
+}

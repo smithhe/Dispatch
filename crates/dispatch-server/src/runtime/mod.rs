@@ -1,0 +1,365 @@
+//! First-class agent runtime adapters (`Codex`, `Hermes`, `CursorCloud`, `Antigravity`),
+//! execution runtime persistence bridge, and execution guardrail & honest-stop supervisor.
+
+pub mod antigravity;
+pub mod antigravity_transport;
+pub mod codex;
+pub mod cursor_cloud;
+pub mod hermes;
+pub mod store;
+pub mod supervisor;
+mod supervisor_ops;
+pub mod types;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dispatch_core::RuntimeKind;
+use url::{Host, Url};
+
+pub use antigravity::{
+    AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig, ForceKillResult,
+    GracefulCancelResult, MockAcpProcessTransport, MockProcessBehavior, ProcessLaunchSpec,
+    ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
+};
+pub use codex::{CodexAdapter, CodexAdapterConfig};
+pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig};
+pub use hermes::{HermesAdapter, HermesAdapterConfig};
+pub use store::{
+    ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PostgresExecutionRuntimeStore,
+    RuntimeStoreError,
+};
+pub use supervisor::{
+    ExecutionSupervisor, SupervisorConfig, SupervisorError, SupervisorEvent, SupervisorStopOutcome,
+    UnknownHoldReconciliationReport,
+};
+pub use types::{
+    CheckpointAck, ManualClock, McpBridgeConfig, RuntimeClock, RuntimeError, RuntimeLaunchReceipt,
+    RuntimeLaunchRequest, RuntimeSecret, RuntimeSessionHandle, RuntimeSessionStatus,
+    RuntimeStopVerification, TokioClock,
+};
+
+/// Default HTTP/WS user-agent header sent by Dispatch runtime adapters.
+pub const DEFAULT_RUNTIME_USER_AGENT: &str = concat!("dispatch-server/", env!("CARGO_PKG_VERSION"));
+/// Default bounded response body limit (2 MiB) for runtime adapter HTTP responses.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum error body snippet size retained when formatting remote HTTP error responses.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_ERROR_SNIPPET_CHARS: usize = 256;
+const MIN_MAX_RESPONSE_BYTES: usize = 1024;
+
+/// Abstraction over a concrete agent execution runtime (`Codex`, `Hermes`, `CursorCloud`,
+/// or `Antigravity`).
+#[async_trait]
+pub trait RuntimeAdapter: Send + Sync {
+    /// Returns the [`RuntimeKind`] implemented by this adapter.
+    fn kind(&self) -> RuntimeKind;
+
+    /// Launches a per-ticket isolated execution session with deterministic idempotency protection.
+    async fn launch(&self, req: RuntimeLaunchRequest)
+    -> Result<RuntimeLaunchReceipt, RuntimeError>;
+
+    /// Polls current execution/session status without spuriously killing an active run.
+    async fn poll_status(
+        &self,
+        handle: &RuntimeSessionHandle,
+    ) -> Result<RuntimeSessionStatus, RuntimeError>;
+
+    /// Requests a graceful soft checkpoint / yield (e.g., at the 45-minute guardrail mark).
+    async fn request_checkpoint(
+        &self,
+        handle: &RuntimeSessionHandle,
+        reason: &str,
+    ) -> Result<CheckpointAck, RuntimeError>;
+
+    /// Requests cancellation and honestly verifies whether termination was confirmed.
+    ///
+    /// Adapters MUST return [`RuntimeStopVerification::ConfirmedStopped`] ONLY when the runtime
+    /// confirms the execution has terminated; ambiguous or transport-failed stops MUST return
+    /// [`RuntimeStopVerification::Unknown`] or [`RuntimeStopVerification::StillRunning`].
+    async fn cancel(
+        &self,
+        handle: &RuntimeSessionHandle,
+        reason: &str,
+    ) -> Result<RuntimeStopVerification, RuntimeError>;
+
+    /// Re-attaches and probes an in-flight session after a transport disconnect without
+    /// spuriously terminating an authorized run.
+    async fn reattach(
+        &self,
+        handle: &RuntimeSessionHandle,
+    ) -> Result<RuntimeSessionStatus, RuntimeError>;
+}
+
+/// Registry mapping [`RuntimeKind`] variants to concrete [`RuntimeAdapter`] implementations.
+#[derive(Default)]
+pub struct RuntimeRegistry {
+    adapters: BTreeMap<RuntimeKind, Arc<dyn RuntimeAdapter>>,
+}
+
+impl RuntimeRegistry {
+    /// Creates an empty [`RuntimeRegistry`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a runtime adapter under its declared [`RuntimeAdapter::kind`], replacing any
+    /// previously registered adapter for the same kind.
+    pub fn register(&mut self, adapter: Arc<dyn RuntimeAdapter>) -> &mut Self {
+        self.adapters.insert(adapter.kind(), adapter);
+        self
+    }
+
+    /// Looks up the registered adapter for `kind`.
+    pub fn adapter(&self, kind: RuntimeKind) -> Result<Arc<dyn RuntimeAdapter>, RuntimeError> {
+        self.adapters
+            .get(&kind)
+            .cloned()
+            .ok_or(RuntimeError::AdapterNotRegistered(kind))
+    }
+
+    /// Returns `true` when an adapter is registered for `kind`.
+    pub fn contains(&self, kind: RuntimeKind) -> bool {
+        self.adapters.contains_key(&kind)
+    }
+
+    /// Returns all registered [`RuntimeKind`] entries in deterministic order.
+    pub fn registered_kinds(&self) -> Vec<RuntimeKind> {
+        self.adapters.keys().copied().collect()
+    }
+}
+
+impl std::fmt::Debug for RuntimeRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeRegistry")
+            .field("registered_kinds", &self.registered_kinds())
+            .finish()
+    }
+}
+
+/// Validates an outbound HTTP(S) runtime endpoint URL:
+/// - Enforces `https://` for all non-loopback hosts.
+/// - Permits `http://` strictly for loopback hosts (`localhost`, `127.0.0.1`, `::1`) for local
+///   mock testing.
+/// - Rejects embedded credentials, query strings, fragments, port `0`, backslashes, and control
+///   characters.
+pub(crate) fn validate_http_endpoint_url(
+    field: &'static str,
+    raw: &str,
+) -> Result<Url, RuntimeError> {
+    let parsed = parse_clean_endpoint_url(field, raw)?;
+    let Some(host) = parsed.host() else {
+        return Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "URL must include a host".to_string(),
+        });
+    };
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_host(&host) => Ok(parsed),
+        "http" => Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "plaintext http is only permitted for loopback hosts (localhost, 127.0.0.1, ::1); use https for remote endpoints".to_string(),
+        }),
+        _ => Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "scheme must be https (or http for loopback hosts)".to_string(),
+        }),
+    }
+}
+
+/// Validates an outbound WebSocket runtime endpoint URL:
+/// - Enforces `wss://` for all non-loopback hosts.
+/// - Permits `ws://` strictly for loopback hosts (`localhost`, `127.0.0.1`, `::1`) for local
+///   mock testing.
+/// - Rejects embedded credentials, query strings, fragments, port `0`, backslashes, and control
+///   characters.
+pub(crate) fn validate_ws_endpoint_url(
+    field: &'static str,
+    raw: &str,
+) -> Result<Url, RuntimeError> {
+    let parsed = parse_clean_endpoint_url(field, raw)?;
+    let Some(host) = parsed.host() else {
+        return Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "URL must include a host".to_string(),
+        });
+    };
+    match parsed.scheme() {
+        "wss" => Ok(parsed),
+        "ws" if is_loopback_host(&host) => Ok(parsed),
+        "ws" => Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "plaintext ws is only permitted for loopback hosts (localhost, 127.0.0.1, ::1); use wss for remote endpoints".to_string(),
+        }),
+        _ => Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "scheme must be wss (or ws for loopback hosts)".to_string(),
+        }),
+    }
+}
+
+fn parse_clean_endpoint_url(field: &'static str, raw: &str) -> Result<Url, RuntimeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "URL must contain only printable ASCII characters without control chars"
+                .to_string(),
+        });
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| RuntimeError::InvalidConfig {
+        field,
+        reason: "malformed URL".to_string(),
+    })?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
+    {
+        return Err(RuntimeError::InvalidConfig {
+            field,
+            reason: "URL must not contain credentials, query, fragment, or port 0".to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+    }
+}
+
+/// Validates standard bounded-response configuration fields.
+pub(crate) fn validate_max_response_bytes(
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<(), RuntimeError> {
+    if max_bytes < MIN_MAX_RESPONSE_BYTES {
+        return Err(RuntimeError::InvalidConfig {
+            field,
+            reason: format!("must be at least {MIN_MAX_RESPONSE_BYTES} bytes"),
+        });
+    }
+    Ok(())
+}
+
+/// Replaces every non-empty secret occurrence in `text` with `[REDACTED]`.
+pub(crate) fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    out
+}
+
+/// Builds a pure-Rust `rustls` `reqwest::Client` with redirects strictly disabled so bearer
+/// tokens and API keys can never be forwarded across HTTP redirects.
+pub(crate) fn build_secure_http_client(
+    timeout: Duration,
+    user_agent: &str,
+) -> Result<reqwest::Client, RuntimeError> {
+    if timeout.is_zero() {
+        return Err(RuntimeError::InvalidConfig {
+            field: "request_timeout",
+            reason: "timeout must be strictly greater than zero".to_string(),
+        });
+    }
+    if user_agent.trim().is_empty()
+        || user_agent.bytes().any(|b| b.is_ascii_control())
+        || http::header::HeaderValue::from_str(user_agent).is_err()
+    {
+        return Err(RuntimeError::InvalidConfig {
+            field: "user_agent",
+            reason: "user_agent must be a non-empty valid HTTP header without control chars"
+                .to_string(),
+        });
+    }
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|err| RuntimeError::InvalidConfig {
+            field: "http_client",
+            reason: format!("failed to construct HTTP client: {err}"),
+        })
+}
+
+/// Reads an HTTP response body up to `max_bytes`, failing closed with
+/// [`RuntimeError::ResponseTooLarge`] if exceeded.
+pub(crate) async fn read_bounded_http_body(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    runtime: RuntimeKind,
+    secrets: &[&str],
+) -> Result<Vec<u8>, RuntimeError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(RuntimeError::ResponseTooLarge { runtime, max_bytes });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| RuntimeError::Transport {
+            runtime,
+            message: redact_secrets(&err.to_string(), secrets),
+        })?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(RuntimeError::ResponseTooLarge { runtime, max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Reads a truncated, redacted snippet of an HTTP error response body for diagnostics.
+pub(crate) async fn read_redacted_error_snippet(
+    response: &mut reqwest::Response,
+    secrets: &[&str],
+) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let redacted = redact_secrets(&raw, secrets);
+    let mut snippet = String::new();
+    for (idx, ch) in redacted.chars().enumerate() {
+        if idx >= MAX_ERROR_SNIPPET_CHARS {
+            snippet.push_str("...");
+            break;
+        }
+        snippet.push(ch);
+    }
+    snippet.trim().to_string()
+}
+
+/// Ensures a runtime adapter received a request or handle matching its own [`RuntimeKind`].
+pub(crate) fn ensure_runtime_kind(
+    expected: RuntimeKind,
+    actual: RuntimeKind,
+) -> Result<(), RuntimeError> {
+    if expected != actual {
+        return Err(RuntimeError::RuntimeMismatch { expected, actual });
+    }
+    Ok(())
+}
