@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, ExecutionId, GoalId, GoalScope, OrgId, OrgRoster,
-    PolicyScope, ProjectPolicy, ReviewGate, ReviewGateBlockReason, ReviewGateDecision, StopScope,
-    SubtaskScope, TicketId,
+    PolicyScope, ProjectPolicy, RepoIdentifier, ReviewGate, ReviewGateBlockReason,
+    ReviewGateDecision, StopScope, SubtaskScope, TicketId,
 };
 use url::Url;
 
@@ -70,6 +70,7 @@ pub(crate) fn attenuate_child_scope(
                 WorkerError::ScopeViolation("goal scope is inconsistent with project policy")
             })?;
         }
+        let had_requested_scope = requested_scope.is_some();
         let desired = requested_scope.unwrap_or_else(|| goal.scope().clone());
         desired.validate_narrowing(goal.scope()).map_err(|_| {
             WorkerError::ScopeViolation("child ticket scope widens beyond goal scope")
@@ -91,15 +92,32 @@ pub(crate) fn attenuate_child_scope(
             return Ok((desired, Some(parent_sub), Some(child_sub)));
         }
 
-        return Ok((desired, None, None));
+        // Nested parent ticket lacks a persisted `subtask_scopes` row: fail closed if the caller
+        // asked to narrow scope, because we cannot durably enforce the narrowed child scope
+        // without the parent chain.
+        if had_requested_scope && &desired != goal.scope() {
+            return Err(WorkerError::ScopeViolation(
+                "cannot narrow child ticket scope because parent subtask lacks a persisted scope",
+            ));
+        }
+        return Ok((goal.scope().clone(), None, None));
     }
 
     if let Some(project) = project_policy {
-        let desired = requested_scope.unwrap_or_else(|| project.scope.clone());
-        desired.validate_narrowing(&project.scope).map_err(|_| {
-            WorkerError::ScopeViolation("child ticket scope widens beyond project policy")
-        })?;
-        return Ok((desired, None, None));
+        if let Some(ref requested) = requested_scope {
+            requested.validate_narrowing(&project.scope).map_err(|_| {
+                WorkerError::ScopeViolation("child ticket scope widens beyond project policy")
+            })?;
+            // Without a `goal_scopes` row, `subtask_scopes` cannot be persisted; fail closed if
+            // the caller requested a scope narrower than `project.scope` so narrowing is never
+            // silently discarded.
+            if requested != &project.scope {
+                return Err(WorkerError::ScopeViolation(
+                    "cannot persist narrowed child ticket scope without a goal scope",
+                ));
+            }
+        }
+        return Ok((project.scope.clone(), None, None));
     }
 
     if requested_scope.is_some() {
@@ -252,22 +270,19 @@ pub(crate) fn summarize_review_gate(
     gate: &ReviewGate,
 ) -> (WorkerReviewGateStatus, Vec<String>, i32, usize) {
     let required_approvals = gate.policy().required_approvals();
+    let active_approvals = gate.active_approvers_for_head().len();
     match gate.evaluate() {
-        ReviewGateDecision::Unlocked {
-            valid_approvals, ..
-        } => (
+        ReviewGateDecision::Unlocked { .. } => (
             WorkerReviewGateStatus::ReadyToMerge,
             Vec::new(),
             required_approvals,
-            usize::try_from(valid_approvals).unwrap_or(0),
+            active_approvals,
         ),
         ReviewGateDecision::Locked { reasons, .. } => {
-            let mut active_approvals = 0usize;
             let formatted = reasons
                 .into_iter()
                 .map(|reason| match reason {
                     ReviewGateBlockReason::InsufficientApprovals { current, required } => {
-                        active_approvals = usize::try_from(current).unwrap_or(0);
                         format!("insufficient_approvals ({current}/{required})")
                     }
                     ReviewGateBlockReason::ChangesRequested { reviewers } => {
@@ -322,7 +337,11 @@ pub(crate) fn validate_branch_name(raw: &str) -> Result<String, WorkerError> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn validate_pr_url(raw: &str) -> Result<String, WorkerError> {
+pub(crate) fn validate_pr_url(
+    raw: &str,
+    repository: &RepoIdentifier,
+    pr_number: i64,
+) -> Result<String, WorkerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PR_URL_LEN || trimmed.chars().any(char::is_control)
     {
@@ -338,6 +357,20 @@ pub(crate) fn validate_pr_url(raw: &str) -> Result<String, WorkerError> {
             "pr_url must be a valid https URL without embedded credentials",
         ));
     }
+
+    let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    let repo_prefix = format!("/{}", repository.as_str());
+    let expected_suffixes = [
+        format!("{repo_prefix}/pull/{pr_number}"),
+        format!("{repo_prefix}/pulls/{pr_number}"),
+        format!("{repo_prefix}/-/merge_requests/{pr_number}"),
+    ];
+    if !expected_suffixes.contains(&path) {
+        return Err(WorkerError::BadRequest(
+            "pr_url path must match the declared repository and pull request number",
+        ));
+    }
+
     Ok(parsed.to_string())
 }
 

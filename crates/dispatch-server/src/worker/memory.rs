@@ -192,6 +192,21 @@ impl InMemoryWorkerBackend {
             .collect()
     }
 
+    /// Test/inspection helper seeding a review gate with an explicit optional ticket binding.
+    pub async fn seed_review_gate(
+        &self,
+        org_id: OrgId,
+        ticket_id: Option<TicketId>,
+        gate: ReviewGate,
+    ) {
+        let key = (gate.pr().repository().clone(), gate.pr().number());
+        self.inner
+            .write()
+            .await
+            .review_gates
+            .insert(key, (org_id, ticket_id, gate));
+    }
+
     /// Test/inspection helper returning persisted artifact references for an organization.
     pub async fn artifact_references(&self, org_id: &OrgId) -> Vec<ArtifactReference> {
         self.inner
@@ -482,15 +497,40 @@ impl WorkerBackend for InMemoryWorkerBackend {
         if guard.tickets.contains_key(&key) {
             return Err(WorkerError::Conflict("child ticket already exists"));
         }
+
+        // Re-validate child narrowing against the authoritative parent scope under the write lock
+        // and never overwrite an existing parent scope (mirroring `ON CONFLICT DO NOTHING`).
+        if let Some(child_scope) = child_subtask_scope
+            && let Some(parent_id) = ticket.parent_ticket_id.as_ref()
+        {
+            let parent_key = (ticket.org_id.clone(), parent_id.clone());
+            if let Some(existing_parent) = guard.subtask_scopes.get(&parent_key) {
+                child_scope
+                    .validate_against_parent(existing_parent)
+                    .map_err(|_| {
+                        WorkerError::ScopeViolation(
+                            "child ticket scope widens beyond authoritative parent subtask scope",
+                        )
+                    })?;
+            } else if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+                child_scope
+                    .validate_against_parent(parent_scope)
+                    .map_err(|_| {
+                        WorkerError::ScopeViolation("child ticket scope widens beyond parent scope")
+                    })?;
+            }
+        }
+
         guard.tickets.insert(key, ticket.clone());
         if let Some(parent_scope) = parent_subtask_scope_to_materialize {
-            guard.subtask_scopes.insert(
-                (
-                    parent_scope.org_id().clone(),
-                    parent_scope.ticket_id().clone(),
-                ),
-                parent_scope.clone(),
+            let parent_key = (
+                parent_scope.org_id().clone(),
+                parent_scope.ticket_id().clone(),
             );
+            guard
+                .subtask_scopes
+                .entry(parent_key)
+                .or_insert_with(|| parent_scope.clone());
         }
         if let Some(child_scope) = child_subtask_scope {
             guard.subtask_scopes.insert(
@@ -558,17 +598,23 @@ impl WorkerBackend for InMemoryWorkerBackend {
     async fn advance_review_gate_head(
         &self,
         org_id: &OrgId,
+        ticket_id: &TicketId,
         pr: &PullRequestRef,
         new_head_sha: GitCommitSha,
     ) -> Result<(ReviewGate, bool), WorkerError> {
         let mut guard = self.inner.write().await;
         let key = (pr.repository().clone(), pr.number());
-        let Some((gate_org, _, gate)) = guard.review_gates.get_mut(&key) else {
+        let Some((gate_org, bound_ticket, gate)) = guard.review_gates.get_mut(&key) else {
             return Err(WorkerError::NotFound);
         };
         if gate_org != org_id {
             return Err(WorkerError::Conflict(
                 "pull request is registered in another organization",
+            ));
+        }
+        if bound_ticket.as_ref() != Some(ticket_id) {
+            return Err(WorkerError::Conflict(
+                "pull request review gate is unbound or bound to a different ticket",
             ));
         }
         let changed = gate

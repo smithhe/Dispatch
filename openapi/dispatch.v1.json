@@ -1204,12 +1204,6 @@
         "additionalProperties": false,
         "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`.",
         "properties": {
-          "author": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "base_branch": {
             "type": "string"
           },
@@ -2469,6 +2463,16 @@
               }
             },
             "description": "Ticket not found within worker organization"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Goal or ticket stop control is active"
           }
         },
         "security": [
@@ -2709,7 +2713,7 @@
                 }
               }
             },
-            "description": "Repository or pull request action is outside policy scope"
+            "description": "Repository or open_pull_request permission is outside policy scope"
           },
           "404": {
             "content": {
@@ -2729,7 +2733,7 @@
                 }
               }
             },
-            "description": "Pull request is already registered to a different ticket or organization"
+            "description": "Goal/ticket is stopped or pull request gate is unbound or bound to another ticket"
           }
         },
         "security": [

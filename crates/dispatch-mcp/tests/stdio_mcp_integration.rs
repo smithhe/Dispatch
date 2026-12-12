@@ -648,6 +648,8 @@ async fn redacted_error_handling_on_401_and_500_never_leaks_token_or_internal_bo
     let err_401 = read_frame(&mut reader).await;
     let err_401_str = err_401.to_string();
     assert!(err_401.get("error").is_some(), "expected JSON-RPC error");
+    assert_eq!(err_401["error"]["code"], -32600);
+    assert_eq!(err_401["error"]["data"]["retryable"], Value::Bool(false));
     assert!(err_401_str.contains("401"));
     assert!(!err_401_str.contains(bad_token));
 
@@ -702,6 +704,8 @@ async fn redacted_error_handling_on_401_and_500_never_leaks_token_or_internal_bo
     let err_500 = read_frame(&mut reader).await;
     let err_500_str = err_500.to_string();
     assert!(err_500.get("error").is_some(), "expected JSON-RPC error");
+    assert_eq!(err_500["error"]["code"], -32603);
+    assert_eq!(err_500["error"]["data"]["retryable"], Value::Bool(true));
     assert!(err_500_str.contains("500"));
     assert!(!err_500_str.contains("top_secret_500_leak"));
     assert!(!err_500_str.contains(token_500));

@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use dispatch_core::{
-    ActionType, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
+    ActionType, Agent, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
     ExecutionGuardrailStatus, ExecutionGuardrails, ExecutionOutcome, GoalGuardrailStatus,
     GoalGuardrails, OrgId, PullRequestRef, ReviewGate, ReviewPolicy, ScopeCheck, StopScope,
     TicketId, TicketStage, TicketWorkflow,
@@ -16,7 +16,9 @@ use serde_json::{Map, Value};
 
 use crate::auth::WorkerPrincipal;
 use crate::auth::crypto::generate_public_id;
-use crate::db::{GoalRecord, PendingQuestionRecord, PendingQuestionStatus, TicketRecord};
+use crate::db::{
+    GoalRecord, GoalStatus, PendingQuestionRecord, PendingQuestionStatus, TicketRecord,
+};
 use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest};
 
 use super::backend::{ActiveExecutionSnapshot, WorkerBackend, WorkerProgressEntry};
@@ -50,7 +52,8 @@ impl WorkerService {
         principal: &WorkerPrincipal,
         ticket_id: &TicketId,
     ) -> Result<WorkerTaskContextResponse, WorkerError> {
-        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let (ticket, _agent, active_execution) =
+            self.authorize_ticket(principal, ticket_id).await?;
         let goal = self
             .backend
             .get_goal(&principal.org_id, &ticket.goal_id)
@@ -125,6 +128,9 @@ impl WorkerService {
     }
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/progress`
+    ///
+    /// Always permitted while a stop/hold directive is active so workers receive immediate
+    /// `should_stop` directives on their next heartbeat.
     pub async fn report_progress(
         &self,
         principal: &WorkerPrincipal,
@@ -145,7 +151,8 @@ impl WorkerService {
             ));
         }
 
-        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let (ticket, _agent, active_execution) =
+            self.authorize_ticket(principal, ticket_id).await?;
         let execution_id =
             resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
 
@@ -210,6 +217,9 @@ impl WorkerService {
     }
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/questions`
+    ///
+    /// Intentionally permitted even when a stop/hold directive is active so a halted worker can
+    /// escalate a final clarification question to the operator's Decision Inbox.
     pub async fn ask_question(
         &self,
         principal: &WorkerPrincipal,
@@ -234,7 +244,8 @@ impl WorkerService {
             None => default_question_title(question_text),
         };
 
-        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let (ticket, _agent, active_execution) =
+            self.authorize_ticket(principal, ticket_id).await?;
         let execution_id =
             resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
 
@@ -295,6 +306,8 @@ impl WorkerService {
     }
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/consultations`
+    ///
+    /// Rejected when a ticket/goal stop, hold, or non-active goal blocks work on this task.
     pub async fn consult_agent(
         &self,
         principal: &WorkerPrincipal,
@@ -304,7 +317,11 @@ impl WorkerService {
         let topic = validate_non_empty_bounded(&req.topic, MAX_TITLE_LEN, "topic is invalid")?;
         let prompt = validate_non_empty_bounded(&req.prompt, MAX_PROMPT_LEN, "prompt is invalid")?;
 
-        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let (ticket, _agent, active_execution) =
+            self.authorize_ticket(principal, ticket_id).await?;
+        self.ensure_not_stopped(&principal.org_id, &ticket, active_execution.as_ref())
+            .await?;
+
         let roster = self.backend.load_org_roster(&principal.org_id).await?;
         let target = validate_consultation_target(
             &roster,
@@ -391,6 +408,10 @@ impl WorkerService {
     }
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`
+    ///
+    /// Enforces stop controls, monotonic scope attenuation, and full
+    /// [`dispatch_core::OrgRoster::authorize_delegated_dispatch`] capability checks for non-self
+    /// assignments.
     pub async fn create_child_ticket(
         &self,
         principal: &WorkerPrincipal,
@@ -407,42 +428,10 @@ impl WorkerService {
             return Err(WorkerError::BadRequest("description is invalid"));
         }
 
-        let (parent_ticket, _active_execution) =
+        let (parent_ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
-
-        let stop_controls = self.backend.list_stop_controls(&principal.org_id).await?;
-        let ticket_chain = self
-            .collect_ticket_chain(&principal.org_id, &parent_ticket)
+        self.ensure_not_stopped(&principal.org_id, &parent_ticket, active_execution.as_ref())
             .await?;
-        if !matching_stop_directives(&stop_controls, &parent_ticket.goal_id, &ticket_chain)
-            .is_empty()
-        {
-            return Err(WorkerError::TicketStopped(
-                "cannot create child ticket while goal or ancestor ticket is stopped",
-            ));
-        }
-
-        if let Some(ref assignee_id) = req.assigned_agent_id {
-            let roster = self.backend.load_org_roster(&principal.org_id).await?;
-            if assignee_id == &principal.agent_id {
-                let self_agent = roster
-                    .agent(assignee_id)
-                    .ok_or(WorkerError::DelegationRejected("assignee agent not found"))?;
-                if self_agent.status() != AgentStatus::Active {
-                    return Err(WorkerError::DelegationRejected(
-                        "assignee agent is not active",
-                    ));
-                }
-            } else {
-                validate_consultation_target(
-                    &roster,
-                    &principal.org_id,
-                    &principal.agent_id,
-                    assignee_id,
-                    &[],
-                )?;
-            }
-        }
 
         let project_policy = self
             .backend
@@ -469,6 +458,32 @@ impl WorkerService {
             goal_scope.as_ref(),
             project_policy.as_ref(),
         )?;
+
+        if let Some(ref assignee_id) = req.assigned_agent_id {
+            let roster = self.backend.load_org_roster(&principal.org_id).await?;
+            if assignee_id == &principal.agent_id {
+                let self_agent = roster
+                    .agent(assignee_id)
+                    .ok_or(WorkerError::DelegationRejected("assignee agent not found"))?;
+                if self_agent.status() != AgentStatus::Active {
+                    return Err(WorkerError::DelegationRejected(
+                        "assignee agent is not active",
+                    ));
+                }
+            } else {
+                // Pass the child ticket's effective scoped actions into `authorize_delegated_dispatch`
+                // so confused-deputy privilege escalation and missing assignee capabilities fail closed.
+                let scoped_actions: Vec<ActionType> =
+                    effective_scope.actions().iter().copied().collect();
+                validate_consultation_target(
+                    &roster,
+                    &principal.org_id,
+                    &principal.agent_id,
+                    assignee_id,
+                    &scoped_actions,
+                )?;
+            }
+        }
 
         let now = Utc::now();
         let child_record = TicketRecord {
@@ -503,6 +518,9 @@ impl WorkerService {
     }
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/artifacts`
+    ///
+    /// Intentionally permitted even when a stop/hold directive is active so workers can flush
+    /// final redacted logs or partial evidence bundles prior to shutdown.
     pub async fn upload_artifact(
         &self,
         principal: &WorkerPrincipal,
@@ -513,7 +531,8 @@ impl WorkerService {
             .artifacts
             .as_ref()
             .ok_or(WorkerError::StorageUnavailable)?;
-        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let (ticket, _agent, active_execution) =
+            self.authorize_ticket(principal, ticket_id).await?;
         let execution_id =
             resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
 
@@ -622,6 +641,10 @@ impl WorkerService {
     }
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`
+    ///
+    /// Enforces stop controls, agent `OpenPullRequest` permission, effective repository policy
+    /// scope, strict ticket ownership of existing gates, and server-derived non-spoofable
+    /// `worker:<agent_id>` author identity on gate creation.
     pub async fn report_pull_request(
         &self,
         principal: &WorkerPrincipal,
@@ -629,11 +652,23 @@ impl WorkerService {
         req: WorkerReportPullRequestRequest,
     ) -> Result<WorkerReportPullRequestResponse, WorkerError> {
         let base_branch = validate_branch_name(&req.base_branch)?;
-        let pr_url = validate_pr_url(&req.pr_url)?;
         let pr_ref = PullRequestRef::new(req.repository.clone(), req.pr_number)
             .map_err(|_| WorkerError::BadRequest("pull request number must be positive"))?;
+        let pr_url = validate_pr_url(&req.pr_url, pr_ref.repository(), pr_ref.number())?;
 
-        let (ticket, _active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let (ticket, agent, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        self.ensure_not_stopped(&principal.org_id, &ticket, active_execution.as_ref())
+            .await?;
+
+        if !agent
+            .execution_permissions()
+            .contains(&ActionType::OpenPullRequest)
+        {
+            return Err(WorkerError::Forbidden(
+                "worker agent does not hold open_pull_request permission",
+            ));
+        }
+
         let project_policy = self
             .backend
             .get_project_policy(&principal.org_id, &ticket.project_id)
@@ -671,33 +706,33 @@ impl WorkerService {
 
         let (gate, created, head_advanced) = match existing {
             Some(stored) => {
-                if let Some(bound_ticket) = stored.ticket_id
-                    && bound_ticket != ticket.id
-                {
+                if stored.ticket_id.as_ref() != Some(&ticket.id) {
                     return Err(WorkerError::Conflict(
-                        "pull request review gate is already bound to a different ticket",
+                        "pull request review gate is unbound or bound to a different ticket",
                     ));
                 }
                 let (updated, changed) = self
                     .backend
-                    .advance_review_gate_head(&principal.org_id, &pr_ref, req.head_sha.clone())
+                    .advance_review_gate_head(
+                        &principal.org_id,
+                        &ticket.id,
+                        &pr_ref,
+                        req.head_sha.clone(),
+                    )
                     .await?;
                 (updated, false, changed)
             }
             None => {
-                let author = req
-                    .author
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(principal.agent_id.as_str());
+                // Derive a non-GitHub-login server-side author identity (`worker:<agent_id>`) so
+                // workers can never spoof a human reviewer's forge login to suppress reviews.
+                let server_author = format!("worker:{}", principal.agent_id.as_str());
                 let gate = ReviewGate::new(
                     pr_ref.clone(),
-                    author,
+                    server_author,
                     req.head_sha.clone(),
                     ReviewPolicy::default(),
                 )
-                .map_err(|_| WorkerError::BadRequest("invalid pull request author or head SHA"))?;
+                .map_err(|_| WorkerError::BadRequest("invalid pull request head SHA"))?;
                 self.backend
                     .create_review_gate(&principal.org_id, &ticket.id, &gate)
                     .await?;
@@ -729,7 +764,7 @@ impl WorkerService {
         &self,
         principal: &WorkerPrincipal,
         ticket_id: &TicketId,
-    ) -> Result<(TicketRecord, Option<ActiveExecutionSnapshot>), WorkerError> {
+    ) -> Result<(TicketRecord, Agent, Option<ActiveExecutionSnapshot>), WorkerError> {
         let ticket = self
             .backend
             .get_ticket(&principal.org_id, ticket_id)
@@ -764,7 +799,40 @@ impl WorkerService {
             ));
         }
 
-        Ok((ticket, active_execution))
+        Ok((ticket, agent, active_execution))
+    }
+
+    async fn ensure_not_stopped(
+        &self,
+        org_id: &OrgId,
+        ticket: &TicketRecord,
+        active_execution: Option<&ActiveExecutionSnapshot>,
+    ) -> Result<(), WorkerError> {
+        let stop_controls = self.backend.list_stop_controls(org_id).await?;
+        let ticket_chain = self.collect_ticket_chain(org_id, ticket).await?;
+        if !matching_stop_directives(&stop_controls, &ticket.goal_id, &ticket_chain).is_empty() {
+            return Err(WorkerError::TicketStopped(
+                "operation blocked while goal or ticket stop control is active",
+            ));
+        }
+        if let Some(snap) = active_execution
+            && (matches!(
+                snap.record.outcome(),
+                ExecutionOutcome::Cancelling | ExecutionOutcome::UnknownHold
+            ) || snap.record.stop_requested().is_some())
+        {
+            return Err(WorkerError::TicketStopped(
+                "operation blocked while execution is cancelling or held",
+            ));
+        }
+        if let Some(goal) = self.backend.get_goal(org_id, &ticket.goal_id).await?
+            && goal.status != GoalStatus::Active
+        {
+            return Err(WorkerError::TicketStopped(
+                "operation blocked because parent goal is not active",
+            ));
+        }
+        Ok(())
     }
 
     async fn collect_ticket_chain(
@@ -846,12 +914,18 @@ impl WorkerService {
         let goal_guardrail_status = goal_guardrails
             .evaluate(goal.usage)
             .unwrap_or(GoalGuardrailStatus::WithinAllowance);
+        let goal_halted = goal.status != GoalStatus::Active
+            || matches!(goal_guardrail_status, GoalGuardrailStatus::Exceeded { .. });
+        if goal_halted {
+            stop_scope = Some(StopScope::Goal);
+        }
 
         let should_stop = !stop_controls.is_empty()
             || stop_scope.is_some()
             || hold_reason.is_some()
             || run_stopping_or_held
-            || hard_ceiling_reached;
+            || hard_ceiling_reached
+            || goal_halted;
 
         Ok(WorkerDirectives {
             should_stop,

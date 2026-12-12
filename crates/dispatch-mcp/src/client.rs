@@ -264,8 +264,8 @@ impl DispatchWorkerClient {
         if !self.worker_token.is_empty() && out.contains(self.worker_token.as_str()) {
             out = out.replace(self.worker_token.as_str(), "[REDACTED]");
         }
-        // Scrub any accidental Bearer token or dsp_wrk_ token prefixes too.
-        if let Some(idx) = out.find("dsp_wrk_") {
+        // Scrub every accidental `dsp_wrk_` token occurrence in the text.
+        while let Some(idx) = out.find("dsp_wrk_") {
             let end = out[idx..]
                 .find(|c: char| !c.is_ascii_graphic())
                 .map_or(out.len(), |offset| idx + offset);
@@ -317,4 +317,21 @@ fn sanitize_text(raw: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     trimmed[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secret_scrubs_all_worker_token_occurrences() {
+        let cfg = McpConfig::new("http://127.0.0.1:8080", "dsp_wrk_primary_secret").unwrap();
+        let client = DispatchWorkerClient::from_config(&cfg).unwrap();
+        let raw = "first=dsp_wrk_one_123 second=dsp_wrk_two_456 primary=dsp_wrk_primary_secret";
+        let scrubbed = client.redact_secret(raw);
+        assert!(!scrubbed.contains("dsp_wrk_"));
+        assert!(!scrubbed.contains("one_123"));
+        assert!(!scrubbed.contains("two_456"));
+        assert!(!scrubbed.contains("primary_secret"));
+    }
 }

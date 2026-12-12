@@ -159,11 +159,8 @@ pub struct ReportPrParams {
     pub head_sha: String,
     /// Target base branch name (e.g. `main`).
     pub base_branch: String,
-    /// HTTPS pull request URL.
+    /// HTTPS pull request URL matching the declared repository and PR number.
     pub pr_url: String,
-    /// Optional PR author login (defaults to authenticated worker agent ID).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
 }
 
 /// Request payload serialized to `POST /api/v1/worker/tasks/{ticket_id}/progress`.
@@ -235,6 +232,4 @@ pub(crate) struct ReportPrBody<'a> {
     pub head_sha: &'a str,
     pub base_branch: &'a str,
     pub pr_url: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub author: Option<&'a str>,
 }

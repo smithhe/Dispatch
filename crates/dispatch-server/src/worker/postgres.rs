@@ -1,16 +1,25 @@
-//! PostgreSQL-backed [`WorkerBackend`] wired to existing SQLx repositories.
+//! PostgreSQL-backed [`WorkerBackend`] wired to existing SQLx repositories with atomic
+//! multi-table transactions.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, DecisionCard, ExecutionId, GitCommitSha, GoalId, GoalScope, GoalUsage, OrgId,
-    OrgRoster, ProjectId, ProjectPolicy, PullRequestRef, ReviewGate, SubtaskScope, TicketId,
+    Agent, AgentId, DecisionCard, DecisionCardKind, ExecutionId, ExecutionRecord, GitCommitSha,
+    GoalId, GoalScope, GoalUsage, HostId, OrgId, OrgRoster, PolicyScope, ProjectId, ProjectPolicy,
+    PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy, ReviewRecord, SubtaskScope,
+    TargetEnvironment, TicketId,
 };
 use sqlx::Row;
+use tokio::sync::RwLock;
 
 use crate::db::{
     ArtifactReference, DbError, GoalRecord, PendingQuestionRecord, PersistedStopControls,
-    Repositories, TicketRecord,
+    Repositories, TicketRecord, action_type_from_str, action_type_to_str,
+    environment_tier_from_str, execution_outcome_from_str, map_write_error,
+    review_verdict_from_str, stop_scope_from_str, ticket_kind_to_str,
 };
 
 use super::WorkerError;
@@ -18,15 +27,25 @@ use super::backend::{
     ActiveExecutionSnapshot, StoredReviewGate, WorkerBackend, WorkerProgressEntry,
 };
 
-/// PostgreSQL [`WorkerBackend`] delegating persistence to [`Repositories`].
+/// PostgreSQL [`WorkerBackend`] delegating reads/writes to [`Repositories`] and wrapping
+/// multi-table worker mutations in single PostgreSQL transactions.
+///
+/// Durable `goals.active_secs` and `execution_runs.updated_at` are updated atomically in
+/// PostgreSQL without requiring new schema migrations; per-execution `reported_elapsed_secs` is
+/// tracked in-process alongside persisted `execution_runs.started_at` to keep execution guardrail
+/// evaluation consistent with [`super::InMemoryWorkerBackend`].
 #[derive(Debug, Clone)]
 pub struct PostgresWorkerBackend {
     repos: Repositories,
+    reported_elapsed: Arc<RwLock<HashMap<(OrgId, ExecutionId), i64>>>,
 }
 
 impl PostgresWorkerBackend {
     pub fn new(repos: Repositories) -> Self {
-        Self { repos }
+        Self {
+            repos,
+            reported_elapsed: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 }
 
@@ -146,43 +165,46 @@ impl WorkerBackend for PostgresWorkerBackend {
         org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<Option<ActiveExecutionSnapshot>, WorkerError> {
-        let runs = self
-            .repos
-            .work()
-            .list_execution_runs_for_ticket(org_id, ticket_id)
-            .await
-            .map_err(map_db_error)?;
-        let Some(active) = runs
-            .into_iter()
-            .find(|run| run.outcome().holds_ownership_lock())
-        else {
-            return Ok(None);
-        };
-
         let row = sqlx::query(
             r#"
-            SELECT started_at
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason,
+                reconciliation_note, started_at
             FROM execution_runs
-            WHERE org_id = $1 AND id = $2
+            WHERE org_id = $1
+              AND ticket_id = $2
+              AND outcome IN ('running', 'cancelling', 'unknown_hold')
+            ORDER BY started_at ASC, id ASC
+            LIMIT 1
             "#,
         )
         .bind(org_id.as_str())
-        .bind(active.execution_id().as_str())
+        .bind(ticket_id.as_str())
         .fetch_optional(self.repos.pool())
         .await
         .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        let started_at: DateTime<Utc> = match row {
-            Some(r) => r
-                .try_get("started_at")
-                .map_err(|err| map_db_error(DbError::from(err)))?,
-            None => Utc::now(),
+        let Some(row) = row else {
+            return Ok(None);
         };
 
+        let record = map_active_execution_row(&row).map_err(map_db_error)?;
+        let started_at: DateTime<Utc> = row
+            .try_get("started_at")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        let reported_elapsed_secs = self
+            .reported_elapsed
+            .read()
+            .await
+            .get(&(org_id.clone(), record.execution_id().clone()))
+            .copied()
+            .unwrap_or(0);
+
         Ok(Some(ActiveExecutionSnapshot {
-            record: active,
+            record,
             started_at,
-            reported_elapsed_secs: 0,
+            reported_elapsed_secs,
         }))
     }
 
@@ -220,6 +242,13 @@ impl WorkerBackend for PostgresWorkerBackend {
         goal_id: &GoalId,
         entry: WorkerProgressEntry,
     ) -> Result<GoalUsage, WorkerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+
         if let Some(ref execution_id) = entry.execution_id {
             sqlx::query(
                 r#"
@@ -231,26 +260,65 @@ impl WorkerBackend for PostgresWorkerBackend {
             .bind(org_id.as_str())
             .bind(execution_id.as_str())
             .bind(entry.recorded_at)
-            .execute(self.repos.pool())
+            .execute(&mut *tx)
             .await
-            .map_err(|err| map_db_error(DbError::from(err)))?;
+            .map_err(|err| map_db_error(map_write_error(err)))?;
         }
 
-        let usage = self
-            .repos
-            .work()
-            .record_goal_usage_delta(
-                org_id,
-                goal_id,
-                GoalUsage {
-                    active_secs: entry.elapsed_secs_delta,
-                    attempts: 0,
-                    review_rounds: 0,
-                },
-            )
+        let row = sqlx::query(
+            r#"
+            UPDATE goals
+            SET
+                active_secs = active_secs + $3,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            RETURNING active_secs, attempts, review_rounds
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(goal_id.as_str())
+        .bind(entry.elapsed_secs_delta)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(map_write_error(err)))?
+        .ok_or(WorkerError::NotFound)?;
+
+        let usage = GoalUsage {
+            active_secs: row
+                .try_get("active_secs")
+                .map_err(|err| map_db_error(DbError::from(err)))?,
+            attempts: row
+                .try_get("attempts")
+                .map_err(|err| map_db_error(DbError::from(err)))?,
+            review_rounds: row
+                .try_get("review_rounds")
+                .map_err(|err| map_db_error(DbError::from(err)))?,
+        };
+
+        tx.commit()
             .await
-            .map_err(map_db_error)?
-            .ok_or(WorkerError::NotFound)?;
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+
+        if let Some(ref execution_id) = entry.execution_id
+            && entry.elapsed_secs_delta > 0
+        {
+            let mut guard = self.reported_elapsed.write().await;
+            let counter = guard
+                .entry((org_id.clone(), execution_id.clone()))
+                .or_insert(0);
+            *counter = counter.saturating_add(entry.elapsed_secs_delta);
+        }
+
+        tracing::info!(
+            org_id = %org_id,
+            ticket_id = %entry.ticket_id,
+            execution_id = ?entry.execution_id,
+            agent_id = %entry.agent_id,
+            elapsed_secs_delta = entry.elapsed_secs_delta,
+            percent_complete = ?entry.percent_complete,
+            note_len = entry.note.len(),
+            "worker progress heartbeat recorded"
+        );
 
         Ok(usage)
     }
@@ -260,15 +328,100 @@ impl WorkerBackend for PostgresWorkerBackend {
         card: &DecisionCard,
         question: &PendingQuestionRecord,
     ) -> Result<(), WorkerError> {
-        let decisions = self.repos.decisions();
-        decisions
-            .create_decision_card(card)
+        let payload = serde_json::to_value(card.kind()).map_err(|_| WorkerError::Internal)?;
+        let resolution = card
+            .resolution()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| WorkerError::Internal)?;
+        let resolved_at: Option<DateTime<Utc>> = resolution.as_ref().map(|_| Utc::now());
+
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_error)?;
-        decisions
-            .create_pending_question(question)
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO decision_cards (
+                id,
+                org_id,
+                project_id,
+                goal_id,
+                ticket_id,
+                requested_by,
+                title,
+                card_kind,
+                payload,
+                resolution,
+                resolved_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "#,
+        )
+        .bind(card.id().as_str())
+        .bind(card.org_id().as_str())
+        .bind(card.project_id().as_str())
+        .bind(card.goal_id().map(GoalId::as_str))
+        .bind(card.ticket_id().map(TicketId::as_str))
+        .bind(card.requested_by().map(AgentId::as_str))
+        .bind(card.title())
+        .bind(decision_card_kind_str(card.kind()))
+        .bind(sqlx::types::Json(payload))
+        .bind(resolution.map(sqlx::types::Json))
+        .bind(resolved_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(map_write_error(err)))?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO pending_questions (
+                id,
+                org_id,
+                project_id,
+                goal_id,
+                ticket_id,
+                execution_id,
+                decision_card_id,
+                asked_by,
+                question,
+                options,
+                status,
+                answer,
+                answered_by,
+                answered_at,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            "#,
+        )
+        .bind(&question.id)
+        .bind(question.org_id.as_str())
+        .bind(question.project_id.as_str())
+        .bind(question.goal_id.as_ref().map(GoalId::as_str))
+        .bind(question.ticket_id.as_ref().map(TicketId::as_str))
+        .bind(question.execution_id.as_ref().map(ExecutionId::as_str))
+        .bind(question.decision_card_id.as_ref().map(|id| id.as_str()))
+        .bind(question.asked_by.as_ref().map(AgentId::as_str))
+        .bind(&question.question)
+        .bind(&question.options)
+        .bind(question.status.as_str())
+        .bind(question.answer.as_deref())
+        .bind(question.answered_by.as_deref())
+        .bind(question.answered_at)
+        .bind(question.created_at)
+        .bind(question.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(map_write_error(err)))?;
+
+        tx.commit()
             .await
-            .map_err(map_db_error)?;
+            .map_err(|err| map_db_error(DbError::from(err)))?;
         Ok(())
     }
 
@@ -278,25 +431,209 @@ impl WorkerBackend for PostgresWorkerBackend {
         parent_subtask_scope_to_materialize: Option<&SubtaskScope>,
         child_subtask_scope: Option<&SubtaskScope>,
     ) -> Result<(), WorkerError> {
-        self.repos
-            .work()
-            .create_ticket(ticket)
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_error)?;
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+
+        // Lock policy hierarchy strictly top-down (`project_policies` -> `goal_scopes` -> parent
+        // `tickets`/`subtask_scopes`) so concurrent scope narrowing cannot race with child creation.
+        if child_subtask_scope.is_some() {
+            let proj_exists = sqlx::query(
+                r#"
+                SELECT project_id
+                FROM project_policies
+                WHERE org_id = $1 AND project_id = $2
+                FOR SHARE
+                "#,
+            )
+            .bind(ticket.org_id.as_str())
+            .bind(ticket.project_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+            if proj_exists.is_none() {
+                return Err(WorkerError::ScopeViolation(
+                    "project policy does not exist for child ticket",
+                ));
+            }
+
+            let goal_exists = sqlx::query(
+                r#"
+                SELECT goal_id
+                FROM goal_scopes
+                WHERE org_id = $1 AND project_id = $2 AND goal_id = $3
+                FOR SHARE
+                "#,
+            )
+            .bind(ticket.org_id.as_str())
+            .bind(ticket.project_id.as_str())
+            .bind(ticket.goal_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+            if goal_exists.is_none() {
+                return Err(WorkerError::ScopeViolation(
+                    "goal scope does not exist for child ticket",
+                ));
+            }
+        }
+
+        // Insert child ticket inside the same transaction as its scope rows.
+        sqlx::query(
+            r#"
+            INSERT INTO tickets (
+                id,
+                org_id,
+                project_id,
+                goal_id,
+                parent_ticket_id,
+                assigned_agent_id,
+                linear_issue_id,
+                title,
+                description,
+                kind,
+                stage,
+                blocker_reason,
+                blocker_owner,
+                blocker_next_action,
+                blocker_prior_stage,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, NULL, NULL, NULL, $12, $13)
+            "#,
+        )
+        .bind(ticket.id.as_str())
+        .bind(ticket.org_id.as_str())
+        .bind(ticket.project_id.as_str())
+        .bind(ticket.goal_id.as_str())
+        .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
+        .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
+        .bind(ticket.linear_issue_id.as_deref())
+        .bind(&ticket.title)
+        .bind(&ticket.description)
+        .bind(ticket_kind_to_str(ticket.workflow.kind()))
+        .bind(ticket.workflow.stage().as_str())
+        .bind(ticket.created_at)
+        .bind(ticket.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(map_write_error(err)))?;
+
+        // Materialize parent top-level `subtask_scopes` row with `ON CONFLICT DO NOTHING` so a
+        // concurrently inserted narrower parent scope is NEVER overwritten.
         if let Some(parent_scope) = parent_subtask_scope_to_materialize {
-            self.repos
-                .policy()
-                .upsert_subtask_scope(parent_scope)
-                .await
-                .map_err(map_db_error)?;
+            let parent_ancestors: Vec<String> = parent_scope
+                .ancestor_ticket_ids()
+                .iter()
+                .map(|id| id.as_str().to_string())
+                .collect();
+            let parent_repos = encode_repos(parent_scope.scope());
+            let parent_actions = encode_actions(parent_scope.scope());
+
+            let inserted = sqlx::query(
+                r#"
+                INSERT INTO subtask_scopes (
+                    ticket_id,
+                    org_id,
+                    project_id,
+                    goal_id,
+                    parent_ticket_id,
+                    ancestor_ticket_ids,
+                    allowed_repositories,
+                    allowed_actions
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (ticket_id) DO NOTHING
+                RETURNING ticket_id
+                "#,
+            )
+            .bind(parent_scope.ticket_id().as_str())
+            .bind(parent_scope.org_id().as_str())
+            .bind(parent_scope.project_id().as_str())
+            .bind(parent_scope.goal_id().as_str())
+            .bind(parent_scope.parent_ticket_id().map(TicketId::as_str))
+            .bind(&parent_ancestors)
+            .bind(&parent_repos)
+            .bind(&parent_actions)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_db_error(map_write_error(err)))?;
+
+            if inserted.is_some() {
+                insert_subtask_scope_environments(
+                    &mut tx,
+                    parent_scope.ticket_id(),
+                    parent_scope.scope(),
+                )
+                .await?;
+            }
         }
+
         if let Some(child_scope) = child_subtask_scope {
-            self.repos
-                .policy()
-                .upsert_subtask_scope(child_scope)
-                .await
-                .map_err(map_db_error)?;
+            let parent_id = child_scope
+                .parent_ticket_id()
+                .ok_or(WorkerError::Internal)?;
+            let authoritative_parent_scope =
+                lock_and_load_subtask_policy_scope(&mut tx, &ticket.org_id, parent_id).await?;
+            child_scope
+                .scope()
+                .validate_narrowing(&authoritative_parent_scope)
+                .map_err(|_| {
+                    WorkerError::ScopeViolation(
+                        "child ticket scope widens beyond authoritative parent subtask scope",
+                    )
+                })?;
+
+            let child_ancestors: Vec<String> = child_scope
+                .ancestor_ticket_ids()
+                .iter()
+                .map(|id| id.as_str().to_string())
+                .collect();
+            let child_repos = encode_repos(child_scope.scope());
+            let child_actions = encode_actions(child_scope.scope());
+
+            sqlx::query(
+                r#"
+                INSERT INTO subtask_scopes (
+                    ticket_id,
+                    org_id,
+                    project_id,
+                    goal_id,
+                    parent_ticket_id,
+                    ancestor_ticket_ids,
+                    allowed_repositories,
+                    allowed_actions
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                "#,
+            )
+            .bind(child_scope.ticket_id().as_str())
+            .bind(child_scope.org_id().as_str())
+            .bind(child_scope.project_id().as_str())
+            .bind(child_scope.goal_id().as_str())
+            .bind(child_scope.parent_ticket_id().map(TicketId::as_str))
+            .bind(&child_ancestors)
+            .bind(&child_repos)
+            .bind(&child_actions)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error(map_write_error(err)))?;
+
+            insert_subtask_scope_environments(
+                &mut tx,
+                child_scope.ticket_id(),
+                child_scope.scope(),
+            )
+            .await?;
         }
+
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error(DbError::from(err)))?;
         Ok(())
     }
 
@@ -316,7 +653,6 @@ impl WorkerBackend for PostgresWorkerBackend {
         org_id: &OrgId,
         pr: &PullRequestRef,
     ) -> Result<Option<StoredReviewGate>, WorkerError> {
-        // Check global PR ownership first so cross-org collisions fail closed with Conflict.
         let owner_row = sqlx::query(
             r#"
             SELECT org_id, ticket_id
@@ -381,26 +717,312 @@ impl WorkerBackend for PostgresWorkerBackend {
     async fn advance_review_gate_head(
         &self,
         org_id: &OrgId,
+        ticket_id: &TicketId,
         pr: &PullRequestRef,
         new_head_sha: GitCommitSha,
     ) -> Result<(ReviewGate, bool), WorkerError> {
-        self.repos
-            .review_gates()
-            .advance_head(org_id, pr, new_head_sha)
+        // Lock the gate row `FOR UPDATE` and verify `ticket_id` ownership atomically before
+        // advancing `head_sha` / `head_generation`.
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_error)
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT
+                org_id,
+                ticket_id,
+                repository,
+                pr_number,
+                author,
+                head_sha,
+                head_generation,
+                head_history,
+                required_approvals,
+                block_on_request_changes
+            FROM review_gates
+            WHERE repository = $1 AND pr_number = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(pr.repository().as_str())
+        .bind(pr.number())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(DbError::from(err)))?
+        .ok_or(WorkerError::NotFound)?;
+
+        let stored_org: String = row
+            .try_get("org_id")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        if stored_org != org_id.as_str() {
+            return Err(WorkerError::Conflict(
+                "pull request is already registered in another organization",
+            ));
+        }
+        let stored_ticket: Option<String> = row
+            .try_get("ticket_id")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        if stored_ticket.as_deref() != Some(ticket_id.as_str()) {
+            return Err(WorkerError::Conflict(
+                "pull request review gate is unbound or bound to a different ticket",
+            ));
+        }
+
+        let mut gate = hydrate_review_gate_in_tx(&mut tx, &row, pr)
+            .await
+            .map_err(map_db_error)?;
+        let changed = gate
+            .advance_head(new_head_sha)
+            .map_err(|_| WorkerError::Conflict("failed to advance pull request head"))?;
+
+        if changed {
+            let head_history: Vec<String> = gate
+                .head_history()
+                .iter()
+                .map(|sha| sha.as_str().to_string())
+                .collect();
+            sqlx::query(
+                r#"
+                UPDATE review_gates
+                SET
+                    head_sha = $4,
+                    head_generation = $5,
+                    head_history = $6,
+                    updated_at = NOW()
+                WHERE org_id = $1 AND repository = $2 AND pr_number = $3
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(pr.repository().as_str())
+            .bind(pr.number())
+            .bind(gate.head_sha().as_str())
+            .bind(gate.head_generation())
+            .bind(&head_history)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error(map_write_error(err)))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        Ok((gate, changed))
     }
 }
 
-/// Ensures `execution_id` belongs to `(org_id, ticket_id)` before referencing it.
-#[allow(dead_code)]
-pub(crate) fn matches_active_execution(
-    requested: Option<&ExecutionId>,
-    active: Option<&ActiveExecutionSnapshot>,
-) -> bool {
-    match (requested, active) {
-        (None, _) => true,
-        (Some(req), Some(snap)) => snap.record.execution_id() == req,
-        (Some(_), None) => false,
+fn decision_card_kind_str(kind: &DecisionCardKind) -> &'static str {
+    match kind {
+        DecisionCardKind::ClarificationQuestion { .. } => "clarification_question",
+        DecisionCardKind::PlanActionApproval { .. } => "plan_action_approval",
+        DecisionCardKind::InfraExactPlanApproval { .. } => "infra_exact_plan_approval",
+        DecisionCardKind::EscalationHoldResolution { .. } => "escalation_hold_resolution",
     }
+}
+
+fn encode_repos(scope: &PolicyScope) -> Vec<String> {
+    scope
+        .repositories()
+        .iter()
+        .map(|r| r.as_str().to_string())
+        .collect()
+}
+
+fn encode_actions(scope: &PolicyScope) -> Vec<String> {
+    scope
+        .actions()
+        .iter()
+        .map(|a| action_type_to_str(*a).to_string())
+        .collect()
+}
+
+async fn insert_subtask_scope_environments(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ticket_id: &TicketId,
+    scope: &PolicyScope,
+) -> Result<(), WorkerError> {
+    for env in scope.environments() {
+        sqlx::query(
+            r#"
+            INSERT INTO subtask_scope_environments (
+                ticket_id,
+                environment_name,
+                environment_tier
+            )
+            VALUES ($1, $2, $3)
+            ON CONFLICT (ticket_id, environment_name) DO NOTHING
+            "#,
+        )
+        .bind(ticket_id.as_str())
+        .bind(env.name())
+        .bind(env.tier().as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| map_db_error(map_write_error(err)))?;
+    }
+    Ok(())
+}
+
+async fn lock_and_load_subtask_policy_scope(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    ticket_id: &TicketId,
+) -> Result<PolicyScope, WorkerError> {
+    let row = sqlx::query(
+        r#"
+        SELECT allowed_repositories, allowed_actions
+        FROM subtask_scopes
+        WHERE org_id = $1 AND ticket_id = $2
+        FOR SHARE
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(ticket_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| map_db_error(DbError::from(err)))?
+    .ok_or(WorkerError::ScopeViolation(
+        "authoritative parent subtask scope not found",
+    ))?;
+
+    let env_rows = sqlx::query(
+        r#"
+        SELECT environment_name, environment_tier
+        FROM subtask_scope_environments
+        WHERE ticket_id = $1
+        ORDER BY environment_name ASC
+        "#,
+    )
+    .bind(ticket_id.as_str())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| map_db_error(DbError::from(err)))?;
+
+    let raw_repos: Vec<String> = row
+        .try_get("allowed_repositories")
+        .map_err(|err| map_db_error(DbError::from(err)))?;
+    let raw_actions: Vec<String> = row
+        .try_get("allowed_actions")
+        .map_err(|err| map_db_error(DbError::from(err)))?;
+
+    let mut repos = BTreeSet::new();
+    for r in raw_repos {
+        repos.insert(RepoIdentifier::parse(r).map_err(|_| WorkerError::Internal)?);
+    }
+    let mut envs = BTreeSet::new();
+    for env_row in env_rows {
+        let name: String = env_row
+            .try_get("environment_name")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        let tier_raw: String = env_row
+            .try_get("environment_tier")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        let tier = environment_tier_from_str(&tier_raw).map_err(map_db_error)?;
+        envs.insert(TargetEnvironment::new(name, tier).map_err(|_| WorkerError::Internal)?);
+    }
+    let mut actions = BTreeSet::new();
+    for a in raw_actions {
+        actions.insert(action_type_from_str(&a).map_err(map_db_error)?);
+    }
+
+    PolicyScope::new(repos, envs, actions).map_err(|_| WorkerError::Internal)
+}
+
+fn map_active_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionRecord, DbError> {
+    let ancestor_strings: Vec<String> = row.try_get("ancestor_ticket_ids")?;
+    let mut ancestors = Vec::with_capacity(ancestor_strings.len());
+    for raw in ancestor_strings {
+        ancestors.push(TicketId::new(raw)?);
+    }
+    let stop_requested = row
+        .try_get::<Option<String>, _>("stop_requested")?
+        .map(|s| stop_scope_from_str(&s))
+        .transpose()?;
+
+    Ok(ExecutionRecord::from_persisted(
+        ExecutionId::new(row.try_get::<String, _>("id")?)?,
+        OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        GoalId::new(row.try_get::<String, _>("goal_id")?)?,
+        TicketId::new(row.try_get::<String, _>("ticket_id")?)?,
+        ancestors,
+        AgentId::new(row.try_get::<String, _>("agent_id")?)?,
+        row.try_get::<Option<String>, _>("host_id")?
+            .map(HostId::new)
+            .transpose()?,
+        execution_outcome_from_str(&row.try_get::<String, _>("outcome")?)?,
+        stop_requested,
+        row.try_get("hold_reason")?,
+        row.try_get("reconciliation_note")?,
+    )?)
+}
+
+async fn hydrate_review_gate_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    row: &sqlx::postgres::PgRow,
+    pr: &PullRequestRef,
+) -> Result<ReviewGate, DbError> {
+    let author: String = row.try_get("author")?;
+    let head_sha = GitCommitSha::parse(row.try_get::<String, _>("head_sha")?)?;
+    let head_generation: i64 = row.try_get("head_generation")?;
+    let head_history_raw: Vec<String> = row.try_get("head_history")?;
+    let policy = ReviewPolicy::new(
+        row.try_get("required_approvals")?,
+        row.try_get("block_on_request_changes")?,
+    )?;
+
+    if head_history_raw.is_empty() {
+        return Err(dispatch_core::ReviewGateError::InvalidHeadHistory.into());
+    }
+    let mut head_history = Vec::with_capacity(head_history_raw.len());
+    for sha in head_history_raw {
+        head_history.push(GitCommitSha::parse(sha)?);
+    }
+
+    let mut gate = ReviewGate::new(pr.clone(), author, head_history[0].clone(), policy)?;
+    for sha in &head_history[1..] {
+        let changed = gate.advance_head(sha.clone())?;
+        if !changed {
+            return Err(dispatch_core::ReviewGateError::InvalidHeadHistory.into());
+        }
+    }
+    if gate.head_generation() != head_generation || gate.head_sha() != &head_sha {
+        return Err(dispatch_core::ReviewGateError::InvalidHeadHistory.into());
+    }
+
+    let review_rows = sqlx::query(
+        r#"
+        SELECT id, reviewer, commit_sha, verdict, submitted_seq, head_generation, summary, dismissed
+        FROM review_records
+        WHERE repository = $1 AND pr_number = $2
+        ORDER BY head_generation ASC, submitted_seq ASC, id ASC
+        "#,
+    )
+    .bind(pr.repository().as_str())
+    .bind(pr.number())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for r_row in review_rows {
+        let review_id = ReviewId::new(r_row.try_get::<String, _>("id")?)?;
+        let review = ReviewRecord::new(
+            review_id.clone(),
+            pr.clone(),
+            r_row.try_get::<String, _>("reviewer")?,
+            GitCommitSha::parse(r_row.try_get::<String, _>("commit_sha")?)?,
+            review_verdict_from_str(&r_row.try_get::<String, _>("verdict")?)?,
+            r_row.try_get("submitted_seq")?,
+            r_row.try_get::<String, _>("summary")?,
+        )?;
+        let recorded_gen: i64 = r_row.try_get("head_generation")?;
+        let dismissed: bool = r_row.try_get("dismissed")?;
+        gate.record_review_at_generation(review, recorded_gen)?;
+        if dismissed {
+            gate.dismiss_review(&review_id)?;
+        }
+    }
+
+    Ok(gate)
 }

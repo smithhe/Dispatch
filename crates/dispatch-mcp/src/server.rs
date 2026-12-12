@@ -230,7 +230,6 @@ impl DispatchMcpServer {
             head_sha: &params.head_sha,
             base_branch: &params.base_branch,
             pr_url: &params.pr_url,
-            author: params.author.as_deref(),
         };
         let response = self
             .client
@@ -263,33 +262,44 @@ fn ok_json_result(payload: &Value) -> Result<CallToolResult, McpError> {
 
 fn map_client_error(err: WorkerClientError) -> McpError {
     match err {
-        WorkerClientError::InvalidTicketId => {
-            McpError::invalid_params("invalid ticket_id format", None)
-        }
+        WorkerClientError::InvalidTicketId => McpError::invalid_params(
+            "invalid ticket_id format",
+            Some(json!({ "code": "invalid_ticket_id", "retryable": false })),
+        ),
         WorkerClientError::Api {
             status,
             code,
             message,
         } => {
             let summary = format!("dispatch API error ({status} {code}): {message}");
-            if status == 400 {
-                McpError::invalid_params(summary, None)
-            } else {
-                McpError::internal_error(summary, None)
+            let retryable = status >= 500 || status == 429;
+            let data = Some(json!({
+                "http_status": status,
+                "code": code,
+                "retryable": retryable,
+            }));
+            match status {
+                400 | 413 | 415 => McpError::invalid_params(summary, data),
+                401 | 403 | 404 | 409 | 422 => McpError::invalid_request(summary, data),
+                _ => McpError::internal_error(summary, data),
             }
         }
-        WorkerClientError::Transport(detail) => {
-            McpError::internal_error(format!("dispatch transport error: {detail}"), None)
-        }
-        WorkerClientError::ResponseTooLarge => {
-            McpError::internal_error("dispatch-server response exceeded maximum size", None)
-        }
-        WorkerClientError::InvalidResponseJson => {
-            McpError::internal_error("dispatch-server returned invalid JSON", None)
-        }
-        WorkerClientError::ClientBuild => {
-            McpError::internal_error("failed to initialize dispatch HTTP client", None)
-        }
+        WorkerClientError::Transport(detail) => McpError::internal_error(
+            format!("dispatch transport error: {detail}"),
+            Some(json!({ "code": "transport_error", "retryable": true })),
+        ),
+        WorkerClientError::ResponseTooLarge => McpError::internal_error(
+            "dispatch-server response exceeded maximum size",
+            Some(json!({ "code": "response_too_large", "retryable": false })),
+        ),
+        WorkerClientError::InvalidResponseJson => McpError::internal_error(
+            "dispatch-server returned invalid JSON",
+            Some(json!({ "code": "invalid_response_json", "retryable": true })),
+        ),
+        WorkerClientError::ClientBuild => McpError::internal_error(
+            "failed to initialize dispatch HTTP client",
+            Some(json!({ "code": "client_build", "retryable": false })),
+        ),
     }
 }
 

@@ -808,7 +808,6 @@ export interface components {
         };
         /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`. */
         WorkerReportPullRequestRequest: {
-            author?: string | null;
             base_branch: string;
             head_sha: components["schemas"]["GitCommitSha"];
             /** Format: int64 */
@@ -1598,6 +1597,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Goal or ticket stop control is active */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     get_task_context: {
@@ -1765,7 +1773,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Repository or pull request action is outside policy scope */
+            /** @description Repository or open_pull_request permission is outside policy scope */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -1783,7 +1791,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Pull request is already registered to a different ticket or organization */
+            /** @description Goal/ticket is stopped or pull request gate is unbound or bound to another ticket */
             409: {
                 headers: {
                     [name: string]: unknown;

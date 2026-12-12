@@ -141,6 +141,7 @@ pub trait WorkerBackend: Send + Sync {
     async fn advance_review_gate_head(
         &self,
         org_id: &OrgId,
+        ticket_id: &TicketId,
         pr: &PullRequestRef,
         new_head_sha: GitCommitSha,
     ) -> Result<(ReviewGate, bool), WorkerError>;

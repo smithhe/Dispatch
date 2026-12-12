@@ -40,13 +40,25 @@ pub struct AppState {
     pub worker: WorkerService,
 }
 
+fn init_artifact_store(config: &ServerConfig) -> Option<Arc<ArtifactStore>> {
+    match ArtifactStore::from_config(&config.object_store) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                backend = ?config.object_store.backend,
+                "failed to initialize artifact store; worker artifact uploads will return 503"
+            );
+            None
+        }
+    }
+}
+
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         let config = Arc::new(config);
         let auth = AuthService::in_memory(Arc::clone(&config));
-        let artifacts = ArtifactStore::from_config(&config.object_store)
-            .ok()
-            .map(Arc::new);
+        let artifacts = init_artifact_store(&config);
         let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
         Self {
             config,
@@ -57,9 +69,7 @@ impl AppState {
     }
 
     pub fn with_auth(config: Arc<ServerConfig>, auth: AuthService) -> Self {
-        let artifacts = ArtifactStore::from_config(&config.object_store)
-            .ok()
-            .map(Arc::new);
+        let artifacts = init_artifact_store(&config);
         let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
         Self {
             config,
@@ -80,9 +90,7 @@ impl AppState {
             AuthPolicy::default(),
             system_clock(),
         );
-        let artifacts = ArtifactStore::from_config(&config.object_store)
-            .ok()
-            .map(Arc::new);
+        let artifacts = init_artifact_store(&config);
         let worker = WorkerService::new(
             Arc::new(PostgresWorkerBackend::new(repos.clone())),
             artifacts,

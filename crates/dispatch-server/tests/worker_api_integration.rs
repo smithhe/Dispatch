@@ -10,9 +10,9 @@ use chrono::Utc;
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, BlockerState, ExecutionId, ExecutionOutcome,
     ExecutionRecord, GitCommitSha, GoalId, GoalScope, GoalUsage, OrgId, Organization, PolicyScope,
-    ProjectId, ProjectPolicy, RepoIdentifier, RuntimeKind, ServerConfig, StopControl, StopScope,
-    SubtaskScope, TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage,
-    TicketWorkflow,
+    ProjectId, ProjectPolicy, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
+    ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, StopControl, StopScope, SubtaskScope,
+    TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
 use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
 use dispatch_server::storage::{ArtifactStore, ArtifactStoreOptions};
@@ -1018,4 +1018,314 @@ fn openapi_spec_documents_all_worker_endpoints_with_worker_bearer_security() {
             "{method} {path} must require worker_bearer security"
         );
     }
+}
+
+#[tokio::test]
+async fn council_round_1_hardening_regression_checks() {
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // 1. Confused-deputy / capability check on child ticket assignment:
+    // `worker` cannot assign a child ticket scoped with `push_code` to `peer`, who lacks `push_code`.
+    let child_uri = format!("/api/v1/worker/tasks/{}/child-tickets", h.ticket_id);
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &child_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Delegate push_code to read-only peer",
+            "assigned_agent_id": h.peer_id.as_str(),
+            "scope": {
+                "repositories": ["example-org/dispatch-demo"],
+                "environments": [{"name": "development", "tier": "development"}],
+                "actions": ["push_code"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "delegation_rejected");
+
+    // 2. Narrowed child scope fails closed when a project-policy-only goal lacks a GoalScope.
+    let no_goal_scope_goal = GoalId::new("goal_no_scope").unwrap();
+    let no_goal_scope_ticket = TicketId::new("ticket_no_goal_scope").unwrap();
+    h.backend
+        .seed_goal(GoalRecord {
+            id: no_goal_scope_goal.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            title: "Goal without GoalScope".into(),
+            description: String::new(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: no_goal_scope_ticket.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            goal_id: no_goal_scope_goal.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.worker_id.clone()),
+            linear_issue_id: None,
+            title: "Parent without goal_scope".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/tasks/{no_goal_scope_ticket}/child-tickets"),
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Narrowed child without persistable goal_scope",
+            "scope": {
+                "repositories": ["example-org/dispatch-demo"],
+                "environments": [{"name": "development", "tier": "development"}],
+                "actions": ["read_repo"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "scope_violation");
+
+    // 3. report_pull_request rejects untrusted `author` field, mismatched `pr_url`, read-only agent,
+    //    and unbound (`ticket_id = None`) review gates.
+    let pr_uri = format!("/api/v1/worker/tasks/{}/pull-requests", h.ticket_id);
+    let sha1 = GitCommitSha::parse("c".repeat(40)).unwrap();
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &pr_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 55,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/55",
+            "author": "spoofed-reviewer"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &pr_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 55,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/other-org/other-repo/pull/999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Read-only peer (no OpenPullRequest permission) cannot report PR even on its own ticket.
+    let peer_ticket = TicketId::new("ticket_peer_ro").unwrap();
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: peer_ticket.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            goal_id: h.goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.peer_id.clone()),
+            linear_issue_id: None,
+            title: "Peer read-only ticket".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/tasks/{peer_ticket}/pull-requests"),
+        Some(&h.peer_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 56,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/56"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "forbidden");
+
+    // Unbound gate (ticket_id = None) fails closed with 409 Conflict.
+    let unbound_pr = PullRequestRef::new(
+        RepoIdentifier::parse("example-org/dispatch-demo").unwrap(),
+        57,
+    )
+    .unwrap();
+    let unbound_gate =
+        ReviewGate::new(unbound_pr, "octocat", sha1.clone(), ReviewPolicy::default()).unwrap();
+    h.backend
+        .seed_review_gate(h.org_id.clone(), None, unbound_gate)
+        .await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &pr_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 57,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/57"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "conflict");
+
+    // 4. Gate with 1 active approval + 1 ChangesRequested reports accurate active_approvals == 1.
+    let mixed_pr = PullRequestRef::new(
+        RepoIdentifier::parse("example-org/dispatch-demo").unwrap(),
+        58,
+    )
+    .unwrap();
+    let mut mixed_gate = ReviewGate::new(
+        mixed_pr.clone(),
+        "worker:agent_worker",
+        sha1.clone(),
+        ReviewPolicy::default(),
+    )
+    .unwrap();
+    mixed_gate
+        .record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_1").unwrap(),
+                mixed_pr.clone(),
+                "alice",
+                sha1.clone(),
+                ReviewVerdict::Approve,
+                1,
+                "LGTM",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    mixed_gate
+        .record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_2").unwrap(),
+                mixed_pr,
+                "bob",
+                sha1.clone(),
+                ReviewVerdict::RequestChanges,
+                2,
+                "Fix edge case",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    h.backend
+        .seed_review_gate(h.org_id.clone(), Some(h.ticket_id.clone()), mixed_gate)
+        .await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &pr_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 58,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/58"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["gate_status"], "blocked");
+    assert_eq!(body["active_approvals"], 1);
+
+    // 5. Active stop blocks consult_agent and report_pull_request (409 ticket_stopped),
+    //    while still permitting progress heartbeats and final artifact uploads.
+    h.backend
+        .set_ticket_stop(
+            h.org_id.clone(),
+            h.ticket_id.clone(),
+            StopControl::new(StopScope::Ticket, "Stop active").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/tasks/{}/consultations", h.ticket_id),
+        Some(&h.worker_token),
+        Some(json!({
+            "target_agent_id": h.peer_id.as_str(),
+            "topic": "Blocked consult",
+            "prompt": "Should fail while stopped"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ticket_stopped");
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &pr_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 59,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/59"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ticket_stopped");
+
+    // 6. Paused goal sets should_stop = true and stop_scope = "goal" in directives.
+    h.backend
+        .seed_goal(GoalRecord {
+            id: no_goal_scope_goal.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            title: "Paused goal".into(),
+            description: String::new(),
+            status: GoalStatus::Paused,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let (status, paused_ctx) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/worker/tasks/{no_goal_scope_ticket}/context"),
+        Some(&h.worker_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused_ctx["directives"]["should_stop"], true);
+    assert_eq!(paused_ctx["directives"]["stop_scope"], "goal");
 }

@@ -407,8 +407,6 @@ pub struct WorkerReportPullRequestRequest {
     pub head_sha: GitCommitSha,
     pub base_branch: String,
     pub pr_url: String,
-    #[serde(default)]
-    pub author: Option<String>,
 }
 
 /// Review gate evaluation status returned after creating or advancing a PR gate.

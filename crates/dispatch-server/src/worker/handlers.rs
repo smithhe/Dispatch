@@ -160,7 +160,8 @@ pub async fn ask_question(
         (status = 400, description = "Invalid consultation request payload", body = ErrorResponse),
         (status = 401, description = "Worker bearer authentication required", body = ErrorResponse),
         (status = 403, description = "Target agent is disabled, cross-org, or violates delegation rules", body = ErrorResponse),
-        (status = 404, description = "Ticket not found within worker organization", body = ErrorResponse)
+        (status = 404, description = "Ticket not found within worker organization", body = ErrorResponse),
+        (status = 409, description = "Goal or ticket stop control is active", body = ErrorResponse)
     )
 )]
 pub async fn consult_agent(
@@ -271,9 +272,9 @@ pub async fn upload_artifact(
         (status = 200, description = "Pull request review gate created or advanced", body = WorkerReportPullRequestResponse),
         (status = 400, description = "Invalid pull request metadata, SHA, branch, or URL", body = ErrorResponse),
         (status = 401, description = "Worker bearer authentication required", body = ErrorResponse),
-        (status = 403, description = "Repository or pull request action is outside policy scope", body = ErrorResponse),
+        (status = 403, description = "Repository or open_pull_request permission is outside policy scope", body = ErrorResponse),
         (status = 404, description = "Ticket not found within worker organization", body = ErrorResponse),
-        (status = 409, description = "Pull request is already registered to a different ticket or organization", body = ErrorResponse)
+        (status = 409, description = "Goal/ticket is stopped or pull request gate is unbound or bound to another ticket", body = ErrorResponse)
     )
 )]
 pub async fn report_pull_request(
