@@ -187,9 +187,9 @@ struct PersistedProcessRecord {
     start_ticks: Option<u64>,
 }
 
-/// Maximum time a verified graceful-cancel authorization remains valid for escalating to
+/// Default maximum time a verified graceful-cancel authorization remains valid for escalating to
 /// `force_kill` if PID 1 reaps `leader_pid` before a descendant exits.
-const VERIFIED_CANCEL_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_VERIFIED_CANCEL_TTL: Duration = Duration::from_secs(60);
 
 /// Per-child handle separating non-blocking `stdin` dispatch from the `Child` reap lock so a
 /// wedged worker with a full `stdin` pipe can NEVER block `probe_status`, `SIGTERM`, or
@@ -229,21 +229,33 @@ impl ManagedEntry {
 /// - Isolates each worker in its own Unix process group (`CommandExt::process_group(0)`),
 ///   signals `-pgid` on cancel/kill, fails closed on probe errors, and optionally persists
 ///   PID/PGID + process start-time ticks to `state_dir` for post-restart recovery.
-#[derive(Default)]
 pub struct StdAcpProcessTransport {
     children: Arc<StdMutex<HashMap<String, Arc<ManagedEntry>>>>,
     /// Tracks persisted process groups whose identity was already positively verified at the
     /// start of a graceful-cancel sequence (`process_id -> (pgid, leader_start_ticks, verified_at)`),
-    /// bounded by `VERIFIED_CANCEL_TTL`, so escalating to `force_kill` succeeds even if PID 1
+    /// bounded by `verified_cancel_ttl`, so escalating to `force_kill` succeeds even if PID 1
     /// reaps `leader_pid` before a descendant exits.
     verified_cancelling_pgids: VerifiedCancellingMap,
+    verified_cancel_ttl: Duration,
     state_dir: Option<PathBuf>,
+}
+
+impl Default for StdAcpProcessTransport {
+    fn default() -> Self {
+        Self {
+            children: Arc::new(StdMutex::new(HashMap::new())),
+            verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
+            verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
+            state_dir: None,
+        }
+    }
 }
 
 impl fmt::Debug for StdAcpProcessTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StdAcpProcessTransport")
             .field("state_dir", &self.state_dir)
+            .field("verified_cancel_ttl", &self.verified_cancel_ttl)
             .finish()
     }
 }
@@ -261,8 +273,16 @@ impl StdAcpProcessTransport {
         Self {
             children: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
+            verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
             state_dir: Some(state_dir.into()),
         }
+    }
+
+    /// Sets the bounded expiration window for verified post-restart graceful-cancel escalations
+    /// (typically derived from `cancel_grace_period` plus slack).
+    pub fn with_verified_cancel_ttl(mut self, ttl: Duration) -> Self {
+        self.verified_cancel_ttl = ttl.max(FORCE_KILL_REAP_TIMEOUT);
+        self
     }
 
     fn get_child(&self, process_id: &str) -> Option<Arc<ManagedEntry>> {
@@ -1121,6 +1141,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     async fn force_kill(&self, process_id: &str) -> Result<ForceKillResult, RuntimeError> {
         let entry = self.get_child(process_id);
         let verified_cancelling = Arc::clone(&self.verified_cancelling_pgids);
+        let verified_cancel_ttl = self.verified_cancel_ttl;
         let state_dir = self.state_dir.clone();
         let pid = process_id.to_string();
 
@@ -1169,7 +1190,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 Some((v_pgid, v_ticks, verified_at))
                                     if v_pgid == record.pgid
                                         && v_ticks == ticks
-                                        && verified_at.elapsed() <= VERIFIED_CANCEL_TTL =>
+                                        && verified_at.elapsed() <= verified_cancel_ttl =>
                                 {
                                     true
                                 }

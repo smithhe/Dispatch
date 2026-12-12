@@ -122,11 +122,16 @@ impl AntigravityAdapter {
     }
 
     /// Creates a production [`AntigravityAdapter`] using [`StdAcpProcessTransport`], wiring
-    /// `config.state_dir` into the transport when configured for restart recovery.
+    /// `config.state_dir` and a verified-cancel escalation TTL derived from
+    /// `config.cancel_grace_period` into the transport.
     pub fn with_std_process(config: AntigravityAdapterConfig) -> Result<Self, RuntimeError> {
+        let verified_cancel_ttl = config
+            .cancel_grace_period
+            .saturating_add(Duration::from_secs(60));
         let transport = match config.state_dir.clone() {
-            Some(dir) => StdAcpProcessTransport::with_state_dir(dir),
-            None => StdAcpProcessTransport::new(),
+            Some(dir) => StdAcpProcessTransport::with_state_dir(dir)
+                .with_verified_cancel_ttl(verified_cancel_ttl),
+            None => StdAcpProcessTransport::new().with_verified_cancel_ttl(verified_cancel_ttl),
         };
         Self::new(config, Arc::new(transport))
     }

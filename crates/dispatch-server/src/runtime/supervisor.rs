@@ -173,6 +173,10 @@ pub(super) struct SupervisedSession {
     /// execution. `durable_accounted_at` may ONLY advance when this is `0` or via strict FIFO
     /// commit inside `flush_pending_usage_deltas`.
     pub(super) pending_delta_count: usize,
+    /// Cached terminal outcome already confirmed by the runtime adapter when durable DB
+    /// persistence failed transiently, so retries commit without re-probing an already-cleaned
+    /// local process transport.
+    pub(super) confirmed_terminal: Option<(TerminalOutcome, String)>,
     pub(super) next_checkpoint_secs: i64,
     pub(super) disconnected: bool,
     pub(super) seen_event_ids: HashSet<String>,
@@ -199,6 +203,9 @@ pub(super) struct SupervisorState {
     pub(super) sessions: BTreeMap<ExecutionId, SupervisedSession>,
     pub(super) idempotency_to_exec: BTreeMap<String, ExecutionId>,
     pub(super) pending_usage_deltas: Vec<PendingUsageDelta>,
+    /// Executions whose pre-launch failure could not be persisted transiently (no remote session
+    /// was ever started); automatically retried by `reconcile_unknown_holds`.
+    pub(super) pending_prelaunch_rollbacks: HashSet<ExecutionId>,
     pub(super) events: Vec<SupervisorEvent>,
 }
 
@@ -209,6 +216,7 @@ impl SupervisorState {
             sessions: BTreeMap::new(),
             idempotency_to_exec: BTreeMap::new(),
             pending_usage_deltas: Vec::new(),
+            pending_prelaunch_rollbacks: HashSet::new(),
             events: Vec::new(),
         }
     }
@@ -361,6 +369,11 @@ impl ExecutionSupervisor {
             if let Some(rec) = state.locks.execution(&exec_id).cloned()
                 && rec.outcome().holds_ownership_lock()
             {
+                let pending_delta_count = state
+                    .pending_usage_deltas
+                    .iter()
+                    .filter(|d| d.execution_id == exec_id)
+                    .count();
                 state
                     .idempotency_to_exec
                     .insert(persisted.handle.idempotency_key.clone(), exec_id.clone());
@@ -374,7 +387,8 @@ impl ExecutionSupervisor {
                         last_activity_at: persisted.last_activity_at,
                         last_accounted_at: persisted.last_accounted_at,
                         durable_accounted_at: persisted.last_accounted_at,
-                        pending_delta_count: 0,
+                        pending_delta_count,
+                        confirmed_terminal: None,
                         next_checkpoint_secs: persisted.next_checkpoint_secs,
                         disconnected: false,
                         seen_event_ids: HashSet::new(),
@@ -497,7 +511,7 @@ impl ExecutionSupervisor {
             (record, next_checkpoint_secs)
         };
 
-        let session = SupervisedSession {
+        let mut session = SupervisedSession {
             handle: handle.clone(),
             org_id: record.org_id().clone(),
             goal_id: record.goal_id().clone(),
@@ -506,6 +520,7 @@ impl ExecutionSupervisor {
             last_accounted_at,
             durable_accounted_at: last_accounted_at,
             pending_delta_count: 0,
+            confirmed_terminal: None,
             next_checkpoint_secs,
             disconnected: false,
             seen_event_ids: HashSet::new(),
@@ -528,6 +543,11 @@ impl ExecutionSupervisor {
             }
             .into());
         }
+        session.pending_delta_count = state
+            .pending_usage_deltas
+            .iter()
+            .filter(|d| d.execution_id == handle.execution_id)
+            .count();
         state
             .idempotency_to_exec
             .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
@@ -777,6 +797,7 @@ impl ExecutionSupervisor {
                         last_accounted_at: now,
                         durable_accounted_at: now,
                         pending_delta_count: 0,
+                        confirmed_terminal: None,
                         next_checkpoint_secs: self
                             .config
                             .execution_guardrails
@@ -920,8 +941,26 @@ impl ExecutionSupervisor {
                 tracing::warn!(
                     execution_id = %exec_id,
                     error = %err,
-                    "failed to persist pre-launch rollback; retaining lock until reconciled"
+                    "failed to persist pre-launch rollback; transitioning to UnknownHold and queuing automatic reconciliation retry"
                 );
+                let mut state = self.state.lock().await;
+                if matches!(
+                    state.locks.execution(exec_id).map(ExecutionRecord::outcome),
+                    Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling)
+                ) {
+                    let hold_reason = format!("pre-launch rollback failed to persist: {err}");
+                    if state
+                        .locks
+                        .mark_unknown_hold(exec_id, hold_reason.clone())
+                        .is_ok()
+                    {
+                        state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
+                            execution_id: exec_id.clone(),
+                            reason: hold_reason,
+                        });
+                    }
+                }
+                state.pending_prelaunch_rollbacks.insert(exec_id.clone());
                 return;
             }
         };
@@ -939,6 +978,7 @@ impl ExecutionSupervisor {
                 }
                 _ => {}
             }
+            state.pending_prelaunch_rollbacks.remove(exec_id);
             state.sessions.remove(exec_id);
             state.idempotency_to_exec.retain(|_, id| id != exec_id);
         }
@@ -983,16 +1023,20 @@ impl ExecutionSupervisor {
         &self,
         execution_id: &ExecutionId,
     ) -> Result<RuntimeSessionStatus, SupervisorError> {
-        let handle = {
+        let (handle, cached_terminal) = {
             let state = self.state.lock().await;
-            state
+            let session = state
                 .sessions
                 .get(execution_id)
-                .map(|s| s.handle.clone())
-                .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?
+                .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?;
+            (session.handle.clone(), session.confirmed_terminal.clone())
         };
-        let adapter = self.registry.adapter(handle.runtime_kind)?;
-        let status = adapter.poll_status(&handle).await?;
+        let status = if let Some((terminal, note)) = cached_terminal {
+            terminal_outcome_to_status(terminal, note)
+        } else {
+            let adapter = self.registry.adapter(handle.runtime_kind)?;
+            adapter.poll_status(&handle).await?
+        };
         self.apply_observed_status(execution_id, &status, false)
             .await?;
         Ok(status)
@@ -1004,18 +1048,32 @@ impl ExecutionSupervisor {
         &self,
         execution_id: &ExecutionId,
     ) -> Result<RuntimeSessionStatus, SupervisorError> {
-        let handle = {
+        let (handle, cached_terminal) = {
             let state = self.state.lock().await;
-            state
+            let session = state
                 .sessions
                 .get(execution_id)
-                .map(|s| s.handle.clone())
-                .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?
+                .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?;
+            (session.handle.clone(), session.confirmed_terminal.clone())
         };
-        let adapter = self.registry.adapter(handle.runtime_kind)?;
-        let status = adapter.reattach(&handle).await?;
+        let status = if let Some((terminal, note)) = cached_terminal {
+            terminal_outcome_to_status(terminal, note)
+        } else {
+            let adapter = self.registry.adapter(handle.runtime_kind)?;
+            adapter.reattach(&handle).await?
+        };
         self.apply_observed_status(execution_id, &status, true)
             .await?;
         Ok(status)
+    }
+}
+
+fn terminal_outcome_to_status(terminal: TerminalOutcome, note: String) -> RuntimeSessionStatus {
+    match terminal {
+        TerminalOutcome::Completed => RuntimeSessionStatus::Succeeded {
+            summary: Some(note),
+        },
+        TerminalOutcome::Failed => RuntimeSessionStatus::Failed { reason: note },
+        TerminalOutcome::Cancelled => RuntimeSessionStatus::Cancelled { reason: Some(note) },
     }
 }

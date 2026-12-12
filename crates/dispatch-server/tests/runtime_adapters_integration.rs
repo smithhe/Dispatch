@@ -4865,3 +4865,322 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
         ExecutionOutcome::Cancelled
     );
 }
+
+// ---------------------------------------------------------------------------
+// 13. Round 6 hardening regression tests (pre-launch rollback DB outage
+//     recovery, real StdAcpProcessTransport confirmed-terminal cache on DB
+//     blip for both stop & poll, and checkpoint fail-closed accounting with
+//     queued sibling deltas)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_recover_cleanly() {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-r6-prelaunch-db",
+            "ticket-r6-std-stop-blip",
+            "ticket-r6-std-poll-blip",
+        ],
+    );
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let std_adapter = Arc::new(
+        AntigravityAdapter::with_std_process(
+            AntigravityAdapterConfig {
+                binary: "/bin/sh".to_string(),
+                base_args: vec!["-c".to_string(), "sleep 30".to_string(), "--".to_string()],
+                cancel_grace_period: Duration::from_millis(60),
+                cancel_poll_interval: Duration::from_millis(20),
+                state_dir: None,
+            }
+            .with_state_dir(state_dir.path()),
+        )
+        .unwrap(),
+    );
+
+    let mut registry = RuntimeRegistry::new();
+    registry.register(Arc::clone(&std_adapter) as _);
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::new(registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // 1) Pre-launch rollback DB outage: fail BOTH `record_goal_usage_delta` AND
+    //    `update_execution_run` during launch -> moves to `UnknownHold` (surfaced by
+    //    `unknown_hold_executions`) and `reconcile_unknown_holds` automatically reconciles it to
+    //    `Failed` once DB recovers!
+    store.fail_next_usage_delta();
+    store.fail_next_update_execution_run();
+    let sub_pre = domain.subtask("ticket-r6-prelaunch-db");
+    let exec_pre = ExecutionId::new("exec-r6-prelaunch-db").unwrap();
+    assert!(
+        supervisor
+            .launch_execution(
+                &sub_pre,
+                &domain.agent_antigravity,
+                &domain.roster,
+                RuntimeLaunchRequest::new(
+                    exec_pre.clone(),
+                    domain.org_id.clone(),
+                    domain.goal_id.clone(),
+                    sub_pre.ticket_id().clone(),
+                    domain.agent_antigravity.clone(),
+                    None,
+                    RuntimeKind::Antigravity,
+                    "Pre-launch DB outage recovery",
+                ),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        supervisor.unknown_hold_executions().await,
+        vec![exec_pre.clone()]
+    );
+    assert!(supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    let rec_pre = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_pre.reconciled,
+        vec![(exec_pre.clone(), TerminalOutcome::Failed)]
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    assert_eq!(
+        store.get_execution(&exec_pre).unwrap().outcome(),
+        ExecutionOutcome::Failed
+    );
+
+    // 2) Real `StdAcpProcessTransport` confirmed stop + transient DB update failure:
+    //    transport kills and removes child + state file, DB write fails -> moves to `UnknownHold`
+    //    with cached `confirmed_terminal`, and `reconcile_unknown_holds` commits `Cancelled`
+    //    without re-probing the already-removed local process!
+    let sub_stop = domain.subtask("ticket-r6-std-stop-blip");
+    let exec_stop = ExecutionId::new("exec-r6-std-stop-blip").unwrap();
+    supervisor
+        .launch_execution(
+            &sub_stop,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_stop.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_stop.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Std transport confirmed stop DB blip",
+            ),
+        )
+        .await
+        .unwrap();
+
+    store.fail_next_update_execution_run();
+    let stop_out = supervisor
+        .stop_ticket(&domain.org_id, sub_stop.ticket_id(), "stop real child")
+        .await
+        .unwrap();
+    assert_eq!(stop_out.entered_unknown_hold, vec![exec_stop.clone()]);
+    assert_eq!(
+        supervisor.unknown_hold_executions().await,
+        vec![exec_stop.clone()]
+    );
+    assert!(supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    let rec_stop = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_stop.reconciled,
+        vec![(exec_stop.clone(), TerminalOutcome::Cancelled)]
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    assert_eq!(
+        store.get_execution(&exec_stop).unwrap().outcome(),
+        ExecutionOutcome::Cancelled
+    );
+
+    // 3) Real `StdAcpProcessTransport` natural exit + `poll_execution` DB blip:
+    //    first `poll_execution` observes exit (transport removes child) and hits DB error;
+    //    second `poll_execution` uses cached `confirmed_terminal` and commits cleanly!
+    let fast_adapter = Arc::new(
+        AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+            binary: "/bin/sh".to_string(),
+            base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+            cancel_grace_period: Duration::from_millis(60),
+            cancel_poll_interval: Duration::from_millis(20),
+            state_dir: None,
+        })
+        .unwrap(),
+    );
+    let mut fast_reg = RuntimeRegistry::new();
+    fast_reg.register(fast_adapter);
+    let fast_sup = ExecutionSupervisor::new(
+        Arc::new(fast_reg),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    let sub_poll = domain.subtask("ticket-r6-std-poll-blip");
+    let exec_poll = ExecutionId::new("exec-r6-std-poll-blip").unwrap();
+    fast_sup
+        .launch_execution(
+            &sub_poll,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_poll.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_poll.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Fast exit poll DB blip",
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    store.fail_next_update_execution_run();
+    assert!(fast_sup.poll_execution(&exec_poll).await.is_err());
+    assert!(fast_sup.is_agent_locked(&domain.agent_antigravity).await);
+
+    let retry_st = fast_sup.poll_execution(&exec_poll).await.unwrap();
+    assert!(retry_st.is_terminal());
+    assert!(!fast_sup.is_agent_locked(&domain.agent_antigravity).await);
+    assert_eq!(
+        store.get_execution(&exec_poll).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+}
+
+#[tokio::test]
+async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_goal_cap() {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(&store, &["ticket-r6-sib-a", "ticket-r6-sib-b"]);
+    // Seed 11,400s: below 14,400s (4h). Sibling B adds 2,700s at 45m (14,100s < 14,400s),
+    // while sibling A has 600s uncommitted in `pending_usage_deltas` -> combined 14,700s >= 14,400s
+    // MUST trigger GoalBudgetExhausted and halt at checkpoint rather than failing open!
+    store.seed_goal_usage(
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        GoalUsage {
+            active_secs: 11_400,
+            attempts: 1,
+            review_rounds: 0,
+        },
+    );
+
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+    let codex_state = Arc::new(MockCodexState::default());
+    let codex_ws = spawn_mock_codex_ws(Arc::clone(&codex_state)).await;
+    let codex_adapter = Arc::new(CodexAdapter::new(CodexAdapterConfig::new(codex_ws)).unwrap());
+
+    let mut registry = RuntimeRegistry::new();
+    registry.register(agy_adapter).register(codex_adapter);
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::new(registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // Launch sibling A (Codex), advance 600s, fail usage delta on stop -> 600s queued in pending!
+    let sub_a = domain.subtask("ticket-r6-sib-a");
+    let exec_a = ExecutionId::new("exec-r6-sib-a").unwrap();
+    supervisor
+        .launch_execution(
+            &sub_a,
+            &domain.agent_codex,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_a.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_a.ticket_id().clone(),
+                domain.agent_codex.clone(),
+                None,
+                RuntimeKind::Codex,
+                "Sibling A",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Launch sibling B (Antigravity) at T0 too, then advance 600s and stop sibling A with DB blip.
+    let sub_b = domain.subtask("ticket-r6-sib-b");
+    let exec_b = ExecutionId::new("exec-r6-sib-b").unwrap();
+    supervisor
+        .launch_execution(
+            &sub_b,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_b.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_b.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Sibling B",
+            ),
+        )
+        .await
+        .unwrap();
+
+    clock.advance(Duration::from_secs(600));
+    store.fail_next_usage_delta();
+    let _ = supervisor
+        .stop_ticket(&domain.org_id, sub_a.ticket_id(), "stop sibling A")
+        .await
+        .unwrap();
+    assert_eq!(supervisor.pending_usage_delta_count().await, 1);
+
+    // Advance sibling B to 45m (2,700s total) with heartbeats and tick at 45m -> MUST include
+    // sibling A's queued 600s delta and halt due to GoalBudgetExhausted (14,700 >= 14,400)!
+    supervisor
+        .record_heartbeat(&exec_b, Some("sb-hb-0"))
+        .await
+        .unwrap();
+    for step in 1..=7 {
+        clock.advance(Duration::from_secs(300));
+        supervisor
+            .record_heartbeat(&exec_b, Some(&format!("sb-hb-{step}")))
+            .await
+            .unwrap();
+        let _ = supervisor.tick_execution(&exec_b).await.unwrap();
+    }
+
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_b)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Cancelled
+    );
+    assert!(supervisor.events().await.iter().any(|ev| matches!(
+        ev,
+        SupervisorEvent::GoalBudgetExhausted { reasons, .. }
+            if reasons.contains(&GoalLimitExceeded::MaxActiveSecs)
+    )));
+}
