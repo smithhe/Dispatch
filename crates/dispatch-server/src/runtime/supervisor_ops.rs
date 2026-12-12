@@ -12,7 +12,7 @@ use dispatch_core::{
 
 use super::store::RuntimeStoreError;
 use super::supervisor::{
-    ExecutionSupervisor, PendingUsageDelta, SupervisorError, SupervisorEvent,
+    ConfirmedTerminal, ExecutionSupervisor, PendingUsageDelta, SupervisorError, SupervisorEvent,
     SupervisorStopOutcome, UnknownHoldReconciliationReport,
 };
 use super::types::{
@@ -176,6 +176,34 @@ impl ExecutionSupervisor {
                 if active_secs < next_checkpoint_secs {
                     return Ok(ExecutionGuardrailStatus::Healthy);
                 }
+
+                // Flush and fail closed on uncommitted earlier usage deltas BEFORE dispatching
+                // `adapter.request_checkpoint` so transient DB outages never spam checkpoints.
+                let has_pending = {
+                    let state = self.state.lock().await;
+                    state
+                        .sessions
+                        .get(execution_id)
+                        .is_some_and(|s| s.pending_delta_count > 0)
+                };
+                if has_pending {
+                    let _ = self.flush_pending_usage_deltas().await;
+                    let still_pending = {
+                        let state = self.state.lock().await;
+                        state
+                            .sessions
+                            .get(execution_id)
+                            .map(|s| s.pending_delta_count)
+                            .unwrap_or(0)
+                    };
+                    if still_pending > 0 {
+                        return Err(RuntimeStoreError::Conflict(format!(
+                            "cannot evaluate soft checkpoint for execution `{execution_id}` while {still_pending} active-time usage delta(s) remain uncommitted"
+                        ))
+                        .into());
+                    }
+                }
+
                 let adapter = self.registry.adapter(handle.runtime_kind)?;
                 let ack = adapter
                     .request_checkpoint(&handle, "soft checkpoint threshold reached")
@@ -330,26 +358,36 @@ impl ExecutionSupervisor {
     }
 
     /// Retries any previously failed active-time [`GoalUsage`] deltas queued during terminal
-    /// transitions or cancellations **first**, advancing `durable_accounted_at` only once each
-    /// delta commits, and then flushes any dirty runtime session watermarks. Returns the number
-    /// of queued usage deltas flushed durably.
+    /// transitions or cancellations **first**, keeping all in-flight deltas visible in
+    /// `SupervisorState::in_flight_usage_deltas` until committed or re-queued so concurrent
+    /// checkpoint budget checks and rehydration never fail open. Advances `durable_accounted_at`
+    /// only once each delta commits, and then flushes any dirty runtime session watermarks.
     pub async fn flush_pending_usage_deltas(&self) -> usize {
         let flushed = {
             let _flush_guard = self.pending_usage_flush_lock.lock().await;
-            let queued = {
+            let has_items = {
                 let mut state = self.state.lock().await;
-                std::mem::take(&mut state.pending_usage_deltas)
+                let queued = std::mem::take(&mut state.pending_usage_deltas);
+                state.in_flight_usage_deltas.extend(queued);
+                !state.in_flight_usage_deltas.is_empty()
             };
             let mut flushed = 0usize;
-            if !queued.is_empty() {
-                let mut remaining = Vec::new();
+            if has_items {
                 // Enforce strict per-execution FIFO ordering: once an execution's earlier delta
-                // fails in this pass, keep all subsequent deltas for that execution queued so
-                // `durable_accounted_at` only ever covers a contiguous committed prefix.
+                // fails in this pass, keep all subsequent deltas for that execution in
+                // `in_flight_usage_deltas` until atomically restored to `pending_usage_deltas`.
                 let mut failed_executions: HashSet<ExecutionId> = HashSet::new();
-                for item in queued {
+                let mut cursor = 0usize;
+                loop {
+                    let item = {
+                        let state = self.state.lock().await;
+                        state.in_flight_usage_deltas.get(cursor).cloned()
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
                     if failed_executions.contains(&item.execution_id) {
-                        remaining.push(item);
+                        cursor += 1;
                         continue;
                     }
                     match self
@@ -360,11 +398,15 @@ impl ExecutionSupervisor {
                         Ok(_) => {
                             flushed += 1;
                             let mut state = self.state.lock().await;
+                            state.in_flight_usage_deltas.remove(cursor);
                             if let Some(session) = state.sessions.get_mut(&item.execution_id) {
                                 session.pending_delta_count =
                                     session.pending_delta_count.saturating_sub(1);
                                 if item.accounted_through > session.durable_accounted_at {
                                     session.durable_accounted_at = item.accounted_through;
+                                }
+                                if item.accounted_through > session.last_accounted_at {
+                                    session.last_accounted_at = item.accounted_through;
                                 }
                                 session.session_save_dirty = true;
                             }
@@ -379,12 +421,13 @@ impl ExecutionSupervisor {
                                 "retrying pending goal usage delta failed; retaining in retry queue"
                             );
                             failed_executions.insert(item.execution_id.clone());
-                            remaining.push(item);
+                            cursor += 1;
                         }
                     }
                 }
-                if !remaining.is_empty() {
-                    let mut state = self.state.lock().await;
+                let mut state = self.state.lock().await;
+                if !state.in_flight_usage_deltas.is_empty() {
+                    let mut remaining = std::mem::take(&mut state.in_flight_usage_deltas);
                     remaining.append(&mut state.pending_usage_deltas);
                     state.pending_usage_deltas = remaining;
                 }
@@ -455,7 +498,7 @@ impl ExecutionSupervisor {
             exec_id: ExecutionId,
             initial_outcome: ExecutionOutcome,
             maybe_handle: Option<RuntimeSessionHandle>,
-            cached_terminal: Option<(TerminalOutcome, String)>,
+            cached_terminal: Option<ConfirmedTerminal>,
             is_prelaunch_rollback: bool,
             stop_requested: Option<StopScope>,
         }
@@ -497,11 +540,12 @@ impl ExecutionSupervisor {
                 .as_ref()
                 .and_then(|h| self.registry.adapter(h.runtime_kind).ok());
 
-            let confirmed_terminal: Option<(TerminalOutcome, String)> = if is_prelaunch_rollback {
-                Some((
-                    TerminalOutcome::Failed,
-                    "pre-launch failed before remote execution started".to_string(),
-                ))
+            let confirmed: Option<ConfirmedTerminal> = if is_prelaunch_rollback {
+                Some(ConfirmedTerminal {
+                    outcome: TerminalOutcome::Failed,
+                    note: "pre-launch failed before remote execution started".to_string(),
+                    confirmed_at: self.clock.now_utc(),
+                })
             } else if let Some(cached) = cached_terminal {
                 Some(cached)
             } else {
@@ -551,21 +595,31 @@ impl ExecutionSupervisor {
                 } else {
                     None
                 };
-                if let Some(ref confirmed) = observed {
-                    let mut state = self.state.lock().await;
-                    if let Some(session) = state.sessions.get_mut(&exec_id) {
-                        session.confirmed_terminal = Some(confirmed.clone());
+                observed.map(|(outcome, note)| {
+                    let confirmed_at = self.clock.now_utc();
+                    ConfirmedTerminal {
+                        outcome,
+                        note,
+                        confirmed_at,
                     }
-                }
-                observed
+                })
             };
 
-            let Some((terminal, note)) = confirmed_terminal else {
+            let Some(confirmed) = confirmed else {
                 report.still_held.push(exec_id);
                 continue;
             };
-
-            let now = self.clock.now_utc();
+            let confirmed = {
+                let mut state = self.state.lock().await;
+                if let Some(session) = state.sessions.get_mut(&exec_id) {
+                    session.confirmed_terminal.get_or_insert(confirmed).clone()
+                } else {
+                    confirmed
+                }
+            };
+            let terminal = confirmed.outcome;
+            let note = confirmed.note;
+            let now = confirmed.confirmed_at;
             self.account_or_enqueue_active_time(&exec_id, now).await;
 
             // Validate and build the candidate terminal record BEFORE mutating in-memory locks,
@@ -983,42 +1037,76 @@ impl ExecutionSupervisor {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<RuntimeStopVerification, SupervisorError> {
-        let maybe_handle = {
+        let (maybe_handle, cached_terminal) = {
             let state = self.state.lock().await;
-            state.sessions.get(execution_id).map(|s| s.handle.clone())
+            let session = state.sessions.get(execution_id);
+            (
+                session.map(|s| s.handle.clone()),
+                session.and_then(|s| s.confirmed_terminal.clone()),
+            )
         };
         let runtime_kind = maybe_handle.as_ref().map(|h| h.runtime_kind);
 
-        // Issue `adapter.cancel` FIRST regardless of store/usage-accounting availability so a
-        // transient DB outage can NEVER block emergency runtime cancellation.
-        let verification = match maybe_handle {
-            Some(handle) => match self.registry.adapter(handle.runtime_kind) {
-                Ok(adapter) => match adapter.cancel(&handle, reason).await {
-                    Ok(v) => v,
+        // If the runtime ALREADY confirmed a terminal outcome (e.g., `Completed` or `Failed`
+        // cached during a prior DB blip), skip `adapter.cancel` so we never clobber that outcome
+        // or hit `Unknown` on a cleaned-up local process transport.
+        let (verification, confirmed_override) = if let Some(confirmed) = cached_terminal {
+            let v = RuntimeStopVerification::ConfirmedStopped {
+                detail: Some(confirmed.note.clone()),
+            };
+            (v, Some(confirmed))
+        } else {
+            // Issue `adapter.cancel` FIRST regardless of store/usage-accounting availability so a
+            // transient DB outage can NEVER block emergency runtime cancellation.
+            let v = match maybe_handle {
+                Some(handle) => match self.registry.adapter(handle.runtime_kind) {
+                    Ok(adapter) => match adapter.cancel(&handle, reason).await {
+                        Ok(v) => v,
+                        Err(err) => RuntimeStopVerification::Unknown {
+                            reason: err.to_string(),
+                        },
+                    },
                     Err(err) => RuntimeStopVerification::Unknown {
                         reason: err.to_string(),
                     },
                 },
-                Err(err) => RuntimeStopVerification::Unknown {
-                    reason: err.to_string(),
+                None => RuntimeStopVerification::Unknown {
+                    reason: "no active runtime session handle available to confirm stop"
+                        .to_string(),
                 },
-            },
-            None => RuntimeStopVerification::Unknown {
-                reason: "no active runtime session handle available to confirm stop".to_string(),
-            },
+            };
+            (v, None)
         };
+
+        let effective_now = confirmed_override
+            .as_ref()
+            .map(|c| c.confirmed_at)
+            .unwrap_or(now);
 
         // Account active time AFTER cancel dispatch; if persistence fails transiently, enqueue the
         // delta for retry so neither emergency cancellation nor goal budget accounting is lost.
-        self.account_or_enqueue_active_time(execution_id, now).await;
+        self.account_or_enqueue_active_time(execution_id, effective_now)
+            .await;
 
         if let RuntimeStopVerification::ConfirmedStopped { detail } = &verification {
-            let note =
-                non_empty_trimmed(detail.clone(), "runtime confirmed stop for held execution");
+            let target_outcome = confirmed_override
+                .as_ref()
+                .map(|c| c.outcome)
+                .unwrap_or(TerminalOutcome::Cancelled);
+            let note = confirmed_override
+                .as_ref()
+                .map(|c| c.note.clone())
+                .unwrap_or_else(|| {
+                    non_empty_trimmed(detail.clone(), "runtime confirmed stop for held execution")
+                });
             let candidate = {
                 let mut state = self.state.lock().await;
                 if let Some(session) = state.sessions.get_mut(execution_id) {
-                    session.confirmed_terminal = Some((TerminalOutcome::Cancelled, note.clone()));
+                    session.confirmed_terminal.get_or_insert(ConfirmedTerminal {
+                        outcome: target_outcome,
+                        note: note.clone(),
+                        confirmed_at: effective_now,
+                    });
                 }
                 let current_rec = state.locks.execution(execution_id).cloned();
                 match current_rec.as_ref().map(ExecutionRecord::outcome) {
@@ -1036,18 +1124,14 @@ impl ExecutionSupervisor {
                         let cur = current_rec.unwrap();
                         let cand = build_terminal_candidate_record(
                             &cur,
-                            TerminalOutcome::Cancelled,
+                            target_outcome,
                             Some(note.clone()),
                         )?;
                         Some((cur, cand))
                     }
                     Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
                         let cur = current_rec.unwrap();
-                        let cand = build_terminal_candidate_record(
-                            &cur,
-                            TerminalOutcome::Cancelled,
-                            None,
-                        )?;
+                        let cand = build_terminal_candidate_record(&cur, target_outcome, None)?;
                         Some((cur, cand))
                     }
                     None => None,
@@ -1068,7 +1152,7 @@ impl ExecutionSupervisor {
                 .persist_terminal_transition_with_hold_repair(&current_rec, &candidate_rec)
                 .await
             {
-                Ok(PersistTerminalOutcome::Committed) => TerminalOutcome::Cancelled,
+                Ok(PersistTerminalOutcome::Committed) => target_outcome,
                 Ok(PersistTerminalOutcome::AlreadyTerminalInStore(t)) => t,
                 Err(err) => {
                     tracing::warn!(
@@ -1127,7 +1211,7 @@ impl ExecutionSupervisor {
                         let elapsed = state
                             .sessions
                             .get(execution_id)
-                            .map(|s| (now - s.started_at).num_seconds().max(0))
+                            .map(|s| (effective_now - s.started_at).num_seconds().max(0))
                             .unwrap_or(0);
                         state.locks.finish(execution_id, effective_terminal)?;
                         state.sessions.remove(execution_id);
@@ -1217,17 +1301,35 @@ impl ExecutionSupervisor {
         status: &RuntimeSessionStatus,
         is_reattach: bool,
     ) -> Result<(), SupervisorError> {
-        let now = self.clock.now_utc();
+        self.apply_observed_status_at(execution_id, status, is_reattach, None)
+            .await
+    }
+
+    pub(super) async fn apply_observed_status_at(
+        &self,
+        execution_id: &ExecutionId,
+        status: &RuntimeSessionStatus,
+        is_reattach: bool,
+        confirmed_at_override: Option<DateTime<Utc>>,
+    ) -> Result<(), SupervisorError> {
+        let now = confirmed_at_override.unwrap_or_else(|| self.clock.now_utc());
         if let Some(terminal) = status.to_terminal_outcome() {
-            self.account_or_enqueue_active_time(execution_id, now).await;
-            let note = format!("runtime confirmed terminal status {terminal:?}");
-            let candidate = {
+            let (effective_now, note, candidate) = {
                 let mut state = self.state.lock().await;
-                if let Some(session) = state.sessions.get_mut(execution_id) {
-                    session.confirmed_terminal = Some((terminal, note.clone()));
-                }
+                let default_note = format!("runtime confirmed terminal status {terminal:?}");
+                let (effective_now, note) =
+                    if let Some(session) = state.sessions.get_mut(execution_id) {
+                        let entry = session.confirmed_terminal.get_or_insert(ConfirmedTerminal {
+                            outcome: terminal,
+                            note: default_note,
+                            confirmed_at: now,
+                        });
+                        (entry.confirmed_at, entry.note.clone())
+                    } else {
+                        (now, default_note)
+                    };
                 let current_rec = state.locks.execution(execution_id).cloned();
-                match current_rec.as_ref().map(ExecutionRecord::outcome) {
+                let candidate = match current_rec.as_ref().map(ExecutionRecord::outcome) {
                     Some(ExecutionOutcome::UnknownHold) => {
                         let cur = current_rec.unwrap();
                         let cand =
@@ -1244,21 +1346,57 @@ impl ExecutionSupervisor {
                         state.idempotency_to_exec.retain(|_, id| id != execution_id);
                         return Ok(());
                     }
-                }
+                };
+                (effective_now, note, candidate)
             };
+
+            self.account_or_enqueue_active_time(execution_id, effective_now)
+                .await;
 
             let Some((current_rec, candidate_rec)) = candidate else {
                 return Ok(());
             };
 
             // Persist terminal transition FIRST (self-healing if an earlier UnknownHold write
-            // failed transiently) before releasing locks, sessions, or adapter occupancy.
+            // failed transiently) before releasing locks, sessions, or adapter occupancy. On
+            // transient DB error, transition in-memory `Running | Cancelling` locks to
+            // `UnknownHold` so `reconcile_unknown_holds` picks up the cached outcome and
+            // `tick_all` stops ticking the exited session.
             let effective_terminal = match self
                 .persist_terminal_transition_with_hold_repair(&current_rec, &candidate_rec)
-                .await?
+                .await
             {
-                PersistTerminalOutcome::Committed => terminal,
-                PersistTerminalOutcome::AlreadyTerminalInStore(t) => t,
+                Ok(PersistTerminalOutcome::Committed) => terminal,
+                Ok(PersistTerminalOutcome::AlreadyTerminalInStore(t)) => t,
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        error = %err,
+                        "failed to persist observed terminal outcome; transitioning to UnknownHold for reconciliation retry"
+                    );
+                    let mut state = self.state.lock().await;
+                    if matches!(
+                        state
+                            .locks
+                            .execution(execution_id)
+                            .map(ExecutionRecord::outcome),
+                        Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling)
+                    ) {
+                        let hold_reason =
+                            format!("confirmed terminal status pending durable persistence: {err}");
+                        if state
+                            .locks
+                            .mark_unknown_hold(execution_id, hold_reason.clone())
+                            .is_ok()
+                        {
+                            state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
+                                execution_id: execution_id.clone(),
+                                reason: hold_reason,
+                            });
+                        }
+                    }
+                    return Err(err.into());
+                }
             };
 
             let (finished_record, runtime_kind) = {
@@ -1274,7 +1412,7 @@ impl ExecutionSupervisor {
                     .get(execution_id)
                     .map(|s| {
                         (
-                            (now - s.started_at).num_seconds().max(0),
+                            (effective_now - s.started_at).num_seconds().max(0),
                             Some(s.handle.runtime_kind),
                         )
                     })
@@ -1626,7 +1764,7 @@ impl ExecutionSupervisor {
         // lead `last_accounted_at`.
         let should_save = {
             let mut state = self.state.lock().await;
-            for pending in &state.pending_usage_deltas {
+            for pending in state.all_uncommitted_deltas() {
                 if pending.org_id == org_id && pending.goal_id == goal_id {
                     updated.active_secs = updated
                         .active_secs

@@ -3147,9 +3147,10 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     );
     assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
 
-    // (b) Fallback `attach_rehydrated_session` when `runtime_sessions` row is absent and
-    //     `execution_runs.started_at` is 30m in the past: MUST NOT immediately stall-kill, and
-    //     MUST still enforce the original 90m hard safety ceiling (60m later).
+    // (b) Orphaned sessionless `Running` execution on restart MUST be quarantined into
+    //     `UnknownHold` by `rehydrate_from_store` (so locks cannot stay wedged invisibly), AND
+    //     fallback `attach_rehydrated_session` preserves original `started_at` while setting
+    //     `last_activity_at = now` and `last_accounted_at = now`.
     let sub_fb = domain.subtask("ticket-reh-fallback");
     let exec_fb = ExecutionId::new("exec-reh-fallback").unwrap();
     let req_fb = RuntimeLaunchRequest::new(
@@ -3167,7 +3168,7 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
         .await
         .unwrap();
     let original_start = clock.now_utc();
-    // Delete the persisted `runtime_sessions` row and advance clock 30m to simulate fallback path.
+    // Delete the persisted `runtime_sessions` row and advance clock 30m to simulate orphaned row.
     store.delete_runtime_session(&exec_fb).await.unwrap();
     store.set_execution_started_at(&exec_fb, original_start);
     clock.advance(Duration::from_secs(1800));
@@ -3180,37 +3181,30 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     )
     .unwrap();
     assert_eq!(restarted.rehydrate_from_store(false).await.unwrap(), 1);
+    assert_eq!(
+        restarted.unknown_hold_executions().await,
+        vec![exec_fb.clone()]
+    );
     restarted
         .attach_rehydrated_session(fb_receipt.handle.clone())
         .await
         .unwrap();
+    let attached_meta = store.get_runtime_session(&exec_fb).await.unwrap().unwrap();
+    assert_eq!(attached_meta.started_at, original_start);
+    assert_eq!(attached_meta.last_activity_at, clock.now_utc());
+    assert_eq!(attached_meta.last_accounted_at, clock.now_utc());
 
-    // Immediately ticking after restart MUST be Healthy (not Stalled!).
-    assert_eq!(
-        restarted.tick_execution(&exec_fb).await.unwrap(),
-        ExecutionGuardrailStatus::Healthy
-    );
-
-    // Advance 60 more minutes with heartbeats -> hits 90m from original `started_at`!
-    for step in 1..=12 {
-        clock.advance(Duration::from_secs(300));
-        restarted
-            .record_heartbeat(&exec_fb, Some(&format!("fb-hb-{step}")))
-            .await
-            .unwrap();
-        let st = restarted.tick_execution(&exec_fb).await.unwrap();
-        if step == 12 {
-            assert_eq!(st, ExecutionGuardrailStatus::HardCeilingReached);
-        }
-    }
-    assert_eq!(
-        restarted
-            .execution_record(&exec_fb)
-            .await
-            .unwrap()
-            .outcome(),
-        ExecutionOutcome::Cancelled
-    );
+    // Reconcile the quarantined execution cleanly so the agent slot is released for (c).
+    let rec_fb = restarted
+        .reconcile_unknown_hold_manually(
+            &exec_fb,
+            RuntimeKind::Antigravity,
+            TerminalOutcome::Cancelled,
+            "verified orphaned session stopped",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_fb.outcome(), ExecutionOutcome::Cancelled);
 
     // (c) Pending usage deltas retry queue: when `record_goal_usage_delta` fails during stop,
     //     the stop still succeeds immediately AND the 120s delta is queued and flushed on retry!
@@ -5183,4 +5177,247 @@ async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_goal_cap() 
         SupervisorEvent::GoalBudgetExhausted { reasons, .. }
             if reasons.contains(&GoalLimitExceeded::MaxActiveSecs)
     )));
+}
+
+// ---------------------------------------------------------------------------
+// 14. Round 7 hardening regression tests (confirmed_at prevents billing DB
+//     downtime, apply_observed_status -> UnknownHold + preserving Completed on
+//     subsequent stop, durable StdAcpProcessTransport exit tombstone surviving
+//     coordinator crash, and rehydrate_from_store preserving last_accounted_at
+//     above pending deltas)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombstone_survives_crash()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-r7-downtime",
+            "ticket-r7-preserve-completed",
+            "ticket-r7-tombstone-crash",
+        ],
+    );
+
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig {
+                cancel_grace_period: Duration::from_millis(20),
+                cancel_poll_interval: Duration::from_millis(10),
+                ..AntigravityAdapterConfig::default()
+            },
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+
+    let mut registry = RuntimeRegistry::new();
+    registry.register(Arc::clone(&agy_adapter) as _);
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::new(registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // 1) Post-termination DB-outage downtime MUST NOT be billed to `GoalUsage.active_secs`:
+    //    run for 60s, stop confirmed at T0+60s with DB update failure, advance clock +600s during
+    //    DB outage, reconcile at T0+660s -> `active_secs` MUST be 60 (NOT 660)!
+    let sub_dt = domain.subtask("ticket-r7-downtime");
+    let exec_dt = ExecutionId::new("exec-r7-downtime").unwrap();
+    supervisor
+        .launch_execution(
+            &sub_dt,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_dt.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_dt.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "No post-termination downtime billing",
+            ),
+        )
+        .await
+        .unwrap();
+
+    clock.advance(Duration::from_secs(60));
+    store.fail_next_update_execution_run();
+    let _ = supervisor
+        .stop_ticket(&domain.org_id, sub_dt.ticket_id(), "stop with db blip")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        60
+    );
+
+    // 10 minutes pass while DB is unavailable before reconciliation succeeds!
+    clock.advance(Duration::from_secs(600));
+    let rec_dt = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_dt.reconciled,
+        vec![(exec_dt, TerminalOutcome::Cancelled)]
+    );
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        60
+    );
+
+    // 2) `apply_observed_status` (`poll_execution`) hitting DB error transitions `Running` ->
+    //    `UnknownHold`, AND a subsequent `stop_ticket` skips `adapter.cancel` and preserves the
+    //    already-confirmed `Completed` outcome instead of clobbering it to `Cancelled`!
+    let sub_pc = domain.subtask("ticket-r7-preserve-completed");
+    let exec_pc = ExecutionId::new("exec-r7-preserve-completed").unwrap();
+    let r_pc = supervisor
+        .launch_execution(
+            &sub_pc,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_pc.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_pc.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Preserve Completed on subsequent stop",
+            ),
+        )
+        .await
+        .unwrap();
+
+    transport.set_process_behavior(
+        &r_pc.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedSuccess {
+                summary: Some("finished cleanly".to_string()),
+            },
+            ..MockProcessBehavior::default()
+        },
+    );
+    store.fail_next_update_execution_run();
+    assert!(supervisor.poll_execution(&exec_pc).await.is_err());
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_pc)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::UnknownHold
+    );
+
+    // Triggering `stop_ticket` / `reconcile_unknown_holds` MUST commit `Completed`, NOT `Cancelled`!
+    let rec_pc = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_pc.reconciled,
+        vec![(exec_pc.clone(), TerminalOutcome::Completed)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_pc).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+
+    // 3) Durable `StdAcpProcessTransport` exit tombstone survives coordinator crash during DB
+    //    outage AND is deleted from `state_dir` once reconciliation commits the DB row!
+    let state_dir = tempfile::tempdir().unwrap();
+    let fast_cfg = AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+        cancel_grace_period: Duration::from_millis(60),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    }
+    .with_state_dir(state_dir.path());
+
+    let std_before = Arc::new(AntigravityAdapter::with_std_process(fast_cfg.clone()).unwrap());
+    let mut reg_before = RuntimeRegistry::new();
+    reg_before.register(std_before);
+    let sup_before = ExecutionSupervisor::new(
+        Arc::new(reg_before),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_tc = domain.subtask("ticket-r7-tombstone-crash");
+    let exec_tc = ExecutionId::new("exec-r7-tombstone-crash").unwrap();
+    let r_tc = sup_before
+        .launch_execution(
+            &sub_tc,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_tc.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_tc.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Tombstone survives DB outage + crash",
+            ),
+        )
+        .await
+        .unwrap();
+    let tombstone_path = state_dir
+        .path()
+        .join(format!("{}.json", r_tc.handle.session_id));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Poll observes natural exit (writing tombstone to `state_dir`), then DB update fails!
+    store.fail_next_update_execution_run();
+    assert!(sup_before.poll_execution(&exec_tc).await.is_err());
+    assert!(
+        tombstone_path.exists(),
+        "tombstone must remain on disk until DB transition commits"
+    );
+
+    // Simulate coordinator crash + fresh restart pointing at same `store` and `state_dir`!
+    // Persist the UnknownHold row (or simulate Cancelling/UnknownHold persisted before crash)
+    // and verify `reconcile_unknown_holds` reads the durable tombstone and cleans it up!
+    let held_rec = sup_before.execution_record(&exec_tc).await.unwrap();
+    store.update_execution_run(&held_rec).await.unwrap();
+    drop(sup_before);
+
+    let std_after = Arc::new(AntigravityAdapter::with_std_process(fast_cfg).unwrap());
+    let mut reg_after = RuntimeRegistry::new();
+    reg_after.register(std_after);
+    let sup_after = ExecutionSupervisor::new(
+        Arc::new(reg_after),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
+    let rec_tc = sup_after.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        rec_tc.reconciled,
+        vec![(exec_tc.clone(), TerminalOutcome::Completed)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_tc).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert!(
+        !tombstone_path.exists(),
+        "tombstone must be cleaned up after durable DB reconciliation commits"
+    );
 }

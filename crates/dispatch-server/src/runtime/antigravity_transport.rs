@@ -172,6 +172,10 @@ pub trait AcpProcessTransport: Send + Sync {
     async fn force_kill(&self, process_id: &str) -> Result<ForceKillResult, RuntimeError>;
 
     async fn reattach(&self, process_id: &str) -> Result<ProcessProbeState, RuntimeError>;
+
+    /// Cleans up any persisted exit tombstone for `process_id` once the supervisor has durably
+    /// committed the terminal execution outcome.
+    async fn cleanup_reconciled_state(&self, _process_id: &str) {}
 }
 
 type SharedHeartbeat = Arc<StdMutex<Option<(DateTime<Utc>, Option<String>)>>>;
@@ -179,12 +183,16 @@ type VerifiedCancellingMap = Arc<StdMutex<HashMap<String, (u32, u64, Instant)>>>
 
 /// Persisted OS process-group anchor written to `state_dir` (when configured) so a restarted
 /// coordinator can safely probe, cancel, or force-kill surviving worker process groups while
-/// guarding against OS PID reuse via process start-time ticks.
+/// guarding against OS PID reuse via process start-time ticks. Once exit is confirmed, an
+/// `exited_outcome` tombstone is retained until `cleanup_reconciled_state` runs after durable DB
+/// finalization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedProcessRecord {
     leader_pid: u32,
     pgid: u32,
     start_ticks: Option<u64>,
+    #[serde(default)]
+    exited_outcome: Option<String>,
 }
 
 /// Default maximum time a verified graceful-cancel authorization remains valid for escalating to
@@ -293,7 +301,7 @@ impl StdAcpProcessTransport {
             .cloned()
     }
 
-    fn remove_child(&self, process_id: &str) {
+    fn remove_child_with_tombstone(&self, process_id: &str, exited_outcome: &str) {
         if let Some(entry) = self
             .children
             .lock()
@@ -307,7 +315,7 @@ impl StdAcpProcessTransport {
             .unwrap_or_else(|e| e.into_inner())
             .remove(process_id);
         if let Some(ref dir) = self.state_dir {
-            remove_process_state_file(dir, process_id);
+            mark_process_state_exited(dir, process_id, exited_outcome);
         }
     }
 }
@@ -356,6 +364,32 @@ fn load_process_state_file(state_dir: &Path, process_id: &str) -> Option<Persist
 fn remove_process_state_file(state_dir: &Path, process_id: &str) {
     if let Some(path) = process_state_file_path(state_dir, process_id) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+fn mark_process_state_exited(state_dir: &Path, process_id: &str, exited_outcome: &str) {
+    let mut record =
+        load_process_state_file(state_dir, process_id).unwrap_or(PersistedProcessRecord {
+            leader_pid: 0,
+            pgid: 0,
+            start_ticks: None,
+            exited_outcome: None,
+        });
+    record.exited_outcome = Some(exited_outcome.to_string());
+    let _ = save_process_state_file(state_dir, process_id, &record);
+}
+
+fn tombstone_to_probe_state(outcome: &str) -> ProcessProbeState {
+    match outcome {
+        "exited_success" => ProcessProbeState::ExitedSuccess {
+            summary: Some("persisted local process confirmed exited cleanly".to_string()),
+        },
+        "exited_failure" => ProcessProbeState::ExitedFailure {
+            reason: "persisted local process confirmed exited with failure".to_string(),
+        },
+        _ => ProcessProbeState::ExitedCancelled {
+            reason: Some("persisted local process group confirmed exited".to_string()),
+        },
     }
 }
 
@@ -791,6 +825,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         leader_pid: pgid,
                         pgid,
                         start_ticks,
+                        exited_outcome: None,
                     },
                 )
             {
@@ -897,7 +932,15 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&pid);
                                 if let Some(ref dir) = state_dir {
-                                    remove_process_state_file(dir, &pid);
+                                    mark_process_state_exited(
+                                        dir,
+                                        &pid,
+                                        if status.success() {
+                                            "exited_success"
+                                        } else {
+                                            "exited_failure"
+                                        },
+                                    );
                                 }
                                 if status.success() {
                                     Ok(ProcessProbeState::ExitedSuccess {
@@ -921,6 +964,9 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(ref dir) = state_dir
                 && let Some(record) = load_process_state_file(dir, &pid)
             {
+                if let Some(ref exited) = record.exited_outcome {
+                    return Ok(tombstone_to_probe_state(exited));
+                }
                 return match probe_persisted_process(&record) {
                     RestartProbe::Running => Ok(ProcessProbeState::Running),
                     RestartProbe::Exited => {
@@ -928,7 +974,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&pid);
-                        remove_process_state_file(dir, &pid);
+                        mark_process_state_exited(dir, &pid, "exited_cancelled");
                         Ok(ProcessProbeState::ExitedCancelled {
                             reason: Some(
                                 "persisted local process group confirmed exited".to_string(),
@@ -1037,7 +1083,15 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .remove(&pid);
                                     if let Some(ref dir) = state_dir {
-                                        remove_process_state_file(dir, &pid);
+                                        mark_process_state_exited(
+                                            dir,
+                                            &pid,
+                                            if status.success() {
+                                                "exited_success"
+                                            } else {
+                                                "exited_failure"
+                                            },
+                                        );
                                     }
                                     return Ok(GracefulCancelResult::AlreadyExited {
                                         detail: Some(format!("exited with {status}")),
@@ -1079,13 +1133,18 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(ref dir) = state_dir
                 && let Some(record) = load_process_state_file(dir, &pid)
             {
+                if record.exited_outcome.is_some() {
+                    return Ok(GracefulCancelResult::AlreadyExited {
+                        detail: Some("persisted local process group already exited".to_string()),
+                    });
+                }
                 return match probe_persisted_process(&record) {
                     RestartProbe::Exited => {
                         verified_cancelling
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&pid);
-                        remove_process_state_file(dir, &pid);
+                        mark_process_state_exited(dir, &pid, "exited_cancelled");
                         Ok(GracefulCancelResult::AlreadyExited {
                             detail: Some(
                                 "persisted local process group already exited".to_string(),
@@ -1154,6 +1213,11 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(ref dir) = state_dir
                 && let Some(record) = load_process_state_file(dir, &pid)
             {
+                if record.exited_outcome.is_some() {
+                    return Ok(ForceKillResult::ConfirmedKilled {
+                        detail: Some("persisted local process group already exited".to_string()),
+                    });
+                }
                 match probe_persisted_process(&record) {
                     RestartProbe::Exited => {
                         verified_cancelling
@@ -1299,13 +1363,23 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         })??;
 
         if matches!(result, ForceKillResult::ConfirmedKilled { .. }) {
-            self.remove_child(process_id);
+            self.remove_child_with_tombstone(process_id, "exited_cancelled");
         }
         Ok(result)
     }
 
     async fn reattach(&self, process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
         self.probe_status(process_id).await
+    }
+
+    async fn cleanup_reconciled_state(&self, process_id: &str) {
+        if let Some(dir) = self.state_dir.clone() {
+            let pid = process_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_process_state_file(&dir, &pid);
+            })
+            .await;
+        }
     }
 }
 

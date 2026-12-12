@@ -88,6 +88,9 @@ struct ActiveAgentSlot {
 struct AntigravityOccupancyState {
     by_agent: HashMap<AgentId, ActiveAgentSlot>,
     idempotency: HashMap<String, RuntimeSessionHandle>,
+    /// Retains `execution_id -> process_id` until `release_reconciled_slot` runs after durable DB
+    /// finalization so local transport state tombstones are cleaned up only once reconciled.
+    reconcilable_process_ids: HashMap<ExecutionId, String>,
 }
 
 /// Antigravity dedicated-host `agy` / `agy acp` runtime adapter.
@@ -150,6 +153,9 @@ impl AntigravityAdapter {
     /// stays synchronized with rehydrated `ExecutionLocks`.
     pub async fn register_rehydrated_session(&self, handle: RuntimeSessionHandle) {
         let mut guard = self.state.lock().await;
+        guard
+            .reconcilable_process_ids
+            .insert(handle.execution_id.clone(), handle.session_id.clone());
         guard.by_agent.insert(
             handle.agent_id.clone(),
             ActiveAgentSlot {
@@ -299,10 +305,19 @@ impl RuntimeAdapter for AntigravityAdapter {
         };
 
         if receipt.initial_status.is_terminal() {
+            {
+                let mut guard = self.state.lock().await;
+                guard
+                    .reconcilable_process_ids
+                    .insert(req.execution_id.clone(), receipt.process_id);
+            }
             self.release_agent_if_owned(&req.agent_id, &req.execution_id, None)
                 .await;
         } else {
             let mut guard = self.state.lock().await;
+            guard
+                .reconcilable_process_ids
+                .insert(req.execution_id.clone(), receipt.process_id.clone());
             if let Some(slot) = guard.by_agent.get_mut(&req.agent_id)
                 && slot.execution_id == req.execution_id
             {
@@ -477,6 +492,12 @@ impl RuntimeAdapter for AntigravityAdapter {
             Err(err) => return Err(err),
         };
         if status.is_terminal() {
+            {
+                let mut guard = self.state.lock().await;
+                guard
+                    .reconcilable_process_ids
+                    .insert(handle.execution_id.clone(), handle.session_id.clone());
+            }
             self.release_agent_if_owned(
                 &handle.agent_id,
                 &handle.execution_id,
@@ -493,16 +514,22 @@ impl RuntimeAdapter for AntigravityAdapter {
         agent_id: &AgentId,
         _host_id: Option<&HostId>,
     ) {
-        let mut guard = self.state.lock().await;
-        if guard
-            .by_agent
-            .get(agent_id)
-            .is_some_and(|slot| &slot.execution_id == execution_id)
-        {
-            guard.by_agent.remove(agent_id);
+        let process_id = {
+            let mut guard = self.state.lock().await;
+            if guard
+                .by_agent
+                .get(agent_id)
+                .is_some_and(|slot| &slot.execution_id == execution_id)
+            {
+                guard.by_agent.remove(agent_id);
+            }
+            guard
+                .idempotency
+                .retain(|_, handle| &handle.execution_id != execution_id);
+            guard.reconcilable_process_ids.remove(execution_id)
+        };
+        if let Some(pid) = process_id {
+            self.transport.cleanup_reconciled_state(&pid).await;
         }
-        guard
-            .idempotency
-            .retain(|_, handle| &handle.execution_id != execution_id);
     }
 }

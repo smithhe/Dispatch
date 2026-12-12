@@ -157,6 +157,13 @@ pub(super) struct PendingUsageDelta {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ConfirmedTerminal {
+    pub(super) outcome: TerminalOutcome,
+    pub(super) note: String,
+    pub(super) confirmed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct SupervisedSession {
     pub(super) handle: RuntimeSessionHandle,
     pub(super) org_id: OrgId,
@@ -173,10 +180,10 @@ pub(super) struct SupervisedSession {
     /// execution. `durable_accounted_at` may ONLY advance when this is `0` or via strict FIFO
     /// commit inside `flush_pending_usage_deltas`.
     pub(super) pending_delta_count: usize,
-    /// Cached terminal outcome already confirmed by the runtime adapter when durable DB
-    /// persistence failed transiently, so retries commit without re-probing an already-cleaned
-    /// local process transport.
-    pub(super) confirmed_terminal: Option<(TerminalOutcome, String)>,
+    /// Cached terminal outcome and confirmation timestamp already confirmed by the runtime
+    /// adapter when durable DB persistence failed transiently, so retries commit without
+    /// re-probing a cleaned-up local process transport or billing post-termination downtime.
+    pub(super) confirmed_terminal: Option<ConfirmedTerminal>,
     pub(super) next_checkpoint_secs: i64,
     pub(super) disconnected: bool,
     pub(super) seen_event_ids: HashSet<String>,
@@ -203,6 +210,10 @@ pub(super) struct SupervisorState {
     pub(super) sessions: BTreeMap<ExecutionId, SupervisedSession>,
     pub(super) idempotency_to_exec: BTreeMap<String, ExecutionId>,
     pub(super) pending_usage_deltas: Vec<PendingUsageDelta>,
+    /// Deltas currently being flushed by `flush_pending_usage_deltas`, kept visible until each
+    /// item commits or is moved back into `pending_usage_deltas` so concurrent checkpoint budget
+    /// checks and rehydration never fail open.
+    pub(super) in_flight_usage_deltas: Vec<PendingUsageDelta>,
     /// Executions whose pre-launch failure could not be persisted transiently (no remote session
     /// was ever started); automatically retried by `reconcile_unknown_holds`.
     pub(super) pending_prelaunch_rollbacks: HashSet<ExecutionId>,
@@ -216,9 +227,16 @@ impl SupervisorState {
             sessions: BTreeMap::new(),
             idempotency_to_exec: BTreeMap::new(),
             pending_usage_deltas: Vec::new(),
+            in_flight_usage_deltas: Vec::new(),
             pending_prelaunch_rollbacks: HashSet::new(),
             events: Vec::new(),
         }
+    }
+
+    pub(super) fn all_uncommitted_deltas(&self) -> impl Iterator<Item = &PendingUsageDelta> {
+        self.in_flight_usage_deltas
+            .iter()
+            .chain(self.pending_usage_deltas.iter())
     }
 
     pub(super) fn emit(&mut self, event: SupervisorEvent) {
@@ -331,9 +349,9 @@ impl ExecutionSupervisor {
             .collect()
     }
 
-    /// Returns the number of failed active-time usage deltas currently queued for retry.
+    /// Returns the number of failed active-time usage deltas currently queued or in flight for retry.
     pub async fn pending_usage_delta_count(&self) -> usize {
-        self.state.lock().await.pending_usage_deltas.len()
+        self.state.lock().await.all_uncommitted_deltas().count()
     }
 
     /// Rehydrates [`ExecutionLocks`] and persisted runtime session handles/timestamps from durable
@@ -357,48 +375,94 @@ impl ExecutionSupervisor {
             .map(|r| r.execution_id().clone())
             .collect();
 
-        let mut state = self.state.lock().await;
-        state.locks = rehydrated;
-        state.sessions.retain(|id, _| active_ids.contains(id));
-        state
-            .idempotency_to_exec
-            .retain(|_, exec_id| active_ids.contains(exec_id));
+        let orphaned_holds = {
+            let mut state = self.state.lock().await;
+            state.locks = rehydrated;
+            state.sessions.retain(|id, _| active_ids.contains(id));
+            state
+                .idempotency_to_exec
+                .retain(|_, exec_id| active_ids.contains(exec_id));
 
-        for persisted in persisted_sessions {
-            let exec_id = persisted.handle.execution_id.clone();
-            if let Some(rec) = state.locks.execution(&exec_id).cloned()
-                && rec.outcome().holds_ownership_lock()
-            {
-                let pending_delta_count = state
-                    .pending_usage_deltas
-                    .iter()
-                    .filter(|d| d.execution_id == exec_id)
-                    .count();
-                state
-                    .idempotency_to_exec
-                    .insert(persisted.handle.idempotency_key.clone(), exec_id.clone());
-                state.sessions.insert(
-                    exec_id,
-                    SupervisedSession {
-                        handle: persisted.handle,
-                        org_id: rec.org_id().clone(),
-                        goal_id: rec.goal_id().clone(),
-                        started_at: persisted.started_at,
-                        last_activity_at: persisted.last_activity_at,
-                        last_accounted_at: persisted.last_accounted_at,
-                        durable_accounted_at: persisted.last_accounted_at,
-                        pending_delta_count,
-                        confirmed_terminal: None,
-                        next_checkpoint_secs: persisted.next_checkpoint_secs,
-                        disconnected: false,
-                        seen_event_ids: HashSet::new(),
-                        tick_lock: Arc::new(Mutex::new(())),
-                        accounting_lock: Arc::new(Mutex::new(())),
-                        save_lock: Arc::new(Mutex::new(())),
-                        session_save_dirty: false,
-                    },
-                );
+            for persisted in persisted_sessions {
+                let exec_id = persisted.handle.execution_id.clone();
+                if let Some(rec) = state.locks.execution(&exec_id).cloned()
+                    && rec.outcome().holds_ownership_lock()
+                {
+                    let mut pending_delta_count = 0usize;
+                    let mut last_accounted_at = persisted.last_accounted_at;
+                    for d in state
+                        .all_uncommitted_deltas()
+                        .filter(|d| d.execution_id == exec_id)
+                    {
+                        pending_delta_count += 1;
+                        if d.accounted_through > last_accounted_at {
+                            last_accounted_at = d.accounted_through;
+                        }
+                    }
+                    state
+                        .idempotency_to_exec
+                        .insert(persisted.handle.idempotency_key.clone(), exec_id.clone());
+                    state.sessions.insert(
+                        exec_id,
+                        SupervisedSession {
+                            handle: persisted.handle,
+                            org_id: rec.org_id().clone(),
+                            goal_id: rec.goal_id().clone(),
+                            started_at: persisted.started_at,
+                            last_activity_at: persisted.last_activity_at,
+                            last_accounted_at,
+                            durable_accounted_at: persisted.last_accounted_at,
+                            pending_delta_count,
+                            confirmed_terminal: None,
+                            next_checkpoint_secs: persisted.next_checkpoint_secs,
+                            disconnected: false,
+                            seen_event_ids: HashSet::new(),
+                            tick_lock: Arc::new(Mutex::new(())),
+                            accounting_lock: Arc::new(Mutex::new(())),
+                            save_lock: Arc::new(Mutex::new(())),
+                            session_save_dirty: false,
+                        },
+                    );
+                }
             }
+
+            // Transition orphaned sessionless `Running` rows (e.g., coordinator crash between
+            // `insert_execution_run` and `save_runtime_session`, or a failed pre-launch rollback
+            // before restart) into `UnknownHold` so they are surfaced in `unknown_hold_executions`
+            // and manually reconcilable instead of holding locks invisibly forever.
+            let orphaned_running_ids: Vec<ExecutionId> = state
+                .locks
+                .active_executions()
+                .into_iter()
+                .filter(|rec| {
+                    rec.outcome() == ExecutionOutcome::Running
+                        && !state.sessions.contains_key(rec.execution_id())
+                })
+                .map(|rec| rec.execution_id().clone())
+                .collect();
+            let mut orphaned_holds = Vec::new();
+            for exec_id in orphaned_running_ids {
+                let hold_reason =
+                    "orphaned running execution with no persisted runtime session metadata after restart"
+                        .to_string();
+                if state
+                    .locks
+                    .mark_unknown_hold(&exec_id, hold_reason.clone())
+                    .is_ok()
+                {
+                    state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
+                        execution_id: exec_id.clone(),
+                        reason: hold_reason,
+                    });
+                    if let Some(rec) = state.locks.execution(&exec_id).cloned() {
+                        orphaned_holds.push(rec);
+                    }
+                }
+            }
+            orphaned_holds
+        };
+        for rec in orphaned_holds {
+            let _ = self.store.update_execution_run(&rec).await;
         }
         Ok(active_count)
     }
@@ -543,11 +607,19 @@ impl ExecutionSupervisor {
             }
             .into());
         }
-        session.pending_delta_count = state
-            .pending_usage_deltas
-            .iter()
+        let mut pending_delta_count = 0usize;
+        let mut restored_last_accounted_at = session.last_accounted_at;
+        for d in state
+            .all_uncommitted_deltas()
             .filter(|d| d.execution_id == handle.execution_id)
-            .count();
+        {
+            pending_delta_count += 1;
+            if d.accounted_through > restored_last_accounted_at {
+                restored_last_accounted_at = d.accounted_through;
+            }
+        }
+        session.pending_delta_count = pending_delta_count;
+        session.last_accounted_at = restored_last_accounted_at;
         state
             .idempotency_to_exec
             .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
@@ -1031,13 +1103,16 @@ impl ExecutionSupervisor {
                 .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?;
             (session.handle.clone(), session.confirmed_terminal.clone())
         };
-        let status = if let Some((terminal, note)) = cached_terminal {
-            terminal_outcome_to_status(terminal, note)
+        let (status, effective_at) = if let Some(confirmed) = cached_terminal {
+            (
+                terminal_outcome_to_status(confirmed.outcome, confirmed.note),
+                Some(confirmed.confirmed_at),
+            )
         } else {
             let adapter = self.registry.adapter(handle.runtime_kind)?;
-            adapter.poll_status(&handle).await?
+            (adapter.poll_status(&handle).await?, None)
         };
-        self.apply_observed_status(execution_id, &status, false)
+        self.apply_observed_status_at(execution_id, &status, false, effective_at)
             .await?;
         Ok(status)
     }
@@ -1056,13 +1131,16 @@ impl ExecutionSupervisor {
                 .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?;
             (session.handle.clone(), session.confirmed_terminal.clone())
         };
-        let status = if let Some((terminal, note)) = cached_terminal {
-            terminal_outcome_to_status(terminal, note)
+        let (status, effective_at) = if let Some(confirmed) = cached_terminal {
+            (
+                terminal_outcome_to_status(confirmed.outcome, confirmed.note),
+                Some(confirmed.confirmed_at),
+            )
         } else {
             let adapter = self.registry.adapter(handle.runtime_kind)?;
-            adapter.reattach(&handle).await?
+            (adapter.reattach(&handle).await?, None)
         };
-        self.apply_observed_status(execution_id, &status, true)
+        self.apply_observed_status_at(execution_id, &status, true, effective_at)
             .await?;
         Ok(status)
     }
