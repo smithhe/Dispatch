@@ -1411,8 +1411,9 @@ impl ExecutionSupervisor {
             .await;
 
         // Unconfirmed stop (`StillRunning` or `Unknown`): transition to `UnknownHold` while
-        // retaining ownership locks and session tracking for reconciliation.
-        let hold_record = {
+        // retaining ownership locks and session tracking for reconciliation, unless a concurrent
+        // task already finalized the execution to a terminal state.
+        let (already_terminal, hold_record) = {
             let mut state = self.state.lock().await;
             match state
                 .locks
@@ -1420,15 +1421,17 @@ impl ExecutionSupervisor {
                 .map(ExecutionRecord::outcome)
             {
                 Some(
-                    ExecutionOutcome::Completed
+                    outcome @ (ExecutionOutcome::Completed
                     | ExecutionOutcome::Failed
-                    | ExecutionOutcome::Cancelled,
+                    | ExecutionOutcome::Cancelled),
                 ) => {
                     state.sessions.remove(execution_id);
                     state.idempotency_to_exec.retain(|_, id| id != execution_id);
-                    None
+                    (outcome_to_terminal(outcome), None)
                 }
-                Some(ExecutionOutcome::UnknownHold) => state.locks.execution(execution_id).cloned(),
+                Some(ExecutionOutcome::UnknownHold) => {
+                    (None, state.locks.execution(execution_id).cloned())
+                }
                 Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
                     let hold_reason = match &verification {
                         RuntimeStopVerification::StillRunning { detail } => non_empty_trimmed(
@@ -1451,12 +1454,21 @@ impl ExecutionSupervisor {
                         execution_id: execution_id.clone(),
                         reason: hold_reason,
                     });
-                    state.locks.execution(execution_id).cloned()
+                    (None, state.locks.execution(execution_id).cloned())
                 }
-                None => None,
+                None => (None, None),
             }
         };
 
+        if let Some(existing_terminal) = already_terminal {
+            let _ = self.store.delete_runtime_session(execution_id).await;
+            return Ok(terminal_to_stop_verification(
+                existing_terminal,
+                Some(format!(
+                    "execution already finalized concurrently as {existing_terminal:?}"
+                )),
+            ));
+        }
         if let Some(ref rec) = hold_record {
             let _ = self.store.update_execution_run(rec).await;
         }

@@ -1251,35 +1251,27 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             });
                         }
                     }
-                    // Mark cancellation requested while holding `entry.child` so subsequent
-                    // `probe_status` calls classify exits during the grace period as
-                    // `exited_cancelled` rather than natural `Completed`.
-                    let prev_cancel_requested = entry.cancel_requested.swap(true, Ordering::SeqCst);
-                    drop(child);
-
-                    // Best-effort non-blocking ACP cancel frame over decoupled stdin channel;
-                    // never holds the child lock and never blocks issuing SIGTERM to `-pgid`.
+                    // Hold `entry.child` across the non-blocking ACP cancel frame (`stdin_tx` leaf
+                    // lock) and `SIGTERM` dispatch so `cancel_requested` is set atomically iff
+                    // cancellation was actually delivered, eliminating both rollback and
+                    // `probe_status` races.
                     let msg = json!({
                         "jsonrpc": "2.0",
                         "method": "session/cancel",
                         "params": { "reason": reason_owned },
                     });
                     let stdin_sent = entry.try_send_stdin(msg.to_string()).is_ok();
+                    let term_result = signal_process_group(pgid, "TERM");
+                    if stdin_sent || term_result == Some(true) {
+                        entry.cancel_requested.store(true, Ordering::SeqCst);
+                    }
+                    drop(child);
 
-                    return match signal_process_group(pgid, "TERM") {
+                    return match term_result {
                         Some(_) => Ok(GracefulCancelResult::Signalled),
-                        None => {
-                            // Restore `cancel_requested` only when neither the ACP cancel frame
-                            // nor `SIGTERM` was delivered (and no prior cancel had already been
-                            // requested) so a subsequent natural exit is not misclassified.
-                            if !stdin_sent && !prev_cancel_requested {
-                                let _child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
-                                entry.cancel_requested.store(false, Ordering::SeqCst);
-                            }
-                            Ok(GracefulCancelResult::ProbeFailed {
-                                reason: format!("failed to send SIGTERM to process group {pgid}"),
-                            })
-                        }
+                        None => Ok(GracefulCancelResult::ProbeFailed {
+                            reason: format!("failed to send SIGTERM to process group {pgid}"),
+                        }),
                     };
                 }
             }

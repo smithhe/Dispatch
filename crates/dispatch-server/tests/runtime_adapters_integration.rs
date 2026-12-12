@@ -5870,4 +5870,243 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
         ExecutionOutcome::Completed
     );
     assert!(!ok_tombstone.exists());
+
+    // 5) Unpolled natural `Failed` (`exit 1`) also lands in `already_terminal` (NOT
+    //    `confirmed_cancelled`), and direct `force_kill` on a live process writes
+    //    `exited_cancelled` atomically under `entry.child -> state_file_lock`.
+    domain.register_store_fixtures(
+        &store,
+        &["ticket-r9-natural-fail", "ticket-r9-concurrent-poll-stop"],
+    );
+    let fail_cfg = AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), "exit 1".to_string(), "--".to_string()],
+        cancel_grace_period: Duration::from_millis(80),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    }
+    .with_state_dir(state_dir.path());
+    let fail_transport = Arc::new(
+        StdAcpProcessTransport::with_state_dir(state_dir.path())
+            .with_clock(Arc::clone(&clock) as _),
+    );
+    let fail_adapter =
+        Arc::new(AntigravityAdapter::new(fail_cfg, Arc::clone(&fail_transport) as _).unwrap());
+    let mut reg_fail = RuntimeRegistry::new();
+    reg_fail.register(fail_adapter);
+    let sup_fail = ExecutionSupervisor::new(
+        Arc::new(reg_fail),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    let sub_fail = domain.subtask("ticket-r9-natural-fail");
+    let exec_fail = ExecutionId::new("exec-r9-natural-fail").unwrap();
+    let r_fail = sup_fail
+        .launch_execution(
+            &sub_fail,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_fail.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_fail.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Healthy stop on unpolled natural failure",
+            ),
+        )
+        .await
+        .unwrap();
+    let fail_tombstone = state_dir
+        .path()
+        .join(format!("{}.json", r_fail.handle.session_id));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let stop_fail = sup_fail
+        .stop_ticket(&domain.org_id, sub_fail.ticket_id(), "stop natural failed")
+        .await
+        .unwrap();
+    assert!(stop_fail.confirmed_cancelled.is_empty());
+    assert_eq!(
+        stop_fail.already_terminal,
+        vec![(exec_fail.clone(), TerminalOutcome::Failed)]
+    );
+    assert_eq!(
+        store.get_execution(&exec_fail).unwrap().outcome(),
+        ExecutionOutcome::Failed
+    );
+    assert!(!fail_tombstone.exists());
+
+    // Direct `force_kill` on a live managed process sets `cancel_requested` and writes
+    // `exited_cancelled` while holding `entry.child`.
+    let fk_spawn = fail_transport
+        .spawn(ProcessLaunchSpec {
+            binary: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 10".to_string(), "--".to_string()],
+            env: Default::default(),
+            working_directory: None,
+            execution_id: ExecutionId::new("exec-r9-direct-fk").unwrap(),
+            idempotency_key: "exec-r9-direct-fk-key".to_string(),
+            ticket_id: TicketId::new("ticket-r9-natural-fail").unwrap(),
+            agent_id: domain.agent_antigravity.clone(),
+            prompt: "direct force kill".to_string(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let fk_res = fail_transport
+        .force_kill(&fk_spawn.process_id)
+        .await
+        .unwrap();
+    assert!(matches!(fk_res, ForceKillResult::ConfirmedKilled { .. }));
+    let fk_cached = fail_transport
+        .cached_terminal_outcome(&fk_spawn.process_id)
+        .await
+        .expect("direct force_kill must persist exited_cancelled tombstone");
+    assert_eq!(fk_cached.0, TerminalOutcome::Cancelled);
+    fail_transport
+        .cleanup_reconciled_state(&fk_spawn.process_id)
+        .await;
+
+    // 6) Concurrent `poll_execution` commits `Completed` while `stop_ticket` (`adapter.cancel`)
+    //    is in flight and later returns `Unknown` -> `stop_ticket` MUST report the execution in
+    //    `already_terminal` (NOT `entered_unknown_hold`)!
+    struct RacingCancelAdapter {
+        cancel_entered: Arc<tokio::sync::Notify>,
+        allow_cancel_finish: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl RuntimeAdapter for RacingCancelAdapter {
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        async fn launch(
+            &self,
+            req: RuntimeLaunchRequest,
+        ) -> Result<dispatch_server::runtime::RuntimeLaunchReceipt, RuntimeError> {
+            Ok(dispatch_server::runtime::RuntimeLaunchReceipt {
+                handle: dispatch_server::runtime::RuntimeSessionHandle {
+                    session_id: format!("race-sess-{}", req.execution_id),
+                    execution_id: req.execution_id,
+                    ticket_id: req.ticket_id,
+                    agent_id: req.agent_id,
+                    host_id: req.host_id,
+                    runtime_kind: RuntimeKind::Codex,
+                    idempotency_key: req.idempotency_key,
+                    profile: req.profile,
+                },
+                deduplicated: false,
+                launched_at: Utc::now(),
+                initial_status: RuntimeSessionStatus::Running,
+            })
+        }
+
+        async fn poll_status(
+            &self,
+            _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+        ) -> Result<RuntimeSessionStatus, RuntimeError> {
+            Ok(RuntimeSessionStatus::Succeeded {
+                summary: Some("finished concurrently".to_string()),
+            })
+        }
+
+        async fn request_checkpoint(
+            &self,
+            _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+            _reason: &str,
+        ) -> Result<CheckpointAck, RuntimeError> {
+            Ok(CheckpointAck::Unsupported)
+        }
+
+        async fn cancel(
+            &self,
+            _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+            _reason: &str,
+        ) -> Result<RuntimeStopVerification, RuntimeError> {
+            self.cancel_entered.notify_one();
+            self.allow_cancel_finish.notified().await;
+            Ok(RuntimeStopVerification::Unknown {
+                reason: "session already cleaned up after concurrent completion".to_string(),
+            })
+        }
+
+        async fn reattach(
+            &self,
+            _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+        ) -> Result<RuntimeSessionStatus, RuntimeError> {
+            Ok(RuntimeSessionStatus::Unknown {
+                reason: "cleaned up".to_string(),
+            })
+        }
+    }
+
+    let cancel_entered = Arc::new(tokio::sync::Notify::new());
+    let allow_cancel_finish = Arc::new(tokio::sync::Notify::new());
+    let mut reg_race = RuntimeRegistry::new();
+    reg_race.register(Arc::new(RacingCancelAdapter {
+        cancel_entered: Arc::clone(&cancel_entered),
+        allow_cancel_finish: Arc::clone(&allow_cancel_finish),
+    }));
+    let sup_race = Arc::new(
+        ExecutionSupervisor::new(
+            Arc::new(reg_race),
+            Arc::clone(&store) as _,
+            Arc::clone(&clock) as _,
+            SupervisorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let sub_race = domain.subtask("ticket-r9-concurrent-poll-stop");
+    let exec_race = ExecutionId::new("exec-r9-concurrent-poll-stop").unwrap();
+    sup_race
+        .launch_execution(
+            &sub_race,
+            &domain.agent_codex,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_race.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_race.ticket_id().clone(),
+                domain.agent_codex.clone(),
+                None,
+                RuntimeKind::Codex,
+                "Concurrent poll + unconfirmed cancel race",
+            ),
+        )
+        .await
+        .unwrap();
+
+    let sup_stop = Arc::clone(&sup_race);
+    let org_stop = domain.org_id.clone();
+    let ticket_stop = sub_race.ticket_id().clone();
+    let stop_task = tokio::spawn(async move {
+        sup_stop
+            .stop_ticket(&org_stop, &ticket_stop, "racing stop")
+            .await
+            .unwrap()
+    });
+    cancel_entered.notified().await;
+
+    // Concurrent `poll_execution` commits `Completed` while `adapter.cancel` is paused!
+    let poll_st = sup_race.poll_execution(&exec_race).await.unwrap();
+    assert!(matches!(poll_st, RuntimeSessionStatus::Succeeded { .. }));
+    allow_cancel_finish.notify_one();
+
+    let race_stop_out = stop_task.await.unwrap();
+    assert!(
+        race_stop_out.entered_unknown_hold.is_empty(),
+        "already-terminal execution must not be misreported in entered_unknown_hold"
+    );
+    assert!(race_stop_out.confirmed_cancelled.is_empty());
+    assert_eq!(
+        race_stop_out.already_terminal,
+        vec![(exec_race.clone(), TerminalOutcome::Completed)]
+    );
 }
