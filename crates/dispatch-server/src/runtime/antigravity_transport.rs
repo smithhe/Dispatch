@@ -1253,8 +1253,8 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     }
                     // Hold `entry.child` across the non-blocking ACP cancel frame (`stdin_tx` leaf
                     // lock) and `SIGTERM` dispatch so `cancel_requested` is set atomically iff
-                    // cancellation was actually delivered, eliminating both rollback and
-                    // `probe_status` races.
+                    // cancellation was actually delivered, eliminating rollback, `probe_status`,
+                    // and `Signalled`/`cancel_requested` split-brain races.
                     let msg = json!({
                         "jsonrpc": "2.0",
                         "method": "session/cancel",
@@ -1264,15 +1264,56 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     let term_result = signal_process_group(pgid, "TERM");
                     if stdin_sent || term_result == Some(true) {
                         entry.cancel_requested.store(true, Ordering::SeqCst);
+                        drop(child);
+                        return match term_result {
+                            Some(_) => Ok(GracefulCancelResult::Signalled),
+                            None => Ok(GracefulCancelResult::ProbeFailed {
+                                reason: format!("failed to send SIGTERM to process group {pgid}"),
+                            }),
+                        };
+                    }
+
+                    // Neither ACP cancel frame nor SIGTERM was delivered. When `SIGTERM` returned
+                    // `Some(false)` (e.g., process group exited between `kill -0` and `kill -TERM`),
+                    // re-verify exit under `entry.child` instead of returning `Signalled` with
+                    // `cancel_requested == false`.
+                    if term_result == Some(false)
+                        && let Ok(Some(status)) = child.try_wait()
+                        && signal_process_group(pgid, "0") == Some(false)
+                    {
+                        let already_cancelled = entry.cancel_requested.load(Ordering::SeqCst);
+                        let (tombstone_label, outcome) = if already_cancelled {
+                            ("exited_cancelled", TerminalOutcome::Cancelled)
+                        } else if status.success() {
+                            ("exited_success", TerminalOutcome::Completed)
+                        } else {
+                            ("exited_failure", TerminalOutcome::Failed)
+                        };
+                        if let Some(ref dir) = state_dir {
+                            mark_process_state_exited(
+                                &state_file_lock,
+                                dir,
+                                &pid,
+                                tombstone_label,
+                                clock.now_utc(),
+                            );
+                        }
+                        drop(child);
+                        entry.close_stdin();
+                        transport_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid);
+                        return Ok(GracefulCancelResult::AlreadyExited {
+                            outcome: Some(outcome),
+                            detail: Some(format!("exited with {status}")),
+                        });
                     }
                     drop(child);
 
-                    return match term_result {
-                        Some(_) => Ok(GracefulCancelResult::Signalled),
-                        None => Ok(GracefulCancelResult::ProbeFailed {
-                            reason: format!("failed to send SIGTERM to process group {pgid}"),
-                        }),
-                    };
+                    return Ok(GracefulCancelResult::ProbeFailed {
+                        reason: format!("failed to send SIGTERM to process group {pgid}"),
+                    });
                 }
             }
 

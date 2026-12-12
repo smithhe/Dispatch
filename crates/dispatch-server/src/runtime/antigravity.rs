@@ -431,9 +431,9 @@ impl RuntimeAdapter for AntigravityAdapter {
         loop {
             match self.transport.probe_status(&handle.session_id).await {
                 Ok(
-                    ProcessProbeState::ExitedSuccess { .. }
+                    ref probe_state @ (ProcessProbeState::ExitedSuccess { .. }
                     | ProcessProbeState::ExitedFailure { .. }
-                    | ProcessProbeState::ExitedCancelled { .. },
+                    | ProcessProbeState::ExitedCancelled { .. }),
                 ) => {
                     {
                         let mut guard = self.state.lock().await;
@@ -447,8 +447,27 @@ impl RuntimeAdapter for AntigravityAdapter {
                         Some(&handle.idempotency_key),
                     )
                     .await;
-                    return Ok(RuntimeStopVerification::ConfirmedStopped {
-                        detail: Some("graceful shutdown confirmed".to_string()),
+                    return Ok(match probe_state {
+                        ProcessProbeState::ExitedSuccess { summary } => {
+                            RuntimeStopVerification::AlreadyTerminal {
+                                outcome: TerminalOutcome::Completed,
+                                detail: summary.clone(),
+                            }
+                        }
+                        ProcessProbeState::ExitedFailure { reason } => {
+                            RuntimeStopVerification::AlreadyTerminal {
+                                outcome: TerminalOutcome::Failed,
+                                detail: Some(reason.clone()),
+                            }
+                        }
+                        ProcessProbeState::ExitedCancelled { reason } => {
+                            RuntimeStopVerification::ConfirmedStopped {
+                                detail: reason
+                                    .clone()
+                                    .or_else(|| Some("graceful shutdown confirmed".to_string())),
+                            }
+                        }
+                        _ => unreachable!(),
                     });
                 }
                 Ok(ProcessProbeState::Unknown { .. }) => {

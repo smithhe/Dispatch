@@ -5632,6 +5632,44 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
 //     state file)
 // ---------------------------------------------------------------------------
 
+/// Deterministically waits (up to 2s) for the OS leader process recorded in `state_file` to exit
+/// without calling `probe_status`, avoiding fixed-sleep flakes under heavy CI CPU load.
+async fn wait_for_persisted_leader_exit(state_file: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(bytes) = std::fs::read(state_file)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(pid) = val.get("leader_pid").and_then(serde_json::Value::as_u64)
+        {
+            let stat_path = format!("/proc/{pid}/stat");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match std::fs::read_to_string(&stat_path) {
+                    Err(_) => return,
+                    Ok(stat) => {
+                        let state = stat
+                            .rfind(')')
+                            .and_then(|idx| stat.get(idx + 2..))
+                            .and_then(|rest| rest.chars().next());
+                        if matches!(state, Some('Z' | 'X' | 'x')) {
+                            return;
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state_file;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+}
+
 #[tokio::test]
 async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cancelled_and_no_tombstone_resurrection()
  {
@@ -5698,7 +5736,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
     let nat_tombstone = state_dir
         .path()
         .join(format!("{}.json", r_nat.handle.session_id));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_persisted_leader_exit(&nat_tombstone).await;
     clock.advance(Duration::from_secs(15));
 
     // Do NOT call `poll_execution`! Trigger `stop_ticket` with a DB blip so in-memory retry is
@@ -5851,7 +5889,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
     let ok_tombstone = state_dir
         .path()
         .join(format!("{}.json", r_ok.handle.session_id));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_persisted_leader_exit(&ok_tombstone).await;
 
     let stop_ok = sup_fast
         .stop_ticket(&domain.org_id, sub_ok.ticket_id(), "stop natural completed")
@@ -5924,7 +5962,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
     let fail_tombstone = state_dir
         .path()
         .join(format!("{}.json", r_fail.handle.session_id));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_persisted_leader_exit(&fail_tombstone).await;
 
     let stop_fail = sup_fail
         .stop_ticket(&domain.org_id, sub_fail.ticket_id(), "stop natural failed")
