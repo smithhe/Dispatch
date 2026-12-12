@@ -732,6 +732,23 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
                 .into());
             }
         }
+        let stop_monotonic = matches!(
+            (existing.stop_requested(), record.stop_requested()),
+            (None, _)
+                | (
+                    Some(StopScope::Ticket),
+                    Some(StopScope::Ticket | StopScope::Goal)
+                )
+                | (Some(StopScope::Goal), Some(StopScope::Goal))
+        );
+        if !stop_monotonic {
+            return Err(RuntimeStoreError::Conflict(format!(
+                "execution `{}` stop_requested cannot be cleared or downgraded from {:?} to {:?}",
+                existing.execution_id(),
+                existing.stop_requested(),
+                record.stop_requested()
+            )));
+        }
         guard
             .executions
             .insert(record.execution_id().clone(), record.clone());

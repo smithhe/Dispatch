@@ -4540,3 +4540,328 @@ async fn antigravity_post_restart_cancel_escalates_to_force_kill_when_leader_exi
         "expected ConfirmedStopped after SIGTERM->SIGKILL escalation, got {stop:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 12. Round 5 hardening regression tests (FIFO pending delta prefix invariant,
+//     apply_observed_status & finalize_cancelling_execution persist-before-
+//     mutate + hold repair, and monotonic stop_requested store enforcement)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persist_before_mutate() {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-r5-fifo",
+            "ticket-r5-poll-pbm",
+            "ticket-r5-cancel-pbm",
+        ],
+    );
+
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig {
+                cancel_grace_period: Duration::from_millis(20),
+                cancel_poll_interval: Duration::from_millis(10),
+                ..AntigravityAdapterConfig::default()
+            },
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+
+    let mut registry = RuntimeRegistry::new();
+    registry.register(Arc::clone(&agy_adapter) as _);
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::new(registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // 1) FIFO pending delta prefix invariant: enqueue [T0, T1] (+60s) on failed delta, then
+    //    advance +60s to T2 and account again while [T0, T1] is still queued -> [T1, T2] MUST be
+    //    queued behind [T0, T1] (NOT committed out of order), and if [T0, T1] fails again on
+    //    flush, [T1, T2] MUST also remain queued and `runtime_sessions.last_accounted_at` MUST
+    //    stay at T0 until both commit!
+    let sub_fifo = domain.subtask("ticket-r5-fifo");
+    let exec_fifo = ExecutionId::new("exec-r5-fifo").unwrap();
+    let r_fifo = supervisor
+        .launch_execution(
+            &sub_fifo,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_fifo.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_fifo.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "FIFO pending delta ordering",
+            ),
+        )
+        .await
+        .unwrap();
+
+    transport.set_process_behavior(
+        &r_fifo.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::Running,
+            exits_gracefully_on_cancel: false,
+            force_kill_result: ForceKillResult::Unknown {
+                reason: "probe offline".to_string(),
+            },
+            fail_probe_with: Some("probe offline".to_string()),
+            reattach_state: None,
+        },
+    );
+    clock.advance(Duration::from_secs(60));
+    store.fail_next_usage_delta();
+    let _ = supervisor
+        .stop_ticket(&domain.org_id, sub_fifo.ticket_id(), "enter hold 1")
+        .await
+        .unwrap();
+    assert_eq!(supervisor.pending_usage_delta_count().await, 1);
+
+    // Advance another 60s to T2, make worker confirm `ExitedCancelled`, and fail the initial
+    // flush delta + DB terminal update inside `reconcile_unknown_holds` -> `[T1, T2]` MUST be
+    // queued strictly behind `[T0, T1]` (NOT committed out of order!) while `exec_fifo` stays held
+    // and `runtime_sessions.last_accounted_at` remains at T0!
+    clock.advance(Duration::from_secs(60));
+    transport.set_process_behavior(
+        &r_fifo.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedCancelled {
+                reason: Some("done".to_string()),
+            },
+            fail_probe_with: None,
+            ..MockProcessBehavior::default()
+        },
+    );
+    store.fail_next_usage_delta();
+    store.fail_next_update_execution_run();
+    let hold_pass = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(hold_pass.still_held, vec![exec_fifo.clone()]);
+    assert_eq!(supervisor.pending_usage_delta_count().await, 2);
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        0
+    );
+    assert_eq!(
+        store
+            .get_runtime_session(&exec_fifo)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accounted_at,
+        anchor_time()
+    );
+
+    // Fail ONLY the first delta during flush -> second delta for the same execution MUST also
+    // stay queued (zero flushed!) and watermark MUST remain T0!
+    store.fail_next_usage_delta();
+    assert_eq!(supervisor.flush_pending_usage_deltas().await, 0);
+    assert_eq!(supervisor.pending_usage_delta_count().await, 2);
+    assert_eq!(
+        store
+            .get_runtime_session(&exec_fifo)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accounted_at,
+        anchor_time()
+    );
+
+    // Once DB succeeds, both deltas flush in order and watermark advances to T0 + 120s!
+    assert_eq!(supervisor.flush_pending_usage_deltas().await, 2);
+    assert_eq!(supervisor.pending_usage_delta_count().await, 0);
+    assert_eq!(
+        store
+            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .unwrap()
+            .active_secs,
+        120
+    );
+    assert_eq!(
+        store
+            .get_runtime_session(&exec_fifo)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_accounted_at,
+        anchor_time() + chrono::Duration::seconds(120)
+    );
+
+    // 2) Monotonic `stop_requested` check in `InMemoryExecutionRuntimeStore::update_execution_run`:
+    //    upgrade `exec_fifo` to `StopScope::Goal`, then verify attempting to downgrade it back to
+    //    `StopScope::Ticket` is rejected with a Conflict error matching PostgreSQL!
+    let _ = supervisor
+        .stop_goal(&domain.org_id, &domain.goal_id, "upgrade stop scope")
+        .await
+        .unwrap();
+    let cur_fifo = store.get_execution(&exec_fifo).unwrap();
+    assert_eq!(cur_fifo.stop_requested(), Some(StopScope::Goal));
+    let downgraded = dispatch_core::ExecutionRecord::from_persisted(
+        cur_fifo.execution_id().clone(),
+        cur_fifo.org_id().clone(),
+        cur_fifo.goal_id().clone(),
+        cur_fifo.ticket_id().clone(),
+        cur_fifo.ancestor_ticket_ids().to_vec(),
+        cur_fifo.agent_id().clone(),
+        cur_fifo.host_id().cloned(),
+        ExecutionOutcome::UnknownHold,
+        Some(StopScope::Ticket),
+        cur_fifo.hold_reason().map(str::to_string),
+        None,
+    )
+    .unwrap();
+    assert!(store.update_execution_run(&downgraded).await.is_err());
+
+    // Finish exec_fifo cleanly so agent slot is free, and clear stop controls for next sub-tests.
+    transport.set_process_behavior(
+        &r_fifo.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedCancelled {
+                reason: Some("done".to_string()),
+            },
+            fail_probe_with: None,
+            ..MockProcessBehavior::default()
+        },
+    );
+    assert_eq!(
+        supervisor
+            .reconcile_unknown_holds()
+            .await
+            .unwrap()
+            .reconciled,
+        vec![(exec_fifo, TerminalOutcome::Cancelled)]
+    );
+    store
+        .clear_goal_stop(&domain.org_id, &domain.goal_id)
+        .await
+        .unwrap();
+    let _ = supervisor.rehydrate_from_store(false).await.unwrap();
+
+    // 3) `apply_observed_status` (`poll_execution`) persists BEFORE mutating locks and self-heals
+    //    `InconsistentHoldReconciliation` when an earlier `UnknownHold` DB write failed!
+    let sub_poll = domain.subtask("ticket-r5-poll-pbm");
+    let exec_poll = ExecutionId::new("exec-r5-poll-pbm").unwrap();
+    let r_poll = supervisor
+        .launch_execution(
+            &sub_poll,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_poll.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_poll.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Poll persist-before-mutate + hold repair",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Fail DB write when entering UnknownHold -> DB stays `Cancelling`, memory is `UnknownHold`.
+    transport.set_process_behavior(
+        &r_poll.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::Running,
+            exits_gracefully_on_cancel: false,
+            force_kill_result: ForceKillResult::Unknown {
+                reason: "offline".to_string(),
+            },
+            fail_probe_with: Some("offline".to_string()),
+            reattach_state: None,
+        },
+    );
+    store.fail_next_update_execution_run();
+    let _ = supervisor
+        .stop_ticket(&domain.org_id, sub_poll.ticket_id(), "hold db write fails")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_execution(&exec_poll).unwrap().outcome(),
+        ExecutionOutcome::Cancelling
+    );
+
+    // Worker recovers with ExitedCancelled; first `poll_execution` hits transient DB update error
+    // -> locks & session MUST stay intact; second `poll_execution` self-heals DB & releases locks!
+    transport.set_process_behavior(
+        &r_poll.handle.session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::ExitedCancelled {
+                reason: Some("stopped".to_string()),
+            },
+            fail_probe_with: None,
+            ..MockProcessBehavior::default()
+        },
+    );
+    store.fail_next_update_execution_run();
+    assert!(supervisor.poll_execution(&exec_poll).await.is_err());
+    assert!(supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    supervisor.poll_execution(&exec_poll).await.unwrap();
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    assert_eq!(
+        store.get_execution(&exec_poll).unwrap().outcome(),
+        ExecutionOutcome::Cancelled
+    );
+
+    // 4) `finalize_cancelling_execution` persists BEFORE releasing locks when stop is confirmed!
+    let sub_can = domain.subtask("ticket-r5-cancel-pbm");
+    let exec_can = ExecutionId::new("exec-r5-cancel-pbm").unwrap();
+    let _r_can = supervisor
+        .launch_execution(
+            &sub_can,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_can.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_can.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Cancel persist-before-mutate",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Fail DB persistence on confirmed stop -> `stop_ticket` reports `entered_unknown_hold`
+    // (lock stays held in `Cancelling`), and `reconcile_unknown_holds` commits & releases cleanly!
+    store.fail_next_update_execution_run();
+    let stop_can = supervisor
+        .stop_ticket(&domain.org_id, sub_can.ticket_id(), "stop with db blip")
+        .await
+        .unwrap();
+    assert!(stop_can.confirmed_cancelled.is_empty());
+    assert_eq!(stop_can.entered_unknown_hold, vec![exec_can.clone()]);
+    assert!(supervisor.is_agent_locked(&domain.agent_antigravity).await);
+
+    let reconciled_can = supervisor.reconcile_unknown_holds().await.unwrap();
+    assert_eq!(
+        reconciled_can.reconciled,
+        vec![(exec_can.clone(), TerminalOutcome::Cancelled)]
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    assert_eq!(
+        store.get_execution(&exec_can).unwrap().outcome(),
+        ExecutionOutcome::Cancelled
+    );
+}

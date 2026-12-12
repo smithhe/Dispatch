@@ -169,6 +169,10 @@ pub(super) struct SupervisedSession {
     /// Highest watermark durably committed via `record_goal_usage_delta`. Only this value is
     /// ever serialized to `runtime_sessions` so a crash before queue drain never undercounts.
     pub(super) durable_accounted_at: DateTime<Utc>,
+    /// Number of uncommitted active-time usage deltas currently queued or in flight for this
+    /// execution. `durable_accounted_at` may ONLY advance when this is `0` or via strict FIFO
+    /// commit inside `flush_pending_usage_deltas`.
+    pub(super) pending_delta_count: usize,
     pub(super) next_checkpoint_secs: i64,
     pub(super) disconnected: bool,
     pub(super) seen_event_ids: HashSet<String>,
@@ -370,6 +374,7 @@ impl ExecutionSupervisor {
                         last_activity_at: persisted.last_activity_at,
                         last_accounted_at: persisted.last_accounted_at,
                         durable_accounted_at: persisted.last_accounted_at,
+                        pending_delta_count: 0,
                         next_checkpoint_secs: persisted.next_checkpoint_secs,
                         disconnected: false,
                         seen_event_ids: HashSet::new(),
@@ -500,6 +505,7 @@ impl ExecutionSupervisor {
             last_activity_at,
             last_accounted_at,
             durable_accounted_at: last_accounted_at,
+            pending_delta_count: 0,
             next_checkpoint_secs,
             disconnected: false,
             seen_event_ids: HashSet::new(),
@@ -770,6 +776,7 @@ impl ExecutionSupervisor {
                         last_activity_at: now,
                         last_accounted_at: now,
                         durable_accounted_at: now,
+                        pending_delta_count: 0,
                         next_checkpoint_secs: self
                             .config
                             .execution_guardrails
@@ -870,27 +877,70 @@ impl ExecutionSupervisor {
     }
 
     async fn rollback_pre_launch_failure(&self, exec_id: &ExecutionId) {
-        let updated = {
+        let note = "pre-launch failed before remote execution started";
+        let candidate = {
+            let state = self.state.lock().await;
+            let Some(cur) = state.locks.execution(exec_id).cloned() else {
+                return;
+            };
+            match cur.outcome() {
+                ExecutionOutcome::Running | ExecutionOutcome::Cancelling => {
+                    super::supervisor_ops::build_terminal_candidate_record(
+                        &cur,
+                        TerminalOutcome::Failed,
+                        None,
+                    )
+                    .ok()
+                    .map(|cand| (cur, cand))
+                }
+                ExecutionOutcome::UnknownHold => {
+                    super::supervisor_ops::build_terminal_candidate_record(
+                        &cur,
+                        TerminalOutcome::Failed,
+                        Some(note.to_string()),
+                    )
+                    .ok()
+                    .map(|cand| (cur, cand))
+                }
+                _ => None,
+            }
+        };
+
+        let Some((current_rec, candidate_rec)) = candidate else {
+            return;
+        };
+
+        let effective_terminal = match self
+            .persist_terminal_transition_with_hold_repair(&current_rec, &candidate_rec)
+            .await
+        {
+            Ok(super::supervisor_ops::PersistTerminalOutcome::Committed) => TerminalOutcome::Failed,
+            Ok(super::supervisor_ops::PersistTerminalOutcome::AlreadyTerminalInStore(t)) => t,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %exec_id,
+                    error = %err,
+                    "failed to persist pre-launch rollback; retaining lock until reconciled"
+                );
+                return;
+            }
+        };
+
+        {
             let mut state = self.state.lock().await;
             match state.locks.execution(exec_id).map(ExecutionRecord::outcome) {
                 Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
-                    let _ = state.locks.finish(exec_id, TerminalOutcome::Failed);
+                    let _ = state.locks.finish(exec_id, effective_terminal);
                 }
                 Some(ExecutionOutcome::UnknownHold) => {
-                    let _ = state.locks.reconcile_hold(
-                        exec_id,
-                        TerminalOutcome::Failed,
-                        "pre-launch failed before remote execution started",
-                    );
+                    let _ = state
+                        .locks
+                        .reconcile_hold(exec_id, effective_terminal, note);
                 }
                 _ => {}
             }
             state.sessions.remove(exec_id);
             state.idempotency_to_exec.retain(|_, id| id != exec_id);
-            state.locks.execution(exec_id).cloned()
-        };
-        if let Some(rec) = updated {
-            let _ = self.store.update_execution_run(&rec).await;
         }
         let _ = self.store.delete_runtime_session(exec_id).await;
     }

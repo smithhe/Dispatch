@@ -1,6 +1,8 @@
 //! Execution guardrail evaluation, honest `Stop Ticket` / `Stop Goal`, and `UnknownHold` /
 //! stranded `Cancelling` reconciliation operations on [`super::ExecutionSupervisor`].
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     ExecutionError, ExecutionGuardrailStatus, ExecutionId, ExecutionOutcome, ExecutionRecord,
@@ -17,7 +19,7 @@ use super::types::{
     CheckpointAck, RuntimeSessionHandle, RuntimeSessionStatus, RuntimeStopVerification,
 };
 
-enum PersistTerminalOutcome {
+pub(super) enum PersistTerminalOutcome {
     Committed,
     AlreadyTerminalInStore(TerminalOutcome),
 }
@@ -45,7 +47,7 @@ fn non_empty_trimmed(opt: Option<String>, fallback: &str) -> String {
     .unwrap_or_else(|| fallback.to_string())
 }
 
-fn build_terminal_candidate_record(
+pub(super) fn build_terminal_candidate_record(
     rec: &ExecutionRecord,
     terminal: TerminalOutcome,
     reconciliation_note: Option<String>,
@@ -341,7 +343,15 @@ impl ExecutionSupervisor {
             let mut flushed = 0usize;
             if !queued.is_empty() {
                 let mut remaining = Vec::new();
+                // Enforce strict per-execution FIFO ordering: once an execution's earlier delta
+                // fails in this pass, keep all subsequent deltas for that execution queued so
+                // `durable_accounted_at` only ever covers a contiguous committed prefix.
+                let mut failed_executions: HashSet<ExecutionId> = HashSet::new();
                 for item in queued {
+                    if failed_executions.contains(&item.execution_id) {
+                        remaining.push(item);
+                        continue;
+                    }
                     match self
                         .store
                         .record_goal_usage_delta(&item.org_id, &item.goal_id, item.delta)
@@ -351,6 +361,8 @@ impl ExecutionSupervisor {
                             flushed += 1;
                             let mut state = self.state.lock().await;
                             if let Some(session) = state.sessions.get_mut(&item.execution_id) {
+                                session.pending_delta_count =
+                                    session.pending_delta_count.saturating_sub(1);
                                 if item.accounted_through > session.durable_accounted_at {
                                     session.durable_accounted_at = item.accounted_through;
                                 }
@@ -366,6 +378,7 @@ impl ExecutionSupervisor {
                                 error = %err,
                                 "retrying pending goal usage delta failed; retaining in retry queue"
                             );
+                            failed_executions.insert(item.execution_id.clone());
                             remaining.push(item);
                         }
                     }
@@ -776,7 +789,7 @@ impl ExecutionSupervisor {
         Ok(reconciled)
     }
 
-    async fn persist_terminal_transition_with_hold_repair(
+    pub(super) async fn persist_terminal_transition_with_hold_repair(
         &self,
         current_rec: &ExecutionRecord,
         candidate_rec: &ExecutionRecord,
@@ -957,104 +970,116 @@ impl ExecutionSupervisor {
         // delta for retry so neither emergency cancellation nor goal budget accounting is lost.
         self.account_or_enqueue_active_time(execution_id, now).await;
 
-        let (updated_record, became_terminal) = {
-            let mut state = self.state.lock().await;
-            let current_outcome = state
-                .locks
-                .execution(execution_id)
-                .map(ExecutionRecord::outcome);
-
-            match current_outcome {
-                Some(
-                    ExecutionOutcome::Completed
-                    | ExecutionOutcome::Failed
-                    | ExecutionOutcome::Cancelled,
-                ) => {
-                    // Concurrent completion/cancellation already finalized this run idempotently.
-                    state.sessions.remove(execution_id);
-                    state.idempotency_to_exec.retain(|_, id| id != execution_id);
-                    (None, true)
+        if let RuntimeStopVerification::ConfirmedStopped { detail } = &verification {
+            let note =
+                non_empty_trimmed(detail.clone(), "runtime confirmed stop for held execution");
+            let candidate = {
+                let mut state = self.state.lock().await;
+                let current_rec = state.locks.execution(execution_id).cloned();
+                match current_rec.as_ref().map(ExecutionRecord::outcome) {
+                    Some(
+                        ExecutionOutcome::Completed
+                        | ExecutionOutcome::Failed
+                        | ExecutionOutcome::Cancelled,
+                    ) => {
+                        // Concurrent completion/cancellation already finalized this run idempotently.
+                        state.sessions.remove(execution_id);
+                        state.idempotency_to_exec.retain(|_, id| id != execution_id);
+                        None
+                    }
+                    Some(ExecutionOutcome::UnknownHold) => {
+                        let cur = current_rec.unwrap();
+                        let cand = build_terminal_candidate_record(
+                            &cur,
+                            TerminalOutcome::Cancelled,
+                            Some(note.clone()),
+                        )?;
+                        Some((cur, cand))
+                    }
+                    Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
+                        let cur = current_rec.unwrap();
+                        let cand = build_terminal_candidate_record(
+                            &cur,
+                            TerminalOutcome::Cancelled,
+                            None,
+                        )?;
+                        Some((cur, cand))
+                    }
+                    None => None,
                 }
-                Some(ExecutionOutcome::UnknownHold) => match &verification {
-                    RuntimeStopVerification::ConfirmedStopped { detail } => {
-                        let note = non_empty_trimmed(
-                            detail.clone(),
-                            "runtime confirmed stop for held execution",
-                        );
+            };
+
+            let Some((current_rec, candidate_rec)) = candidate else {
+                let _ = self.store.delete_runtime_session(execution_id).await;
+                return Ok(verification);
+            };
+
+            // Persist terminal transition FIRST (self-healing if an earlier UnknownHold write
+            // failed transiently) so a DB error never releases locks while leaving PostgreSQL
+            // unique active-lock indexes wedged.
+            let effective_terminal = match self
+                .persist_terminal_transition_with_hold_repair(&current_rec, &candidate_rec)
+                .await
+            {
+                Ok(PersistTerminalOutcome::Committed) => TerminalOutcome::Cancelled,
+                Ok(PersistTerminalOutcome::AlreadyTerminalInStore(t)) => t,
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution_id,
+                        error = %err,
+                        "failed to persist confirmed stop outcome; retaining locks for reconciliation retry"
+                    );
+                    return Err(err.into());
+                }
+            };
+
+            let finalized_rec = {
+                let mut state = self.state.lock().await;
+                match state
+                    .locks
+                    .execution(execution_id)
+                    .map(ExecutionRecord::outcome)
+                {
+                    Some(ExecutionOutcome::UnknownHold) => {
                         state.locks.reconcile_hold(
                             execution_id,
-                            TerminalOutcome::Cancelled,
+                            effective_terminal,
                             note.clone(),
                         )?;
                         state.sessions.remove(execution_id);
                         state.idempotency_to_exec.retain(|_, id| id != execution_id);
                         state.emit(SupervisorEvent::ExecutionReconciled {
                             execution_id: execution_id.clone(),
-                            outcome: TerminalOutcome::Cancelled,
+                            outcome: effective_terminal,
                             note,
                         });
-                        (state.locks.execution(execution_id).cloned(), true)
+                        state.locks.execution(execution_id).cloned()
                     }
-                    _ => (state.locks.execution(execution_id).cloned(), false),
-                },
-                Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
-                    match &verification {
-                        RuntimeStopVerification::ConfirmedStopped { .. } => {
-                            let elapsed = state
-                                .sessions
-                                .get(execution_id)
-                                .map(|s| (now - s.started_at).num_seconds().max(0))
-                                .unwrap_or(0);
-                            state
-                                .locks
-                                .finish(execution_id, TerminalOutcome::Cancelled)?;
-                            state.sessions.remove(execution_id);
-                            state.idempotency_to_exec.retain(|_, id| id != execution_id);
-                            state.emit(SupervisorEvent::ExecutionFinished {
-                                execution_id: execution_id.clone(),
-                                outcome: TerminalOutcome::Cancelled,
-                                elapsed_active_secs: elapsed,
-                            });
-                            (state.locks.execution(execution_id).cloned(), true)
-                        }
-                        RuntimeStopVerification::StillRunning { detail } => {
-                            let hold_reason = non_empty_trimmed(
-                                detail.clone(),
-                                "runtime reported session still running after cancel",
-                            );
-                            state
-                                .locks
-                                .mark_unknown_hold(execution_id, hold_reason.clone())?;
-                            state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
-                                execution_id: execution_id.clone(),
-                                reason: hold_reason,
-                            });
-                            (state.locks.execution(execution_id).cloned(), false)
-                        }
-                        RuntimeStopVerification::Unknown {
-                            reason: unknown_reason,
-                        } => {
-                            let hold_reason = non_empty_trimmed(
-                                Some(unknown_reason.clone()),
-                                "runtime stop confirmation unknown",
-                            );
-                            state
-                                .locks
-                                .mark_unknown_hold(execution_id, hold_reason.clone())?;
-                            state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
-                                execution_id: execution_id.clone(),
-                                reason: hold_reason,
-                            });
-                            (state.locks.execution(execution_id).cloned(), false)
-                        }
+                    Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
+                        let elapsed = state
+                            .sessions
+                            .get(execution_id)
+                            .map(|s| (now - s.started_at).num_seconds().max(0))
+                            .unwrap_or(0);
+                        state.locks.finish(execution_id, effective_terminal)?;
+                        state.sessions.remove(execution_id);
+                        state.idempotency_to_exec.retain(|_, id| id != execution_id);
+                        state.emit(SupervisorEvent::ExecutionFinished {
+                            execution_id: execution_id.clone(),
+                            outcome: effective_terminal,
+                            elapsed_active_secs: elapsed,
+                        });
+                        state.locks.execution(execution_id).cloned()
+                    }
+                    _ => {
+                        state.sessions.remove(execution_id);
+                        state.idempotency_to_exec.retain(|_, id| id != execution_id);
+                        state.locks.execution(execution_id).cloned()
                     }
                 }
-                None => (None, false),
-            }
-        };
+            };
 
-        if let Some(ref rec) = updated_record {
-            if became_terminal
+            if let Some(ref rec) = finalized_rec
                 && let Some(kind) = runtime_kind
                 && let Ok(adapter) = self.registry.adapter(kind)
             {
@@ -1062,10 +1087,58 @@ impl ExecutionSupervisor {
                     .release_reconciled_slot(execution_id, rec.agent_id(), rec.host_id())
                     .await;
             }
-            let _ = self.store.update_execution_run(rec).await;
-        }
-        if became_terminal {
             let _ = self.store.delete_runtime_session(execution_id).await;
+            return Ok(verification);
+        }
+
+        // Unconfirmed stop (`StillRunning` or `Unknown`): transition to `UnknownHold` while
+        // retaining ownership locks and session tracking for reconciliation.
+        let hold_record = {
+            let mut state = self.state.lock().await;
+            match state
+                .locks
+                .execution(execution_id)
+                .map(ExecutionRecord::outcome)
+            {
+                Some(
+                    ExecutionOutcome::Completed
+                    | ExecutionOutcome::Failed
+                    | ExecutionOutcome::Cancelled,
+                ) => {
+                    state.sessions.remove(execution_id);
+                    state.idempotency_to_exec.retain(|_, id| id != execution_id);
+                    None
+                }
+                Some(ExecutionOutcome::UnknownHold) => state.locks.execution(execution_id).cloned(),
+                Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
+                    let hold_reason = match &verification {
+                        RuntimeStopVerification::StillRunning { detail } => non_empty_trimmed(
+                            detail.clone(),
+                            "runtime reported session still running after cancel",
+                        ),
+                        RuntimeStopVerification::Unknown {
+                            reason: unknown_reason,
+                        } => non_empty_trimmed(
+                            Some(unknown_reason.clone()),
+                            "runtime stop confirmation unknown",
+                        ),
+                        RuntimeStopVerification::ConfirmedStopped { .. } => unreachable!(),
+                    };
+                    state
+                        .locks
+                        .mark_unknown_hold(execution_id, hold_reason.clone())?;
+                    state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
+                        execution_id: execution_id.clone(),
+                        reason: hold_reason,
+                    });
+                    state.locks.execution(execution_id).cloned()
+                }
+                None => None,
+            }
+        };
+
+        if let Some(ref rec) = hold_record {
+            let _ = self.store.update_execution_run(rec).await;
         }
         Ok(verification)
     }
@@ -1079,6 +1152,44 @@ impl ExecutionSupervisor {
         let now = self.clock.now_utc();
         if let Some(terminal) = status.to_terminal_outcome() {
             self.account_or_enqueue_active_time(execution_id, now).await;
+            let note = format!("runtime confirmed terminal status {terminal:?}");
+            let candidate = {
+                let mut state = self.state.lock().await;
+                let current_rec = state.locks.execution(execution_id).cloned();
+                match current_rec.as_ref().map(ExecutionRecord::outcome) {
+                    Some(ExecutionOutcome::UnknownHold) => {
+                        let cur = current_rec.unwrap();
+                        let cand =
+                            build_terminal_candidate_record(&cur, terminal, Some(note.clone()))?;
+                        Some((cur, cand))
+                    }
+                    Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
+                        let cur = current_rec.unwrap();
+                        let cand = build_terminal_candidate_record(&cur, terminal, None)?;
+                        Some((cur, cand))
+                    }
+                    _ => {
+                        state.sessions.remove(execution_id);
+                        state.idempotency_to_exec.retain(|_, id| id != execution_id);
+                        return Ok(());
+                    }
+                }
+            };
+
+            let Some((current_rec, candidate_rec)) = candidate else {
+                return Ok(());
+            };
+
+            // Persist terminal transition FIRST (self-healing if an earlier UnknownHold write
+            // failed transiently) before releasing locks, sessions, or adapter occupancy.
+            let effective_terminal = match self
+                .persist_terminal_transition_with_hold_repair(&current_rec, &candidate_rec)
+                .await?
+            {
+                PersistTerminalOutcome::Committed => terminal,
+                PersistTerminalOutcome::AlreadyTerminalInStore(t) => t,
+            };
+
             let (finished_record, runtime_kind) = {
                 let mut state = self.state.lock().await;
                 if is_reattach {
@@ -1103,14 +1214,12 @@ impl ExecutionSupervisor {
                     .map(ExecutionRecord::outcome)
                 {
                     Some(ExecutionOutcome::UnknownHold) => {
-                        state.locks.reconcile_hold(
-                            execution_id,
-                            terminal,
-                            format!("runtime confirmed terminal status {terminal:?}"),
-                        )?;
+                        state
+                            .locks
+                            .reconcile_hold(execution_id, effective_terminal, note)?;
                     }
                     Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
-                        state.locks.finish(execution_id, terminal)?;
+                        state.locks.finish(execution_id, effective_terminal)?;
                     }
                     _ => {
                         state.sessions.remove(execution_id);
@@ -1122,20 +1231,18 @@ impl ExecutionSupervisor {
                 state.idempotency_to_exec.retain(|_, id| id != execution_id);
                 state.emit(SupervisorEvent::ExecutionFinished {
                     execution_id: execution_id.clone(),
-                    outcome: terminal,
+                    outcome: effective_terminal,
                     elapsed_active_secs: elapsed,
                 });
                 (state.locks.execution(execution_id).cloned(), runtime_kind)
             };
-            if let Some(ref rec) = finished_record {
-                if let Some(kind) = runtime_kind
-                    && let Ok(adapter) = self.registry.adapter(kind)
-                {
-                    adapter
-                        .release_reconciled_slot(execution_id, rec.agent_id(), rec.host_id())
-                        .await;
-                }
-                self.store.update_execution_run(rec).await?;
+            if let Some(ref rec) = finished_record
+                && let Some(kind) = runtime_kind
+                && let Ok(adapter) = self.registry.adapter(kind)
+            {
+                adapter
+                    .release_reconciled_slot(execution_id, rec.agent_id(), rec.host_id())
+                    .await;
             }
             let _ = self.store.delete_runtime_session(execution_id).await;
             return Ok(());
@@ -1280,17 +1387,40 @@ impl ExecutionSupervisor {
         let _acct_guard = accounting_lock.lock().await;
 
         let snapshot = {
-            let state = self.state.lock().await;
-            let Some(session) = state.sessions.get(execution_id) else {
+            let mut state = self.state.lock().await;
+            let Some(session) = state.sessions.get_mut(execution_id) else {
                 return;
             };
-            let delta = (now - session.last_accounted_at).num_seconds().max(0);
-            (session.org_id.clone(), session.goal_id.clone(), delta)
+            let delta_secs = (now - session.last_accounted_at).num_seconds().max(0);
+            if delta_secs == 0 {
+                return;
+            }
+            if session.pending_delta_count > 0 {
+                // Earlier slices for this execution are still uncommitted in `pending_usage_deltas`
+                // (or in flight in `flush_pending_usage_deltas`): enqueue strictly in FIFO order
+                // behind them without advancing `durable_accounted_at`!
+                if now > session.last_accounted_at {
+                    session.last_accounted_at = now;
+                }
+                session.pending_delta_count += 1;
+                let org_id = session.org_id.clone();
+                let goal_id = session.goal_id.clone();
+                state.pending_usage_deltas.push(PendingUsageDelta {
+                    execution_id: execution_id.clone(),
+                    org_id,
+                    goal_id,
+                    delta: GoalUsage {
+                        active_secs: delta_secs,
+                        attempts: 0,
+                        review_rounds: 0,
+                    },
+                    accounted_through: now,
+                });
+                return;
+            }
+            (session.org_id.clone(), session.goal_id.clone(), delta_secs)
         };
         let (org_id, goal_id, delta_secs) = snapshot;
-        if delta_secs == 0 {
-            return;
-        }
         let delta = GoalUsage {
             active_secs: delta_secs,
             attempts: 0,
@@ -1302,21 +1432,23 @@ impl ExecutionSupervisor {
             .await
         {
             Ok(_) => {
-                let has_session = {
+                let should_save = {
                     let mut state = self.state.lock().await;
                     if let Some(session) = state.sessions.get_mut(execution_id) {
                         if now > session.last_accounted_at {
                             session.last_accounted_at = now;
                         }
-                        if now > session.durable_accounted_at {
+                        if session.pending_delta_count == 0 && now > session.durable_accounted_at {
                             session.durable_accounted_at = now;
+                            true
+                        } else {
+                            false
                         }
-                        true
                     } else {
                         false
                     }
                 };
-                if has_session {
+                if should_save {
                     self.save_or_mark_session_dirty(execution_id).await;
                 }
             }
@@ -1330,13 +1462,14 @@ impl ExecutionSupervisor {
                     "failed to persist active-time usage delta; queuing for retry"
                 );
                 let mut state = self.state.lock().await;
-                // Advance ONLY in-memory `last_accounted_at` so concurrent ticks do not
-                // double-enqueue; leave `durable_accounted_at` untouched so `runtime_sessions`
-                // never persists past durably committed usage!
-                if let Some(session) = state.sessions.get_mut(execution_id)
-                    && now > session.last_accounted_at
-                {
-                    session.last_accounted_at = now;
+                // Advance ONLY in-memory `last_accounted_at` and increment `pending_delta_count`;
+                // leave `durable_accounted_at` untouched so `runtime_sessions` never persists
+                // past durably committed usage!
+                if let Some(session) = state.sessions.get_mut(execution_id) {
+                    if now > session.last_accounted_at {
+                        session.last_accounted_at = now;
+                    }
+                    session.pending_delta_count += 1;
                 }
                 state.pending_usage_deltas.push(PendingUsageDelta {
                     execution_id: execution_id.clone(),
@@ -1354,6 +1487,19 @@ impl ExecutionSupervisor {
         execution_id: &ExecutionId,
         now: DateTime<Utc>,
     ) -> Result<GoalUsage, SupervisorError> {
+        // Opportunistically drain any earlier queued deltas first so `pending_delta_count` drops
+        // to zero before recording the current checkpoint interval.
+        let has_pending = {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .get(execution_id)
+                .is_some_and(|s| s.pending_delta_count > 0)
+        };
+        if has_pending {
+            let _ = self.flush_pending_usage_deltas().await;
+        }
+
         let accounting_lock = {
             let state = self.state.lock().await;
             state
@@ -1367,14 +1513,38 @@ impl ExecutionSupervisor {
         let _acct_guard = accounting_lock.lock().await;
 
         let snapshot = {
-            let state = self.state.lock().await;
-            let Some(session) = state.sessions.get(execution_id) else {
+            let mut state = self.state.lock().await;
+            let Some(session) = state.sessions.get_mut(execution_id) else {
                 return Ok(GoalUsage::default());
             };
             let delta = (now - session.last_accounted_at).num_seconds().max(0);
-            (session.org_id.clone(), session.goal_id.clone(), delta)
+            let org_id = session.org_id.clone();
+            let goal_id = session.goal_id.clone();
+            let pending_count = session.pending_delta_count;
+            if delta > 0 && pending_count > 0 {
+                // Earlier slices for this execution are still uncommitted: enqueue in strict FIFO
+                // order behind them rather than committing a later slice out of order.
+                if now > session.last_accounted_at {
+                    session.last_accounted_at = now;
+                }
+                session.pending_delta_count += 1;
+                state.pending_usage_deltas.push(PendingUsageDelta {
+                    execution_id: execution_id.clone(),
+                    org_id: org_id.clone(),
+                    goal_id: goal_id.clone(),
+                    delta: GoalUsage {
+                        active_secs: delta,
+                        attempts: 0,
+                        review_rounds: 0,
+                    },
+                    accounted_through: now,
+                });
+                (org_id, goal_id, 0, pending_count + 1)
+            } else {
+                (org_id, goal_id, delta, pending_count)
+            }
         };
-        let (org_id, goal_id, delta_secs) = snapshot;
+        let (org_id, goal_id, delta_secs, pending_count) = snapshot;
         let updated = if delta_secs > 0 {
             self.store
                 .record_goal_usage_delta(
@@ -1391,22 +1561,28 @@ impl ExecutionSupervisor {
             self.store.get_goal_usage(&org_id, &goal_id).await?
         };
 
-        // Advance both in-memory and durable watermarks ONLY after durable persistence succeeded.
-        let has_session = {
+        // Advance `durable_accounted_at` ONLY when `delta_secs > 0` committed AND no earlier
+        // deltas remain pending for this execution so persisted watermarks never skip a gap.
+        let should_save = {
             let mut state = self.state.lock().await;
             if let Some(session) = state.sessions.get_mut(execution_id) {
-                if now > session.last_accounted_at {
+                if delta_secs > 0 && now > session.last_accounted_at {
                     session.last_accounted_at = now;
                 }
-                if now > session.durable_accounted_at {
+                if pending_count == 0
+                    && session.pending_delta_count == 0
+                    && now > session.durable_accounted_at
+                {
                     session.durable_accounted_at = now;
+                    true
+                } else {
+                    false
                 }
-                true
             } else {
                 false
             }
         };
-        if has_session {
+        if should_save {
             self.save_or_mark_session_dirty(execution_id).await;
         }
         Ok(updated)

@@ -175,6 +175,7 @@ pub trait AcpProcessTransport: Send + Sync {
 }
 
 type SharedHeartbeat = Arc<StdMutex<Option<(DateTime<Utc>, Option<String>)>>>;
+type VerifiedCancellingMap = Arc<StdMutex<HashMap<String, (u32, u64, Instant)>>>;
 
 /// Persisted OS process-group anchor written to `state_dir` (when configured) so a restarted
 /// coordinator can safely probe, cancel, or force-kill surviving worker process groups while
@@ -185,6 +186,10 @@ struct PersistedProcessRecord {
     pgid: u32,
     start_ticks: Option<u64>,
 }
+
+/// Maximum time a verified graceful-cancel authorization remains valid for escalating to
+/// `force_kill` if PID 1 reaps `leader_pid` before a descendant exits.
+const VERIFIED_CANCEL_TTL: Duration = Duration::from_secs(60);
 
 /// Per-child handle separating non-blocking `stdin` dispatch from the `Child` reap lock so a
 /// wedged worker with a full `stdin` pipe can NEVER block `probe_status`, `SIGTERM`, or
@@ -228,10 +233,10 @@ impl ManagedEntry {
 pub struct StdAcpProcessTransport {
     children: Arc<StdMutex<HashMap<String, Arc<ManagedEntry>>>>,
     /// Tracks persisted process groups whose identity was already positively verified at the
-    /// start of a graceful-cancel sequence (`process_id -> (pgid, leader_start_ticks)`), so
-    /// escalating to `force_kill` succeeds even if PID 1 reaps `leader_pid` before a descendant
-    /// exits.
-    verified_cancelling_pgids: Arc<StdMutex<HashMap<String, (u32, u64)>>>,
+    /// start of a graceful-cancel sequence (`process_id -> (pgid, leader_start_ticks, verified_at)`),
+    /// bounded by `VERIFIED_CANCEL_TTL`, so escalating to `force_kill` succeeds even if PID 1
+    /// reaps `leader_pid` before a descendant exits.
+    verified_cancelling_pgids: VerifiedCancellingMap,
     state_dir: Option<PathBuf>,
 }
 
@@ -465,27 +470,36 @@ fn probe_persisted_process(record: &PersistedProcessRecord) -> RestartProbe {
 
 /// Probes a persisted process group whose identity has ALREADY been verified at the start of a
 /// `SIGTERM`/`SIGKILL` cancellation sequence. Unlike a cold probe, if `leader_pid` has already
-/// exited and been reaped by PID 1 while a descendant is still shutting down, this continues
-/// waiting on `signal_process_group(pgid, "0")` rather than aborting with `Unknown`.
+/// exited and been reaped by PID 1 while a descendant is still shutting down, this delegates to
+/// `probe_live_group_members` on Linux (handling unreaped zombie descendants and verifying
+/// `start_ticks`) rather than aborting with `Unknown` or timing out on zombies.
 fn probe_verified_cancelling_group(record: &PersistedProcessRecord) -> RestartProbe {
     #[cfg(target_os = "linux")]
-    if let Some(expected) = record.start_ticks
-        && let Some((state, proc_pgrp, actual)) = read_linux_proc_stat(record.leader_pid)
-    {
-        if actual != expected || proc_pgrp != record.pgid {
-            return match signal_process_group(record.pgid, "0") {
-                Some(false) => RestartProbe::Exited,
-                Some(true) => RestartProbe::PidReused,
-                None => RestartProbe::Unknown(format!(
-                    "failed to probe process group {} during kill verification",
-                    record.pgid
-                )),
-            };
+    if let Some(expected) = record.start_ticks {
+        if let Some((state, proc_pgrp, actual)) = read_linux_proc_stat(record.leader_pid) {
+            if actual != expected || proc_pgrp != record.pgid {
+                return match signal_process_group(record.pgid, "0") {
+                    Some(false) => RestartProbe::Exited,
+                    Some(true) => RestartProbe::PidReused,
+                    None => RestartProbe::Unknown(format!(
+                        "failed to probe process group {} during kill verification",
+                        record.pgid
+                    )),
+                };
+            }
+            if matches!(state, 'Z' | 'X') {
+                return probe_live_group_members(record.pgid, expected);
+            }
+            return RestartProbe::Running;
         }
-        if matches!(state, 'Z' | 'X') {
-            return probe_live_group_members(record.pgid, expected);
-        }
-        return RestartProbe::Running;
+        return match signal_process_group(record.pgid, "0") {
+            Some(false) => RestartProbe::Exited,
+            Some(true) => probe_live_group_members(record.pgid, expected),
+            None => RestartProbe::Unknown(format!(
+                "unable to verify persisted process group {} termination",
+                record.pgid
+            )),
+        };
     }
 
     match signal_process_group(record.pgid, "0") {
@@ -826,6 +840,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     async fn probe_status(&self, process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
         let entry = self.get_child(process_id);
         let transport_map = Arc::clone(&self.children);
+        let verified_cancelling = Arc::clone(&self.verified_cancelling_pgids);
         let state_dir = self.state_dir.clone();
         let pid = process_id.to_string();
 
@@ -889,6 +904,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 return match probe_persisted_process(&record) {
                     RestartProbe::Running => Ok(ProcessProbeState::Running),
                     RestartProbe::Exited => {
+                        verified_cancelling
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid);
                         remove_process_state_file(dir, &pid);
                         Ok(ProcessProbeState::ExitedCancelled {
                             reason: Some(
@@ -896,12 +915,18 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             ),
                         })
                     }
-                    RestartProbe::PidReused => Ok(ProcessProbeState::Unknown {
-                        reason: format!(
-                            "leader PID {} for `{pid}` was reused by an unrelated process",
-                            record.leader_pid
-                        ),
-                    }),
+                    RestartProbe::PidReused => {
+                        verified_cancelling
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid);
+                        Ok(ProcessProbeState::Unknown {
+                            reason: format!(
+                                "leader PID {} for `{pid}` was reused by an unrelated process",
+                                record.leader_pid
+                            ),
+                        })
+                    }
                     RestartProbe::Unknown(reason) => Ok(ProcessProbeState::Unknown { reason }),
                 };
             }
@@ -1047,29 +1072,35 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             ),
                         })
                     }
-                    RestartProbe::Running => {
-                        if let Some(ticks) = record.start_ticks {
-                            verified_cancelling
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(pid.clone(), (record.pgid, ticks));
+                    RestartProbe::Running => match signal_process_group(record.pgid, "TERM") {
+                        Some(_) => {
+                            if let Some(ticks) = record.start_ticks {
+                                verified_cancelling
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(pid.clone(), (record.pgid, ticks, Instant::now()));
+                            }
+                            Ok(GracefulCancelResult::Signalled)
                         }
-                        match signal_process_group(record.pgid, "TERM") {
-                            Some(_) => Ok(GracefulCancelResult::Signalled),
-                            None => Ok(GracefulCancelResult::ProbeFailed {
-                                reason: format!(
-                                    "failed to send SIGTERM to persisted process group {}",
-                                    record.pgid
-                                ),
-                            }),
-                        }
+                        None => Ok(GracefulCancelResult::ProbeFailed {
+                            reason: format!(
+                                "failed to send SIGTERM to persisted process group {}",
+                                record.pgid
+                            ),
+                        }),
+                    },
+                    RestartProbe::PidReused => {
+                        verified_cancelling
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid);
+                        Ok(GracefulCancelResult::ProbeFailed {
+                            reason: format!(
+                                "leader PID {} for `{pid}` was reused; refusing to signal",
+                                record.leader_pid
+                            ),
+                        })
                     }
-                    RestartProbe::PidReused => Ok(GracefulCancelResult::ProbeFailed {
-                        reason: format!(
-                            "leader PID {} for `{pid}` was reused; refusing to signal",
-                            record.leader_pid
-                        ),
-                    }),
                     RestartProbe::Unknown(reason) => {
                         Ok(GracefulCancelResult::ProbeFailed { reason })
                     }
@@ -1104,6 +1135,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             {
                 match probe_persisted_process(&record) {
                     RestartProbe::Exited => {
+                        verified_cancelling
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid);
                         return Ok(ForceKillResult::ConfirmedKilled {
                             detail: Some(
                                 "persisted local process group already exited".to_string(),
@@ -1111,6 +1146,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         });
                     }
                     RestartProbe::PidReused => {
+                        verified_cancelling
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid);
                         return Ok(ForceKillResult::Unknown {
                             reason: format!(
                                 "leader PID {} for `{pid}` was reused; refusing to force-kill",
@@ -1120,32 +1159,62 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     }
                     RestartProbe::Unknown(reason) => {
                         // Allow escalation to `SIGKILL` ONLY if this exact `(pgid, start_ticks)`
-                        // was already positively verified moments ago when `SIGTERM` was issued
-                        // (e.g., PID 1 reaped `leader_pid` before a descendant exited).
+                        // was positively verified within `VERIFIED_CANCEL_TTL` when `SIGTERM`
+                        // succeeded (e.g., PID 1 reaped `leader_pid` before a descendant exited).
                         let previously_verified = record.start_ticks.is_some_and(|ticks| {
-                            verified_cancelling
+                            let mut guard = verified_cancelling
                                 .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&pid)
-                                .copied()
-                                == Some((record.pgid, ticks))
+                                .unwrap_or_else(|e| e.into_inner());
+                            match guard.get(&pid).copied() {
+                                Some((v_pgid, v_ticks, verified_at))
+                                    if v_pgid == record.pgid
+                                        && v_ticks == ticks
+                                        && verified_at.elapsed() <= VERIFIED_CANCEL_TTL =>
+                                {
+                                    true
+                                }
+                                Some(_) => {
+                                    guard.remove(&pid);
+                                    false
+                                }
+                                None => false,
+                            }
                         });
                         if !previously_verified {
                             return Ok(ForceKillResult::Unknown { reason });
                         }
                         #[cfg(target_os = "linux")]
-                        if let Some(ticks) = record.start_ticks
-                            && matches!(
-                                probe_live_group_members(record.pgid, ticks),
-                                RestartProbe::PidReused
-                            )
-                        {
-                            return Ok(ForceKillResult::Unknown {
-                                reason: format!(
-                                    "process group {} contains member older than leader start_ticks; refusing to force-kill",
-                                    record.pgid
-                                ),
-                            });
+                        if let Some(ticks) = record.start_ticks {
+                            match probe_live_group_members(record.pgid, ticks) {
+                                RestartProbe::Exited => {
+                                    verified_cancelling
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(ForceKillResult::ConfirmedKilled {
+                                        detail: Some(
+                                            "persisted local process group already exited"
+                                                .to_string(),
+                                        ),
+                                    });
+                                }
+                                RestartProbe::Running => {}
+                                RestartProbe::PidReused => {
+                                    verified_cancelling
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(ForceKillResult::Unknown {
+                                        reason: format!(
+                                            "process group {} contains member older than leader start_ticks; refusing to force-kill",
+                                            record.pgid
+                                        ),
+                                    });
+                                }
+                                RestartProbe::Unknown(probe_err) => {
+                                    return Ok(ForceKillResult::Unknown { reason: probe_err });
+                                }
+                            }
                         }
                     }
                     RestartProbe::Running => {}
@@ -1158,6 +1227,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     let _ = signal_process_group(record.pgid, "KILL");
                     match probe_verified_cancelling_group(&record) {
                         RestartProbe::Exited => {
+                            verified_cancelling
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&pid);
                             return Ok(ForceKillResult::ConfirmedKilled {
                                 detail: Some(format!(
                                     "persisted process group {} force-killed",
@@ -1166,6 +1239,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             });
                         }
                         RestartProbe::PidReused => {
+                            verified_cancelling
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&pid);
                             return Ok(ForceKillResult::Unknown {
                                 reason: format!(
                                     "leader PID {} for `{pid}` was reused during force-kill",
