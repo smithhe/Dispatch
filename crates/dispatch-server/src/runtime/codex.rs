@@ -28,8 +28,8 @@ use super::types::{
     RuntimeSessionHandle, RuntimeSessionStatus, RuntimeStopVerification,
 };
 use super::{
-    DEFAULT_MAX_RESPONSE_BYTES, RuntimeAdapter, ensure_runtime_kind, redact_secrets,
-    validate_max_response_bytes, validate_ws_endpoint_url,
+    DEFAULT_MAX_RESPONSE_BYTES, RuntimeAdapter, ensure_runtime_kind, evaluate_stop_verification,
+    redact_secrets, validate_max_response_bytes, validate_session_id, validate_ws_endpoint_url,
 };
 
 type CodexWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -248,8 +248,9 @@ impl CodexAdapter {
             }
             Err(_) => {
                 *guard = None;
+                // A send timeout may occur after bytes were already handed to the kernel socket.
                 return Err((
-                    false,
+                    true,
                     RuntimeError::Timeout {
                         runtime: RuntimeKind::Codex,
                         operation: method,
@@ -273,8 +274,8 @@ impl CodexAdapter {
                                     message: redact_secrets(&err.to_string(), &secrets),
                                 }
                             })?;
-                        if parsed.id != Some(rpc_id) {
-                            // Unsolicited notification or event for another operation; ignore.
+                        if parsed.id.as_ref().and_then(Value::as_u64) != Some(rpc_id) {
+                            // Unsolicited notification or server-initiated request (e.g. string id); skip.
                             continue;
                         }
                         if let Some(rpc_err) = parsed.error {
@@ -314,9 +315,9 @@ impl CodexAdapter {
         match read_result {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => {
-                if matches!(err, RuntimeError::Transport { .. }) {
-                    *guard = None;
-                }
+                // Drop the pooled socket on transport OR protocol/desync errors so unread
+                // responses for `rpc_id` cannot poison subsequent RPC calls.
+                *guard = None;
                 Err((true, err))
             }
             Err(_) => {
@@ -355,6 +356,16 @@ impl RuntimeAdapter for CodexAdapter {
         {
             let cache = self.idempotency.lock().await;
             if let Some(existing) = cache.get(&req.idempotency_key).cloned() {
+                if existing.execution_id != req.execution_id
+                    || existing.ticket_id != req.ticket_id
+                    || existing.agent_id != req.agent_id
+                {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason:
+                            "idempotency_key already bound to a different execution/ticket/agent"
+                                .to_string(),
+                    });
+                }
                 return Ok(RuntimeLaunchReceipt {
                     handle: existing,
                     deduplicated: true,
@@ -412,19 +423,26 @@ impl RuntimeAdapter for CodexAdapter {
         };
 
         let parsed: CodexLaunchResult =
-            serde_json::from_value(result).map_err(|err| RuntimeError::Protocol {
+            serde_json::from_value(result).map_err(|err| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Codex,
-                message: format!("invalid thread/start response: {err}"),
+                message: format!("invalid thread/start response after acceptance: {err}"),
             })?;
 
         let session_id = parsed
             .session_id
             .or(parsed.thread_id)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| RuntimeError::Protocol {
+            .ok_or_else(|| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Codex,
-                message: "thread/start response missing session_id/thread_id".to_string(),
+                message: "thread/start response missing session_id/thread_id after acceptance"
+                    .to_string(),
             })?;
+        validate_session_id(RuntimeKind::Codex, &session_id).map_err(|err| {
+            RuntimeError::AmbiguousLaunch {
+                runtime: RuntimeKind::Codex,
+                message: format!("thread/start returned invalid session_id: {err}"),
+            }
+        })?;
 
         let handle = RuntimeSessionHandle {
             session_id,
@@ -437,15 +455,17 @@ impl RuntimeAdapter for CodexAdapter {
             profile: req.profile,
         };
 
-        self.idempotency
-            .lock()
-            .await
-            .insert(req.idempotency_key, handle.clone());
-
         let initial_status = parsed
             .status
             .map(parse_codex_status)
             .unwrap_or(RuntimeSessionStatus::Running);
+
+        if !initial_status.is_terminal() {
+            self.idempotency
+                .lock()
+                .await
+                .insert(req.idempotency_key, handle.clone());
+        }
 
         Ok(RuntimeLaunchReceipt {
             handle,
@@ -460,6 +480,7 @@ impl RuntimeAdapter for CodexAdapter {
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
+        validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
         let params = json!({
             "session_id": handle.session_id,
             "ticket_id": handle.ticket_id,
@@ -467,7 +488,16 @@ impl RuntimeAdapter for CodexAdapter {
         });
 
         match self.rpc_call("thread/status", params, false, &[]).await {
-            Ok(val) => parse_status_value(val),
+            Ok(val) => {
+                let status = parse_status_value(val)?;
+                if status.is_terminal() {
+                    self.idempotency
+                        .lock()
+                        .await
+                        .remove(&handle.idempotency_key);
+                }
+                Ok(status)
+            }
             Err((_, RuntimeError::Transport { message, .. })) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
             }
@@ -486,6 +516,7 @@ impl RuntimeAdapter for CodexAdapter {
         reason: &str,
     ) -> Result<CheckpointAck, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
+        validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
         let params = json!({
             "session_id": handle.session_id,
             "ticket_id": handle.ticket_id,
@@ -524,6 +555,7 @@ impl RuntimeAdapter for CodexAdapter {
         reason: &str,
     ) -> Result<RuntimeStopVerification, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
+        validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
         let params = json!({
             "session_id": handle.session_id,
             "ticket_id": handle.ticket_id,
@@ -538,28 +570,20 @@ impl RuntimeAdapter for CodexAdapter {
                         reason: "malformed thread/interrupt response".to_string(),
                     });
                 };
-                if parsed.confirmed_stopped == Some(true)
-                    || matches!(
-                        parsed.verification.as_deref(),
-                        Some("confirmed_stopped" | "stopped" | "cancelled")
-                    )
-                {
-                    Ok(RuntimeStopVerification::ConfirmedStopped {
-                        detail: parsed.detail,
-                    })
-                } else if matches!(parsed.verification.as_deref(), Some("still_running"))
-                    || parsed.confirmed_stopped == Some(false)
-                {
-                    Ok(RuntimeStopVerification::StillRunning {
-                        detail: parsed.detail,
-                    })
-                } else {
-                    Ok(RuntimeStopVerification::Unknown {
-                        reason: parsed
-                            .detail
-                            .unwrap_or_else(|| "codex stop state unconfirmed".to_string()),
-                    })
+                let verification = evaluate_stop_verification(
+                    parsed.confirmed_stopped,
+                    parsed.verification.as_deref(),
+                    parsed.status.as_deref(),
+                    parsed.detail,
+                    "codex stop state unconfirmed",
+                );
+                if verification.is_confirmed_stopped() {
+                    self.idempotency
+                        .lock()
+                        .await
+                        .remove(&handle.idempotency_key);
                 }
+                Ok(verification)
             }
             Err((_, err)) => Ok(RuntimeStopVerification::Unknown {
                 reason: err.to_string(),
@@ -572,6 +596,7 @@ impl RuntimeAdapter for CodexAdapter {
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
+        validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
         let params = json!({
             "session_id": handle.session_id,
             "ticket_id": handle.ticket_id,
@@ -579,7 +604,16 @@ impl RuntimeAdapter for CodexAdapter {
         });
 
         match self.rpc_call("thread/reattach", params, true, &[]).await {
-            Ok(val) => parse_status_value(val),
+            Ok(val) => {
+                let status = parse_status_value(val)?;
+                if status.is_terminal() {
+                    self.idempotency
+                        .lock()
+                        .await
+                        .remove(&handle.idempotency_key);
+                }
+                Ok(status)
+            }
             Err((_, RuntimeError::Transport { message, .. })) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
             }
@@ -595,7 +629,7 @@ impl RuntimeAdapter for CodexAdapter {
 
 #[derive(Deserialize)]
 struct RpcResponse {
-    id: Option<u64>,
+    id: Option<Value>,
     result: Option<Value>,
     error: Option<RpcErrorBody>,
 }
@@ -636,6 +670,7 @@ struct CodexCheckpointResult {
 struct CodexCancelResult {
     verification: Option<String>,
     confirmed_stopped: Option<bool>,
+    status: Option<String>,
     detail: Option<String>,
 }
 

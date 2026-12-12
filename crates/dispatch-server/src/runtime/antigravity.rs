@@ -22,7 +22,7 @@ use super::types::{
     CheckpointAck, RuntimeError, RuntimeLaunchReceipt, RuntimeLaunchRequest, RuntimeSessionHandle,
     RuntimeSessionStatus, RuntimeStopVerification,
 };
-use super::{RuntimeAdapter, ensure_runtime_kind};
+use super::{RuntimeAdapter, ensure_runtime_kind, validate_session_id};
 
 /// Configuration for [`AntigravityAdapter`].
 #[derive(Debug, Clone)]
@@ -141,7 +141,12 @@ impl AntigravityAdapter {
             .insert(handle.idempotency_key.clone(), handle);
     }
 
-    async fn release_agent_if_owned(&self, agent_id: &AgentId, execution_id: &ExecutionId) {
+    async fn release_agent_if_owned(
+        &self,
+        agent_id: &AgentId,
+        execution_id: &ExecutionId,
+        idempotency_key: Option<&str>,
+    ) {
         let mut guard = self.state.lock().await;
         if guard
             .by_agent
@@ -149,6 +154,9 @@ impl AntigravityAdapter {
             .is_some_and(|slot| &slot.execution_id == execution_id)
         {
             guard.by_agent.remove(agent_id);
+        }
+        if let Some(key) = idempotency_key {
+            guard.idempotency.remove(key);
         }
     }
 }
@@ -170,6 +178,16 @@ impl RuntimeAdapter for AntigravityAdapter {
         {
             let mut guard = self.state.lock().await;
             if let Some(existing) = guard.idempotency.get(&req.idempotency_key).cloned() {
+                if existing.execution_id != req.execution_id
+                    || existing.ticket_id != req.ticket_id
+                    || existing.agent_id != req.agent_id
+                {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason:
+                            "idempotency_key already bound to a different execution/ticket/agent"
+                                .to_string(),
+                    });
+                }
                 return Ok(RuntimeLaunchReceipt {
                     handle: existing,
                     deduplicated: true,
@@ -220,12 +238,19 @@ impl RuntimeAdapter for AntigravityAdapter {
             Ok(r) => r,
             Err(err) => {
                 if !matches!(err, RuntimeError::AmbiguousLaunch { .. }) {
-                    self.release_agent_if_owned(&req.agent_id, &req.execution_id)
+                    self.release_agent_if_owned(&req.agent_id, &req.execution_id, None)
                         .await;
                 }
                 return Err(err);
             }
         };
+
+        if validate_session_id(RuntimeKind::Antigravity, &receipt.process_id).is_err() {
+            return Err(RuntimeError::AmbiguousLaunch {
+                runtime: RuntimeKind::Antigravity,
+                message: "transport returned invalid process_id after spawn".to_string(),
+            });
+        }
 
         let handle = RuntimeSessionHandle {
             session_id: receipt.process_id.clone(),
@@ -238,7 +263,10 @@ impl RuntimeAdapter for AntigravityAdapter {
             profile: req.profile,
         };
 
-        {
+        if receipt.initial_status.is_terminal() {
+            self.release_agent_if_owned(&req.agent_id, &req.execution_id, None)
+                .await;
+        } else {
             let mut guard = self.state.lock().await;
             if let Some(slot) = guard.by_agent.get_mut(&req.agent_id)
                 && slot.execution_id == req.execution_id
@@ -248,11 +276,6 @@ impl RuntimeAdapter for AntigravityAdapter {
             guard
                 .idempotency
                 .insert(req.idempotency_key, handle.clone());
-        }
-
-        if receipt.initial_status.is_terminal() {
-            self.release_agent_if_owned(&req.agent_id, &req.execution_id)
-                .await;
         }
 
         Ok(RuntimeLaunchReceipt {
@@ -276,8 +299,12 @@ impl RuntimeAdapter for AntigravityAdapter {
             Err(err) => return Err(err),
         };
         if status.is_terminal() {
-            self.release_agent_if_owned(&handle.agent_id, &handle.execution_id)
-                .await;
+            self.release_agent_if_owned(
+                &handle.agent_id,
+                &handle.execution_id,
+                Some(&handle.idempotency_key),
+            )
+            .await;
         }
         Ok(status)
     }
@@ -315,8 +342,12 @@ impl RuntimeAdapter for AntigravityAdapter {
 
         match graceful {
             GracefulCancelResult::AlreadyExited { detail } => {
-                self.release_agent_if_owned(&handle.agent_id, &handle.execution_id)
-                    .await;
+                self.release_agent_if_owned(
+                    &handle.agent_id,
+                    &handle.execution_id,
+                    Some(&handle.idempotency_key),
+                )
+                .await;
                 return Ok(RuntimeStopVerification::ConfirmedStopped { detail });
             }
             GracefulCancelResult::ProbeFailed { reason } => {
@@ -334,8 +365,12 @@ impl RuntimeAdapter for AntigravityAdapter {
                     | ProcessProbeState::ExitedFailure { .. }
                     | ProcessProbeState::ExitedCancelled { .. },
                 ) => {
-                    self.release_agent_if_owned(&handle.agent_id, &handle.execution_id)
-                        .await;
+                    self.release_agent_if_owned(
+                        &handle.agent_id,
+                        &handle.execution_id,
+                        Some(&handle.idempotency_key),
+                    )
+                    .await;
                     return Ok(RuntimeStopVerification::ConfirmedStopped {
                         detail: Some("graceful shutdown confirmed".to_string()),
                     });
@@ -370,8 +405,12 @@ impl RuntimeAdapter for AntigravityAdapter {
 
         match self.transport.force_kill(&handle.session_id).await {
             Ok(ForceKillResult::ConfirmedKilled { detail }) => {
-                self.release_agent_if_owned(&handle.agent_id, &handle.execution_id)
-                    .await;
+                self.release_agent_if_owned(
+                    &handle.agent_id,
+                    &handle.execution_id,
+                    Some(&handle.idempotency_key),
+                )
+                .await;
                 Ok(RuntimeStopVerification::ConfirmedStopped { detail })
             }
             Ok(ForceKillResult::StillAlive { detail }) => {
@@ -399,8 +438,12 @@ impl RuntimeAdapter for AntigravityAdapter {
             Err(err) => return Err(err),
         };
         if status.is_terminal() {
-            self.release_agent_if_owned(&handle.agent_id, &handle.execution_id)
-                .await;
+            self.release_agent_if_owned(
+                &handle.agent_id,
+                &handle.execution_id,
+                Some(&handle.idempotency_key),
+            )
+            .await;
         }
         Ok(status)
     }

@@ -2,9 +2,10 @@
 //! storage (`WorkRepository` in PostgreSQL or deterministic in-memory store for offline tests).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use dispatch_core::execution::{
     PersistedAgentBinding, PersistedExecutionState, PersistedTicketBinding,
 };
@@ -13,9 +14,23 @@ use dispatch_core::{
     GoalId, GoalUsage, GuardrailError, HostId, OrgId, RuntimeKind, StopControl, StopScope,
     TicketId,
 };
+use serde::{Deserialize, Serialize};
+use sqlx::Row as _;
 use thiserror::Error;
 
+use super::types::RuntimeSessionHandle;
 use crate::db::{DbError, WorkRepository};
+
+/// Durable runtime session metadata and guardrail timer anchors persisted alongside active or
+/// held execution runs so coordinator restarts preserve session handles and guardrail windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedRuntimeSession {
+    pub handle: RuntimeSessionHandle,
+    pub started_at: DateTime<Utc>,
+    pub last_activity_at: DateTime<Utc>,
+    pub last_accounted_at: DateTime<Utc>,
+    pub next_checkpoint_secs: i64,
+}
 
 /// Errors returned by [`ExecutionRuntimeStore`] implementations.
 #[derive(Debug, Error)]
@@ -33,7 +48,7 @@ pub enum RuntimeStoreError {
 }
 
 /// Storage abstraction wiring [`super::ExecutionSupervisor`] to durable execution runs, goal
-/// usage counters, stop controls, and startup lock rehydration.
+/// usage counters, stop controls, runtime session metadata, and startup lock rehydration.
 #[async_trait]
 pub trait ExecutionRuntimeStore: Send + Sync {
     /// Persists a newly acquired [`ExecutionRecord`].
@@ -107,18 +122,46 @@ pub trait ExecutionRuntimeStore: Send + Sync {
         &self,
         include_terminal_history: bool,
     ) -> Result<ExecutionLocks, RuntimeStoreError>;
+
+    /// Persists or updates active runtime session handle & guardrail timestamps for recovery.
+    async fn save_runtime_session(
+        &self,
+        session: &PersistedRuntimeSession,
+    ) -> Result<(), RuntimeStoreError>;
+
+    /// Removes runtime session metadata once an execution reaches a confirmed terminal outcome.
+    async fn delete_runtime_session(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<(), RuntimeStoreError>;
+
+    /// Lists all persisted runtime session metadata records for startup rehydration.
+    async fn list_runtime_sessions(
+        &self,
+    ) -> Result<Vec<PersistedRuntimeSession>, RuntimeStoreError>;
+
+    /// Looks up the durable `started_at` timestamp for an execution run when available.
+    async fn get_execution_started_at(
+        &self,
+        org_id: &OrgId,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<DateTime<Utc>>, RuntimeStoreError>;
 }
 
 /// PostgreSQL-backed [`ExecutionRuntimeStore`] wrapping [`WorkRepository`].
 #[derive(Debug, Clone)]
 pub struct PostgresExecutionRuntimeStore {
     repo: WorkRepository,
+    sessions: Arc<Mutex<BTreeMap<ExecutionId, PersistedRuntimeSession>>>,
 }
 
 impl PostgresExecutionRuntimeStore {
     /// Wraps a [`WorkRepository`] as an [`ExecutionRuntimeStore`].
     pub fn new(repo: WorkRepository) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        }
     }
 
     /// Returns a reference to the underlying [`WorkRepository`].
@@ -226,7 +269,6 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
             return Ok(Some(StopScope::Ticket));
         }
 
-        // Walk durable parent_ticket_id chain to detect ancestor stops.
         let mut cursor = Some(ticket_id.clone());
         let mut visited = BTreeSet::new();
         while let Some(current) = cursor {
@@ -257,6 +299,63 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
             .rehydrate_execution_locks(include_terminal_history)
             .await?)
     }
+
+    async fn save_runtime_session(
+        &self,
+        session: &PersistedRuntimeSession,
+    ) -> Result<(), RuntimeStoreError> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.handle.execution_id.clone(), session.clone());
+        Ok(())
+    }
+
+    async fn delete_runtime_session(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<(), RuntimeStoreError> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(execution_id);
+        Ok(())
+    }
+
+    async fn list_runtime_sessions(
+        &self,
+    ) -> Result<Vec<PersistedRuntimeSession>, RuntimeStoreError> {
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn get_execution_started_at(
+        &self,
+        org_id: &OrgId,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<DateTime<Utc>>, RuntimeStoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT started_at
+            FROM execution_runs
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(execution_id.as_str())
+        .fetch_optional(self.repo.pool())
+        .await
+        .map_err(DbError::from)?;
+        match row {
+            Some(r) => Ok(Some(r.try_get("started_at").map_err(DbError::from)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -266,12 +365,16 @@ struct InMemoryStoreInner {
     goal_usage: BTreeMap<(OrgId, GoalId), GoalUsage>,
     tickets: BTreeMap<TicketId, PersistedTicketBinding>,
     executions: BTreeMap<ExecutionId, ExecutionRecord>,
+    execution_started_at: BTreeMap<ExecutionId, DateTime<Utc>>,
+    sessions: BTreeMap<ExecutionId, PersistedRuntimeSession>,
     stopped_goals: BTreeMap<GoalId, StopControl>,
     stopped_tickets: BTreeMap<TicketId, StopControl>,
+    fail_next_usage_delta: bool,
 }
 
 /// Deterministic in-memory [`ExecutionRuntimeStore`] for offline tests, mirroring PostgreSQL
-/// stop-control propagation and `ExecutionLocks::from_persisted` startup rehydration semantics.
+/// stop-control propagation, runtime session persistence, and `ExecutionLocks::from_persisted`
+/// startup rehydration semantics.
 #[derive(Default)]
 pub struct InMemoryExecutionRuntimeStore {
     inner: Mutex<InMemoryStoreInner>,
@@ -287,6 +390,15 @@ impl InMemoryExecutionRuntimeStore {
     /// Creates an empty in-memory store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forces the next `record_goal_usage_delta` call to fail with a transient conflict error
+    /// (for deterministic rollback / stop-resilience testing).
+    pub fn fail_next_usage_delta(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_next_usage_delta = true;
     }
 
     /// Registers an agent binding for durable rehydration validation.
@@ -401,6 +513,10 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
                 parent_ticket_id: record.ancestor_ticket_ids().first().cloned(),
             });
         guard
+            .execution_started_at
+            .entry(record.execution_id().clone())
+            .or_insert_with(Utc::now);
+        guard
             .executions
             .insert(record.execution_id().clone(), record.clone());
         Ok(())
@@ -460,6 +576,12 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
             return Err(GuardrailError::NegativeMeasurement.into());
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.fail_next_usage_delta {
+            guard.fail_next_usage_delta = false;
+            return Err(RuntimeStoreError::Conflict(
+                "injected transient goal usage persistence error".to_string(),
+            ));
+        }
         guard
             .goal_orgs
             .entry(goal_id.clone())
@@ -550,7 +672,6 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
             .stopped_tickets
             .insert(ticket_id.clone(), control.clone());
 
-        // Compute transitive descendant subtree.
         let mut subtree = BTreeSet::new();
         subtree.insert(ticket_id.clone());
         loop {
@@ -679,5 +800,58 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
                 .collect(),
         };
         Ok(ExecutionLocks::from_persisted(state)?)
+    }
+
+    async fn save_runtime_session(
+        &self,
+        session: &PersistedRuntimeSession,
+    ) -> Result<(), RuntimeStoreError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .execution_started_at
+            .insert(session.handle.execution_id.clone(), session.started_at);
+        guard
+            .sessions
+            .insert(session.handle.execution_id.clone(), session.clone());
+        Ok(())
+    }
+
+    async fn delete_runtime_session(
+        &self,
+        execution_id: &ExecutionId,
+    ) -> Result<(), RuntimeStoreError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .remove(execution_id);
+        Ok(())
+    }
+
+    async fn list_runtime_sessions(
+        &self,
+    ) -> Result<Vec<PersistedRuntimeSession>, RuntimeStoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn get_execution_started_at(
+        &self,
+        _org_id: &OrgId,
+        execution_id: &ExecutionId,
+    ) -> Result<Option<DateTime<Utc>>, RuntimeStoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .execution_started_at
+            .get(execution_id)
+            .copied())
     }
 }

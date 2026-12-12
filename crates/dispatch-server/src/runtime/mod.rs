@@ -28,8 +28,8 @@ pub use codex::{CodexAdapter, CodexAdapterConfig};
 pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig};
 pub use hermes::{HermesAdapter, HermesAdapterConfig};
 pub use store::{
-    ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PostgresExecutionRuntimeStore,
-    RuntimeStoreError,
+    ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PersistedRuntimeSession,
+    PostgresExecutionRuntimeStore, RuntimeStoreError,
 };
 pub use supervisor::{
     ExecutionSupervisor, SupervisorConfig, SupervisorError, SupervisorEvent, SupervisorStopOutcome,
@@ -362,4 +362,118 @@ pub(crate) fn ensure_runtime_kind(
         return Err(RuntimeError::RuntimeMismatch { expected, actual });
     }
     Ok(())
+}
+
+/// Validates a remote/local `session_id` before storing or encoding it into an authenticated URL
+/// path segment, rejecting path traversal (`..`, `/`, `\`), query/fragment injection (`?`, `#`,
+/// `%`), whitespace, and control characters.
+pub(crate) fn validate_session_id(
+    runtime: RuntimeKind,
+    session_id: &str,
+) -> Result<(), RuntimeError> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || session_id != session_id.trim()
+        || session_id == "."
+        || session_id == ".."
+        || session_id.contains("..")
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(RuntimeError::Protocol {
+            runtime,
+            message: "invalid session_id: must be 1..=128 safe path-segment characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Safely constructs an endpoint URL containing a validated `session_id` as a single path segment
+/// via [`Url::path_segments_mut`], preventing raw string interpolation and path/query injection.
+pub(crate) fn build_session_url(
+    base_url: &Url,
+    prefix_segments: &[&str],
+    session_id: &str,
+    suffix_segments: &[&str],
+    runtime: RuntimeKind,
+) -> Result<Url, RuntimeError> {
+    validate_session_id(runtime, session_id)?;
+    let mut url = base_url.clone();
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| RuntimeError::Protocol {
+                runtime,
+                message: "base URL cannot be a base for session path segments".to_string(),
+            })?;
+        segments.pop_if_empty();
+        for seg in prefix_segments {
+            segments.push(seg);
+        }
+        segments.push(session_id);
+        for seg in suffix_segments {
+            segments.push(seg);
+        }
+    }
+    Ok(url)
+}
+
+/// Evaluates a remote cancel/stop response with strict fail-closed precedence:
+/// - `confirmed_stopped == Some(false)` ALWAYS prevents returning `ConfirmedStopped`.
+/// - Contradictory fields (e.g., `confirmed_stopped: false` with `status: "stopped"`, or
+///   `confirmed_stopped: true` with `verification: "still_running"`) fail closed to
+///   `StillRunning` or `Unknown`.
+pub(crate) fn evaluate_stop_verification(
+    confirmed_stopped: Option<bool>,
+    verification: Option<&str>,
+    status: Option<&str>,
+    detail: Option<String>,
+    fallback_unknown: &str,
+) -> RuntimeStopVerification {
+    let says_stopped = matches!(
+        verification,
+        Some("confirmed_stopped" | "stopped" | "cancelled")
+    ) || matches!(status, Some("stopped" | "cancelled"));
+    let says_running = matches!(verification, Some("still_running"))
+        || matches!(status, Some("running" | "stopping"));
+    let says_unknown = matches!(verification, Some("unknown")) || matches!(status, Some("unknown"));
+
+    // Fail closed if `confirmed_stopped` explicitly says false.
+    if confirmed_stopped == Some(false) {
+        if says_stopped || says_unknown {
+            return RuntimeStopVerification::Unknown {
+                reason: detail.unwrap_or_else(|| {
+                    "contradictory stop response: confirmed_stopped=false with stopped/unknown indicator".to_string()
+                }),
+            };
+        }
+        return RuntimeStopVerification::StillRunning { detail };
+    }
+
+    // Fail closed if any field reports unknown or contradicts confirmed_stopped=true.
+    if says_unknown {
+        return RuntimeStopVerification::Unknown {
+            reason: detail.unwrap_or_else(|| fallback_unknown.to_string()),
+        };
+    }
+    if says_running {
+        if confirmed_stopped == Some(true) || says_stopped {
+            return RuntimeStopVerification::Unknown {
+                reason: detail.unwrap_or_else(|| {
+                    "contradictory stop response: both running and stopped indicators present"
+                        .to_string()
+                }),
+            };
+        }
+        return RuntimeStopVerification::StillRunning { detail };
+    }
+
+    if confirmed_stopped == Some(true) || says_stopped {
+        return RuntimeStopVerification::ConfirmedStopped { detail };
+    }
+
+    RuntimeStopVerification::Unknown {
+        reason: detail.unwrap_or_else(|| fallback_unknown.to_string()),
+    }
 }

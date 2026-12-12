@@ -16,7 +16,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use super::RuntimeRegistry;
-use super::store::{ExecutionRuntimeStore, RuntimeStoreError};
+use super::store::{ExecutionRuntimeStore, PersistedRuntimeSession, RuntimeStoreError};
 use super::types::{
     RuntimeClock, RuntimeError, RuntimeLaunchReceipt, RuntimeLaunchRequest, RuntimeSessionHandle,
     RuntimeSessionStatus, RuntimeStopVerification, TokioClock,
@@ -158,6 +158,19 @@ pub(super) struct SupervisedSession {
     pub(super) next_checkpoint_secs: i64,
     pub(super) disconnected: bool,
     pub(super) seen_event_ids: HashSet<String>,
+    pub(super) tick_lock: Arc<Mutex<()>>,
+}
+
+impl SupervisedSession {
+    pub(super) fn to_persisted(&self) -> PersistedRuntimeSession {
+        PersistedRuntimeSession {
+            handle: self.handle.clone(),
+            started_at: self.started_at,
+            last_activity_at: self.last_activity_at,
+            last_accounted_at: self.last_accounted_at,
+            next_checkpoint_secs: self.next_checkpoint_secs,
+        }
+    }
 }
 
 pub(super) struct SupervisorState {
@@ -285,7 +298,8 @@ impl ExecutionSupervisor {
             .collect()
     }
 
-    /// Rehydrates [`ExecutionLocks`] from durable storage on coordinator startup.
+    /// Rehydrates [`ExecutionLocks`] and persisted runtime session handles/timestamps from durable
+    /// storage on coordinator startup, preserving original `started_at` and guardrail windows.
     ///
     /// Returns the number of active/held executions recovered (`Running`, `Cancelling`, or
     /// `UnknownHold`).
@@ -297,6 +311,7 @@ impl ExecutionSupervisor {
             .store
             .rehydrate_execution_locks(include_terminal_history)
             .await?;
+        let persisted_sessions = self.store.list_runtime_sessions().await?;
         let active_count = rehydrated.active_executions().len();
         let active_ids: HashSet<ExecutionId> = rehydrated
             .active_executions()
@@ -310,47 +325,117 @@ impl ExecutionSupervisor {
         state
             .idempotency_to_exec
             .retain(|_, exec_id| active_ids.contains(exec_id));
+
+        for persisted in persisted_sessions {
+            let exec_id = persisted.handle.execution_id.clone();
+            if let Some(rec) = state.locks.execution(&exec_id).cloned()
+                && rec.outcome().holds_ownership_lock()
+            {
+                state
+                    .idempotency_to_exec
+                    .insert(persisted.handle.idempotency_key.clone(), exec_id.clone());
+                state.sessions.insert(
+                    exec_id,
+                    SupervisedSession {
+                        handle: persisted.handle,
+                        org_id: rec.org_id().clone(),
+                        goal_id: rec.goal_id().clone(),
+                        started_at: persisted.started_at,
+                        last_activity_at: persisted.last_activity_at,
+                        last_accounted_at: persisted.last_accounted_at,
+                        next_checkpoint_secs: persisted.next_checkpoint_secs,
+                        disconnected: false,
+                        seen_event_ids: HashSet::new(),
+                        tick_lock: Arc::new(Mutex::new(())),
+                    },
+                );
+            }
+        }
         Ok(active_count)
     }
 
-    /// Attaches a recovered [`RuntimeSessionHandle`] to a rehydrated active/held execution so it
-    /// can be probed, reattached, stopped, or reconciled after coordinator restart.
+    /// Attaches a recovered [`RuntimeSessionHandle`] to a rehydrated active/held execution,
+    /// preserving any durable `started_at` timestamp from storage so guardrail ceilings are not
+    /// reset across restarts.
     pub async fn attach_rehydrated_session(
         &self,
         handle: RuntimeSessionHandle,
     ) -> Result<(), SupervisorError> {
         let now = self.clock.now_utc();
-        let mut state = self.state.lock().await;
-        let record = state
-            .locks
-            .execution(&handle.execution_id)
-            .ok_or_else(|| ExecutionError::ExecutionNotFound(handle.execution_id.clone()))?
-            .clone();
-        if !record.outcome().holds_ownership_lock() {
-            return Err(ExecutionError::InvalidTransition {
-                execution_id: handle.execution_id.clone(),
-                from: record.outcome(),
-                to: ExecutionOutcome::Running,
+        let org_id = {
+            let state = self.state.lock().await;
+            let record = state
+                .locks
+                .execution(&handle.execution_id)
+                .ok_or_else(|| ExecutionError::ExecutionNotFound(handle.execution_id.clone()))?;
+            if !record.outcome().holds_ownership_lock() {
+                return Err(ExecutionError::InvalidTransition {
+                    execution_id: handle.execution_id.clone(),
+                    from: record.outcome(),
+                    to: ExecutionOutcome::Running,
+                }
+                .into());
             }
-            .into());
-        }
-        state
-            .idempotency_to_exec
-            .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
-        state.sessions.insert(
-            handle.execution_id.clone(),
-            SupervisedSession {
-                handle,
+            record.org_id().clone()
+        };
+
+        let started_at = self
+            .store
+            .get_execution_started_at(&org_id, &handle.execution_id)
+            .await?
+            .unwrap_or(now);
+        self.attach_rehydrated_session_with_timestamps(handle, started_at, started_at, started_at)
+            .await
+    }
+
+    /// Attaches a recovered [`RuntimeSessionHandle`] with explicit persisted timestamps so
+    /// guardrail clocks and unaccounted active time survive coordinator restarts intact.
+    pub async fn attach_rehydrated_session_with_timestamps(
+        &self,
+        handle: RuntimeSessionHandle,
+        started_at: DateTime<Utc>,
+        last_activity_at: DateTime<Utc>,
+        last_accounted_at: DateTime<Utc>,
+    ) -> Result<(), SupervisorError> {
+        let persisted = {
+            let mut state = self.state.lock().await;
+            let record = state
+                .locks
+                .execution(&handle.execution_id)
+                .ok_or_else(|| ExecutionError::ExecutionNotFound(handle.execution_id.clone()))?
+                .clone();
+            if !record.outcome().holds_ownership_lock() {
+                return Err(ExecutionError::InvalidTransition {
+                    execution_id: handle.execution_id.clone(),
+                    from: record.outcome(),
+                    to: ExecutionOutcome::Running,
+                }
+                .into());
+            }
+            let elapsed_accounted = (last_accounted_at - started_at).num_seconds().max(0);
+            let soft = self.config.execution_guardrails.soft_checkpoint_secs();
+            let completed_checkpoints = elapsed_accounted / soft;
+            let next_checkpoint_secs = (completed_checkpoints + 1).saturating_mul(soft);
+            let session = SupervisedSession {
+                handle: handle.clone(),
                 org_id: record.org_id().clone(),
                 goal_id: record.goal_id().clone(),
-                started_at: now,
-                last_activity_at: now,
-                last_accounted_at: now,
-                next_checkpoint_secs: self.config.execution_guardrails.soft_checkpoint_secs(),
+                started_at,
+                last_activity_at,
+                last_accounted_at,
+                next_checkpoint_secs,
                 disconnected: false,
                 seen_event_ids: HashSet::new(),
-            },
-        );
+                tick_lock: Arc::new(Mutex::new(())),
+            };
+            let persisted = session.to_persisted();
+            state
+                .idempotency_to_exec
+                .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
+            state.sessions.insert(handle.execution_id.clone(), session);
+            persisted
+        };
+        let _ = self.store.save_runtime_session(&persisted).await;
         Ok(())
     }
 
@@ -375,8 +460,9 @@ impl ExecutionSupervisor {
         Ok(updated)
     }
 
-    /// Evaluates goal-wide guardrails (fail-closed BEFORE lock acquisition), acquires authoritative
-    /// execution ownership locks, persists the run, and launches the target runtime adapter.
+    /// Evaluates goal-wide guardrails (fail-closed BEFORE lock acquisition and verified after
+    /// atomic attempt increment), acquires authoritative execution ownership locks, persists the
+    /// run, and launches the target runtime adapter.
     pub async fn launch_execution(
         &self,
         subtask: &SubtaskScope,
@@ -414,13 +500,24 @@ impl ExecutionSupervisor {
             .into());
         }
 
-        // Duplicate-delivery idempotency check BEFORE goal budget/lock acquisition.
+        // Scoped duplicate-delivery idempotency check BEFORE goal budget/lock acquisition.
         {
             let mut state = self.state.lock().await;
             if let Some(existing_exec_id) =
                 state.idempotency_to_exec.get(&req.idempotency_key).cloned()
                 && let Some(session) = state.sessions.get(&existing_exec_id)
             {
+                if session.org_id != req.org_id
+                    || session.goal_id != req.goal_id
+                    || session.handle.ticket_id != req.ticket_id
+                    || session.handle.agent_id != req.agent_id
+                    || session.handle.runtime_kind != req.runtime_kind
+                {
+                    return Err(SupervisorError::RequestMismatch(
+                        "idempotency_key already bound to a different org/goal/ticket/agent"
+                            .to_string(),
+                    ));
+                }
                 let initial_status = match state
                     .locks
                     .execution(&existing_exec_id)
@@ -435,6 +532,7 @@ impl ExecutionSupervisor {
                     },
                     _ => RuntimeSessionStatus::Running,
                 };
+                let goal_id = session.goal_id.clone();
                 let receipt = RuntimeLaunchReceipt {
                     handle: session.handle.clone(),
                     deduplicated: true,
@@ -444,7 +542,7 @@ impl ExecutionSupervisor {
                 state.emit(SupervisorEvent::ExecutionLaunched {
                     execution_id: receipt.handle.execution_id.clone(),
                     ticket_id: receipt.handle.ticket_id.clone(),
-                    goal_id: req.goal_id,
+                    goal_id,
                     agent_id: receipt.handle.agent_id.clone(),
                     runtime: receipt.handle.runtime_kind,
                     deduplicated: true,
@@ -495,7 +593,15 @@ impl ExecutionSupervisor {
             return Err(err.into());
         }
 
-        self.store
+        let exec_id = req.execution_id.clone();
+        let org_id = req.org_id.clone();
+        let goal_id = req.goal_id.clone();
+        let idempotency_key = req.idempotency_key.clone();
+
+        // Atomically increment goal attempts and fail closed + roll back locks if persistence
+        // fails or a concurrent launch pushed attempts past `max_attempts`.
+        let updated_usage = match self
+            .store
             .record_goal_usage_delta(
                 record.org_id(),
                 record.goal_id(),
@@ -505,23 +611,48 @@ impl ExecutionSupervisor {
                     review_rounds: 0,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(usage) => usage,
+            Err(err) => {
+                self.rollback_pre_launch_failure(&exec_id).await;
+                return Err(err.into());
+            }
+        };
 
-        let exec_id = req.execution_id.clone();
-        let org_id = req.org_id.clone();
-        let goal_id = req.goal_id.clone();
-        let idempotency_key = req.idempotency_key.clone();
+        let mut post_increment_reasons = Vec::new();
+        if updated_usage.active_secs >= self.config.goal_guardrails.max_active_secs() {
+            post_increment_reasons.push(GoalLimitExceeded::MaxActiveSecs);
+        }
+        if updated_usage.attempts > self.config.goal_guardrails.max_attempts() {
+            post_increment_reasons.push(GoalLimitExceeded::MaxAttempts);
+        }
+        if updated_usage.review_rounds >= self.config.goal_guardrails.max_review_rounds() {
+            post_increment_reasons.push(GoalLimitExceeded::MaxReviewRounds);
+        }
+        if !post_increment_reasons.is_empty() {
+            self.rollback_pre_launch_failure(&exec_id).await;
+            self.state
+                .lock()
+                .await
+                .emit(SupervisorEvent::GoalBudgetExhausted {
+                    goal_id: goal_id.clone(),
+                    reasons: post_increment_reasons.clone(),
+                    usage: updated_usage,
+                });
+            return Err(SupervisorError::GoalBudgetExhausted {
+                goal_id,
+                reasons: post_increment_reasons,
+                usage: updated_usage,
+            });
+        }
 
         match adapter.launch(req).await {
             Ok(receipt) => {
                 let now = self.clock.now_utc();
-                let mut state = self.state.lock().await;
-                state
-                    .idempotency_to_exec
-                    .insert(idempotency_key, exec_id.clone());
-                state.sessions.insert(
-                    exec_id.clone(),
-                    SupervisedSession {
+                let (persisted, needs_stop_now) = {
+                    let mut state = self.state.lock().await;
+                    let session = SupervisedSession {
                         handle: receipt.handle.clone(),
                         org_id,
                         goal_id: goal_id.clone(),
@@ -534,27 +665,64 @@ impl ExecutionSupervisor {
                             .soft_checkpoint_secs(),
                         disconnected: false,
                         seen_event_ids: HashSet::new(),
-                    },
-                );
-                state.emit(SupervisorEvent::ExecutionLaunched {
-                    execution_id: exec_id,
-                    ticket_id: receipt.handle.ticket_id.clone(),
-                    goal_id,
-                    agent_id: receipt.handle.agent_id.clone(),
-                    runtime: receipt.handle.runtime_kind,
-                    deduplicated: receipt.deduplicated,
-                });
+                        tick_lock: Arc::new(Mutex::new(())),
+                    };
+                    let persisted = session.to_persisted();
+                    state
+                        .idempotency_to_exec
+                        .insert(idempotency_key, exec_id.clone());
+                    state.sessions.insert(exec_id.clone(), session);
+                    state.emit(SupervisorEvent::ExecutionLaunched {
+                        execution_id: exec_id.clone(),
+                        ticket_id: receipt.handle.ticket_id.clone(),
+                        goal_id,
+                        agent_id: receipt.handle.agent_id.clone(),
+                        runtime: receipt.handle.runtime_kind,
+                        deduplicated: receipt.deduplicated,
+                    });
+                    let stop_race = state.locks.execution(&exec_id).is_some_and(|rec| {
+                        matches!(
+                            rec.outcome(),
+                            ExecutionOutcome::Cancelling | ExecutionOutcome::UnknownHold
+                        ) || rec.stop_requested().is_some()
+                    });
+                    (persisted, stop_race)
+                };
+
+                let _ = self.store.save_runtime_session(&persisted).await;
+
+                if needs_stop_now {
+                    // A concurrent Stop Ticket / Stop Goal fired while `adapter.launch` was in
+                    // flight: immediately cancel and reconcile the newly started worker session.
+                    let _ = self
+                        .finalize_cancelling_execution(
+                            &exec_id,
+                            "stop requested while launch was in flight",
+                            now,
+                        )
+                        .await;
+                } else if receipt.initial_status.is_terminal() {
+                    self.apply_observed_status(&exec_id, &receipt.initial_status, false)
+                        .await?;
+                }
+
                 Ok(receipt)
             }
             Err(RuntimeError::AmbiguousLaunch { runtime, message }) => {
                 let hold_reason = format!("ambiguous {runtime:?} launch: {message}");
                 let updated = {
                     let mut state = self.state.lock().await;
-                    let _ = state.locks.mark_unknown_hold(&exec_id, hold_reason.clone());
-                    state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
-                        execution_id: exec_id.clone(),
-                        reason: hold_reason.clone(),
-                    });
+                    let already_held = state
+                        .locks
+                        .execution(&exec_id)
+                        .is_some_and(|r| r.outcome() == ExecutionOutcome::UnknownHold);
+                    if !already_held {
+                        let _ = state.locks.mark_unknown_hold(&exec_id, hold_reason.clone());
+                        state.emit(SupervisorEvent::ExecutionEnteredUnknownHold {
+                            execution_id: exec_id.clone(),
+                            reason: hold_reason.clone(),
+                        });
+                    }
                     state.locks.execution(&exec_id).cloned()
                 };
                 if let Some(rec) = updated {
@@ -563,17 +731,36 @@ impl ExecutionSupervisor {
                 Err(RuntimeError::AmbiguousLaunch { runtime, message }.into())
             }
             Err(err) => {
-                let updated = {
-                    let mut state = self.state.lock().await;
-                    let _ = state.locks.finish(&exec_id, TerminalOutcome::Failed);
-                    state.locks.execution(&exec_id).cloned()
-                };
-                if let Some(rec) = updated {
-                    let _ = self.store.update_execution_run(&rec).await;
-                }
+                self.rollback_pre_launch_failure(&exec_id).await;
                 Err(err.into())
             }
         }
+    }
+
+    async fn rollback_pre_launch_failure(&self, exec_id: &ExecutionId) {
+        let updated = {
+            let mut state = self.state.lock().await;
+            match state.locks.execution(exec_id).map(ExecutionRecord::outcome) {
+                Some(ExecutionOutcome::Running | ExecutionOutcome::Cancelling) => {
+                    let _ = state.locks.finish(exec_id, TerminalOutcome::Failed);
+                }
+                Some(ExecutionOutcome::UnknownHold) => {
+                    let _ = state.locks.reconcile_hold(
+                        exec_id,
+                        TerminalOutcome::Failed,
+                        "pre-launch failed before remote execution started",
+                    );
+                }
+                _ => {}
+            }
+            state.sessions.remove(exec_id);
+            state.idempotency_to_exec.retain(|_, id| id != exec_id);
+            state.locks.execution(exec_id).cloned()
+        };
+        if let Some(rec) = updated {
+            let _ = self.store.update_execution_run(&rec).await;
+        }
+        let _ = self.store.delete_runtime_session(exec_id).await;
     }
 
     /// Records a runtime heartbeat/progress event with optional idempotent event-ID deduplication.
@@ -585,23 +772,28 @@ impl ExecutionSupervisor {
         event_id: Option<&str>,
     ) -> Result<bool, SupervisorError> {
         let now = self.clock.now_utc();
-        let mut state = self.state.lock().await;
-        let session = state
-            .sessions
-            .get_mut(execution_id)
-            .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?;
+        let persisted = {
+            let mut state = self.state.lock().await;
+            let session = state
+                .sessions
+                .get_mut(execution_id)
+                .ok_or_else(|| SupervisorError::SessionNotFound(execution_id.clone()))?;
 
-        if let Some(id) = event_id
-            && !session.seen_event_ids.insert(id.to_string())
-        {
-            return Ok(false);
-        }
-        session.last_activity_at = now;
-        session.disconnected = false;
-        state.emit(SupervisorEvent::HeartbeatRecorded {
-            execution_id: execution_id.clone(),
-            at: now,
-        });
+            if let Some(id) = event_id
+                && !session.seen_event_ids.insert(id.to_string())
+            {
+                return Ok(false);
+            }
+            session.last_activity_at = now;
+            session.disconnected = false;
+            let persisted = session.to_persisted();
+            state.emit(SupervisorEvent::HeartbeatRecorded {
+                execution_id: execution_id.clone(),
+                at: now,
+            });
+            persisted
+        };
+        let _ = self.store.save_runtime_session(&persisted).await;
         Ok(true)
     }
 

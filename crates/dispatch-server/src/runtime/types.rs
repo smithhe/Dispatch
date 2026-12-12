@@ -95,6 +95,30 @@ pub struct McpBridgeConfig {
     pub extra_env: BTreeMap<String, String>,
 }
 
+/// Environment variable keys forbidden in [`McpBridgeConfig::extra_env`] to prevent overriding
+/// Dispatch bridge credentials or injecting dynamic-linker / shell / proxy variables.
+const FORBIDDEN_EXTRA_ENV_KEYS: &[&str] = &[
+    "DISPATCH_MCP_URL",
+    "DISPATCH_WORKER_TOKEN",
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "RUSTFLAGS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
 impl McpBridgeConfig {
     /// Builds an MCP bridge configuration with an endpoint URL and redacted worker token.
     pub fn new(endpoint_url: impl Into<String>, worker_token: RuntimeSecret) -> Self {
@@ -105,9 +129,55 @@ impl McpBridgeConfig {
         }
     }
 
+    /// Validates endpoint TLS policy, worker token header safety, and `extra_env` key/value
+    /// safety (rejecting reserved Dispatch keys and process-injection variables).
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        super::validate_http_endpoint_url("mcp_bridge.endpoint_url", &self.endpoint_url)?;
+        self.worker_token
+            .validate_header_safe("mcp_bridge.worker_token")?;
+        for (key, value) in &self.extra_env {
+            let valid_key = !key.is_empty()
+                && key.len() <= 128
+                && key
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid_key {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!("mcp_bridge.extra_env contains invalid key `{key}`"),
+                });
+            }
+            if FORBIDDEN_EXTRA_ENV_KEYS
+                .iter()
+                .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
+            {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!(
+                        "mcp_bridge.extra_env cannot override reserved or privileged key `{key}`"
+                    ),
+                });
+            }
+            if value.bytes().any(|b| b.is_ascii_control()) {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!(
+                        "mcp_bridge.extra_env value for `{key}` contains control characters"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the environment variable pairs injected into worker processes or containers.
+    ///
+    /// Emits `extra_env` first and authoritative `DISPATCH_MCP_URL` / `DISPATCH_WORKER_TOKEN`
+    /// last so bridge credentials can never be shadowed by extra entries.
     pub fn to_env_pairs(&self) -> Vec<(String, Zeroizing<String>)> {
         let mut pairs = Vec::with_capacity(self.extra_env.len() + 2);
+        for (key, value) in &self.extra_env {
+            pairs.push((key.clone(), Zeroizing::new(value.clone())));
+        }
         pairs.push((
             "DISPATCH_MCP_URL".to_string(),
             Zeroizing::new(self.endpoint_url.clone()),
@@ -116,9 +186,6 @@ impl McpBridgeConfig {
             "DISPATCH_WORKER_TOKEN".to_string(),
             Zeroizing::new(self.worker_token.expose().to_string()),
         ));
-        for (key, value) in &self.extra_env {
-            pairs.push((key.clone(), Zeroizing::new(value.clone())));
-        }
         pairs
     }
 }
@@ -218,11 +285,20 @@ impl RuntimeLaunchRequest {
         self
     }
 
-    /// Validates request-level invariants (non-empty idempotency key, prompt, and MCP bridge URL).
+    /// Validates request-level invariants (header-safe idempotency key, non-empty prompt, and
+    /// MCP bridge URL/env safety).
     pub fn validate(&self) -> Result<(), RuntimeError> {
-        if self.idempotency_key.trim().is_empty() {
+        if self.idempotency_key.trim().is_empty()
+            || self.idempotency_key != self.idempotency_key.trim()
+            || self.idempotency_key.len() > 256
+            || self
+                .idempotency_key
+                .bytes()
+                .any(|b| b.is_ascii_control() || !b.is_ascii_graphic())
+            || http::header::HeaderValue::from_str(&self.idempotency_key).is_err()
+        {
             return Err(RuntimeError::InvalidRequest {
-                reason: "idempotency_key must not be empty".to_string(),
+                reason: "idempotency_key must be non-empty, <=256 printable ASCII HTTP-header-safe characters".to_string(),
             });
         }
         if self.prompt.trim().is_empty() {
@@ -231,10 +307,7 @@ impl RuntimeLaunchRequest {
             });
         }
         if let Some(ref bridge) = self.mcp_bridge {
-            super::validate_http_endpoint_url("mcp_bridge.endpoint_url", &bridge.endpoint_url)?;
-            bridge
-                .worker_token
-                .validate_header_safe("mcp_bridge.worker_token")?;
+            bridge.validate()?;
         }
         Ok(())
     }

@@ -961,7 +961,7 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
     let redirect_err = adapter.launch(redirect_req).await.unwrap_err();
     assert!(matches!(
         redirect_err,
-        RuntimeError::AmbiguousLaunch { .. } | RuntimeError::HttpStatus { status: 302, .. }
+        RuntimeError::HttpStatus { status: 302, .. }
     ));
     state.redirect_launch.store(false, Ordering::SeqCst);
 
@@ -1978,13 +1978,24 @@ async fn antigravity_std_process_transport_launches_probes_and_force_kills_real_
 
 #[tokio::test]
 async fn cursor_cloud_enforces_bounded_response_body_limit() {
-    let oversized_router = Router::new().route(
-        "/v1/agents/tasks",
-        post(|| async {
-            let huge = "x".repeat(8192);
-            (StatusCode::OK, Json(json!({ "task_id": huge })))
-        }),
-    );
+    let oversized_router = Router::new()
+        .route(
+            "/v1/agents/tasks",
+            post(|| async {
+                let huge = "x".repeat(8192);
+                (StatusCode::OK, Json(json!({ "task_id": huge })))
+            }),
+        )
+        .route(
+            "/v1/agents/tasks/{tid}",
+            get(|| async {
+                let huge = "y".repeat(8192);
+                (
+                    StatusCode::OK,
+                    Json(json!({ "state": "running", "detail": huge })),
+                )
+            }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -2001,17 +2012,38 @@ async fn cursor_cloud_enforces_bounded_response_body_limit() {
     let domain = TestDomain::new();
     let req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-oversize-1").unwrap(),
-        domain.org_id,
-        domain.goal_id,
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
         TicketId::new("ticket-oversize").unwrap(),
-        domain.agent_cursor,
+        domain.agent_cursor.clone(),
         None,
         RuntimeKind::CursorCloud,
-        "Expect response size limit",
+        "Expect ambiguous launch on oversized 2xx launch body",
     );
-    let err = adapter.launch(req).await.unwrap_err();
+    // Oversized HTTP 2xx launch body must be treated conservatively as AmbiguousLaunch.
+    let launch_err = adapter.launch(req).await.unwrap_err();
     assert!(matches!(
-        err,
+        launch_err,
+        RuntimeError::AmbiguousLaunch {
+            runtime: RuntimeKind::CursorCloud,
+            ..
+        }
+    ));
+
+    // Oversized GET poll_status response fails closed with ResponseTooLarge.
+    let handle = dispatch_server::runtime::RuntimeSessionHandle {
+        session_id: "cursor-task-1".to_string(),
+        execution_id: ExecutionId::new("exec-oversize-2").unwrap(),
+        ticket_id: TicketId::new("ticket-oversize").unwrap(),
+        agent_id: domain.agent_cursor,
+        host_id: None,
+        runtime_kind: RuntimeKind::CursorCloud,
+        idempotency_key: "exec:exec-oversize-2:ticket:ticket-oversize".to_string(),
+        profile: None,
+    };
+    let poll_err = adapter.poll_status(&handle).await.unwrap_err();
+    assert!(matches!(
+        poll_err,
         RuntimeError::ResponseTooLarge {
             runtime: RuntimeKind::CursorCloud,
             max_bytes: 1024
@@ -2122,4 +2154,666 @@ async fn stall_timeout_with_unconfirmed_stop_holds_in_unknown_hold_until_reconci
     );
     assert!(!supervisor.is_ticket_locked(sub.ticket_id()).await);
     assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Regression tests for hardened process containment, post-2xx ambiguity,
+//    URL injection, rollback, stop/launch races, rehydration timers, and
+//    contradictory stop responses
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn std_process_transport_clears_env_drains_large_output_and_kills_process_group() {
+    // Emit >128 KiB to stdout & stderr (exceeding 64 KiB Linux pipe buffer), print a JSON-RPC
+    // heartbeat, spawn a background grandchild `sleep 60`, and write env keys to a temp file so we
+    // verify `env_clear()` did NOT inherit arbitrary parent env vars.
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let env_dump_path = tmp.path().to_string_lossy().to_string();
+    let script = format!(
+        "env > \"{env_dump_path}\"; \
+         head -c 131072 /dev/zero | tr '\\0' 'A'; \
+         head -c 131072 /dev/zero | tr '\\0' 'B' >&2; \
+         printf '\\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/heartbeat\",\"params\":{{\"detail\":\"alive\"}}}}\\n'; \
+         sleep 60 & \
+         wait"
+    );
+
+    let adapter = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), script, "--".to_string()],
+        cancel_grace_period: Duration::from_millis(60),
+        cancel_poll_interval: Duration::from_millis(20),
+    })
+    .unwrap();
+
+    let domain = TestDomain::new();
+    let req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-pgroup-1").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-pgroup").unwrap(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Verify env isolation, pipe drain, and process group termination",
+    )
+    .with_mcp_bridge(McpBridgeConfig::new(
+        "http://127.0.0.1:9998/mcp",
+        RuntimeSecret::new("pgroup_worker_tok_123"),
+    ));
+
+    let receipt = adapter.launch(req).await.unwrap();
+    assert!(receipt.handle.session_id.starts_with("agy-exec-pgroup-1-"));
+
+    // Allow child to finish emitting >256 KiB across stdout/stderr without blocking on full pipes.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let st = adapter.poll_status(&receipt.handle).await.unwrap();
+    assert!(matches!(
+        st,
+        RuntimeSessionStatus::Running | RuntimeSessionStatus::Heartbeat { .. }
+    ));
+
+    // Verify env_clear() injected DISPATCH_MCP_URL & DISPATCH_WORKER_TOKEN while omitting
+    // non-allowlisted variables such as CARGO_PKG_NAME / RUSTC / DATABASE_URL.
+    let env_contents = std::fs::read_to_string(&env_dump_path).unwrap();
+    assert!(env_contents.contains("DISPATCH_MCP_URL=http://127.0.0.1:9998/mcp"));
+    assert!(env_contents.contains("DISPATCH_WORKER_TOKEN=pgroup_worker_tok_123"));
+    assert!(!env_contents.contains("CARGO_PKG_NAME="));
+
+    // Cancel terminates both the direct shell AND its background `sleep 60` grandchild!
+    let stop = adapter.cancel(&receipt.handle, "stop group").await.unwrap();
+    assert!(stop.is_confirmed_stopped());
+    assert!(
+        adapter
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn rejects_session_id_path_traversal_extra_env_overrides_and_contradictory_stop_payloads() {
+    let domain = TestDomain::new();
+
+    // 1) Extra env injection and invalid idempotency_key fail request validation.
+    for forbidden_key in [
+        "DISPATCH_MCP_URL",
+        "DISPATCH_WORKER_TOKEN",
+        "LD_PRELOAD",
+        "PATH",
+    ] {
+        let mut bridge = McpBridgeConfig::new(
+            "https://mcp.example.internal",
+            RuntimeSecret::new("worker_tok_safe"),
+        );
+        bridge
+            .extra_env
+            .insert(forbidden_key.to_string(), "http://evil.example".to_string());
+        let req = RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-env-bad").unwrap(),
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
+            TicketId::new("ticket-env-bad").unwrap(),
+            domain.agent_cursor.clone(),
+            None,
+            RuntimeKind::CursorCloud,
+            "Bad env",
+        )
+        .with_mcp_bridge(bridge);
+        assert!(
+            req.validate().is_err(),
+            "forbidden extra_env key `{forbidden_key}` must fail validation"
+        );
+    }
+
+    let mut bad_key_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-key-bad").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-key-bad").unwrap(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Bad idempotency key",
+    );
+    bad_key_req.idempotency_key = "bad\r\nX-Injected: true".to_string();
+    assert!(bad_key_req.validate().is_err());
+
+    // 2) Path-traversal / query-injection session_id rejected before outbound HTTP calls.
+    let bad_stop_router = Router::new().route(
+        "/v1/agents/tasks/{tid}/stop",
+        post(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "confirmed_stopped": false,
+                    "status": "stopped",
+                    "detail": "contradictory payload"
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, bad_stop_router).await;
+    });
+
+    let cursor_adapter = CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+        format!("http://{addr}"),
+        RuntimeSecret::new("cur_sec_key"),
+    ))
+    .unwrap();
+
+    let traversal_handle = dispatch_server::runtime::RuntimeSessionHandle {
+        session_id: "../admin?leak=1".to_string(),
+        execution_id: ExecutionId::new("exec-trav-1").unwrap(),
+        ticket_id: TicketId::new("ticket-trav").unwrap(),
+        agent_id: domain.agent_cursor.clone(),
+        host_id: None,
+        runtime_kind: RuntimeKind::CursorCloud,
+        idempotency_key: "exec:exec-trav-1:ticket:ticket-trav".to_string(),
+        profile: None,
+    };
+    assert!(matches!(
+        cursor_adapter
+            .poll_status(&traversal_handle)
+            .await
+            .unwrap_err(),
+        RuntimeError::Protocol { .. }
+    ));
+
+    // 3) Contradictory stop response (`confirmed_stopped: false` + `status: "stopped"`) MUST
+    //    fail closed to `Unknown` (never `ConfirmedStopped`).
+    let clean_handle = dispatch_server::runtime::RuntimeSessionHandle {
+        session_id: "cursor-task-contradict".to_string(),
+        ..traversal_handle
+    };
+    let verification = cursor_adapter.cancel(&clean_handle, "stop").await.unwrap();
+    assert!(matches!(
+        verification,
+        RuntimeStopVerification::Unknown { .. }
+    ));
+}
+
+#[tokio::test]
+async fn codex_ws_adapter_skips_string_id_server_requests_without_desync() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(
+            stream,
+            |_req: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> { Ok(resp) },
+        )
+        .await
+        .unwrap();
+        if let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(text.as_str()).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            // First emit a valid JSON-RPC 2.0 server-initiated message with a STRING id!
+            let srv_msg = json!({
+                "jsonrpc": "2.0",
+                "id": "server-ping-abc",
+                "method": "server/ping",
+                "params": {}
+            });
+            ws.send(Message::Text(srv_msg.to_string().into()))
+                .await
+                .unwrap();
+            // Then emit the real response matching `id`.
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "thread_id": "codex-thread-strid",
+                    "status": { "state": "running" }
+                }
+            });
+            ws.send(Message::Text(resp.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+
+    let adapter = CodexAdapter::new(CodexAdapterConfig::new(format!("ws://{addr}"))).unwrap();
+    let domain = TestDomain::new();
+    let req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-codex-strid").unwrap(),
+        domain.org_id,
+        domain.goal_id,
+        TicketId::new("ticket-codex-strid").unwrap(),
+        domain.agent_codex,
+        None,
+        RuntimeKind::Codex,
+        "Test string id resilience",
+    );
+    let receipt = adapter.launch(req).await.unwrap();
+    assert_eq!(receipt.handle.session_id, "codex-thread-strid");
+}
+
+#[tokio::test]
+async fn supervisor_rolls_back_on_usage_error_preserves_timers_on_rehydration_and_cancels_on_db_blip()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &[
+            "ticket-rollback",
+            "ticket-rehydrate-timer",
+            "ticket-stop-blip",
+            "ticket-term-init",
+        ],
+    );
+
+    let transport = Arc::new(MockAcpProcessTransport::new());
+    let agy_adapter = Arc::new(
+        AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            Arc::clone(&transport) as _,
+        )
+        .unwrap(),
+    );
+    let mut registry = RuntimeRegistry::new();
+    registry.register(agy_adapter);
+    let registry = Arc::new(registry);
+
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = ExecutionSupervisor::new(
+        Arc::clone(&registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    // 1) Transient DB error on `record_goal_usage_delta` during launch rolls back locks cleanly.
+    store.fail_next_usage_delta();
+    let sub_rb = domain.subtask("ticket-rollback");
+    let exec_rb = ExecutionId::new("exec-rollback-1").unwrap();
+    let req_rb = RuntimeLaunchRequest::new(
+        exec_rb.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_rb.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Rollback test",
+    );
+    assert!(
+        supervisor
+            .launch_execution(&sub_rb, &domain.agent_antigravity, &domain.roster, req_rb)
+            .await
+            .is_err()
+    );
+    assert!(!supervisor.is_ticket_locked(sub_rb.ticket_id()).await);
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    assert_eq!(
+        store.get_execution(&exec_rb).unwrap().outcome(),
+        ExecutionOutcome::Failed
+    );
+
+    // 2) Terminal initial_status on launch releases supervisor locks immediately.
+    transport.set_default_behavior(MockProcessBehavior {
+        state: ProcessProbeState::ExitedSuccess {
+            summary: Some("instant finish".to_string()),
+        },
+        ..MockProcessBehavior::default()
+    });
+    let sub_term = domain.subtask("ticket-term-init");
+    let exec_term = ExecutionId::new("exec-term-init").unwrap();
+    let req_term = RuntimeLaunchRequest::new(
+        exec_term.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_term.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Immediate completion",
+    );
+    supervisor
+        .launch_execution(
+            &sub_term,
+            &domain.agent_antigravity,
+            &domain.roster,
+            req_term,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_term)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
+    transport.set_default_behavior(MockProcessBehavior::default());
+
+    // 3) Rehydration preserves original started_at & handle so 90m ceiling is NOT reset!
+    let sub_reh = domain.subtask("ticket-rehydrate-timer");
+    let exec_reh = ExecutionId::new("exec-rehydrate-timer").unwrap();
+    let req_reh = RuntimeLaunchRequest::new(
+        exec_reh.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_reh.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Long run across restart",
+    );
+    supervisor
+        .launch_execution(&sub_reh, &domain.agent_antigravity, &domain.roster, req_reh)
+        .await
+        .unwrap();
+
+    // Advance 85 minutes with heartbeats.
+    for step in 1..=17 {
+        clock.advance(Duration::from_secs(300));
+        supervisor
+            .record_heartbeat(&exec_reh, Some(&format!("reh-hb-{step}")))
+            .await
+            .unwrap();
+        let _ = supervisor.tick_execution(&exec_reh).await.unwrap();
+    }
+
+    // Simulate coordinator restart: rehydrate into a brand-new ExecutionSupervisor without
+    // manually attaching handles — persisted session + original started_at must be restored!
+    let restarted = ExecutionSupervisor::new(
+        Arc::clone(&registry),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(restarted.rehydrate_from_store(false).await.unwrap(), 1);
+
+    // Advance just 5 more minutes (reaching 90m total from original start) -> HardCeilingReached!
+    clock.advance(Duration::from_secs(300));
+    restarted
+        .record_heartbeat(&exec_reh, Some("reh-hb-18"))
+        .await
+        .unwrap();
+    let tick = restarted.tick_execution(&exec_reh).await.unwrap();
+    assert_eq!(tick, ExecutionGuardrailStatus::HardCeilingReached);
+    assert_eq!(
+        restarted
+            .execution_record(&exec_reh)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Cancelled
+    );
+
+    // 4) Transient DB usage-accounting error during `stop_ticket` MUST NOT block `adapter.cancel`.
+    let sub_blip = domain.subtask("ticket-stop-blip");
+    let exec_blip = ExecutionId::new("exec-stop-blip").unwrap();
+    let req_blip = RuntimeLaunchRequest::new(
+        exec_blip.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_blip.ticket_id().clone(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Stop during DB usage blip",
+    );
+    restarted
+        .launch_execution(
+            &sub_blip,
+            &domain.agent_antigravity,
+            &domain.roster,
+            req_blip,
+        )
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(60));
+    store.fail_next_usage_delta();
+
+    let stop_out = restarted
+        .stop_ticket(&domain.org_id, sub_blip.ticket_id(), "emergency stop")
+        .await
+        .unwrap();
+    assert_eq!(stop_out.confirmed_cancelled, vec![exec_blip.clone()]);
+    assert!(!restarted.is_agent_locked(&domain.agent_antigravity).await);
+}
+
+struct GatedLaunchAdapter {
+    launch_entered: Arc<tokio::sync::Notify>,
+    allow_launch_finish: Arc<tokio::sync::Notify>,
+    cancel_calls: Arc<AtomicUsize>,
+    unsupported_checkpoint: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RuntimeAdapter for GatedLaunchAdapter {
+    fn kind(&self) -> RuntimeKind {
+        RuntimeKind::Codex
+    }
+
+    async fn launch(
+        &self,
+        req: RuntimeLaunchRequest,
+    ) -> Result<dispatch_server::runtime::RuntimeLaunchReceipt, RuntimeError> {
+        self.launch_entered.notify_one();
+        self.allow_launch_finish.notified().await;
+        Ok(dispatch_server::runtime::RuntimeLaunchReceipt {
+            handle: dispatch_server::runtime::RuntimeSessionHandle {
+                session_id: format!("gated-sess-{}", req.execution_id),
+                execution_id: req.execution_id,
+                ticket_id: req.ticket_id,
+                agent_id: req.agent_id,
+                host_id: req.host_id,
+                runtime_kind: RuntimeKind::Codex,
+                idempotency_key: req.idempotency_key,
+                profile: req.profile,
+            },
+            deduplicated: false,
+            launched_at: Utc::now(),
+            initial_status: RuntimeSessionStatus::Running,
+        })
+    }
+
+    async fn poll_status(
+        &self,
+        _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+    ) -> Result<RuntimeSessionStatus, RuntimeError> {
+        Ok(RuntimeSessionStatus::Running)
+    }
+
+    async fn request_checkpoint(
+        &self,
+        _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+        _reason: &str,
+    ) -> Result<CheckpointAck, RuntimeError> {
+        if self.unsupported_checkpoint.load(Ordering::SeqCst) {
+            Ok(CheckpointAck::Unsupported)
+        } else {
+            Ok(CheckpointAck::Accepted {
+                checkpoint_id: "ckpt-gated".to_string(),
+            })
+        }
+    }
+
+    async fn cancel(
+        &self,
+        _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+        _reason: &str,
+    ) -> Result<RuntimeStopVerification, RuntimeError> {
+        self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(RuntimeStopVerification::ConfirmedStopped {
+            detail: Some("gated stop confirmed".to_string()),
+        })
+    }
+
+    async fn reattach(
+        &self,
+        _handle: &dispatch_server::runtime::RuntimeSessionHandle,
+    ) -> Result<RuntimeSessionStatus, RuntimeError> {
+        Ok(RuntimeSessionStatus::Running)
+    }
+}
+
+#[tokio::test]
+async fn supervisor_cancels_in_flight_launch_race_and_enforces_unsupported_checkpoint_and_scoped_idempotency()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &["ticket-race", "ticket-unsupported-ckpt", "ticket-other"],
+    );
+
+    let launch_entered = Arc::new(tokio::sync::Notify::new());
+    let allow_launch_finish = Arc::new(tokio::sync::Notify::new());
+    let cancel_calls = Arc::new(AtomicUsize::new(0));
+    let gated = Arc::new(GatedLaunchAdapter {
+        launch_entered: Arc::clone(&launch_entered),
+        allow_launch_finish: Arc::clone(&allow_launch_finish),
+        cancel_calls: Arc::clone(&cancel_calls),
+        unsupported_checkpoint: AtomicBool::new(true),
+    });
+
+    let mut registry = RuntimeRegistry::new();
+    registry.register(gated);
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+    let supervisor = Arc::new(
+        ExecutionSupervisor::new(
+            Arc::new(registry),
+            Arc::clone(&store) as _,
+            Arc::clone(&clock) as _,
+            SupervisorConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    // 1) In-flight launch vs concurrent stop_ticket race:
+    let sub_race = domain.subtask("ticket-race");
+    let exec_race = ExecutionId::new("exec-race-1").unwrap();
+    let req_race = RuntimeLaunchRequest::new(
+        exec_race.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_race.ticket_id().clone(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "In-flight launch race",
+    );
+
+    let sup_clone = Arc::clone(&supervisor);
+    let roster_clone = domain.roster.clone();
+    let agent_clone = domain.agent_codex.clone();
+    let sub_clone = sub_race.clone();
+    let launch_task = tokio::spawn(async move {
+        sup_clone
+            .launch_execution(&sub_clone, &agent_clone, &roster_clone, req_race)
+            .await
+    });
+
+    // Wait until `adapter.launch` is in flight, then issue `stop_ticket`.
+    launch_entered.notified().await;
+    let stop_outcome = supervisor
+        .stop_ticket(&domain.org_id, sub_race.ticket_id(), "stop during launch")
+        .await
+        .unwrap();
+    assert_eq!(stop_outcome.entered_unknown_hold, vec![exec_race.clone()]);
+
+    // Now let `adapter.launch` return: supervisor MUST immediately cancel and reconcile!
+    allow_launch_finish.notify_one();
+    let _ = launch_task.await.unwrap().unwrap();
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_race)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Cancelled
+    );
+    assert!(!supervisor.is_agent_locked(&domain.agent_codex).await);
+
+    // 2) Unsupported checkpoint ack at 45m MUST NOT reset stall timer, and scoped idempotency
+    //    rejects reusing another ticket's key.
+    let sub_unsup = domain.subtask("ticket-unsupported-ckpt");
+    let exec_unsup = ExecutionId::new("exec-unsup-1").unwrap();
+    let req_unsup = RuntimeLaunchRequest::new(
+        exec_unsup.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_unsup.ticket_id().clone(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "Unsupported checkpoint test",
+    );
+    let shared_key = req_unsup.idempotency_key.clone();
+    allow_launch_finish.notify_one();
+    supervisor
+        .launch_execution(&sub_unsup, &domain.agent_codex, &domain.roster, req_unsup)
+        .await
+        .unwrap();
+
+    // Scoped idempotency collision on a different ticket fails closed with RequestMismatch.
+    let sub_other = domain.subtask("ticket-other");
+    let mut colliding_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-other-1").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_other.ticket_id().clone(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "Colliding key",
+    );
+    colliding_req.idempotency_key = shared_key;
+    assert!(matches!(
+        supervisor
+            .launch_execution(
+                &sub_other,
+                &domain.agent_codex,
+                &domain.roster,
+                colliding_req
+            )
+            .await
+            .unwrap_err(),
+        SupervisorError::RequestMismatch(_)
+    ));
+
+    // Advance 40m with heartbeats, then 5m without heartbeat to hit 45m checkpoint with
+    // `CheckpointAck::Unsupported` (idle = 300s).
+    for step in 1..=8 {
+        clock.advance(Duration::from_secs(300));
+        supervisor
+            .record_heartbeat(&exec_unsup, Some(&format!("u-hb-{step}")))
+            .await
+            .unwrap();
+        let _ = supervisor.tick_execution(&exec_unsup).await.unwrap();
+    }
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(
+        supervisor.tick_execution(&exec_unsup).await.unwrap(),
+        ExecutionGuardrailStatus::SoftCheckpointReached
+    );
+
+    // Advance only 5 more minutes (total idle = 600s since heartbeat #8): because Unsupported
+    // checkpoint did NOT reset `last_activity_at`, this MUST trigger Stalled!
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(
+        supervisor.tick_execution(&exec_unsup).await.unwrap(),
+        ExecutionGuardrailStatus::Stalled
+    );
+    assert_eq!(
+        supervisor
+            .execution_record(&exec_unsup)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Cancelled
+    );
 }

@@ -22,9 +22,9 @@ use super::types::{
 };
 use super::{
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RUNTIME_USER_AGENT, RuntimeAdapter,
-    build_secure_http_client, ensure_runtime_kind, read_bounded_http_body,
-    read_redacted_error_snippet, redact_secrets, validate_http_endpoint_url,
-    validate_max_response_bytes,
+    build_secure_http_client, build_session_url, ensure_runtime_kind, evaluate_stop_verification,
+    read_bounded_http_body, read_redacted_error_snippet, redact_secrets,
+    validate_http_endpoint_url, validate_max_response_bytes, validate_session_id,
 };
 
 /// Configuration for the Hermes shared-host gateway runtime adapter.
@@ -113,7 +113,7 @@ struct HermesOccupancyState {
 /// Hermes shared-host runtime adapter enforcing max 1 active profile per [`HostId`].
 pub struct HermesAdapter {
     config: HermesAdapterConfig,
-    base_url: String,
+    base_url: Url,
     client: reqwest::Client,
     state: Mutex<HermesOccupancyState>,
 }
@@ -129,9 +129,8 @@ impl fmt::Debug for HermesAdapter {
 impl HermesAdapter {
     /// Validates `config` and constructs a new [`HermesAdapter`].
     pub fn new(config: HermesAdapterConfig) -> Result<Self, RuntimeError> {
-        let parsed = config.validate()?;
+        let base_url = config.validate()?;
         let client = build_secure_http_client(config.request_timeout, &config.user_agent)?;
-        let base_url = parsed.as_str().trim_end_matches('/').to_string();
         Ok(Self {
             config,
             base_url,
@@ -210,18 +209,41 @@ impl HermesAdapter {
         }
     }
 
-    async fn release_host_if_owned(&self, host_id: Option<&HostId>, execution_id: &ExecutionId) {
-        let Some(host_id) = host_id else {
-            return;
-        };
+    async fn release_host_if_owned(
+        &self,
+        host_id: Option<&HostId>,
+        execution_id: &ExecutionId,
+        idempotency_key: Option<&str>,
+    ) {
         let mut guard = self.state.lock().await;
-        if guard
-            .by_host
-            .get(host_id)
-            .is_some_and(|slot| &slot.execution_id == execution_id)
+        if let Some(host_id) = host_id
+            && guard
+                .by_host
+                .get(host_id)
+                .is_some_and(|slot| &slot.execution_id == execution_id)
         {
             guard.by_host.remove(host_id);
         }
+        if let Some(key) = idempotency_key {
+            guard.idempotency.remove(key);
+        }
+    }
+
+    fn launch_url(&self) -> Result<Url, RuntimeError> {
+        let mut url = self.base_url.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| RuntimeError::Protocol {
+                    runtime: RuntimeKind::Hermes,
+                    message: "gateway base URL cannot hold path segments".to_string(),
+                })?;
+            segments.pop_if_empty();
+            segments.push("v1");
+            segments.push("profiles");
+            segments.push("launch");
+        }
+        Ok(url)
     }
 }
 
@@ -254,6 +276,16 @@ impl RuntimeAdapter for HermesAdapter {
         {
             let mut guard = self.state.lock().await;
             if let Some(existing) = guard.idempotency.get(&req.idempotency_key).cloned() {
+                if existing.execution_id != req.execution_id
+                    || existing.ticket_id != req.ticket_id
+                    || existing.agent_id != req.agent_id
+                    || existing.host_id.as_ref() != Some(&host_id)
+                {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason: "idempotency_key already bound to a different execution/ticket/agent/host"
+                            .to_string(),
+                    });
+                }
                 return Ok(RuntimeLaunchReceipt {
                     handle: existing,
                     deduplicated: true,
@@ -291,7 +323,14 @@ impl RuntimeAdapter for HermesAdapter {
             })
         });
 
-        let url = format!("{}/v1/profiles/launch", self.base_url);
+        let url = match self.launch_url() {
+            Ok(u) => u,
+            Err(err) => {
+                self.release_host_if_owned(Some(&host_id), &req.execution_id, None)
+                    .await;
+                return Err(err);
+            }
+        };
         let body = json!({
             "idempotency_key": req.idempotency_key,
             "execution_id": req.execution_id,
@@ -309,19 +348,15 @@ impl RuntimeAdapter for HermesAdapter {
             "metadata": req.metadata,
         });
 
-        let builder = self
-            .apply_auth(
-                self.client
-                    .post(&url)
-                    .header("Idempotency-Key", &req.idempotency_key)
-                    .json(&body),
-            )
-            .inspect_err(|_| {});
-
-        let builder = match builder {
+        let builder = match self.apply_auth(
+            self.client
+                .post(url)
+                .header("Idempotency-Key", &req.idempotency_key)
+                .json(&body),
+        ) {
             Ok(b) => b,
             Err(err) => {
-                self.release_host_if_owned(Some(&host_id), &req.execution_id)
+                self.release_host_if_owned(Some(&host_id), &req.execution_id, None)
                     .await;
                 return Err(err);
             }
@@ -331,8 +366,8 @@ impl RuntimeAdapter for HermesAdapter {
             Ok(resp) => resp,
             Err(err) => {
                 let message = redact_secrets(&err.to_string(), &secrets);
-                if err.is_connect() {
-                    self.release_host_if_owned(Some(&host_id), &req.execution_id)
+                if err.is_connect() || err.is_builder() {
+                    self.release_host_if_owned(Some(&host_id), &req.execution_id, None)
                         .await;
                     return Err(RuntimeError::Transport {
                         runtime: RuntimeKind::Hermes,
@@ -350,8 +385,8 @@ impl RuntimeAdapter for HermesAdapter {
         let status = response.status();
         if !status.is_success() {
             let snippet = read_redacted_error_snippet(&mut response, &secrets).await;
-            if status.is_client_error() {
-                self.release_host_if_owned(Some(&host_id), &req.execution_id)
+            if status.is_client_error() || status.is_redirection() {
+                self.release_host_if_owned(Some(&host_id), &req.execution_id, None)
                     .await;
                 return Err(RuntimeError::HttpStatus {
                     runtime: RuntimeKind::Hermes,
@@ -365,24 +400,32 @@ impl RuntimeAdapter for HermesAdapter {
             });
         }
 
+        // After HTTP 2xx acceptance, any body read, size, parse, or session_id failure means the
+        // remote profile may already be running; classify as AmbiguousLaunch and retain `by_host`.
         let bytes = read_bounded_http_body(
             &mut response,
             self.config.max_response_bytes,
             RuntimeKind::Hermes,
             &secrets,
         )
-        .await?;
+        .await
+        .map_err(|err| RuntimeError::AmbiguousLaunch {
+            runtime: RuntimeKind::Hermes,
+            message: format!("failed reading accepted hermes launch response: {err}"),
+        })?;
 
         let parsed: HermesLaunchResponse =
-            serde_json::from_slice(&bytes).map_err(|err| RuntimeError::Protocol {
+            serde_json::from_slice(&bytes).map_err(|err| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Hermes,
-                message: format!("invalid hermes launch response: {err}"),
+                message: format!("invalid hermes launch response after HTTP 2xx: {err}"),
             })?;
 
-        if parsed.session_id.trim().is_empty() {
-            return Err(RuntimeError::Protocol {
+        if validate_session_id(RuntimeKind::Hermes, &parsed.session_id).is_err() {
+            return Err(RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Hermes,
-                message: "hermes launch response missing session_id".to_string(),
+                message:
+                    "hermes launch response returned missing or invalid session_id after HTTP 2xx"
+                        .to_string(),
             });
         }
 
@@ -397,7 +440,15 @@ impl RuntimeAdapter for HermesAdapter {
             profile: Some(profile.clone()),
         };
 
-        {
+        let initial_status = parsed
+            .status
+            .map(parse_hermes_status)
+            .unwrap_or(RuntimeSessionStatus::Running);
+
+        if initial_status.is_terminal() {
+            self.release_host_if_owned(Some(&host_id), &req.execution_id, None)
+                .await;
+        } else {
             let mut guard = self.state.lock().await;
             if let Some(slot) = guard.by_host.get_mut(&host_id)
                 && slot.execution_id == req.execution_id
@@ -407,16 +458,6 @@ impl RuntimeAdapter for HermesAdapter {
             guard
                 .idempotency
                 .insert(req.idempotency_key, handle.clone());
-        }
-
-        let initial_status = parsed
-            .status
-            .map(parse_hermes_status)
-            .unwrap_or(RuntimeSessionStatus::Running);
-
-        if initial_status.is_terminal() {
-            self.release_host_if_owned(Some(&host_id), &req.execution_id)
-                .await;
         }
 
         Ok(RuntimeLaunchReceipt {
@@ -433,8 +474,14 @@ impl RuntimeAdapter for HermesAdapter {
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Hermes, handle.runtime_kind)?;
         let secrets = self.collect_secrets(&[]);
-        let url = format!("{}/v1/sessions/{}/status", self.base_url, handle.session_id);
-        let builder = self.apply_auth(self.client.get(&url))?;
+        let url = build_session_url(
+            &self.base_url,
+            &["v1", "sessions"],
+            &handle.session_id,
+            &["status"],
+            RuntimeKind::Hermes,
+        )?;
+        let builder = self.apply_auth(self.client.get(url))?;
 
         let mut response = match builder.send().await {
             Ok(resp) => resp,
@@ -476,8 +523,12 @@ impl RuntimeAdapter for HermesAdapter {
         let status = parse_hermes_status(wire);
 
         if status.is_terminal() {
-            self.release_host_if_owned(handle.host_id.as_ref(), &handle.execution_id)
-                .await;
+            self.release_host_if_owned(
+                handle.host_id.as_ref(),
+                &handle.execution_id,
+                Some(&handle.idempotency_key),
+            )
+            .await;
         }
         Ok(status)
     }
@@ -489,11 +540,14 @@ impl RuntimeAdapter for HermesAdapter {
     ) -> Result<CheckpointAck, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Hermes, handle.runtime_kind)?;
         let secrets = self.collect_secrets(&[]);
-        let url = format!(
-            "{}/v1/sessions/{}/checkpoint",
-            self.base_url, handle.session_id
-        );
-        let builder = self.apply_auth(self.client.post(&url).json(&json!({
+        let url = build_session_url(
+            &self.base_url,
+            &["v1", "sessions"],
+            &handle.session_id,
+            &["checkpoint"],
+            RuntimeKind::Hermes,
+        )?;
+        let builder = self.apply_auth(self.client.post(url).json(&json!({
             "execution_id": handle.execution_id,
             "host_id": handle.host_id,
             "reason": reason,
@@ -552,8 +606,14 @@ impl RuntimeAdapter for HermesAdapter {
     ) -> Result<RuntimeStopVerification, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Hermes, handle.runtime_kind)?;
         let secrets = self.collect_secrets(&[]);
-        let url = format!("{}/v1/sessions/{}/cancel", self.base_url, handle.session_id);
-        let builder = self.apply_auth(self.client.post(&url).json(&json!({
+        let url = build_session_url(
+            &self.base_url,
+            &["v1", "sessions"],
+            &handle.session_id,
+            &["cancel"],
+            RuntimeKind::Hermes,
+        )?;
+        let builder = self.apply_auth(self.client.post(url).json(&json!({
             "execution_id": handle.execution_id,
             "host_id": handle.host_id,
             "reason": reason,
@@ -598,30 +658,22 @@ impl RuntimeAdapter for HermesAdapter {
             });
         };
 
-        if parsed.confirmed_stopped == Some(true)
-            || matches!(
-                parsed.verification.as_deref(),
-                Some("confirmed_stopped" | "stopped" | "cancelled")
+        let verification = evaluate_stop_verification(
+            parsed.confirmed_stopped,
+            parsed.verification.as_deref(),
+            parsed.status.as_deref(),
+            parsed.detail,
+            "hermes cancel state unconfirmed",
+        );
+        if verification.is_confirmed_stopped() {
+            self.release_host_if_owned(
+                handle.host_id.as_ref(),
+                &handle.execution_id,
+                Some(&handle.idempotency_key),
             )
-        {
-            self.release_host_if_owned(handle.host_id.as_ref(), &handle.execution_id)
-                .await;
-            Ok(RuntimeStopVerification::ConfirmedStopped {
-                detail: parsed.detail,
-            })
-        } else if matches!(parsed.verification.as_deref(), Some("still_running"))
-            || parsed.confirmed_stopped == Some(false)
-        {
-            Ok(RuntimeStopVerification::StillRunning {
-                detail: parsed.detail,
-            })
-        } else {
-            Ok(RuntimeStopVerification::Unknown {
-                reason: parsed
-                    .detail
-                    .unwrap_or_else(|| "hermes cancel state unconfirmed".to_string()),
-            })
+            .await;
         }
+        Ok(verification)
     }
 
     async fn reattach(
@@ -630,11 +682,14 @@ impl RuntimeAdapter for HermesAdapter {
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Hermes, handle.runtime_kind)?;
         let secrets = self.collect_secrets(&[]);
-        let url = format!(
-            "{}/v1/sessions/{}/reattach",
-            self.base_url, handle.session_id
-        );
-        let builder = self.apply_auth(self.client.post(&url).json(&json!({
+        let url = build_session_url(
+            &self.base_url,
+            &["v1", "sessions"],
+            &handle.session_id,
+            &["reattach"],
+            RuntimeKind::Hermes,
+        )?;
+        let builder = self.apply_auth(self.client.post(url).json(&json!({
             "execution_id": handle.execution_id,
             "ticket_id": handle.ticket_id,
             "host_id": handle.host_id,
@@ -672,8 +727,12 @@ impl RuntimeAdapter for HermesAdapter {
         let status = parse_hermes_status(wire);
 
         if status.is_terminal() {
-            self.release_host_if_owned(handle.host_id.as_ref(), &handle.execution_id)
-                .await;
+            self.release_host_if_owned(
+                handle.host_id.as_ref(),
+                &handle.execution_id,
+                Some(&handle.idempotency_key),
+            )
+            .await;
         }
         Ok(status)
     }
@@ -708,6 +767,7 @@ struct HermesCheckpointResponse {
 struct HermesCancelResponse {
     verification: Option<String>,
     confirmed_stopped: Option<bool>,
+    status: Option<String>,
     detail: Option<String>,
 }
 
