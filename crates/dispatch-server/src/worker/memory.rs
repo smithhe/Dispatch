@@ -498,26 +498,68 @@ impl WorkerBackend for InMemoryWorkerBackend {
             return Err(WorkerError::Conflict("child ticket already exists"));
         }
 
-        // Re-validate child narrowing against the authoritative parent scope under the write lock
-        // and never overwrite an existing parent scope (mirroring `ON CONFLICT DO NOTHING`).
-        if let Some(child_scope) = child_subtask_scope
-            && let Some(parent_id) = ticket.parent_ticket_id.as_ref()
-        {
-            let parent_key = (ticket.org_id.clone(), parent_id.clone());
-            if let Some(existing_parent) = guard.subtask_scopes.get(&parent_key) {
-                child_scope
-                    .validate_against_parent(existing_parent)
+        // Re-validate goal and parent narrowing under the write lock and never overwrite an
+        // existing parent scope (mirroring PostgreSQL `FOR SHARE` + `ON CONFLICT DO NOTHING`).
+        if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
+            let goal_key = (ticket.org_id.clone(), ticket.goal_id.clone());
+            let authoritative_goal =
+                guard
+                    .goal_scopes
+                    .get(&goal_key)
+                    .ok_or(WorkerError::ScopeViolation(
+                        "goal scope does not exist for child ticket",
+                    ))?;
+            if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+                parent_scope
+                    .scope()
+                    .validate_narrowing(authoritative_goal.scope())
                     .map_err(|_| {
                         WorkerError::ScopeViolation(
-                            "child ticket scope widens beyond authoritative parent subtask scope",
+                            "parent subtask scope widens beyond authoritative goal scope",
                         )
                     })?;
-            } else if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+            }
+            if let Some(child_scope) = child_subtask_scope {
                 child_scope
-                    .validate_against_parent(parent_scope)
+                    .scope()
+                    .validate_narrowing(authoritative_goal.scope())
                     .map_err(|_| {
-                        WorkerError::ScopeViolation("child ticket scope widens beyond parent scope")
+                        WorkerError::ScopeViolation(
+                            "child ticket scope widens beyond authoritative goal scope",
+                        )
                     })?;
+                if let Some(parent_id) = ticket.parent_ticket_id.as_ref() {
+                    let parent_key = (ticket.org_id.clone(), parent_id.clone());
+                    if let Some(existing_parent) = guard.subtask_scopes.get(&parent_key) {
+                        existing_parent
+                            .scope()
+                            .validate_narrowing(authoritative_goal.scope())
+                            .map_err(|_| {
+                                WorkerError::ScopeViolation(
+                                    "authoritative parent subtask scope widens beyond goal scope",
+                                )
+                            })?;
+                        child_scope
+                            .validate_against_parent(existing_parent)
+                            .map_err(|_| {
+                                WorkerError::ScopeViolation(
+                                    "child ticket scope widens beyond authoritative parent subtask scope",
+                                )
+                            })?;
+                    } else if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+                        child_scope
+                            .validate_against_parent(parent_scope)
+                            .map_err(|_| {
+                                WorkerError::ScopeViolation(
+                                    "child ticket scope widens beyond parent scope",
+                                )
+                            })?;
+                    } else {
+                        return Err(WorkerError::ScopeViolation(
+                            "authoritative parent subtask scope not found",
+                        ));
+                    }
+                }
             }
         }
 

@@ -347,18 +347,22 @@ pub(crate) fn validate_pr_url(
     {
         return Err(WorkerError::BadRequest("pr_url is invalid"));
     }
-    let parsed = Url::parse(trimmed).map_err(|_| WorkerError::BadRequest("pr_url is invalid"))?;
+    let mut parsed =
+        Url::parse(trimmed).map_err(|_| WorkerError::BadRequest("pr_url is invalid"))?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return Err(WorkerError::BadRequest(
-            "pr_url must be a valid https URL without embedded credentials",
+            "pr_url must be a canonical https URL without credentials, query parameters, or fragments",
         ));
     }
 
-    let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+    let path = trimmed_path.to_ascii_lowercase();
     let repo_prefix = format!("/{}", repository.as_str());
     let expected_suffixes = [
         format!("{repo_prefix}/pull/{pr_number}"),
@@ -370,6 +374,7 @@ pub(crate) fn validate_pr_url(
             "pr_url path must match the declared repository and pull request number",
         ));
     }
+    parsed.set_path(&trimmed_path);
 
     Ok(parsed.to_string())
 }

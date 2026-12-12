@@ -3476,6 +3476,115 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
             .is_some()
     );
 
+    // 5b. Concurrent goal scope narrowing TOCTOU guard in PostgresWorkerBackend:
+    //     Attempting to materialize a stale wider parent SubtaskScope after GoalScope was
+    //     narrowed fails closed with ScopeViolation and rolls back the child ticket atomically.
+    {
+        use dispatch_server::worker::{PostgresWorkerBackend, WorkerBackend, WorkerError};
+
+        let pg_worker_backend = PostgresWorkerBackend::new(repos.clone());
+        let race_goal_id = GoalId::new("goal_pg_race").unwrap();
+        let race_parent_id = TicketId::new("tkt_pg_race_parent").unwrap();
+        let race_child_id = TicketId::new("tkt_pg_race_child").unwrap();
+        repos
+            .work()
+            .create_goal(&GoalRecord {
+                id: race_goal_id.clone(),
+                org_id: org_a.clone(),
+                project_id: proj_a.clone(),
+                title: "PG race goal".into(),
+                description: String::new(),
+                status: GoalStatus::Active,
+                usage: GoalUsage::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        repos
+            .work()
+            .create_ticket(&TicketRecord {
+                id: race_parent_id.clone(),
+                org_id: org_a.clone(),
+                project_id: proj_a.clone(),
+                goal_id: race_goal_id.clone(),
+                parent_ticket_id: None,
+                assigned_agent_id: Some(worker_a.clone()),
+                linear_issue_id: None,
+                title: "PG race parent".into(),
+                description: String::new(),
+                workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                    .unwrap(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let wide_goal_scope =
+            GoalScope::derive(race_goal_id.clone(), &policy, policy.scope.clone()).unwrap();
+        let narrow_policy_scope = PolicyScope::new(
+            [repo.clone()],
+            [TargetEnvironment::development()],
+            [ActionType::ReadRepo],
+        )
+        .unwrap();
+        let narrowed_goal_scope =
+            GoalScope::derive(race_goal_id.clone(), &policy, narrow_policy_scope.clone()).unwrap();
+        repos
+            .policy()
+            .upsert_goal_scope(&narrowed_goal_scope)
+            .await
+            .unwrap();
+
+        let stale_parent_scope = SubtaskScope::derive(
+            race_parent_id.clone(),
+            &wide_goal_scope,
+            wide_goal_scope.scope().clone(),
+        )
+        .unwrap();
+        let child_scope = stale_parent_scope
+            .narrow_child(race_child_id.clone(), narrow_policy_scope)
+            .unwrap();
+        let race_child = TicketRecord {
+            id: race_child_id.clone(),
+            org_id: org_a.clone(),
+            project_id: proj_a.clone(),
+            goal_id: race_goal_id.clone(),
+            parent_ticket_id: Some(race_parent_id.clone()),
+            assigned_agent_id: Some(worker_a.clone()),
+            linear_issue_id: None,
+            title: "PG race child".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::Backlog, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let err = pg_worker_backend
+            .create_child_ticket(&race_child, Some(&stale_parent_scope), Some(&child_scope))
+            .await
+            .expect_err("stale parent scope wider than locked goal_scopes row must fail closed");
+        assert!(matches!(err, WorkerError::ScopeViolation(_)));
+        assert!(
+            repos
+                .work()
+                .get_ticket(&org_a, &race_child_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            repos
+                .policy()
+                .get_subtask_scope(&org_a, &race_parent_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     // 6. Artifact upload redacts secrets and persists `artifact_references`.
     let (status, art_resp) = send(
         Method::POST,

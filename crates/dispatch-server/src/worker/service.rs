@@ -9,8 +9,8 @@ use chrono::Utc;
 use dispatch_core::{
     ActionType, Agent, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
     ExecutionGuardrailStatus, ExecutionGuardrails, ExecutionOutcome, GoalGuardrailStatus,
-    GoalGuardrails, OrgId, PullRequestRef, ReviewGate, ReviewPolicy, ScopeCheck, StopScope,
-    TicketId, TicketStage, TicketWorkflow,
+    GoalGuardrails, OrgId, ProjectPolicy, PullRequestRef, ReviewGate, ReviewPolicy, ScopeCheck,
+    StopScope, TicketId, TicketStage, TicketWorkflow,
 };
 use serde_json::{Map, Value};
 
@@ -319,7 +319,8 @@ impl WorkerService {
 
         let (ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
-        self.ensure_not_stopped(&principal.org_id, &ticket, active_execution.as_ref())
+        let _ = self
+            .ensure_not_stopped(&principal.org_id, &ticket, active_execution.as_ref())
             .await?;
 
         let roster = self.backend.load_org_roster(&principal.org_id).await?;
@@ -430,12 +431,8 @@ impl WorkerService {
 
         let (parent_ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
-        self.ensure_not_stopped(&principal.org_id, &parent_ticket, active_execution.as_ref())
-            .await?;
-
         let project_policy = self
-            .backend
-            .get_project_policy(&principal.org_id, &parent_ticket.project_id)
+            .ensure_not_stopped(&principal.org_id, &parent_ticket, active_execution.as_ref())
             .await?;
         let goal_scope = self
             .backend
@@ -657,7 +654,8 @@ impl WorkerService {
         let pr_url = validate_pr_url(&req.pr_url, pr_ref.repository(), pr_ref.number())?;
 
         let (ticket, agent, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
-        self.ensure_not_stopped(&principal.org_id, &ticket, active_execution.as_ref())
+        let project_policy = self
+            .ensure_not_stopped(&principal.org_id, &ticket, active_execution.as_ref())
             .await?;
 
         if !agent
@@ -669,10 +667,6 @@ impl WorkerService {
             ));
         }
 
-        let project_policy = self
-            .backend
-            .get_project_policy(&principal.org_id, &ticket.project_id)
-            .await?;
         let goal_scope = self
             .backend
             .get_goal_scope(&principal.org_id, &ticket.goal_id)
@@ -807,32 +801,52 @@ impl WorkerService {
         org_id: &OrgId,
         ticket: &TicketRecord,
         active_execution: Option<&ActiveExecutionSnapshot>,
-    ) -> Result<(), WorkerError> {
-        let stop_controls = self.backend.list_stop_controls(org_id).await?;
-        let ticket_chain = self.collect_ticket_chain(org_id, ticket).await?;
-        if !matching_stop_directives(&stop_controls, &ticket.goal_id, &ticket_chain).is_empty() {
-            return Err(WorkerError::TicketStopped(
-                "operation blocked while goal or ticket stop control is active",
-            ));
+    ) -> Result<Option<ProjectPolicy>, WorkerError> {
+        let goal = self
+            .backend
+            .get_goal(org_id, &ticket.goal_id)
+            .await?
+            .ok_or(WorkerError::NotFound)?;
+        let project_policy = self
+            .backend
+            .get_project_policy(org_id, &ticket.project_id)
+            .await?;
+        let execution_guardrails = project_policy
+            .as_ref()
+            .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
+        let goal_guardrails = project_policy
+            .as_ref()
+            .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
+
+        let directives = self
+            .build_directives(
+                org_id,
+                ticket,
+                &goal,
+                active_execution,
+                execution_guardrails,
+                goal_guardrails,
+            )
+            .await?;
+        if directives.should_stop {
+            let reason = if !directives.stop_controls.is_empty() {
+                "operation blocked while goal or ticket stop control is active"
+            } else if goal.status != GoalStatus::Active {
+                "operation blocked because parent goal is not active"
+            } else if matches!(
+                directives.goal_guardrail_status,
+                GoalGuardrailStatus::Exceeded { .. }
+            ) {
+                "operation blocked because parent goal guardrails are exceeded"
+            } else if directives.hard_ceiling_reached {
+                "operation blocked because execution hard ceiling has been reached"
+            } else {
+                "operation blocked while execution is cancelling or held"
+            };
+            return Err(WorkerError::TicketStopped(reason));
         }
-        if let Some(snap) = active_execution
-            && (matches!(
-                snap.record.outcome(),
-                ExecutionOutcome::Cancelling | ExecutionOutcome::UnknownHold
-            ) || snap.record.stop_requested().is_some())
-        {
-            return Err(WorkerError::TicketStopped(
-                "operation blocked while execution is cancelling or held",
-            ));
-        }
-        if let Some(goal) = self.backend.get_goal(org_id, &ticket.goal_id).await?
-            && goal.status != GoalStatus::Active
-        {
-            return Err(WorkerError::TicketStopped(
-                "operation blocked because parent goal is not active",
-            ));
-        }
-        Ok(())
+
+        Ok(project_policy)
     }
 
     async fn collect_ticket_chain(

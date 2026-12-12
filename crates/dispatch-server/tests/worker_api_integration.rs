@@ -1329,3 +1329,287 @@ async fn council_round_1_hardening_regression_checks() {
     assert_eq!(paused_ctx["directives"]["should_stop"], true);
     assert_eq!(paused_ctx["directives"]["stop_scope"], "goal");
 }
+
+#[tokio::test]
+async fn council_round_2_hardening_regression_checks() {
+    use dispatch_server::worker::{WorkerBackend, WorkerError};
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+    let sha1 = GitCommitSha::parse("d".repeat(40)).unwrap();
+
+    // 1. PR URLs with query strings or fragments are rejected; trailing slash is canonicalized.
+    let pr_uri = format!("/api/v1/worker/tasks/{}/pull-requests", h.ticket_id);
+    for bad_url in [
+        "https://github.com/example-org/dispatch-demo/pull/61?next=https://evil.example",
+        "https://github.com/example-org/dispatch-demo/pull/61#discussion_r1",
+        "https://github.com/example-org/dispatch-demo/pull/61?",
+        "https://github.com/example-org/dispatch-demo/pull/61#",
+    ] {
+        let (status, _) = send_json(
+            &h.app,
+            Method::POST,
+            &pr_uri,
+            Some(&h.worker_token),
+            Some(json!({
+                "repository": "example-org/dispatch-demo",
+                "pr_number": 61,
+                "head_sha": sha1.as_str(),
+                "base_branch": "main",
+                "pr_url": bad_url
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for non-canonical pr_url: {bad_url}"
+        );
+    }
+
+    let (status, pr_body) = send_json(
+        &h.app,
+        Method::POST,
+        &pr_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 61,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/61/"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        pr_body["pr_url"],
+        "https://github.com/example-org/dispatch-demo/pull/61"
+    );
+
+    // 2. Stale parent_subtask_scope_to_materialize against a narrowed GoalScope fails closed
+    //    inside InMemoryWorkerBackend::create_child_ticket without persisting child or parent rows.
+    let stale_goal_id = GoalId::new("goal_stale_scope").unwrap();
+    let stale_parent_id = TicketId::new("tkt_stale_parent").unwrap();
+    let stale_child_id = TicketId::new("tkt_stale_child").unwrap();
+    let repo = RepoIdentifier::parse("example-org/dispatch-demo").unwrap();
+    let wide_scope = PolicyScope::new(
+        [repo.clone()],
+        [TargetEnvironment::development()],
+        [
+            ActionType::ReadRepo,
+            ActionType::PushCode,
+            ActionType::OpenPullRequest,
+        ],
+    )
+    .unwrap();
+    let narrow_scope = PolicyScope::new(
+        [repo.clone()],
+        [TargetEnvironment::development()],
+        [ActionType::ReadRepo],
+    )
+    .unwrap();
+
+    let project_policy = h
+        .backend
+        .get_project_policy(&h.org_id, &h.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_goal_scope =
+        GoalScope::derive(stale_goal_id.clone(), &project_policy, wide_scope.clone()).unwrap();
+    let narrowed_goal_scope =
+        GoalScope::derive(stale_goal_id.clone(), &project_policy, narrow_scope.clone()).unwrap();
+    let stale_parent_scope =
+        SubtaskScope::derive(stale_parent_id.clone(), &old_goal_scope, wide_scope).unwrap();
+    let child_scope = stale_parent_scope
+        .narrow_child(stale_child_id.clone(), narrow_scope)
+        .unwrap();
+
+    // Seed the narrowed GoalScope as authoritative before attempting to materialize stale parent.
+    h.backend.seed_goal_scope(narrowed_goal_scope).await;
+    let stale_child = TicketRecord {
+        id: stale_child_id.clone(),
+        org_id: h.org_id.clone(),
+        project_id: h.project_id.clone(),
+        goal_id: stale_goal_id.clone(),
+        parent_ticket_id: Some(stale_parent_id.clone()),
+        assigned_agent_id: Some(h.worker_id.clone()),
+        linear_issue_id: None,
+        title: "Stale child".into(),
+        description: String::new(),
+        workflow: TicketWorkflow::new_with_kind(TicketStage::Backlog, TicketKind::Code).unwrap(),
+        created_at: now,
+        updated_at: now,
+    };
+    let err = h
+        .backend
+        .create_child_ticket(&stale_child, Some(&stale_parent_scope), Some(&child_scope))
+        .await
+        .expect_err("stale parent scope wider than authoritative goal scope must fail closed");
+    assert!(matches!(err, WorkerError::ScopeViolation(_)));
+    assert!(
+        h.backend
+            .get_ticket(&h.org_id, &stale_child_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.backend
+            .get_subtask_scope(&h.org_id, &stale_parent_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. GoalGuardrailStatus::Exceeded blocks consult_agent, create_child_ticket, and
+    //    report_pull_request with 409 ticket_stopped even when goal.status == Active.
+    let exceeded_goal = GoalId::new("goal_exceeded").unwrap();
+    let exceeded_ticket = TicketId::new("tkt_exceeded").unwrap();
+    h.backend
+        .seed_goal(GoalRecord {
+            id: exceeded_goal.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            title: "Exceeded goal".into(),
+            description: String::new(),
+            status: GoalStatus::Active,
+            usage: GoalUsage {
+                active_secs: project_policy.goal_guardrails.max_active_secs(),
+                attempts: 0,
+                review_rounds: 0,
+            },
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: exceeded_ticket.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            goal_id: exceeded_goal.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.worker_id.clone()),
+            linear_issue_id: None,
+            title: "Exceeded goal ticket".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/tasks/{exceeded_ticket}/child-tickets"),
+        Some(&h.worker_token),
+        Some(json!({ "title": "Blocked by goal guardrail" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ticket_stopped");
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/tasks/{exceeded_ticket}/consultations"),
+        Some(&h.worker_token),
+        Some(json!({
+            "target_agent_id": h.peer_id.as_str(),
+            "topic": "Blocked by goal guardrail",
+            "prompt": "Should fail closed"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ticket_stopped");
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/tasks/{exceeded_ticket}/pull-requests"),
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 62,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/62"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ticket_stopped");
+
+    // 4. Execution HardCeilingReached blocks mutating endpoints with 409 ticket_stopped.
+    let hard_exec_goal = GoalId::new("goal_hard_ceiling").unwrap();
+    let hard_exec_ticket = TicketId::new("tkt_hard_ceiling").unwrap();
+    let hard_exec_id = ExecutionId::new("exe_hard_ceiling").unwrap();
+    h.backend
+        .seed_goal(GoalRecord {
+            id: hard_exec_goal.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            title: "Active goal with hard-ceiling run".into(),
+            description: String::new(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: hard_exec_ticket.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            goal_id: hard_exec_goal.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.worker_id.clone()),
+            linear_issue_id: None,
+            title: "Hard ceiling ticket".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let hard_exec = ExecutionRecord::from_persisted(
+        hard_exec_id,
+        h.org_id.clone(),
+        hard_exec_goal,
+        hard_exec_ticket.clone(),
+        vec![],
+        h.worker_id.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    h.backend
+        .seed_execution(
+            hard_exec,
+            now - chrono::Duration::seconds(
+                project_policy.execution_guardrails.hard_ceiling_secs() + 60,
+            ),
+        )
+        .await;
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/tasks/{hard_exec_ticket}/child-tickets"),
+        Some(&h.worker_token),
+        Some(json!({ "title": "Blocked by execution hard ceiling" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ticket_stopped");
+}

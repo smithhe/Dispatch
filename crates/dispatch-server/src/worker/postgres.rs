@@ -27,24 +27,91 @@ use super::backend::{
     ActiveExecutionSnapshot, StoredReviewGate, WorkerBackend, WorkerProgressEntry,
 };
 
+/// Maximum number of per-execution elapsed-time entries retained in-process.
+const MAX_REPORTED_ELAPSED_ENTRIES: usize = 4_096;
+
+/// Entries untouched for longer than 24 hours are eligible for eviction on write.
+const REPORTED_ELAPSED_TTL_SECS: i64 = 86_400;
+
+#[derive(Debug, Clone, Copy)]
+struct ReportedElapsedEntry {
+    elapsed_secs: i64,
+    updated_at: DateTime<Utc>,
+}
+
+/// Bounded in-process cache tracking cumulative worker-reported elapsed seconds per active
+/// execution so execution guardrails stay aligned with [`super::InMemoryWorkerBackend`] without
+/// unbounded memory growth over long-running server lifetimes.
+#[derive(Debug, Default)]
+struct ReportedElapsedCache {
+    entries: HashMap<(OrgId, ExecutionId), ReportedElapsedEntry>,
+}
+
+impl ReportedElapsedCache {
+    fn get(&self, org_id: &OrgId, execution_id: &ExecutionId) -> i64 {
+        self.entries
+            .get(&(org_id.clone(), execution_id.clone()))
+            .map(|entry| entry.elapsed_secs)
+            .unwrap_or(0)
+    }
+
+    fn remove(&mut self, org_id: &OrgId, execution_id: &ExecutionId) {
+        self.entries.remove(&(org_id.clone(), execution_id.clone()));
+    }
+
+    fn record_delta(
+        &mut self,
+        org_id: OrgId,
+        execution_id: ExecutionId,
+        delta_secs: i64,
+        recorded_at: DateTime<Utc>,
+        max_entries: usize,
+    ) {
+        if delta_secs <= 0 || max_entries == 0 {
+            return;
+        }
+        let key = (org_id, execution_id);
+        let cutoff = recorded_at - chrono::Duration::seconds(REPORTED_ELAPSED_TTL_SECS);
+        if self.entries.len() >= max_entries {
+            self.entries.retain(|_, v| v.updated_at >= cutoff);
+        }
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= max_entries
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        let entry = self.entries.entry(key).or_insert(ReportedElapsedEntry {
+            elapsed_secs: 0,
+            updated_at: recorded_at,
+        });
+        entry.elapsed_secs = entry.elapsed_secs.saturating_add(delta_secs);
+        entry.updated_at = recorded_at;
+    }
+}
+
 /// PostgreSQL [`WorkerBackend`] delegating reads/writes to [`Repositories`] and wrapping
 /// multi-table worker mutations in single PostgreSQL transactions.
 ///
 /// Durable `goals.active_secs` and `execution_runs.updated_at` are updated atomically in
 /// PostgreSQL without requiring new schema migrations; per-execution `reported_elapsed_secs` is
-/// tracked in-process alongside persisted `execution_runs.started_at` to keep execution guardrail
-/// evaluation consistent with [`super::InMemoryWorkerBackend`].
+/// tracked in a bounded in-process cache alongside persisted `execution_runs.started_at` to keep
+/// execution guardrail evaluation consistent with [`super::InMemoryWorkerBackend`].
 #[derive(Debug, Clone)]
 pub struct PostgresWorkerBackend {
     repos: Repositories,
-    reported_elapsed: Arc<RwLock<HashMap<(OrgId, ExecutionId), i64>>>,
+    reported_elapsed: Arc<RwLock<ReportedElapsedCache>>,
 }
 
 impl PostgresWorkerBackend {
     pub fn new(repos: Repositories) -> Self {
         Self {
             repos,
-            reported_elapsed: Arc::new(RwLock::new(HashMap::new())),
+            reported_elapsed: Arc::new(RwLock::new(ReportedElapsedCache::default())),
         }
     }
 }
@@ -197,9 +264,7 @@ impl WorkerBackend for PostgresWorkerBackend {
             .reported_elapsed
             .read()
             .await
-            .get(&(org_id.clone(), record.execution_id().clone()))
-            .copied()
-            .unwrap_or(0);
+            .get(org_id, record.execution_id());
 
         Ok(Some(ActiveExecutionSnapshot {
             record,
@@ -249,20 +314,29 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
+        let mut execution_still_active = false;
         if let Some(ref execution_id) = entry.execution_id {
-            sqlx::query(
+            let outcome_row = sqlx::query(
                 r#"
                 UPDATE execution_runs
                 SET updated_at = $3
                 WHERE org_id = $1 AND id = $2
+                RETURNING outcome
                 "#,
             )
             .bind(org_id.as_str())
             .bind(execution_id.as_str())
             .bind(entry.recorded_at)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|err| map_db_error(map_write_error(err)))?;
+            if let Some(row) = outcome_row {
+                let outcome: String = row
+                    .try_get("outcome")
+                    .map_err(|err| map_db_error(DbError::from(err)))?;
+                execution_still_active =
+                    matches!(outcome.as_str(), "running" | "cancelling" | "unknown_hold");
+            }
         }
 
         let row = sqlx::query(
@@ -299,14 +373,19 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        if let Some(ref execution_id) = entry.execution_id
-            && entry.elapsed_secs_delta > 0
-        {
+        if let Some(ref execution_id) = entry.execution_id {
             let mut guard = self.reported_elapsed.write().await;
-            let counter = guard
-                .entry((org_id.clone(), execution_id.clone()))
-                .or_insert(0);
-            *counter = counter.saturating_add(entry.elapsed_secs_delta);
+            if !execution_still_active {
+                guard.remove(org_id, execution_id);
+            } else if entry.elapsed_secs_delta > 0 {
+                guard.record_delta(
+                    org_id.clone(),
+                    execution_id.clone(),
+                    entry.elapsed_secs_delta,
+                    entry.recorded_at,
+                    MAX_REPORTED_ELAPSED_ENTRIES,
+                );
+            }
         }
 
         tracing::info!(
@@ -439,47 +518,61 @@ impl WorkerBackend for PostgresWorkerBackend {
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
         // Lock policy hierarchy strictly top-down (`project_policies` -> `goal_scopes` -> parent
-        // `tickets`/`subtask_scopes`) so concurrent scope narrowing cannot race with child creation.
-        if child_subtask_scope.is_some() {
-            let proj_exists = sqlx::query(
-                r#"
+        // `subtask_scopes`) and reload authoritative scopes so concurrent narrowing cannot race
+        // with parent materialization or child scope creation.
+        let authoritative_goal_scope =
+            if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
+                let proj_exists = sqlx::query(
+                    r#"
                 SELECT project_id
                 FROM project_policies
                 WHERE org_id = $1 AND project_id = $2
                 FOR SHARE
                 "#,
-            )
-            .bind(ticket.org_id.as_str())
-            .bind(ticket.project_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| map_db_error(DbError::from(err)))?;
-            if proj_exists.is_none() {
-                return Err(WorkerError::ScopeViolation(
-                    "project policy does not exist for child ticket",
-                ));
-            }
+                )
+                .bind(ticket.org_id.as_str())
+                .bind(ticket.project_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| map_db_error(DbError::from(err)))?;
+                if proj_exists.is_none() {
+                    return Err(WorkerError::ScopeViolation(
+                        "project policy does not exist for child ticket",
+                    ));
+                }
 
-            let goal_exists = sqlx::query(
-                r#"
-                SELECT goal_id
-                FROM goal_scopes
-                WHERE org_id = $1 AND project_id = $2 AND goal_id = $3
-                FOR SHARE
-                "#,
-            )
-            .bind(ticket.org_id.as_str())
-            .bind(ticket.project_id.as_str())
-            .bind(ticket.goal_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| map_db_error(DbError::from(err)))?;
-            if goal_exists.is_none() {
-                return Err(WorkerError::ScopeViolation(
-                    "goal scope does not exist for child ticket",
-                ));
-            }
-        }
+                let goal_scope = lock_and_load_goal_policy_scope(
+                    &mut tx,
+                    &ticket.org_id,
+                    &ticket.project_id,
+                    &ticket.goal_id,
+                )
+                .await?;
+
+                if let Some(parent_scope) = parent_subtask_scope_to_materialize {
+                    parent_scope
+                        .scope()
+                        .validate_narrowing(&goal_scope)
+                        .map_err(|_| {
+                            WorkerError::ScopeViolation(
+                                "parent subtask scope widens beyond authoritative goal scope",
+                            )
+                        })?;
+                }
+                if let Some(child_scope) = child_subtask_scope {
+                    child_scope
+                        .scope()
+                        .validate_narrowing(&goal_scope)
+                        .map_err(|_| {
+                            WorkerError::ScopeViolation(
+                                "child ticket scope widens beyond authoritative goal scope",
+                            )
+                        })?;
+                }
+                Some(goal_scope)
+            } else {
+                None
+            };
 
         // Insert child ticket inside the same transaction as its scope rows.
         sqlx::query(
@@ -579,6 +672,15 @@ impl WorkerBackend for PostgresWorkerBackend {
                 .ok_or(WorkerError::Internal)?;
             let authoritative_parent_scope =
                 lock_and_load_subtask_policy_scope(&mut tx, &ticket.org_id, parent_id).await?;
+            if let Some(ref goal_scope) = authoritative_goal_scope {
+                authoritative_parent_scope
+                    .validate_narrowing(goal_scope)
+                    .map_err(|_| {
+                        WorkerError::ScopeViolation(
+                            "authoritative parent subtask scope widens beyond goal scope",
+                        )
+                    })?;
+            }
             child_scope
                 .scope()
                 .validate_narrowing(&authoritative_parent_scope)
@@ -866,6 +968,46 @@ async fn insert_subtask_scope_environments(
     Ok(())
 }
 
+async fn lock_and_load_goal_policy_scope(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    project_id: &ProjectId,
+    goal_id: &GoalId,
+) -> Result<PolicyScope, WorkerError> {
+    let row = sqlx::query(
+        r#"
+        SELECT allowed_repositories, allowed_actions
+        FROM goal_scopes
+        WHERE org_id = $1 AND project_id = $2 AND goal_id = $3
+        FOR SHARE
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(project_id.as_str())
+    .bind(goal_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| map_db_error(DbError::from(err)))?
+    .ok_or(WorkerError::ScopeViolation(
+        "goal scope does not exist for child ticket",
+    ))?;
+
+    let env_rows = sqlx::query(
+        r#"
+        SELECT environment_name, environment_tier
+        FROM goal_scope_environments
+        WHERE goal_id = $1
+        ORDER BY environment_name ASC
+        "#,
+    )
+    .bind(goal_id.as_str())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| map_db_error(DbError::from(err)))?;
+
+    decode_policy_scope(&row, &env_rows)
+}
+
 async fn lock_and_load_subtask_policy_scope(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &OrgId,
@@ -901,6 +1043,13 @@ async fn lock_and_load_subtask_policy_scope(
     .await
     .map_err(|err| map_db_error(DbError::from(err)))?;
 
+    decode_policy_scope(&row, &env_rows)
+}
+
+fn decode_policy_scope(
+    row: &sqlx::postgres::PgRow,
+    env_rows: &[sqlx::postgres::PgRow],
+) -> Result<PolicyScope, WorkerError> {
     let raw_repos: Vec<String> = row
         .try_get("allowed_repositories")
         .map_err(|err| map_db_error(DbError::from(err)))?;
@@ -1025,4 +1174,53 @@ async fn hydrate_review_gate_in_tx(
     }
 
     Ok(gate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_elapsed_cache_evicts_expired_and_enforces_capacity() {
+        let mut cache = ReportedElapsedCache::default();
+        let org = OrgId::new("org_cache").expect("valid org id");
+        let e1 = ExecutionId::new("exe_1").expect("valid exec id");
+        let e2 = ExecutionId::new("exe_2").expect("valid exec id");
+        let e3 = ExecutionId::new("exe_3").expect("valid exec id");
+
+        let base = Utc::now();
+        let stale = base - chrono::Duration::seconds(REPORTED_ELAPSED_TTL_SECS + 10);
+
+        cache.record_delta(org.clone(), e1.clone(), 15, stale, 2);
+        cache.record_delta(org.clone(), e2.clone(), 20, base, 2);
+        assert_eq!(cache.get(&org, &e1), 15);
+        assert_eq!(cache.get(&org, &e2), 20);
+
+        // Capacity reached: inserting e3 prunes stale e1 while preserving active e2.
+        cache.record_delta(
+            org.clone(),
+            e3.clone(),
+            30,
+            base + chrono::Duration::seconds(5),
+            2,
+        );
+        assert_eq!(cache.get(&org, &e1), 0);
+        assert_eq!(cache.get(&org, &e2), 20);
+        assert_eq!(cache.get(&org, &e3), 30);
+
+        // Inserting e1 again when all entries are fresh evicts the oldest active entry (e2).
+        cache.record_delta(
+            org.clone(),
+            e1.clone(),
+            5,
+            base + chrono::Duration::seconds(10),
+            2,
+        );
+        assert_eq!(cache.get(&org, &e2), 0);
+        assert_eq!(cache.get(&org, &e3), 30);
+        assert_eq!(cache.get(&org, &e1), 5);
+
+        cache.remove(&org, &e1);
+        assert_eq!(cache.get(&org, &e1), 0);
+    }
 }
