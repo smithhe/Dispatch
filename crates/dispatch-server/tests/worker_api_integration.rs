@@ -512,6 +512,53 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     assert_eq!(body["goal_usage"]["active_secs"], 120);
     assert_eq!(body["directives"]["should_stop"], false);
 
+    // Heartbeat with an idempotency_key records delta once and ignores duplicate replays.
+    let (status, first) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "Idempotent heartbeat",
+            "elapsed_secs_delta": 25,
+            "idempotency_key": "hb-req-001"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["goal_usage"]["active_secs"], 145);
+
+    let (status, replay) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "Idempotent heartbeat retry",
+            "elapsed_secs_delta": 25,
+            "idempotency_key": "hb-req-001"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["goal_usage"]["active_secs"], 145);
+    assert_eq!(replay["directives"]["should_stop"], false);
+
+    // Invalid idempotency_key (blank / whitespace) rejected with 400.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "Bad idempotency key",
+            "elapsed_secs_delta": 5,
+            "idempotency_key": "bad key with spaces"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // Stop Ticket is observed immediately on next heartbeat.
     h.backend
         .set_ticket_stop(
@@ -533,7 +580,7 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["goal_usage"]["active_secs"], 150);
+    assert_eq!(body["goal_usage"]["active_secs"], 175);
     assert_eq!(body["directives"]["should_stop"], true);
     assert_eq!(body["directives"]["stop_scope"], "ticket");
     assert_eq!(

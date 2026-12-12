@@ -789,6 +789,11 @@ export interface components {
              */
             elapsed_secs_delta: number;
             execution_id?: components["schemas"]["ExecutionId"] | null;
+            /**
+             * @description Optional client-supplied idempotency key to deduplicate retried heartbeats without
+             *     double-counting `elapsed_secs_delta`.
+             */
+            idempotency_key?: string | null;
             /** @description Human-readable progress note recorded with the heartbeat. */
             note: string;
             /**

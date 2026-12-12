@@ -23,6 +23,7 @@ pub(crate) const MAX_PROMPT_LEN: usize = 8_192;
 pub(crate) const MAX_LABEL_LEN: usize = 256;
 pub(crate) const MAX_BRANCH_LEN: usize = 256;
 pub(crate) const MAX_PR_URL_LEN: usize = 2_048;
+pub(crate) const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 pub(crate) const MAX_OPTIONS_COUNT: usize = 20;
 pub(crate) const MAX_ELAPSED_DELTA_SECS: i64 = 86_400;
 pub(crate) const MAX_TICKET_ANCESTRY_DEPTH: usize = 64;
@@ -319,6 +320,19 @@ pub(crate) fn validate_non_empty_bounded<'a>(
         return Err(WorkerError::BadRequest(err_msg));
     }
     Ok(trimmed)
+}
+
+pub(crate) fn validate_idempotency_key(raw: &str) -> Result<String, WorkerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(WorkerError::BadRequest(
+            "idempotency_key must be 1..=128 non-whitespace printable characters",
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub(crate) fn validate_branch_name(raw: &str) -> Result<String, WorkerError> {

@@ -31,6 +31,7 @@ pub struct WorkerProgressEntry {
     pub note: String,
     pub elapsed_secs_delta: i64,
     pub percent_complete: Option<u8>,
+    pub idempotency_key: Option<String>,
     pub recorded_at: DateTime<Utc>,
 }
 

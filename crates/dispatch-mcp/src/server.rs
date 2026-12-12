@@ -110,6 +110,7 @@ impl DispatchMcpServer {
             elapsed_secs_delta: params.elapsed_secs_delta,
             execution_id: params.execution_id.as_deref(),
             percent_complete: params.percent_complete,
+            idempotency_key: params.idempotency_key.as_deref(),
         };
         let response = self
             .client
@@ -401,5 +402,19 @@ mod tests {
                 "tool `{name}` schema must enforce additionalProperties: false: {schema}"
             );
         }
+    }
+
+    #[test]
+    fn map_client_error_marks_502_server_error_retryable() {
+        let err = map_client_error(WorkerClientError::Api {
+            status: 502,
+            code: "server_error".to_string(),
+            message: "dispatch-server encountered an internal error".to_string(),
+        });
+        assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let data = err.data.expect("structured error metadata");
+        assert_eq!(data["http_status"], 502);
+        assert_eq!(data["code"], "server_error");
+        assert_eq!(data["retryable"], true);
     }
 }

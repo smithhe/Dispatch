@@ -35,6 +35,10 @@ pub struct ReportProgressParams {
     /// Optional completion percentage in `0..=100`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent_complete: Option<u8>,
+    /// Optional client-supplied idempotency key to deduplicate retried heartbeats without
+    /// double-counting `elapsed_secs_delta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Input parameters for `dispatch_ask_question`.
@@ -172,6 +176,8 @@ pub(crate) struct ProgressBody<'a> {
     pub execution_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub percent_complete: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<&'a str>,
 }
 
 /// Request payload serialized to `POST /api/v1/worker/tasks/{ticket_id}/questions`.

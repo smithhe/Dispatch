@@ -1,7 +1,7 @@
 //! PostgreSQL-backed [`WorkerBackend`] wired to existing SQLx repositories with atomic
 //! multi-table transactions.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,12 +31,74 @@ use super::backend::{
 /// [`ReportedElapsedCache`] against PostgreSQL `execution_runs`.
 const REPORTED_ELAPSED_PRUNE_THRESHOLD: usize = 4_096;
 
-/// In-process cache tracking cumulative worker-reported elapsed seconds per active execution so
-/// execution guardrails stay aligned with [`super::InMemoryWorkerBackend`] without growing
-/// unboundedly as executions complete and without ever evicting live active executions.
+/// Maximum number of recent progress `idempotency_key` values retained per active execution.
+const MAX_IDEMPOTENCY_KEYS_PER_EXECUTION: usize = 256;
+
+/// Maximum number of recent progress `idempotency_key` values retained for ticket-only heartbeats
+/// (when no `execution_id` is active).
+const MAX_TICKET_IDEMPOTENCY_KEYS: usize = 1_024;
+
+#[derive(Debug)]
+struct BoundedKeyRing<K> {
+    set: HashSet<K>,
+    order: VecDeque<K>,
+}
+
+impl<K> Default for BoundedKeyRing<K> {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedKeyRing<K> {
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    /// Inserts `key` if absent, returning `true` when newly inserted or `false` on duplicate.
+    fn insert(&mut self, key: K, max_len: usize) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        if max_len == 0 {
+            return true;
+        }
+        while self.order.len() >= max_len {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+
+    fn remove(&mut self, key: &K) {
+        if self.set.remove(key)
+            && let Some(pos) = self.order.iter().position(|existing| existing == key)
+        {
+            self.order.remove(pos);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ExecutionProgressState {
+    elapsed_secs: i64,
+    idempotency_keys: BoundedKeyRing<String>,
+}
+
+/// In-process cache tracking cumulative worker-reported elapsed seconds and bounded heartbeat
+/// `idempotency_key` deduplication sets per active execution so execution guardrails stay aligned
+/// with [`super::InMemoryWorkerBackend`] without growing unboundedly as executions complete and
+/// without ever evicting live active executions.
 #[derive(Debug)]
 struct ReportedElapsedCache {
-    entries: HashMap<(OrgId, ExecutionId), i64>,
+    entries: HashMap<(OrgId, ExecutionId), ExecutionProgressState>,
+    ticket_idempotency_keys: BoundedKeyRing<(OrgId, TicketId, String)>,
     next_prune_at: usize,
 }
 
@@ -44,6 +106,7 @@ impl Default for ReportedElapsedCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            ticket_idempotency_keys: BoundedKeyRing::default(),
             next_prune_at: REPORTED_ELAPSED_PRUNE_THRESHOLD,
         }
     }
@@ -53,12 +116,63 @@ impl ReportedElapsedCache {
     fn get(&self, org_id: &OrgId, execution_id: &ExecutionId) -> i64 {
         self.entries
             .get(&(org_id.clone(), execution_id.clone()))
-            .copied()
+            .map(|state| state.elapsed_secs)
             .unwrap_or(0)
     }
 
     fn remove(&mut self, org_id: &OrgId, execution_id: &ExecutionId) {
         self.entries.remove(&(org_id.clone(), execution_id.clone()));
+    }
+
+    /// Reserves an optional heartbeat `idempotency_key` prior to mutating PostgreSQL.
+    /// Returns `false` if the key was already recorded (duplicate replay).
+    fn reserve_idempotency_key(
+        &mut self,
+        org_id: &OrgId,
+        execution_id: Option<&ExecutionId>,
+        ticket_id: &TicketId,
+        key: &str,
+    ) -> bool {
+        if let Some(exec_id) = execution_id {
+            let state = self
+                .entries
+                .entry((org_id.clone(), exec_id.clone()))
+                .or_default();
+            state
+                .idempotency_keys
+                .insert(key.to_string(), MAX_IDEMPOTENCY_KEYS_PER_EXECUTION)
+        } else {
+            self.ticket_idempotency_keys.insert(
+                (org_id.clone(), ticket_id.clone(), key.to_string()),
+                MAX_TICKET_IDEMPOTENCY_KEYS,
+            )
+        }
+    }
+
+    /// Releases a previously reserved `idempotency_key` if the PostgreSQL transaction failed
+    /// before commit so a subsequent retry is not suppressed.
+    fn rollback_idempotency_key(
+        &mut self,
+        org_id: &OrgId,
+        execution_id: Option<&ExecutionId>,
+        ticket_id: &TicketId,
+        key: &str,
+    ) {
+        if let Some(exec_id) = execution_id {
+            let entry_key = (org_id.clone(), exec_id.clone());
+            if let Some(state) = self.entries.get_mut(&entry_key) {
+                state.idempotency_keys.remove(&key.to_string());
+                if state.elapsed_secs == 0 && state.idempotency_keys.is_empty() {
+                    self.entries.remove(&entry_key);
+                }
+            }
+        } else {
+            self.ticket_idempotency_keys.remove(&(
+                org_id.clone(),
+                ticket_id.clone(),
+                key.to_string(),
+            ));
+        }
     }
 
     fn record_delta(
@@ -68,11 +182,10 @@ impl ReportedElapsedCache {
         delta_secs: i64,
         prune_threshold: usize,
     ) -> Option<Vec<(OrgId, ExecutionId)>> {
-        if delta_secs <= 0 {
-            return None;
+        if delta_secs > 0 {
+            let state = self.entries.entry((org_id, execution_id)).or_default();
+            state.elapsed_secs = state.elapsed_secs.saturating_add(delta_secs);
         }
-        let counter = self.entries.entry((org_id, execution_id)).or_insert(0);
-        *counter = counter.saturating_add(delta_secs);
         if self.entries.len() >= self.next_prune_at {
             // Bump threshold temporarily while a DB sweep is in flight so concurrent heartbeats
             // do not stampede PostgreSQL with duplicate prune queries.
@@ -377,78 +490,139 @@ impl WorkerBackend for PostgresWorkerBackend {
         goal_id: &GoalId,
         entry: WorkerProgressEntry,
     ) -> Result<GoalUsage, WorkerError> {
-        let mut tx = self
-            .repos
-            .pool()
-            .begin()
-            .await
-            .map_err(|err| map_db_error(DbError::from(err)))?;
+        if let Some(ref idempotency_key) = entry.idempotency_key {
+            let is_new = self.reported_elapsed.write().await.reserve_idempotency_key(
+                org_id,
+                entry.execution_id.as_ref(),
+                &entry.ticket_id,
+                idempotency_key,
+            );
+            if !is_new {
+                let row = sqlx::query(
+                    r#"
+                    SELECT active_secs, attempts, review_rounds
+                    FROM goals
+                    WHERE org_id = $1 AND id = $2
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(goal_id.as_str())
+                .fetch_optional(self.repos.pool())
+                .await
+                .map_err(|err| map_db_error(DbError::from(err)))?
+                .ok_or(WorkerError::NotFound)?;
 
-        let mut execution_still_active = false;
-        if let Some(ref execution_id) = entry.execution_id {
-            let outcome_row = sqlx::query(
-                r#"
-                UPDATE execution_runs
-                SET updated_at = $3
-                WHERE org_id = $1 AND id = $2
-                RETURNING outcome
-                "#,
-            )
-            .bind(org_id.as_str())
-            .bind(execution_id.as_str())
-            .bind(entry.recorded_at)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| map_db_error(map_write_error(err)))?;
-            if let Some(row) = outcome_row {
-                let outcome: String = row
-                    .try_get("outcome")
-                    .map_err(|err| map_db_error(DbError::from(err)))?;
-                execution_still_active =
-                    matches!(outcome.as_str(), "running" | "cancelling" | "unknown_hold");
+                return Ok(GoalUsage {
+                    active_secs: row
+                        .try_get("active_secs")
+                        .map_err(|err| map_db_error(DbError::from(err)))?,
+                    attempts: row
+                        .try_get("attempts")
+                        .map_err(|err| map_db_error(DbError::from(err)))?,
+                    review_rounds: row
+                        .try_get("review_rounds")
+                        .map_err(|err| map_db_error(DbError::from(err)))?,
+                });
             }
         }
 
-        let row = sqlx::query(
-            r#"
-            UPDATE goals
-            SET
-                active_secs = active_secs + $3,
-                updated_at = NOW()
-            WHERE org_id = $1 AND id = $2
-            RETURNING active_secs, attempts, review_rounds
-            "#,
-        )
-        .bind(org_id.as_str())
-        .bind(goal_id.as_str())
-        .bind(entry.elapsed_secs_delta)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|err| map_db_error(map_write_error(err)))?
-        .ok_or(WorkerError::NotFound)?;
+        let tx_result: Result<(GoalUsage, bool), WorkerError> = async {
+            let mut tx = self
+                .repos
+                .pool()
+                .begin()
+                .await
+                .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        let usage = GoalUsage {
-            active_secs: row
-                .try_get("active_secs")
-                .map_err(|err| map_db_error(DbError::from(err)))?,
-            attempts: row
-                .try_get("attempts")
-                .map_err(|err| map_db_error(DbError::from(err)))?,
-            review_rounds: row
-                .try_get("review_rounds")
-                .map_err(|err| map_db_error(DbError::from(err)))?,
-        };
-
-        tx.commit()
+            // Lock and update `goals` BEFORE `execution_runs` to match the global
+            // `goals -> tickets -> execution_runs` lock hierarchy in `WorkRepository`
+            // (`set_goal_stop` / `set_ticket_stop`) and prevent AB-BA deadlocks (`40P01`).
+            let row = sqlx::query(
+                r#"
+                UPDATE goals
+                SET
+                    active_secs = active_secs + $3,
+                    updated_at = NOW()
+                WHERE org_id = $1 AND id = $2
+                RETURNING active_secs, attempts, review_rounds
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(goal_id.as_str())
+            .bind(entry.elapsed_secs_delta)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(|err| map_db_error(DbError::from(err)))?;
+            .map_err(|err| map_db_error(map_write_error(err)))?
+            .ok_or(WorkerError::NotFound)?;
+
+            let usage = GoalUsage {
+                active_secs: row
+                    .try_get("active_secs")
+                    .map_err(|err| map_db_error(DbError::from(err)))?,
+                attempts: row
+                    .try_get("attempts")
+                    .map_err(|err| map_db_error(DbError::from(err)))?,
+                review_rounds: row
+                    .try_get("review_rounds")
+                    .map_err(|err| map_db_error(DbError::from(err)))?,
+            };
+
+            let mut execution_still_active = false;
+            if let Some(ref execution_id) = entry.execution_id {
+                let outcome_row = sqlx::query(
+                    r#"
+                    UPDATE execution_runs
+                    SET updated_at = $3
+                    WHERE org_id = $1 AND id = $2
+                    RETURNING outcome
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(execution_id.as_str())
+                .bind(entry.recorded_at)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| map_db_error(map_write_error(err)))?;
+                if let Some(row) = outcome_row {
+                    let outcome: String = row
+                        .try_get("outcome")
+                        .map_err(|err| map_db_error(DbError::from(err)))?;
+                    execution_still_active =
+                        matches!(outcome.as_str(), "running" | "cancelling" | "unknown_hold");
+                }
+            }
+
+            tx.commit()
+                .await
+                .map_err(|err| map_db_error(DbError::from(err)))?;
+            Ok((usage, execution_still_active))
+        }
+        .await;
+
+        let (usage, execution_still_active) = match tx_result {
+            Ok(result) => result,
+            Err(err) => {
+                if let Some(ref idempotency_key) = entry.idempotency_key {
+                    self.reported_elapsed
+                        .write()
+                        .await
+                        .rollback_idempotency_key(
+                            org_id,
+                            entry.execution_id.as_ref(),
+                            &entry.ticket_id,
+                            idempotency_key,
+                        );
+                }
+                return Err(err);
+            }
+        };
 
         let prune_candidates = if let Some(ref execution_id) = entry.execution_id {
             let mut guard = self.reported_elapsed.write().await;
             if !execution_still_active {
                 guard.remove(org_id, execution_id);
                 None
-            } else if entry.elapsed_secs_delta > 0 {
+            } else if entry.elapsed_secs_delta > 0 || entry.idempotency_key.is_some() {
                 guard.record_delta(
                     org_id.clone(),
                     execution_id.clone(),
@@ -863,7 +1037,7 @@ impl WorkerBackend for PostgresWorkerBackend {
         .map_err(|_| WorkerError::Internal)?;
         if &stored_org != org_id {
             return Err(WorkerError::Conflict(
-                "pull request is already registered in another organization",
+                "pull request review gate is unavailable or bound to a different ticket",
             ));
         }
         let ticket_id = owner_row
@@ -945,7 +1119,7 @@ impl WorkerBackend for PostgresWorkerBackend {
             .map_err(|err| map_db_error(DbError::from(err)))?;
         if stored_org != org_id.as_str() {
             return Err(WorkerError::Conflict(
-                "pull request is already registered in another organization",
+                "pull request review gate is unavailable or bound to a different ticket",
             ));
         }
         let stored_ticket: Option<String> = row
@@ -1267,13 +1441,26 @@ mod tests {
     fn reported_elapsed_cache_prunes_completed_without_evicting_active_or_concurrent_entries() {
         let mut cache = ReportedElapsedCache {
             entries: HashMap::new(),
+            ticket_idempotency_keys: BoundedKeyRing::default(),
             next_prune_at: 2,
         };
         let org_a = OrgId::new("org_a").expect("valid org id");
         let org_b = OrgId::new("org_b").expect("valid org id");
+        let ticket_a = TicketId::new("tkt_a").expect("valid ticket id");
         let live_hard_ceiling = ExecutionId::new("exe_live_ceiling").expect("valid exec id");
         let completed = ExecutionId::new("exe_completed").expect("valid exec id");
         let concurrent_new = ExecutionId::new("exe_concurrent_new").expect("valid exec id");
+
+        assert!(cache.reserve_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-1"));
+        assert!(!cache.reserve_idempotency_key(
+            &org_a,
+            Some(&live_hard_ceiling),
+            &ticket_a,
+            "hb-1"
+        ));
+        assert!(cache.reserve_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-2"));
+        cache.rollback_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-2");
+        assert!(cache.reserve_idempotency_key(&org_a, Some(&live_hard_ceiling), &ticket_a, "hb-2"));
 
         assert!(
             cache
@@ -1297,8 +1484,14 @@ mod tests {
 
         let removed = cache.prune_inactive(&checked, &active, 2);
         assert_eq!(removed, 1);
-        // Live run (even though untouched since hitting hard ceiling) is preserved.
+        // Live run (even though untouched since hitting hard ceiling) is preserved along with its keys.
         assert_eq!(cache.get(&org_a, &live_hard_ceiling), 7_500);
+        assert!(!cache.reserve_idempotency_key(
+            &org_a,
+            Some(&live_hard_ceiling),
+            &ticket_a,
+            "hb-1"
+        ));
         // Completed run from another org is reclaimed.
         assert_eq!(cache.get(&org_b, &completed), 0);
         // Concurrently inserted run not in the checked snapshot is preserved.

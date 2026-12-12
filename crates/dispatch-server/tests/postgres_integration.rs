@@ -3604,7 +3604,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         )
         .unwrap();
         repos.work().insert_execution_run(&done_exec).await.unwrap();
-        pg_worker_backend
+        let first_usage = pg_worker_backend
             .record_progress(
                 &org_a,
                 &goal_a,
@@ -3615,11 +3615,32 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
                     note: "active run progress".into(),
                     elapsed_secs_delta: 45,
                     percent_complete: Some(25),
+                    idempotency_key: Some("pg-hb-1".into()),
                     recorded_at: now,
                 },
             )
             .await
             .unwrap();
+        // Replaying the same (org_id, execution_id, idempotency_key) must not double-count
+        // `goals.active_secs` or `reported_elapsed_secs`.
+        let replay_usage = pg_worker_backend
+            .record_progress(
+                &org_a,
+                &goal_a,
+                WorkerProgressEntry {
+                    ticket_id: ticket_a.clone(),
+                    execution_id: Some(exec_a.clone()),
+                    agent_id: worker_a.clone(),
+                    note: "active run progress retry".into(),
+                    elapsed_secs_delta: 45,
+                    percent_complete: Some(25),
+                    idempotency_key: Some("pg-hb-1".into()),
+                    recorded_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_usage.active_secs, first_usage.active_secs);
         pg_worker_backend
             .record_progress(
                 &org_a,
@@ -3631,6 +3652,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
                     note: "run about to complete".into(),
                     elapsed_secs_delta: 30,
                     percent_complete: Some(100),
+                    idempotency_key: None,
                     recorded_at: now,
                 },
             )

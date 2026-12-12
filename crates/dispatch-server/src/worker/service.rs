@@ -150,6 +150,11 @@ impl WorkerService {
                 "percent_complete must be between 0 and 100",
             ));
         }
+        let idempotency_key = req
+            .idempotency_key
+            .as_deref()
+            .map(validate_idempotency_key)
+            .transpose()?;
 
         let (ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
@@ -169,6 +174,7 @@ impl WorkerService {
                     note: note.to_string(),
                     elapsed_secs_delta: req.elapsed_secs_delta,
                     percent_complete: req.percent_complete,
+                    idempotency_key,
                     recorded_at,
                 },
             )

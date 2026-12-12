@@ -217,6 +217,11 @@ pub struct WorkerProgressRequest {
     #[serde(default)]
     #[schema(minimum = 0, maximum = 100)]
     pub percent_complete: Option<u8>,
+    /// Optional client-supplied idempotency key to deduplicate retried heartbeats without
+    /// double-counting `elapsed_secs_delta`.
+    #[serde(default)]
+    #[schema(min_length = 1, max_length = 128)]
+    pub idempotency_key: Option<String>,
 }
 
 /// Response returned by `POST /api/v1/worker/tasks/{ticket_id}/progress`.

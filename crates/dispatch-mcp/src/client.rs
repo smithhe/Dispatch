@@ -7,7 +7,7 @@ use std::fmt;
 use std::time::Duration;
 
 use dispatch_core::TicketId;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -185,8 +185,8 @@ impl DispatchWorkerClient {
             .header(ACCEPT, "application/json");
 
         if authenticate {
-            let auth_value = Zeroizing::new(format!("Bearer {}", self.worker_token.as_str()));
-            req = req.header(AUTHORIZATION, auth_value.as_str());
+            let auth_header = build_authorization_header(self.worker_token.as_str())?;
+            req = req.header(AUTHORIZATION, auth_header);
         }
 
         if let Some(payload) = body {
@@ -205,6 +205,13 @@ impl DispatchWorkerClient {
         })?;
 
         let status = response.status();
+        if status.is_server_error() || status == StatusCode::UNAUTHORIZED {
+            // Short-circuit before reading the response body so oversized proxy 5xx pages remain
+            // retryable `Api` errors instead of becoming non-retryable `ResponseTooLarge`, and 401
+            // never buffers unused payloads.
+            return Err(self.build_api_error(status, &[]));
+        }
+
         let bytes = read_bounded_response(&mut response, MAX_RESPONSE_BYTES).await?;
 
         if status.is_success() {
@@ -275,6 +282,14 @@ impl DispatchWorkerClient {
     }
 }
 
+fn build_authorization_header(worker_token: &str) -> Result<HeaderValue, WorkerClientError> {
+    let auth_value = Zeroizing::new(format!("Bearer {worker_token}"));
+    let mut header_value =
+        HeaderValue::from_str(auth_value.as_str()).map_err(|_| WorkerClientError::ClientBuild)?;
+    header_value.set_sensitive(true);
+    Ok(header_value)
+}
+
 fn validate_ticket_id(raw: &str) -> Result<TicketId, WorkerClientError> {
     TicketId::new(raw).map_err(|_| WorkerClientError::InvalidTicketId)
 }
@@ -333,5 +348,61 @@ mod tests {
         assert!(!scrubbed.contains("one_123"));
         assert!(!scrubbed.contains("two_456"));
         assert!(!scrubbed.contains("primary_secret"));
+    }
+
+    #[test]
+    fn authorization_header_is_marked_sensitive_and_redacts_debug() {
+        let secret = "dsp_wrk_sensitive_header_secret_42";
+        let header = build_authorization_header(secret).expect("valid auth header");
+        assert!(header.is_sensitive());
+        let debug = format!("{header:?}");
+        assert!(!debug.contains(secret));
+        assert!(!debug.contains("dsp_wrk_"));
+    }
+
+    #[tokio::test]
+    async fn oversized_502_proxy_response_short_circuits_as_retryable_server_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            // Advertise and stream a 3 MiB 502 Bad Gateway page (larger than MAX_RESPONSE_BYTES).
+            let oversized_len = MAX_RESPONSE_BYTES + 1024 * 1024;
+            let header = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let chunk = vec![b'X'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < oversized_len {
+                let to_send = (oversized_len - sent).min(chunk.len());
+                if socket.write_all(&chunk[..to_send]).await.is_err() {
+                    break;
+                }
+                sent += to_send;
+            }
+        });
+
+        let cfg = McpConfig::new(format!("http://{addr}"), "dsp_wrk_test_token").unwrap();
+        let client = DispatchWorkerClient::from_config(&cfg).unwrap();
+        let err = client
+            .worker_me()
+            .await
+            .expect_err("502 should return Api server_error");
+        match err {
+            WorkerClientError::Api { status, code, .. } => {
+                assert_eq!(status, 502);
+                assert_eq!(code, "server_error");
+            }
+            other => panic!("expected WorkerClientError::Api 502 server_error, got: {other:?}"),
+        }
+
+        let _ = server_task.await;
     }
 }

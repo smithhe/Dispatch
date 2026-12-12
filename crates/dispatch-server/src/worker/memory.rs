@@ -1,6 +1,6 @@
 //! In-memory [`WorkerBackend`] implementation for local development and integration tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use async_trait::async_trait;
@@ -37,6 +37,7 @@ struct MemoryState {
     decision_cards: HashMap<(OrgId, DecisionCardId), DecisionCard>,
     pending_questions: HashMap<(OrgId, String), PendingQuestionRecord>,
     progress_entries: Vec<WorkerProgressEntry>,
+    progress_idempotency_keys: HashSet<(OrgId, Option<ExecutionId>, TicketId, String)>,
     artifacts: HashMap<(OrgId, String), ArtifactReference>,
     review_gates: HashMap<(RepoIdentifier, i64), (OrgId, Option<TicketId>, ReviewGate)>,
 }
@@ -442,6 +443,20 @@ impl WorkerBackend for InMemoryWorkerBackend {
         entry: WorkerProgressEntry,
     ) -> Result<GoalUsage, WorkerError> {
         let mut guard = self.inner.write().await;
+        if let Some(ref key) = entry.idempotency_key {
+            let dedupe_key = (
+                org_id.clone(),
+                entry.execution_id.clone(),
+                entry.ticket_id.clone(),
+                key.clone(),
+            );
+            if guard.progress_idempotency_keys.contains(&dedupe_key) {
+                let Some(goal) = guard.goals.get(&(org_id.clone(), goal_id.clone())) else {
+                    return Err(WorkerError::NotFound);
+                };
+                return Ok(goal.usage);
+            }
+        }
         let Some(goal) = guard.goals.get_mut(&(org_id.clone(), goal_id.clone())) else {
             return Err(WorkerError::NotFound);
         };
@@ -463,6 +478,14 @@ impl WorkerBackend for InMemoryWorkerBackend {
             snap.reported_elapsed_secs = snap
                 .reported_elapsed_secs
                 .saturating_add(entry.elapsed_secs_delta);
+        }
+        if let Some(ref key) = entry.idempotency_key {
+            guard.progress_idempotency_keys.insert((
+                org_id.clone(),
+                entry.execution_id.clone(),
+                entry.ticket_id.clone(),
+                key.clone(),
+            ));
         }
         guard.progress_entries.push(entry);
         Ok(updated_usage)
@@ -611,7 +634,7 @@ impl WorkerBackend for InMemoryWorkerBackend {
         };
         if gate_org != org_id {
             return Err(WorkerError::Conflict(
-                "pull request is already registered in another organization",
+                "pull request review gate is unavailable or bound to a different ticket",
             ));
         }
         Ok(Some(StoredReviewGate {
@@ -651,7 +674,7 @@ impl WorkerBackend for InMemoryWorkerBackend {
         };
         if gate_org != org_id {
             return Err(WorkerError::Conflict(
-                "pull request is registered in another organization",
+                "pull request review gate is unavailable or bound to a different ticket",
             ));
         }
         if bound_ticket.as_ref() != Some(ticket_id) {
