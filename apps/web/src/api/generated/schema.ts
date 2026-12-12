@@ -209,6 +209,146 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/worker/tasks/{ticket_id}/artifacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/worker/tasks/{ticket_id}/artifacts` — accepts a bounded worker artifact payload,
+         *     runs it strictly through server-side secret redaction and object storage, and persists metadata.
+         */
+        post: operations["upload_artifact"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/tasks/{ticket_id}/child-tickets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/worker/tasks/{ticket_id}/child-tickets` — creates a bounded child ticket under
+         *     the same organization, project, and goal while enforcing monotonic scope attenuation.
+         */
+        post: operations["create_child_ticket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/tasks/{ticket_id}/consultations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/worker/tasks/{ticket_id}/consultations` — validates an addressable target agent
+         *     in the organization roster and records a structured consultation request.
+         */
+        post: operations["consult_agent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/tasks/{ticket_id}/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/worker/tasks/{ticket_id}/context` — returns ticket context, effective policy scope,
+         *     active execution metadata, current stop/hold directives, and pending questions.
+         */
+        get: operations["get_task_context"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/tasks/{ticket_id}/progress": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/worker/tasks/{ticket_id}/progress` — records a worker heartbeat, progress note,
+         *     and non-negative elapsed delta, returning immediate stop/hold/checkpoint directives.
+         */
+        post: operations["report_progress"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/tasks/{ticket_id}/pull-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/worker/tasks/{ticket_id}/pull-requests` — validates repository policy scope and
+         *     creates or advances the ticket's SHA-bound pull-request review gate.
+         */
+        post: operations["report_pull_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/worker/tasks/{ticket_id}/questions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/worker/tasks/{ticket_id}/questions` — opens a pending clarification question and
+         *     Decision Inbox card bound to the ticket and worker agent.
+         */
+        post: operations["ask_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -230,14 +370,28 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description Canonical action types governed by project policy scopes and agent permissions.
+         * @enum {string}
+         */
+        ActionType: "read_repo" | "create_branch" | "push_code" | "open_pull_request" | "comment_pull_request" | "merge_pull_request" | "run_tests" | "deploy_staging" | "deploy_production" | "modify_infrastructure" | "manage_tickets";
         /** @description Strongly typed persistent agent identifier. */
         AgentId: string;
+        /** @description Blocker metadata retained while a ticket occupies the dedicated `Blocked` column. */
+        BlockerState: {
+            next_action: string;
+            owner: string;
+            prior_stage: components["schemas"]["TicketStage"];
+            reason: string;
+        };
         /** @description Opaque handle referencing a stored credential; never contains raw secret material. */
         CredentialId: string;
         /** @description Session-bound CSRF token returned for browser cookie sessions. */
         CsrfTokenResponse: {
             csrf_token: string;
         };
+        /** @description Strongly typed Decision Inbox card identifier. */
+        DecisionCardId: string;
         /** @description Payload submitted by a native desktop or mobile client to exchange an OIDC authorization code. */
         DesktopExchangeRequest: {
             code: string;
@@ -267,6 +421,11 @@ export interface components {
             flow_verifier: string;
             state: string;
         };
+        /**
+         * @description Explicit operational tier of a [`TargetEnvironment`], replacing string-prefix heuristics.
+         * @enum {string}
+         */
+        EnvironmentTier: "development" | "staging" | "production";
         /** @description Standard secret-free JSON error payload returned by Dispatch API endpoints. */
         ErrorResponse: {
             /** @description Stable machine-readable error code (e.g. `unauthorized`, `csrf_rejected`, `bad_request`). */
@@ -296,6 +455,25 @@ export interface components {
              */
             stall_timeout_secs: number;
         };
+        /** @description Strongly typed execution run identifier. */
+        ExecutionId: string;
+        /**
+         * @description Honest execution outcome state; `Cancelling` and `UnknownHold` retain ownership locks
+         *     and never auto-replay until reconciled to a confirmed terminal outcome.
+         * @enum {string}
+         */
+        ExecutionOutcome: "running" | "cancelling" | "completed" | "failed" | "cancelled" | "unknown_hold";
+        /** @description Canonical lowercase hexadecimal Git commit SHA (40-char SHA-1 or 64-char SHA-256). */
+        GitCommitSha: string;
+        /** @description Result of evaluating cumulative goal usage against [`GoalGuardrails`]. */
+        GoalGuardrailStatus: {
+            /** @enum {string} */
+            status: "within_allowance";
+        } | {
+            reasons: components["schemas"]["GoalLimitExceeded"][];
+            /** @enum {string} */
+            status: "exceeded";
+        };
         /**
          * @description Goal-wide default allowances before pausing to the Decision Inbox.
          *
@@ -317,6 +495,34 @@ export interface components {
              * @description Maximum unsuccessful review-and-fix rounds before escalation (default: 3).
              */
             max_review_rounds: number;
+        };
+        /** @description Strongly typed goal identifier. */
+        GoalId: string;
+        /**
+         * @description Individual goal guardrail limit reached.
+         * @enum {string}
+         */
+        GoalLimitExceeded: "max_active_secs" | "max_attempts" | "max_review_rounds";
+        /**
+         * @description Policy scope derived for a goal under a [`ProjectPolicy`].
+         *
+         *     Invariant: a goal's scope must always belong to the same organization and project and be a
+         *     subset of (or equal to) its parent project's scope.
+         */
+        GoalScope: {
+            goal_id: components["schemas"]["GoalId"];
+            org_id: components["schemas"]["OrgId"];
+            project_id: components["schemas"]["ProjectId"];
+            scope: components["schemas"]["PolicyScope"];
+        };
+        /** @description Cumulative active usage recorded for a goal across all subtasks. */
+        GoalUsage: {
+            /** Format: int64 */
+            active_secs: number;
+            /** Format: int32 */
+            attempts: number;
+            /** Format: int32 */
+            review_rounds: number;
         };
         /** @description Liveness health check response payload. */
         HealthResponse: {
@@ -379,6 +585,22 @@ export interface components {
             session_id: string;
             subject: string;
         };
+        /**
+         * @description Policy scope boundary governing allowed repositories, target environments, and action types.
+         *
+         *     Invariant: every environment `name` inside `environments` maps to a single [`EnvironmentTier`]
+         *     (conflicting tiers for the same environment name are rejected at construction and
+         *     deserialization).
+         */
+        PolicyScope: {
+            actions: components["schemas"]["ActionType"][];
+            environments: components["schemas"]["TargetEnvironment"][];
+            repositories: components["schemas"]["RepoIdentifier"][];
+        };
+        /** @description Strongly typed project identifier. */
+        ProjectId: string;
+        /** @description Canonical lowercase `<owner>/<repo>` repository identifier. */
+        RepoIdentifier: string;
         /** @description Confirmation returned after revoking a worker bearer token. */
         RevokeWorkerTokenResponse: {
             revoked: boolean;
@@ -394,11 +616,146 @@ export interface components {
          * @enum {string}
          */
         SessionKind: "web_cookie" | "native_bearer";
+        /** @description Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals). */
+        Sha256Digest: string;
+        /**
+         * @description Scope of an operator stop request.
+         * @enum {string}
+         */
+        StopScope: "goal" | "ticket";
+        /**
+         * @description Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].
+         *
+         *     Invariant: decomposing work into subtasks preserves organization/project/goal binding and may
+         *     narrow or preserve scope, never widen it. Nested subtasks retain their full
+         *     `ancestor_ticket_ids` chain (ordered from immediate parent up to the top-level subtask). When
+         *     restoring persisted subtasks, callers should use [`Self::validate_restored`] /
+         *     [`Self::validate_chain`] with the authoritative persisted parent chain rather than trusting
+         *     `ancestor_ticket_ids` in isolation.
+         */
+        SubtaskScope: {
+            ancestor_ticket_ids: components["schemas"]["TicketId"][];
+            goal_id: components["schemas"]["GoalId"];
+            org_id: components["schemas"]["OrgId"];
+            project_id: components["schemas"]["ProjectId"];
+            scope: components["schemas"]["PolicyScope"];
+            ticket_id: components["schemas"]["TicketId"];
+        };
+        /** @description Canonical lowercase target environment name paired with an explicit [`EnvironmentTier`]. */
+        TargetEnvironment: {
+            name: string;
+            tier: components["schemas"]["EnvironmentTier"];
+        };
+        /** @description Strongly typed ticket or subtask identifier. */
+        TicketId: string;
+        /**
+         * @description Distinguishes code-delivering tickets (which require merged PR + verification) from
+         *     non-code tickets (which require verification without requiring a merged PR).
+         * @enum {string}
+         */
+        TicketKind: "code" | "non_code";
         /**
          * @description Canonical 6-column workflow stages synchronized with per-team issue tracker states.
          * @enum {string}
          */
         TicketStage: "backlog" | "ready" | "in_progress" | "blocked" | "in_review" | "done";
+        /**
+         * @description Artifact retention category accepted from workers.
+         * @enum {string}
+         */
+        WorkerArtifactCategory: "evidence" | "verbose_log";
+        /**
+         * @description Encoding of `WorkerUploadArtifactRequest::body`.
+         * @enum {string}
+         */
+        WorkerArtifactEncoding: "utf8" | "base64";
+        /**
+         * @description OpenAPI-friendly mirror of [`ArtifactRetentionClass`].
+         * @enum {string}
+         */
+        WorkerArtifactRetentionClass: "indefinite_evidence" | "verbose_log";
+        /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/questions`. */
+        WorkerAskQuestionRequest: {
+            execution_id?: components["schemas"]["ExecutionId"] | null;
+            /** @description Optional suggested answer choices. */
+            options?: string[];
+            /** @description Clarification question presented in the Decision Inbox. */
+            question: string;
+            /** @description Optional concise title for the Decision Inbox card. */
+            title?: string | null;
+        };
+        /** @description Response returned by `POST /api/v1/worker/tasks/{ticket_id}/questions`. */
+        WorkerAskQuestionResponse: {
+            /** Format: date-time */
+            created_at: string;
+            decision_card_id: components["schemas"]["DecisionCardId"];
+            question_id: string;
+            status: components["schemas"]["WorkerPendingQuestionStatus"];
+            ticket_id: components["schemas"]["TicketId"];
+        };
+        /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/consultations`. */
+        WorkerConsultAgentRequest: {
+            /** @description Detailed context and question for the target agent. */
+            prompt: string;
+            /** @description Optional actions required for delegated consultation authorization checks. */
+            required_actions?: components["schemas"]["ActionType"][];
+            /** @description Target addressable agent within the caller's organization roster. */
+            target_agent_id: components["schemas"]["AgentId"];
+            /** @description Short subject describing the consultation request. */
+            topic: string;
+        };
+        /** @description Response returned by `POST /api/v1/worker/tasks/{ticket_id}/consultations`. */
+        WorkerConsultAgentResponse: {
+            consultation_id: string;
+            /** Format: date-time */
+            created_at: string;
+            decision_card_id: components["schemas"]["DecisionCardId"];
+            requester_agent_id: components["schemas"]["AgentId"];
+            status: components["schemas"]["WorkerPendingQuestionStatus"];
+            target_agent_id: components["schemas"]["AgentId"];
+            target_agent_name: string;
+            target_agent_role: string;
+            ticket_id: components["schemas"]["TicketId"];
+            topic: string;
+        };
+        /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`. */
+        WorkerCreateChildTicketRequest: {
+            assigned_agent_id?: components["schemas"]["AgentId"] | null;
+            description?: string;
+            kind?: components["schemas"]["TicketKind"];
+            scope?: components["schemas"]["PolicyScope"] | null;
+            title: string;
+        };
+        /** @description Response returned by `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`. */
+        WorkerCreateChildTicketResponse: {
+            effective_scope: components["schemas"]["PolicyScope"];
+            subtask_scope?: components["schemas"]["SubtaskScope"];
+            ticket: components["schemas"]["WorkerTicketSummary"];
+        };
+        /** @description Current stop, hold, and guardrail checkpoint directives observed by a worker. */
+        WorkerDirectives: {
+            goal_guardrail_status: components["schemas"]["GoalGuardrailStatus"];
+            hard_ceiling_reached: boolean;
+            hold_reason?: string;
+            /** @description True when the worker must stop immediately due to a stop control, hold, or hard ceiling. */
+            should_stop: boolean;
+            soft_checkpoint_reached: boolean;
+            stop_controls?: components["schemas"]["WorkerStopDirective"][];
+            stop_scope?: components["schemas"]["StopScope"];
+        };
+        /**
+         * @description OpenAPI-friendly mirror of [`GoalStatus`].
+         * @enum {string}
+         */
+        WorkerGoalStatus: "active" | "paused" | "completed" | "cancelled";
+        /** @description Summary of the parent goal returned in worker task context. */
+        WorkerGoalSummary: {
+            description: string;
+            id: components["schemas"]["GoalId"];
+            status: components["schemas"]["WorkerGoalStatus"];
+            title: string;
+            usage: components["schemas"]["GoalUsage"];
+        };
         /** @description Authenticated worker principal metadata returned by `/api/v1/worker/me`. */
         WorkerMeResponse: {
             agent_id: components["schemas"]["AgentId"];
@@ -407,6 +764,149 @@ export interface components {
             label?: string;
             org_id: components["schemas"]["OrgId"];
             token_id: components["schemas"]["CredentialId"];
+        };
+        /**
+         * @description OpenAPI-friendly mirror of [`PendingQuestionStatus`].
+         * @enum {string}
+         */
+        WorkerPendingQuestionStatus: "pending" | "answered" | "dismissed" | "expired";
+        /** @description Pending clarification question bound to a ticket. */
+        WorkerPendingQuestionSummary: {
+            asked_by?: components["schemas"]["AgentId"];
+            /** Format: date-time */
+            created_at: string;
+            decision_card_id?: components["schemas"]["DecisionCardId"];
+            id: string;
+            options?: string[];
+            question: string;
+            status: components["schemas"]["WorkerPendingQuestionStatus"];
+        };
+        /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/progress`. */
+        WorkerProgressRequest: {
+            /**
+             * Format: int64
+             * @description Non-negative elapsed active execution seconds since the previous report.
+             */
+            elapsed_secs_delta: number;
+            execution_id?: components["schemas"]["ExecutionId"] | null;
+            /** @description Human-readable progress note recorded with the heartbeat. */
+            note: string;
+            /**
+             * Format: int32
+             * @description Optional completion percentage estimate in `0..=100`.
+             */
+            percent_complete?: number | null;
+        };
+        /** @description Response returned by `POST /api/v1/worker/tasks/{ticket_id}/progress`. */
+        WorkerProgressResponse: {
+            directives: components["schemas"]["WorkerDirectives"];
+            execution_id?: components["schemas"]["ExecutionId"];
+            goal_usage: components["schemas"]["GoalUsage"];
+            /** Format: date-time */
+            recorded_at: string;
+            ticket_id: components["schemas"]["TicketId"];
+        };
+        /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`. */
+        WorkerReportPullRequestRequest: {
+            author?: string | null;
+            base_branch: string;
+            head_sha: components["schemas"]["GitCommitSha"];
+            /** Format: int64 */
+            pr_number: number;
+            pr_url: string;
+            repository: components["schemas"]["RepoIdentifier"];
+        };
+        /** @description Response returned by `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`. */
+        WorkerReportPullRequestResponse: {
+            active_approvals: number;
+            base_branch: string;
+            block_reasons?: string[];
+            created: boolean;
+            gate_status: components["schemas"]["WorkerReviewGateStatus"];
+            head_advanced: boolean;
+            /** Format: int64 */
+            head_generation: number;
+            head_sha: components["schemas"]["GitCommitSha"];
+            /** Format: int64 */
+            pr_number: number;
+            pr_url: string;
+            repository: components["schemas"]["RepoIdentifier"];
+            /** Format: int32 */
+            required_approvals: number;
+            ticket_id: components["schemas"]["TicketId"];
+        };
+        /**
+         * @description Review gate evaluation status returned after creating or advancing a PR gate.
+         * @enum {string}
+         */
+        WorkerReviewGateStatus: "ready_to_merge" | "blocked";
+        /** @description Active stop control directive applying to a goal, ticket, or ancestor ticket. */
+        WorkerStopDirective: {
+            reason: string;
+            scope: components["schemas"]["StopScope"];
+            target_id: string;
+        };
+        /** @description Response returned by `GET /api/v1/worker/tasks/{ticket_id}/context`. */
+        WorkerTaskContextResponse: {
+            active_execution_id?: components["schemas"]["ExecutionId"];
+            active_execution_outcome?: components["schemas"]["ExecutionOutcome"];
+            directives: components["schemas"]["WorkerDirectives"];
+            effective_scope: components["schemas"]["PolicyScope"];
+            execution_guardrails: components["schemas"]["ExecutionGuardrails"];
+            goal: components["schemas"]["WorkerGoalSummary"];
+            goal_guardrails: components["schemas"]["GoalGuardrails"];
+            goal_scope?: components["schemas"]["GoalScope"];
+            pending_questions?: components["schemas"]["WorkerPendingQuestionSummary"][];
+            subtask_scope?: components["schemas"]["SubtaskScope"];
+            ticket: components["schemas"]["WorkerTicketSummary"];
+        };
+        /** @description Summary of ticket metadata and workflow state returned to authorized workers. */
+        WorkerTicketSummary: {
+            assigned_agent_id?: components["schemas"]["AgentId"];
+            blocker?: components["schemas"]["BlockerState"];
+            /** Format: date-time */
+            created_at: string;
+            description: string;
+            goal_id: components["schemas"]["GoalId"];
+            id: components["schemas"]["TicketId"];
+            kind: components["schemas"]["TicketKind"];
+            linear_issue_id?: string;
+            org_id: components["schemas"]["OrgId"];
+            parent_ticket_id?: components["schemas"]["TicketId"];
+            prior_stage?: components["schemas"]["TicketStage"];
+            project_id: components["schemas"]["ProjectId"];
+            stage: components["schemas"]["TicketStage"];
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/artifacts`. */
+        WorkerUploadArtifactRequest: {
+            body: string;
+            category: components["schemas"]["WorkerArtifactCategory"];
+            content_type: string;
+            encoding?: components["schemas"]["WorkerArtifactEncoding"];
+            execution_id?: components["schemas"]["ExecutionId"] | null;
+            file_name: string;
+            label?: string | null;
+        };
+        /** @description Response returned by `POST /api/v1/worker/tasks/{ticket_id}/artifacts`. */
+        WorkerUploadArtifactResponse: {
+            artifact_id: string;
+            content_type: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at?: string;
+            kind: string;
+            object_key: string;
+            redacted_categories?: string[];
+            redaction_count: number;
+            retention_class: components["schemas"]["WorkerArtifactRetentionClass"];
+            sha256: components["schemas"]["Sha256Digest"];
+            /** Format: int64 */
+            size_bytes: number;
+            ticket_id: components["schemas"]["TicketId"];
         };
     };
     responses: never;
@@ -866,6 +1366,488 @@ export interface operations {
             };
             /** @description Worker bearer authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    upload_artifact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ticket identifier assigned to the authenticated worker */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerUploadArtifactRequest"];
+            };
+        };
+        responses: {
+            /** @description Redacted artifact stored and metadata persisted */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerUploadArtifactResponse"];
+                };
+            };
+            /** @description Invalid artifact payload, file name, or encoding */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker is not authorized for this ticket */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket not found within worker organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Artifact payload exceeds maximum allowed size */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported artifact content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Artifact storage backend unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_child_ticket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Parent ticket identifier assigned to the authenticated worker */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerCreateChildTicketRequest"];
+            };
+        };
+        responses: {
+            /** @description Bounded child ticket created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerCreateChildTicketResponse"];
+                };
+            };
+            /** @description Invalid child ticket payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Requested child scope widens beyond parent ceiling or assignee violates delegation rules */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Parent ticket not found within worker organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Goal or parent ticket is currently stopped */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    consult_agent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ticket identifier assigned to the authenticated worker */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerConsultAgentRequest"];
+            };
+        };
+        responses: {
+            /** @description Structured agent consultation recorded */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerConsultAgentResponse"];
+                };
+            };
+            /** @description Invalid consultation request payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Target agent is disabled, cross-org, or violates delegation rules */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket not found within worker organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_task_context: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ticket identifier assigned to the authenticated worker */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized worker task context */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerTaskContextResponse"];
+                };
+            };
+            /** @description Invalid ticket identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker is not authorized to access this ticket */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket not found within worker organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    report_progress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ticket identifier assigned to the authenticated worker */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerProgressRequest"];
+            };
+        };
+        responses: {
+            /** @description Progress recorded with current stop/hold/checkpoint directives */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerProgressResponse"];
+                };
+            };
+            /** @description Invalid progress payload or negative elapsed delta */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker is not authorized to update this ticket */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket not found within worker organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    report_pull_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ticket identifier assigned to the authenticated worker */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerReportPullRequestRequest"];
+            };
+        };
+        responses: {
+            /** @description Pull request review gate created or advanced */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerReportPullRequestResponse"];
+                };
+            };
+            /** @description Invalid pull request metadata, SHA, branch, or URL */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Repository or pull request action is outside policy scope */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket not found within worker organization */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Pull request is already registered to a different ticket or organization */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ask_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ticket identifier assigned to the authenticated worker */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerAskQuestionRequest"];
+            };
+        };
+        responses: {
+            /** @description Clarification question and decision card created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerAskQuestionResponse"];
+                };
+            };
+            /** @description Invalid clarification question payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker is not authorized for this ticket */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket not found within worker organization */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

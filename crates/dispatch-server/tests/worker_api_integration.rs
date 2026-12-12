@@ -1,0 +1,1021 @@
+//! End-to-end integration tests for authenticated `/api/v1/worker/tasks/{ticket_id}/*` endpoints.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use chrono::Utc;
+use dispatch_core::{
+    ActionType, Agent, AgentId, AgentStatus, BlockerState, ExecutionId, ExecutionOutcome,
+    ExecutionRecord, GitCommitSha, GoalId, GoalScope, GoalUsage, OrgId, Organization, PolicyScope,
+    ProjectId, ProjectPolicy, RepoIdentifier, RuntimeKind, ServerConfig, StopControl, StopScope,
+    SubtaskScope, TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage,
+    TicketWorkflow,
+};
+use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
+use dispatch_server::storage::{ArtifactStore, ArtifactStoreOptions};
+use dispatch_server::worker::InMemoryWorkerBackend;
+use dispatch_server::{AppState, build_router};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+struct TestHarness {
+    app: Router,
+    state: AppState,
+    backend: Arc<InMemoryWorkerBackend>,
+    artifacts: Arc<ArtifactStore>,
+    org_id: OrgId,
+    project_id: ProjectId,
+    goal_id: GoalId,
+    ticket_id: TicketId,
+    other_ticket_id: TicketId,
+    lead_id: AgentId,
+    worker_id: AgentId,
+    peer_id: AgentId,
+    disabled_id: AgentId,
+    other_org_agent_id: AgentId,
+    execution_id: ExecutionId,
+    worker_token: String,
+    lead_token: String,
+    peer_token: String,
+    other_org_token: String,
+}
+
+async fn setup_harness() -> TestHarness {
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("OBJECT_STORE_PREFIX".into(), "test-artifacts".into());
+    let config = ServerConfig::from_map(&env).expect("valid config");
+
+    let artifacts = Arc::new(
+        ArtifactStore::from_config_with_options(
+            &config.object_store,
+            ArtifactStoreOptions::default().with_extra_secrets(["synthetic-b2-secret-value-999"]),
+        )
+        .expect("in-memory artifact store"),
+    );
+    let backend = Arc::new(InMemoryWorkerBackend::new());
+
+    let org_id = OrgId::new("org_alpha").unwrap();
+    let other_org_id = OrgId::new("org_beta").unwrap();
+    let team_id = TeamId::new("team_core").unwrap();
+    let other_team_id = TeamId::new("team_beta").unwrap();
+    let project_id = ProjectId::new("proj_api").unwrap();
+    let goal_id = GoalId::new("goal_1").unwrap();
+    let ticket_id = TicketId::new("ticket_1").unwrap();
+    let other_ticket_id = TicketId::new("ticket_2").unwrap();
+    let lead_id = AgentId::new("agent_lead").unwrap();
+    let worker_id = AgentId::new("agent_worker").unwrap();
+    let peer_id = AgentId::new("agent_peer").unwrap();
+    let disabled_id = AgentId::new("agent_disabled").unwrap();
+    let other_org_agent_id = AgentId::new("agent_beta").unwrap();
+    let execution_id = ExecutionId::new("exec_1").unwrap();
+
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Alpha", "alpha").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_organization(Organization::new(other_org_id.clone(), "Beta", "beta").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(other_team_id.clone(), other_org_id.clone(), "Beta", "BETA").unwrap())
+        .await
+        .unwrap();
+
+    let lead = Agent::new(
+        lead_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "Lead Coordinator",
+        "coordinator",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_permissions([
+        ActionType::ReadRepo,
+        ActionType::OpenPullRequest,
+        ActionType::ManageTickets,
+    ]);
+
+    let worker = Agent::new(
+        worker_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "Primary Engineer",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_manager(lead_id.clone())
+    .unwrap()
+    .with_permissions([
+        ActionType::ReadRepo,
+        ActionType::PushCode,
+        ActionType::OpenPullRequest,
+        ActionType::RunTests,
+    ]);
+
+    let peer = Agent::new(
+        peer_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "Security Reviewer",
+        "reviewer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_manager(lead_id.clone())
+    .unwrap()
+    .with_permissions([ActionType::ReadRepo, ActionType::RunTests]);
+
+    let disabled = Agent::new(
+        disabled_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "Retired Bot",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_manager(lead_id.clone())
+    .unwrap()
+    .with_status(AgentStatus::Disabled);
+
+    let other_org_agent = Agent::new(
+        other_org_agent_id.clone(),
+        other_org_id.clone(),
+        other_team_id.clone(),
+        "Beta Engineer",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_permissions([ActionType::ReadRepo]);
+
+    backend.seed_agent(lead).await.unwrap();
+    backend.seed_agent(worker.clone()).await.unwrap();
+    backend.seed_agent(peer).await.unwrap();
+    backend.seed_agent(disabled).await.unwrap();
+    backend.seed_agent(other_org_agent).await.unwrap();
+
+    let allowed_repo = RepoIdentifier::parse("example-org/dispatch-demo").unwrap();
+    let project_scope = PolicyScope::new(
+        [allowed_repo.clone()],
+        [
+            TargetEnvironment::development(),
+            TargetEnvironment::staging(),
+        ],
+        [
+            ActionType::ReadRepo,
+            ActionType::CreateBranch,
+            ActionType::PushCode,
+            ActionType::OpenPullRequest,
+            ActionType::RunTests,
+        ],
+    )
+    .unwrap();
+    let project_policy =
+        ProjectPolicy::new(org_id.clone(), project_id.clone(), project_scope.clone());
+    backend.seed_project_policy(project_policy.clone()).await;
+
+    let now = Utc::now();
+    backend
+        .seed_goal(GoalRecord {
+            id: goal_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            title: "Ship worker API".to_string(),
+            description: "Implement authenticated worker API endpoints".to_string(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, project_scope).unwrap();
+    backend.seed_goal_scope(goal_scope.clone()).await;
+
+    let subtask_scope = SubtaskScope::derive(
+        ticket_id.clone(),
+        &goal_scope,
+        PolicyScope::new(
+            [allowed_repo],
+            [TargetEnvironment::development()],
+            [
+                ActionType::ReadRepo,
+                ActionType::PushCode,
+                ActionType::OpenPullRequest,
+                ActionType::RunTests,
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    backend.seed_subtask_scope(subtask_scope.clone()).await;
+
+    backend
+        .seed_ticket(TicketRecord {
+            id: ticket_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            goal_id: goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(worker_id.clone()),
+            linear_issue_id: None,
+            title: "Implement worker endpoints".to_string(),
+            description: "Build all seven worker HTTP handlers".to_string(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    backend
+        .seed_ticket(TicketRecord {
+            id: other_ticket_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            goal_id: goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(lead_id.clone()),
+            linear_issue_id: None,
+            title: "Lead-owned ticket".to_string(),
+            description: "Assigned to lead".to_string(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    let exec_record = ExecutionRecord::from_persisted(
+        execution_id.clone(),
+        org_id.clone(),
+        goal_id.clone(),
+        ticket_id.clone(),
+        Vec::new(),
+        worker_id.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    backend.seed_execution(exec_record, now).await;
+
+    let state = AppState::new(config)
+        .with_worker_backend(backend.clone())
+        .with_artifact_store(artifacts.clone());
+
+    let worker_token = state
+        .auth
+        .issue_worker_token(
+            org_id.clone(),
+            worker_id.clone(),
+            Some("worker".into()),
+            None,
+        )
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+    let lead_token = state
+        .auth
+        .issue_worker_token(org_id.clone(), lead_id.clone(), Some("lead".into()), None)
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+    let peer_token = state
+        .auth
+        .issue_worker_token(org_id.clone(), peer_id.clone(), Some("peer".into()), None)
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+    let other_org_token = state
+        .auth
+        .issue_worker_token(
+            other_org_id.clone(),
+            other_org_agent_id.clone(),
+            Some("beta".into()),
+            None,
+        )
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+
+    let app = build_router(state.clone()).expect("build router");
+
+    TestHarness {
+        app,
+        state,
+        backend,
+        artifacts,
+        org_id,
+        project_id,
+        goal_id,
+        ticket_id,
+        other_ticket_id,
+        lead_id,
+        worker_id,
+        peer_id,
+        disabled_id,
+        other_org_agent_id,
+        execution_id,
+        worker_token,
+        lead_token,
+        peer_token,
+        other_org_token,
+    }
+}
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = if let Some(payload) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let parsed: Value = serde_json::from_slice(&bytes).expect("valid json response");
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn context_endpoint_enforces_auth_isolation_and_returns_full_task_context() {
+    let h = setup_harness().await;
+    let uri = format!("/api/v1/worker/tasks/{}/context", h.ticket_id);
+
+    // Unauthenticated rejected with 401.
+    let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Cross-org worker gets 404 (never leaks ticket existence).
+    let (status, _) = send_json(&h.app, Method::GET, &uri, Some(&h.other_org_token), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Different agent in same org gets 403.
+    let (status, body) = send_json(&h.app, Method::GET, &uri, Some(&h.peer_token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "forbidden");
+
+    // Authorized worker gets full context.
+    let (status, body) = send_json(&h.app, Method::GET, &uri, Some(&h.worker_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ticket"]["id"], h.ticket_id.as_str());
+    assert_eq!(body["ticket"]["stage"], "in_progress");
+    assert_eq!(body["goal"]["id"], h.goal_id.as_str());
+    assert_eq!(body["active_execution_id"], h.execution_id.as_str());
+    assert_eq!(body["directives"]["should_stop"], false);
+    assert_eq!(
+        body["effective_scope"]["repositories"][0],
+        "example-org/dispatch-demo"
+    );
+
+    // Blocked ticket exposes prior_stage in context.
+    let blocked_ticket_id = TicketId::new("ticket_blocked").unwrap();
+    let now = Utc::now();
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: blocked_ticket_id.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            goal_id: h.goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.worker_id.clone()),
+            linear_issue_id: None,
+            title: "Blocked work".to_string(),
+            description: "Waiting on clarification".to_string(),
+            workflow: TicketWorkflow::new_blocked(BlockerState {
+                reason: "Need confirmation".to_string(),
+                owner: "operator".to_string(),
+                next_action: "Reply to question".to_string(),
+                prior_stage: TicketStage::InProgress,
+            })
+            .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let blocked_uri = format!("/api/v1/worker/tasks/{blocked_ticket_id}/context");
+    let (status, blocked_body) = send_json(
+        &h.app,
+        Method::GET,
+        &blocked_uri,
+        Some(&h.worker_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(blocked_body["ticket"]["stage"], "blocked");
+    assert_eq!(blocked_body["ticket"]["prior_stage"], "in_progress");
+
+    // Revoked worker token is rejected immediately.
+    let revoked_issued = h
+        .state
+        .auth
+        .issue_worker_token(h.org_id.clone(), h.worker_id.clone(), None, None)
+        .await
+        .unwrap();
+    let revoked_bearer = revoked_issued.bearer_token.expose().to_string();
+    assert!(
+        h.state
+            .auth
+            .revoke_worker_token(&revoked_issued.record.token_id)
+            .await
+            .unwrap()
+    );
+    let (status, _) = send_json(&h.app, Method::GET, &uri, Some(&revoked_bearer), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_directives() {
+    let h = setup_harness().await;
+    let uri = format!("/api/v1/worker/tasks/{}/progress", h.ticket_id);
+
+    // Negative elapsed delta is rejected.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "invalid negative",
+            "elapsed_secs_delta": -5
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Unknown field is rejected by deny_unknown_fields.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "working",
+            "elapsed_secs_delta": 10,
+            "extra_field": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Happy path increments goal active_secs.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "Ran unit tests",
+            "elapsed_secs_delta": 120,
+            "percent_complete": 45
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["goal_usage"]["active_secs"], 120);
+    assert_eq!(body["directives"]["should_stop"], false);
+
+    // Stop Ticket is observed immediately on next heartbeat.
+    h.backend
+        .set_ticket_stop(
+            h.org_id.clone(),
+            h.ticket_id.clone(),
+            StopControl::new(StopScope::Ticket, "Pause for review").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "Heartbeat after ticket stop",
+            "elapsed_secs_delta": 30
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["goal_usage"]["active_secs"], 150);
+    assert_eq!(body["directives"]["should_stop"], true);
+    assert_eq!(body["directives"]["stop_scope"], "ticket");
+    assert_eq!(
+        body["directives"]["stop_controls"][0]["reason"],
+        "Pause for review"
+    );
+
+    // Stop Goal escalates stop_scope to goal.
+    h.backend
+        .set_goal_stop(
+            h.org_id.clone(),
+            h.goal_id.clone(),
+            StopControl::new(StopScope::Goal, "Goal halted by operator").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "note": "Heartbeat after goal stop",
+            "elapsed_secs_delta": 0
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["directives"]["should_stop"], true);
+    assert_eq!(body["directives"]["stop_scope"], "goal");
+}
+
+#[tokio::test]
+async fn questions_and_consultations_enforce_roster_boundaries_and_delegation_rules() {
+    let h = setup_harness().await;
+
+    // Ask question binds to ticket + agent and shows up in /context.
+    let q_uri = format!("/api/v1/worker/tasks/{}/questions", h.ticket_id);
+    let (status, q_body) = send_json(
+        &h.app,
+        Method::POST,
+        &q_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "question": "Should we expose pagination cursor in v1?",
+            "options": ["Yes", "No"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(q_body["status"], "pending");
+
+    let ctx_uri = format!("/api/v1/worker/tasks/{}/context", h.ticket_id);
+    let (status, ctx_body) =
+        send_json(&h.app, Method::GET, &ctx_uri, Some(&h.worker_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ctx_body["pending_questions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ctx_body["pending_questions"][0]["id"],
+        q_body["question_id"]
+    );
+
+    // Consult same-team peer sharing a reporting manager succeeds.
+    let c_uri = format!("/api/v1/worker/tasks/{}/consultations", h.ticket_id);
+    let (status, c_body) = send_json(
+        &h.app,
+        Method::POST,
+        &c_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "target_agent_id": h.peer_id.as_str(),
+            "topic": "Review auth boundary",
+            "prompt": "Please verify Bearer extraction fails closed.",
+            "required_actions": ["read_repo"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(c_body["target_agent_id"], h.peer_id.as_str());
+    assert_eq!(c_body["target_agent_role"], "reviewer");
+
+    // Manager consulting subordinate succeeds.
+    let lead_c_uri = format!("/api/v1/worker/tasks/{}/consultations", h.other_ticket_id);
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &lead_c_uri,
+        Some(&h.lead_token),
+        Some(json!({
+            "target_agent_id": h.worker_id.as_str(),
+            "topic": "Implementation check",
+            "prompt": "Confirm test coverage."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Upward delegation (worker -> lead manager) is rejected.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &c_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "target_agent_id": h.lead_id.as_str(),
+            "topic": "Upward attempt",
+            "prompt": "Should fail."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "delegation_rejected");
+
+    // Disabled target agent is rejected.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &c_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "target_agent_id": h.disabled_id.as_str(),
+            "topic": "Disabled target",
+            "prompt": "Should fail."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "delegation_rejected");
+
+    // Cross-org target agent is rejected.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &c_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "target_agent_id": h.other_org_agent_id.as_str(),
+            "topic": "Cross-org target",
+            "prompt": "Should fail."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "delegation_rejected");
+}
+
+#[tokio::test]
+async fn child_tickets_enforce_monotonic_scope_attenuation_and_stop_blocks() {
+    let h = setup_harness().await;
+    let uri = format!("/api/v1/worker/tasks/{}/child-tickets", h.ticket_id);
+
+    // Narrowed child scope succeeds.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Add unit tests",
+            "description": "Cover handler validation edge cases",
+            "kind": "code",
+            "assigned_agent_id": h.peer_id.as_str(),
+            "scope": {
+                "repositories": ["example-org/dispatch-demo"],
+                "environments": [{"name": "development", "tier": "development"}],
+                "actions": ["read_repo", "run_tests"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["ticket"]["parent_ticket_id"], h.ticket_id.as_str());
+    assert_eq!(body["ticket"]["goal_id"], h.goal_id.as_str());
+    assert_eq!(
+        body["subtask_scope"]["ancestor_ticket_ids"][0],
+        h.ticket_id.as_str()
+    );
+
+    // Widened repository is rejected with 403 scope_violation.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Widened repo attempt",
+            "scope": {
+                "repositories": ["example-org/unauthorized-repo"],
+                "environments": [{"name": "development", "tier": "development"}],
+                "actions": ["read_repo"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "scope_violation");
+
+    // Widened action (deploy_production) is rejected.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Widened action attempt",
+            "scope": {
+                "repositories": ["example-org/dispatch-demo"],
+                "environments": [{"name": "development", "tier": "development"}],
+                "actions": ["deploy_production"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "scope_violation");
+
+    // Stopping parent ticket blocks creating new child tickets (409).
+    h.backend
+        .set_ticket_stop(
+            h.org_id.clone(),
+            h.ticket_id.clone(),
+            StopControl::new(StopScope::Ticket, "Halted").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Should be blocked by stop"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "ticket_stopped");
+}
+
+#[tokio::test]
+async fn artifact_uploads_redact_secrets_enforce_retention_and_never_leak_storage_credentials() {
+    let h = setup_harness().await;
+    let uri = format!("/api/v1/worker/tasks/{}/artifacts", h.ticket_id);
+
+    let secret_payload = "Authorization: Bearer super_secret_token_abc123\n\
+        extra=synthetic-b2-secret-value-999\n\
+        github=ghp_1234567890abcdefghijklmnopqrstuvwxyz1234\n";
+
+    // Upload evidence artifact with secrets.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "category": "evidence",
+            "file_name": "verification.log",
+            "content_type": "text/plain",
+            "body": secret_payload,
+            "label": "CI test output"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["retention_class"], "indefinite_evidence");
+    assert!(body["expires_at"].is_null());
+    assert!(body["redaction_count"].as_u64().unwrap() >= 3);
+    let object_key = body["object_key"].as_str().unwrap();
+    assert!(object_key.contains("/evidence/"));
+
+    // Verify stored bytes in ArtifactStore are strictly redacted.
+    let retrieved = h
+        .artifacts
+        .get_artifact(object_key, None)
+        .await
+        .expect("artifact stored");
+    let stored_text = retrieved.as_utf8().expect("utf8");
+    assert!(stored_text.contains("[REDACTED]"));
+    assert!(!stored_text.contains("super_secret_token_abc123"));
+    assert!(!stored_text.contains("synthetic-b2-secret-value-999"));
+    assert!(!stored_text.contains("ghp_1234567890"));
+
+    // Upload verbose_log artifact has expiration set and logs prefix.
+    let (status, log_body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "category": "verbose_log",
+            "file_name": "trace.ndjson",
+            "content_type": "application/x-ndjson",
+            "body": "{\"event\":\"step\",\"ok\":true}\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(log_body["retention_class"], "verbose_log");
+    assert!(log_body["expires_at"].is_string());
+    assert!(log_body["object_key"].as_str().unwrap().contains("/logs/"));
+
+    // Path traversal file_name is rejected.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "category": "evidence",
+            "file_name": "../escape.txt",
+            "content_type": "text/plain",
+            "body": "nope"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Binary image rejected for verbose_log (415).
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "category": "verbose_log",
+            "file_name": "shot.png",
+            "content_type": "image/png",
+            "encoding": "base64",
+            "body": "iVBORw0KGgo="
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn pull_request_endpoint_validates_policy_scope_and_advances_review_gate_generation() {
+    let h = setup_harness().await;
+    let uri = format!("/api/v1/worker/tasks/{}/pull-requests", h.ticket_id);
+    let sha1 = GitCommitSha::parse("a".repeat(40)).unwrap();
+    let sha2 = GitCommitSha::parse("b".repeat(40)).unwrap();
+
+    // Unauthorized repository rejected with 403 scope_violation.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/forbidden-repo",
+            "pr_number": 7,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/forbidden-repo/pull/7"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "scope_violation");
+
+    // Non-HTTPS PR URL rejected with 400.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 42,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "http://github.com/example-org/dispatch-demo/pull/42"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // First report creates ReviewGate at head_generation 0.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 42,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/42"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["created"], true);
+    assert_eq!(body["head_advanced"], false);
+    assert_eq!(body["head_generation"], 0);
+    assert_eq!(body["gate_status"], "blocked");
+
+    // Repeat with same SHA is an idempotent no-op.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 42,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/42"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["created"], false);
+    assert_eq!(body["head_advanced"], false);
+    assert_eq!(body["head_generation"], 0);
+
+    // New head SHA advances head_generation to 1.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 42,
+            "head_sha": sha2.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/42"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["created"], false);
+    assert_eq!(body["head_advanced"], true);
+    assert_eq!(body["head_generation"], 1);
+    assert_eq!(body["head_sha"], sha2.as_str());
+
+    // Different ticket cannot hijack PR #42.
+    let other_uri = format!("/api/v1/worker/tasks/{}/pull-requests", h.other_ticket_id);
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &other_uri,
+        Some(&h.lead_token),
+        Some(json!({
+            "repository": "example-org/dispatch-demo",
+            "pr_number": 42,
+            "head_sha": sha2.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/dispatch-demo/pull/42"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "conflict");
+}
+
+#[test]
+fn openapi_spec_documents_all_worker_endpoints_with_worker_bearer_security() {
+    let raw = dispatch_server::openapi::render_openapi_json().expect("render openapi");
+    let doc: Value = serde_json::from_str(&raw).expect("valid json");
+    let paths = doc["paths"].as_object().expect("paths");
+
+    let expected = [
+        ("/api/v1/worker/me", "get"),
+        ("/api/v1/worker/tasks/{ticket_id}/context", "get"),
+        ("/api/v1/worker/tasks/{ticket_id}/progress", "post"),
+        ("/api/v1/worker/tasks/{ticket_id}/questions", "post"),
+        ("/api/v1/worker/tasks/{ticket_id}/consultations", "post"),
+        ("/api/v1/worker/tasks/{ticket_id}/child-tickets", "post"),
+        ("/api/v1/worker/tasks/{ticket_id}/artifacts", "post"),
+        ("/api/v1/worker/tasks/{ticket_id}/pull-requests", "post"),
+    ];
+    for (path, method) in expected {
+        let op = &paths[path][method];
+        assert!(op.is_object(), "missing {method} {path} in OpenAPI spec");
+        let security = op["security"].as_array().expect("security array");
+        assert!(
+            security.iter().any(|s| s.get("worker_bearer").is_some()),
+            "{method} {path} must require worker_bearer security"
+        );
+    }
+}

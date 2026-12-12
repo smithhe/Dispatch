@@ -1,12 +1,53 @@
 {
   "components": {
     "schemas": {
+      "ActionType": {
+        "description": "Canonical action types governed by project policy scopes and agent permissions.",
+        "enum": [
+          "read_repo",
+          "create_branch",
+          "push_code",
+          "open_pull_request",
+          "comment_pull_request",
+          "merge_pull_request",
+          "run_tests",
+          "deploy_staging",
+          "deploy_production",
+          "modify_infrastructure",
+          "manage_tickets"
+        ],
+        "type": "string"
+      },
       "AgentId": {
         "description": "Strongly typed persistent agent identifier.",
         "maxLength": 128,
         "minLength": 1,
         "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
+      },
+      "BlockerState": {
+        "description": "Blocker metadata retained while a ticket occupies the dedicated `Blocked` column.",
+        "properties": {
+          "next_action": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "prior_stage": {
+            "$ref": "#/components/schemas/TicketStage"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "owner",
+          "next_action",
+          "prior_stage"
+        ],
+        "type": "object"
       },
       "CredentialId": {
         "description": "Opaque handle referencing a stored credential; never contains raw secret material.",
@@ -26,6 +67,13 @@
           "csrf_token"
         ],
         "type": "object"
+      },
+      "DecisionCardId": {
+        "description": "Strongly typed Decision Inbox card identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
       },
       "DesktopExchangeRequest": {
         "description": "Payload submitted by a native desktop or mobile client to exchange an OIDC authorization code.",
@@ -119,6 +167,15 @@
         ],
         "type": "object"
       },
+      "EnvironmentTier": {
+        "description": "Explicit operational tier of a [`TargetEnvironment`], replacing string-prefix heuristics.",
+        "enum": [
+          "development",
+          "staging",
+          "production"
+        ],
+        "type": "string"
+      },
       "ErrorResponse": {
         "description": "Standard secret-free JSON error payload returned by Dispatch API endpoints.",
         "properties": {
@@ -163,6 +220,71 @@
         ],
         "type": "object"
       },
+      "ExecutionId": {
+        "description": "Strongly typed execution run identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "ExecutionOutcome": {
+        "description": "Honest execution outcome state; `Cancelling` and `UnknownHold` retain ownership locks\nand never auto-replay until reconciled to a confirmed terminal outcome.",
+        "enum": [
+          "running",
+          "cancelling",
+          "completed",
+          "failed",
+          "cancelled",
+          "unknown_hold"
+        ],
+        "type": "string"
+      },
+      "GitCommitSha": {
+        "description": "Canonical lowercase hexadecimal Git commit SHA (40-char SHA-1 or 64-char SHA-256).",
+        "maxLength": 64,
+        "minLength": 40,
+        "type": "string"
+      },
+      "GoalGuardrailStatus": {
+        "description": "Result of evaluating cumulative goal usage against [`GoalGuardrails`].",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "within_allowance"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reasons": {
+                "items": {
+                  "$ref": "#/components/schemas/GoalLimitExceeded"
+                },
+                "type": "array"
+              },
+              "status": {
+                "enum": [
+                  "exceeded"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reasons",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "GoalGuardrails": {
         "description": "Goal-wide default allowances before pausing to the Decision Inbox.\n\nUses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.",
         "properties": {
@@ -186,6 +308,70 @@
           "max_active_secs",
           "max_attempts",
           "max_review_rounds"
+        ],
+        "type": "object"
+      },
+      "GoalId": {
+        "description": "Strongly typed goal identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "GoalLimitExceeded": {
+        "description": "Individual goal guardrail limit reached.",
+        "enum": [
+          "max_active_secs",
+          "max_attempts",
+          "max_review_rounds"
+        ],
+        "type": "string"
+      },
+      "GoalScope": {
+        "additionalProperties": false,
+        "description": "Policy scope derived for a goal under a [`ProjectPolicy`].\n\nInvariant: a goal's scope must always belong to the same organization and project and be a\nsubset of (or equal to) its parent project's scope.",
+        "properties": {
+          "goal_id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PolicyScope"
+          }
+        },
+        "required": [
+          "org_id",
+          "goal_id",
+          "project_id",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "GoalUsage": {
+        "description": "Cumulative active usage recorded for a goal across all subtasks.",
+        "properties": {
+          "active_secs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "attempts": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "review_rounds": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active_secs",
+          "attempts",
+          "review_rounds"
         ],
         "type": "object"
       },
@@ -391,6 +577,51 @@
         ],
         "type": "object"
       },
+      "PolicyScope": {
+        "description": "Policy scope boundary governing allowed repositories, target environments, and action types.\n\nInvariant: every environment `name` inside `environments` maps to a single [`EnvironmentTier`]\n(conflicting tiers for the same environment name are rejected at construction and\ndeserialization).",
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/TargetEnvironment"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/components/schemas/RepoIdentifier"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "repositories",
+          "environments",
+          "actions"
+        ],
+        "type": "object"
+      },
+      "ProjectId": {
+        "description": "Strongly typed project identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "RepoIdentifier": {
+        "description": "Canonical lowercase `<owner>/<repo>` repository identifier.",
+        "maxLength": 140,
+        "minLength": 3,
+        "type": "string"
+      },
       "RevokeWorkerTokenResponse": {
         "description": "Confirmation returned after revoking a worker bearer token.",
         "properties": {
@@ -425,6 +656,86 @@
         ],
         "type": "string"
       },
+      "Sha256Digest": {
+        "description": "Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals).",
+        "maxLength": 64,
+        "minLength": 64,
+        "type": "string"
+      },
+      "StopScope": {
+        "description": "Scope of an operator stop request.",
+        "enum": [
+          "goal",
+          "ticket"
+        ],
+        "type": "string"
+      },
+      "SubtaskScope": {
+        "description": "Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].\n\nInvariant: decomposing work into subtasks preserves organization/project/goal binding and may\nnarrow or preserve scope, never widen it. Nested subtasks retain their full\n`ancestor_ticket_ids` chain (ordered from immediate parent up to the top-level subtask). When\nrestoring persisted subtasks, callers should use [`Self::validate_restored`] /\n[`Self::validate_chain`] with the authoritative persisted parent chain rather than trusting\n`ancestor_ticket_ids` in isolation.",
+        "properties": {
+          "ancestor_ticket_ids": {
+            "items": {
+              "$ref": "#/components/schemas/TicketId"
+            },
+            "type": "array"
+          },
+          "goal_id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PolicyScope"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          }
+        },
+        "required": [
+          "org_id",
+          "ticket_id",
+          "goal_id",
+          "project_id",
+          "ancestor_ticket_ids",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "TargetEnvironment": {
+        "description": "Canonical lowercase target environment name paired with an explicit [`EnvironmentTier`].",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "tier": {
+            "$ref": "#/components/schemas/EnvironmentTier"
+          }
+        },
+        "required": [
+          "name",
+          "tier"
+        ],
+        "type": "object"
+      },
+      "TicketId": {
+        "description": "Strongly typed ticket or subtask identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "TicketKind": {
+        "description": "Distinguishes code-delivering tickets (which require merged PR + verification) from\nnon-code tickets (which require verification without requiring a merged PR).",
+        "enum": [
+          "code",
+          "non_code"
+        ],
+        "type": "string"
+      },
       "TicketStage": {
         "description": "Canonical 6-column workflow stages synchronized with per-team issue tracker states.",
         "enum": [
@@ -436,6 +747,312 @@
           "done"
         ],
         "type": "string"
+      },
+      "WorkerArtifactCategory": {
+        "description": "Artifact retention category accepted from workers.",
+        "enum": [
+          "evidence",
+          "verbose_log"
+        ],
+        "type": "string"
+      },
+      "WorkerArtifactEncoding": {
+        "description": "Encoding of `WorkerUploadArtifactRequest::body`.",
+        "enum": [
+          "utf8",
+          "base64"
+        ],
+        "type": "string"
+      },
+      "WorkerArtifactRetentionClass": {
+        "description": "OpenAPI-friendly mirror of [`ArtifactRetentionClass`].",
+        "enum": [
+          "indefinite_evidence",
+          "verbose_log"
+        ],
+        "type": "string"
+      },
+      "WorkerAskQuestionRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/questions`.",
+        "properties": {
+          "execution_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionId",
+                "description": "Optional execution run identifier to associate with the question."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "options": {
+            "description": "Optional suggested answer choices.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "description": "Clarification question presented in the Decision Inbox.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Optional concise title for the Decision Inbox card.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "type": "object"
+      },
+      "WorkerAskQuestionResponse": {
+        "description": "Response returned by `POST /api/v1/worker/tasks/{ticket_id}/questions`.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "decision_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkerPendingQuestionStatus"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          }
+        },
+        "required": [
+          "question_id",
+          "decision_card_id",
+          "ticket_id",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "WorkerConsultAgentRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/consultations`.",
+        "properties": {
+          "prompt": {
+            "description": "Detailed context and question for the target agent.",
+            "type": "string"
+          },
+          "required_actions": {
+            "description": "Optional actions required for delegated consultation authorization checks.",
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": "array"
+          },
+          "target_agent_id": {
+            "$ref": "#/components/schemas/AgentId",
+            "description": "Target addressable agent within the caller's organization roster."
+          },
+          "topic": {
+            "description": "Short subject describing the consultation request.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_agent_id",
+          "topic",
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "WorkerConsultAgentResponse": {
+        "description": "Response returned by `POST /api/v1/worker/tasks/{ticket_id}/consultations`.",
+        "properties": {
+          "consultation_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "decision_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "requester_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkerPendingQuestionStatus"
+          },
+          "target_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "target_agent_name": {
+            "type": "string"
+          },
+          "target_agent_role": {
+            "type": "string"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "consultation_id",
+          "decision_card_id",
+          "ticket_id",
+          "requester_agent_id",
+          "target_agent_id",
+          "target_agent_name",
+          "target_agent_role",
+          "topic",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "WorkerCreateChildTicketRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`.",
+        "properties": {
+          "assigned_agent_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TicketKind"
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PolicyScope",
+                "description": "Optional narrowed policy scope; inherits parent effective scope when omitted."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "WorkerCreateChildTicketResponse": {
+        "description": "Response returned by `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`.",
+        "properties": {
+          "effective_scope": {
+            "$ref": "#/components/schemas/PolicyScope"
+          },
+          "subtask_scope": {
+            "$ref": "#/components/schemas/SubtaskScope"
+          },
+          "ticket": {
+            "$ref": "#/components/schemas/WorkerTicketSummary"
+          }
+        },
+        "required": [
+          "ticket",
+          "effective_scope"
+        ],
+        "type": "object"
+      },
+      "WorkerDirectives": {
+        "description": "Current stop, hold, and guardrail checkpoint directives observed by a worker.",
+        "properties": {
+          "goal_guardrail_status": {
+            "$ref": "#/components/schemas/GoalGuardrailStatus"
+          },
+          "hard_ceiling_reached": {
+            "type": "boolean"
+          },
+          "hold_reason": {
+            "type": "string"
+          },
+          "should_stop": {
+            "description": "True when the worker must stop immediately due to a stop control, hold, or hard ceiling.",
+            "type": "boolean"
+          },
+          "soft_checkpoint_reached": {
+            "type": "boolean"
+          },
+          "stop_controls": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerStopDirective"
+            },
+            "type": "array"
+          },
+          "stop_scope": {
+            "$ref": "#/components/schemas/StopScope"
+          }
+        },
+        "required": [
+          "should_stop",
+          "soft_checkpoint_reached",
+          "hard_ceiling_reached",
+          "goal_guardrail_status"
+        ],
+        "type": "object"
+      },
+      "WorkerGoalStatus": {
+        "description": "OpenAPI-friendly mirror of [`GoalStatus`].",
+        "enum": [
+          "active",
+          "paused",
+          "completed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "WorkerGoalSummary": {
+        "description": "Summary of the parent goal returned in worker task context.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkerGoalStatus"
+          },
+          "title": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/GoalUsage"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "status",
+          "usage"
+        ],
+        "type": "object"
       },
       "WorkerMeResponse": {
         "description": "Authenticated worker principal metadata returned by `/api/v1/worker/me`.",
@@ -462,6 +1079,476 @@
           "org_id",
           "agent_id",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "WorkerPendingQuestionStatus": {
+        "description": "OpenAPI-friendly mirror of [`PendingQuestionStatus`].",
+        "enum": [
+          "pending",
+          "answered",
+          "dismissed",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "WorkerPendingQuestionSummary": {
+        "description": "Pending clarification question bound to a ticket.",
+        "properties": {
+          "asked_by": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "decision_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "id": {
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkerPendingQuestionStatus"
+          }
+        },
+        "required": [
+          "id",
+          "question",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "WorkerProgressRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/progress`.",
+        "properties": {
+          "elapsed_secs_delta": {
+            "description": "Non-negative elapsed active execution seconds since the previous report.",
+            "format": "int64",
+            "maximum": 86400,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "execution_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionId",
+                "description": "Optional active execution run identifier to bind the heartbeat against."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "note": {
+            "description": "Human-readable progress note recorded with the heartbeat.",
+            "type": "string"
+          },
+          "percent_complete": {
+            "description": "Optional completion percentage estimate in `0..=100`.",
+            "format": "int32",
+            "maximum": 100,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "note",
+          "elapsed_secs_delta"
+        ],
+        "type": "object"
+      },
+      "WorkerProgressResponse": {
+        "description": "Response returned by `POST /api/v1/worker/tasks/{ticket_id}/progress`.",
+        "properties": {
+          "directives": {
+            "$ref": "#/components/schemas/WorkerDirectives"
+          },
+          "execution_id": {
+            "$ref": "#/components/schemas/ExecutionId"
+          },
+          "goal_usage": {
+            "$ref": "#/components/schemas/GoalUsage"
+          },
+          "recorded_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "recorded_at",
+          "goal_usage",
+          "directives"
+        ],
+        "type": "object"
+      },
+      "WorkerReportPullRequestRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`.",
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "head_sha": {
+            "$ref": "#/components/schemas/GitCommitSha"
+          },
+          "pr_number": {
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pr_url": {
+            "type": "string"
+          },
+          "repository": {
+            "$ref": "#/components/schemas/RepoIdentifier"
+          }
+        },
+        "required": [
+          "repository",
+          "pr_number",
+          "head_sha",
+          "base_branch",
+          "pr_url"
+        ],
+        "type": "object"
+      },
+      "WorkerReportPullRequestResponse": {
+        "description": "Response returned by `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`.",
+        "properties": {
+          "active_approvals": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "block_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "gate_status": {
+            "$ref": "#/components/schemas/WorkerReviewGateStatus"
+          },
+          "head_advanced": {
+            "type": "boolean"
+          },
+          "head_generation": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "head_sha": {
+            "$ref": "#/components/schemas/GitCommitSha"
+          },
+          "pr_number": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "pr_url": {
+            "type": "string"
+          },
+          "repository": {
+            "$ref": "#/components/schemas/RepoIdentifier"
+          },
+          "required_approvals": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "repository",
+          "pr_number",
+          "pr_url",
+          "base_branch",
+          "head_sha",
+          "head_generation",
+          "created",
+          "head_advanced",
+          "gate_status",
+          "required_approvals",
+          "active_approvals"
+        ],
+        "type": "object"
+      },
+      "WorkerReviewGateStatus": {
+        "description": "Review gate evaluation status returned after creating or advancing a PR gate.",
+        "enum": [
+          "ready_to_merge",
+          "blocked"
+        ],
+        "type": "string"
+      },
+      "WorkerStopDirective": {
+        "description": "Active stop control directive applying to a goal, ticket, or ancestor ticket.",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/StopScope"
+          },
+          "target_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "target_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "WorkerTaskContextResponse": {
+        "description": "Response returned by `GET /api/v1/worker/tasks/{ticket_id}/context`.",
+        "properties": {
+          "active_execution_id": {
+            "$ref": "#/components/schemas/ExecutionId"
+          },
+          "active_execution_outcome": {
+            "$ref": "#/components/schemas/ExecutionOutcome"
+          },
+          "directives": {
+            "$ref": "#/components/schemas/WorkerDirectives"
+          },
+          "effective_scope": {
+            "$ref": "#/components/schemas/PolicyScope"
+          },
+          "execution_guardrails": {
+            "$ref": "#/components/schemas/ExecutionGuardrails"
+          },
+          "goal": {
+            "$ref": "#/components/schemas/WorkerGoalSummary"
+          },
+          "goal_guardrails": {
+            "$ref": "#/components/schemas/GoalGuardrails"
+          },
+          "goal_scope": {
+            "$ref": "#/components/schemas/GoalScope"
+          },
+          "pending_questions": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerPendingQuestionSummary"
+            },
+            "type": "array"
+          },
+          "subtask_scope": {
+            "$ref": "#/components/schemas/SubtaskScope"
+          },
+          "ticket": {
+            "$ref": "#/components/schemas/WorkerTicketSummary"
+          }
+        },
+        "required": [
+          "ticket",
+          "goal",
+          "effective_scope",
+          "execution_guardrails",
+          "goal_guardrails",
+          "directives"
+        ],
+        "type": "object"
+      },
+      "WorkerTicketSummary": {
+        "description": "Summary of ticket metadata and workflow state returned to authorized workers.",
+        "properties": {
+          "assigned_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "blocker": {
+            "$ref": "#/components/schemas/BlockerState"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "goal_id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "id": {
+            "$ref": "#/components/schemas/TicketId"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TicketKind"
+          },
+          "linear_issue_id": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "parent_ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          },
+          "prior_stage": {
+            "$ref": "#/components/schemas/TicketStage"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/TicketStage"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "project_id",
+          "goal_id",
+          "title",
+          "description",
+          "kind",
+          "stage",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkerUploadArtifactRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/artifacts`.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "category": {
+            "$ref": "#/components/schemas/WorkerArtifactCategory"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "encoding": {
+            "$ref": "#/components/schemas/WorkerArtifactEncoding"
+          },
+          "execution_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "category",
+          "file_name",
+          "content_type",
+          "body"
+        ],
+        "type": "object"
+      },
+      "WorkerUploadArtifactResponse": {
+        "description": "Response returned by `POST /api/v1/worker/tasks/{ticket_id}/artifacts`.",
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "object_key": {
+            "type": "string"
+          },
+          "redacted_categories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "redaction_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retention_class": {
+            "$ref": "#/components/schemas/WorkerArtifactRetentionClass"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/Sha256Digest"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          }
+        },
+        "required": [
+          "artifact_id",
+          "ticket_id",
+          "kind",
+          "retention_class",
+          "object_key",
+          "content_type",
+          "size_bytes",
+          "sha256",
+          "redaction_count",
+          "created_at"
         ],
         "type": "object"
       }
@@ -1089,6 +2176,655 @@
           }
         ],
         "summary": "`GET /api/v1/worker/me` — worker-only endpoint confirming `WorkerPrincipal` authentication.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/tasks/{ticket_id}/artifacts": {
+      "post": {
+        "operationId": "upload_artifact",
+        "parameters": [
+          {
+            "description": "Ticket identifier assigned to the authenticated worker",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerUploadArtifactRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerUploadArtifactResponse"
+                }
+              }
+            },
+            "description": "Redacted artifact stored and metadata persisted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid artifact payload, file name, or encoding"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker is not authorized for this ticket"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ticket not found within worker organization"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Artifact payload exceeds maximum allowed size"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported artifact content type"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Artifact storage backend unavailable"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/artifacts` — accepts a bounded worker artifact payload,\nruns it strictly through server-side secret redaction and object storage, and persists metadata.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/tasks/{ticket_id}/child-tickets": {
+      "post": {
+        "operationId": "create_child_ticket",
+        "parameters": [
+          {
+            "description": "Parent ticket identifier assigned to the authenticated worker",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerCreateChildTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerCreateChildTicketResponse"
+                }
+              }
+            },
+            "description": "Bounded child ticket created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid child ticket payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested child scope widens beyond parent ceiling or assignee violates delegation rules"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Parent ticket not found within worker organization"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Goal or parent ticket is currently stopped"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/child-tickets` — creates a bounded child ticket under\nthe same organization, project, and goal while enforcing monotonic scope attenuation.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/tasks/{ticket_id}/consultations": {
+      "post": {
+        "operationId": "consult_agent",
+        "parameters": [
+          {
+            "description": "Ticket identifier assigned to the authenticated worker",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerConsultAgentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerConsultAgentResponse"
+                }
+              }
+            },
+            "description": "Structured agent consultation recorded"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid consultation request payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target agent is disabled, cross-org, or violates delegation rules"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ticket not found within worker organization"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/consultations` — validates an addressable target agent\nin the organization roster and records a structured consultation request.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/tasks/{ticket_id}/context": {
+      "get": {
+        "operationId": "get_task_context",
+        "parameters": [
+          {
+            "description": "Ticket identifier assigned to the authenticated worker",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerTaskContextResponse"
+                }
+              }
+            },
+            "description": "Authorized worker task context"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid ticket identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker is not authorized to access this ticket"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ticket not found within worker organization"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/worker/tasks/{ticket_id}/context` — returns ticket context, effective policy scope,\nactive execution metadata, current stop/hold directives, and pending questions.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/tasks/{ticket_id}/progress": {
+      "post": {
+        "operationId": "report_progress",
+        "parameters": [
+          {
+            "description": "Ticket identifier assigned to the authenticated worker",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerProgressRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerProgressResponse"
+                }
+              }
+            },
+            "description": "Progress recorded with current stop/hold/checkpoint directives"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid progress payload or negative elapsed delta"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker is not authorized to update this ticket"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ticket not found within worker organization"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/progress` — records a worker heartbeat, progress note,\nand non-negative elapsed delta, returning immediate stop/hold/checkpoint directives.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/tasks/{ticket_id}/pull-requests": {
+      "post": {
+        "operationId": "report_pull_request",
+        "parameters": [
+          {
+            "description": "Ticket identifier assigned to the authenticated worker",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerReportPullRequestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerReportPullRequestResponse"
+                }
+              }
+            },
+            "description": "Pull request review gate created or advanced"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid pull request metadata, SHA, branch, or URL"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repository or pull request action is outside policy scope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ticket not found within worker organization"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Pull request is already registered to a different ticket or organization"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/pull-requests` — validates repository policy scope and\ncreates or advances the ticket's SHA-bound pull-request review gate.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/tasks/{ticket_id}/questions": {
+      "post": {
+        "operationId": "ask_question",
+        "parameters": [
+          {
+            "description": "Ticket identifier assigned to the authenticated worker",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerAskQuestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerAskQuestionResponse"
+                }
+              }
+            },
+            "description": "Clarification question and decision card created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid clarification question payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker is not authorized for this ticket"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ticket not found within worker organization"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/questions` — opens a pending clarification question and\nDecision Inbox card bound to the ticket and worker agent.",
         "tags": [
           "worker"
         ]

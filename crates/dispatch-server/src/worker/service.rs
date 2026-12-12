@@ -1,0 +1,866 @@
+//! Core [`WorkerService`] orchestration for `/api/v1/worker/tasks/{ticket_id}/*`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::Utc;
+use dispatch_core::{
+    ActionType, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
+    ExecutionGuardrailStatus, ExecutionGuardrails, ExecutionOutcome, GoalGuardrailStatus,
+    GoalGuardrails, OrgId, PullRequestRef, ReviewGate, ReviewPolicy, ScopeCheck, StopScope,
+    TicketId, TicketStage, TicketWorkflow,
+};
+use serde_json::{Map, Value};
+
+use crate::auth::WorkerPrincipal;
+use crate::auth::crypto::generate_public_id;
+use crate::db::{GoalRecord, PendingQuestionRecord, PendingQuestionStatus, TicketRecord};
+use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest};
+
+use super::backend::{ActiveExecutionSnapshot, WorkerBackend, WorkerProgressEntry};
+use super::types::*;
+use super::validation::*;
+use super::{MAX_WORKER_ARTIFACT_BODY_BYTES, WorkerError};
+
+/// Core orchestration service backing `/api/v1/worker/tasks/{ticket_id}/*`.
+#[derive(Clone)]
+pub struct WorkerService {
+    backend: Arc<dyn WorkerBackend>,
+    artifacts: Option<Arc<ArtifactStore>>,
+}
+
+impl WorkerService {
+    pub fn new(backend: Arc<dyn WorkerBackend>, artifacts: Option<Arc<ArtifactStore>>) -> Self {
+        Self { backend, artifacts }
+    }
+
+    pub fn backend(&self) -> &Arc<dyn WorkerBackend> {
+        &self.backend
+    }
+
+    pub fn artifacts(&self) -> Option<&Arc<ArtifactStore>> {
+        self.artifacts.as_ref()
+    }
+
+    /// `GET /api/v1/worker/tasks/{ticket_id}/context`
+    pub async fn get_task_context(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+    ) -> Result<WorkerTaskContextResponse, WorkerError> {
+        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let goal = self
+            .backend
+            .get_goal(&principal.org_id, &ticket.goal_id)
+            .await?
+            .ok_or(WorkerError::NotFound)?;
+
+        let project_policy = self
+            .backend
+            .get_project_policy(&principal.org_id, &ticket.project_id)
+            .await?;
+        let goal_scope = self
+            .backend
+            .get_goal_scope(&principal.org_id, &ticket.goal_id)
+            .await?;
+        let subtask_scope = self
+            .backend
+            .get_subtask_scope(&principal.org_id, &ticket.id)
+            .await?;
+
+        let effective_scope = resolve_effective_scope(
+            subtask_scope.as_ref(),
+            goal_scope.as_ref(),
+            project_policy.as_ref(),
+        );
+        let execution_guardrails = project_policy
+            .as_ref()
+            .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
+        let goal_guardrails = project_policy
+            .as_ref()
+            .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
+
+        let directives = self
+            .build_directives(
+                &principal.org_id,
+                &ticket,
+                &goal,
+                active_execution.as_ref(),
+                execution_guardrails,
+                goal_guardrails,
+            )
+            .await?;
+
+        let pending_questions = self
+            .backend
+            .list_pending_questions_for_ticket(&principal.org_id, &ticket.id)
+            .await?
+            .iter()
+            .map(WorkerPendingQuestionSummary::from)
+            .collect();
+
+        Ok(WorkerTaskContextResponse {
+            ticket: WorkerTicketSummary::from(&ticket),
+            goal: WorkerGoalSummary {
+                id: goal.id,
+                title: goal.title,
+                description: goal.description,
+                status: goal.status.into(),
+                usage: goal.usage,
+            },
+            effective_scope,
+            subtask_scope,
+            goal_scope,
+            execution_guardrails,
+            goal_guardrails,
+            active_execution_id: active_execution
+                .as_ref()
+                .map(|snap| snap.record.execution_id().clone()),
+            active_execution_outcome: active_execution.as_ref().map(|snap| snap.record.outcome()),
+            directives,
+            pending_questions,
+        })
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/progress`
+    pub async fn report_progress(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+        req: WorkerProgressRequest,
+    ) -> Result<WorkerProgressResponse, WorkerError> {
+        let note = validate_non_empty_bounded(&req.note, MAX_NOTE_LEN, "progress note is invalid")?;
+        if req.elapsed_secs_delta < 0 || req.elapsed_secs_delta > MAX_ELAPSED_DELTA_SECS {
+            return Err(WorkerError::BadRequest(
+                "elapsed_secs_delta must be between 0 and 86400 seconds",
+            ));
+        }
+        if let Some(pct) = req.percent_complete
+            && pct > 100
+        {
+            return Err(WorkerError::BadRequest(
+                "percent_complete must be between 0 and 100",
+            ));
+        }
+
+        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let execution_id =
+            resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
+
+        let recorded_at = Utc::now();
+        let updated_usage = self
+            .backend
+            .record_progress(
+                &principal.org_id,
+                &ticket.goal_id,
+                WorkerProgressEntry {
+                    ticket_id: ticket.id.clone(),
+                    execution_id: execution_id.clone(),
+                    agent_id: principal.agent_id.clone(),
+                    note: note.to_string(),
+                    elapsed_secs_delta: req.elapsed_secs_delta,
+                    percent_complete: req.percent_complete,
+                    recorded_at,
+                },
+            )
+            .await?;
+
+        let mut goal = self
+            .backend
+            .get_goal(&principal.org_id, &ticket.goal_id)
+            .await?
+            .ok_or(WorkerError::NotFound)?;
+        goal.usage = updated_usage;
+
+        let project_policy = self
+            .backend
+            .get_project_policy(&principal.org_id, &ticket.project_id)
+            .await?;
+        let execution_guardrails = project_policy
+            .as_ref()
+            .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
+        let goal_guardrails = project_policy
+            .as_ref()
+            .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
+
+        let refreshed_execution = self
+            .backend
+            .get_active_execution_for_ticket(&principal.org_id, &ticket.id)
+            .await?;
+        let directives = self
+            .build_directives(
+                &principal.org_id,
+                &ticket,
+                &goal,
+                refreshed_execution.as_ref(),
+                execution_guardrails,
+                goal_guardrails,
+            )
+            .await?;
+
+        Ok(WorkerProgressResponse {
+            ticket_id: ticket.id,
+            execution_id,
+            recorded_at,
+            goal_usage: updated_usage,
+            directives,
+        })
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/questions`
+    pub async fn ask_question(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+        req: WorkerAskQuestionRequest,
+    ) -> Result<WorkerAskQuestionResponse, WorkerError> {
+        let question_text =
+            validate_non_empty_bounded(&req.question, MAX_NOTE_LEN, "question is invalid")?;
+        if req.options.len() > MAX_OPTIONS_COUNT {
+            return Err(WorkerError::BadRequest("too many question options"));
+        }
+        let mut options = Vec::with_capacity(req.options.len());
+        for opt in &req.options {
+            let clean = validate_non_empty_bounded(opt, MAX_TITLE_LEN, "option is invalid")?;
+            options.push(clean.to_string());
+        }
+
+        let title = match req.title.as_deref() {
+            Some(raw) => {
+                validate_non_empty_bounded(raw, MAX_TITLE_LEN, "title is invalid")?.to_string()
+            }
+            None => default_question_title(question_text),
+        };
+
+        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let execution_id =
+            resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
+
+        let now = Utc::now();
+        let card_id =
+            DecisionCardId::new(generate_public_id("crd_", 12).map_err(|_| WorkerError::Internal)?)
+                .map_err(|_| WorkerError::Internal)?;
+        let question_id = generate_public_id("qst_", 12).map_err(|_| WorkerError::Internal)?;
+
+        let card = DecisionCard::new(
+            card_id.clone(),
+            principal.org_id.clone(),
+            ticket.project_id.clone(),
+            title,
+            DecisionCardKind::ClarificationQuestion {
+                question: question_text.to_string(),
+                options: options.clone(),
+            },
+        )
+        .map_err(|_| WorkerError::BadRequest("invalid clarification decision card"))?
+        .with_context(
+            Some(ticket.goal_id.clone()),
+            Some(ticket.id.clone()),
+            Some(principal.agent_id.clone()),
+        )
+        .map_err(|_| WorkerError::Internal)?;
+
+        let pending_question = PendingQuestionRecord {
+            id: question_id.clone(),
+            org_id: principal.org_id.clone(),
+            project_id: ticket.project_id.clone(),
+            goal_id: Some(ticket.goal_id.clone()),
+            ticket_id: Some(ticket.id.clone()),
+            execution_id,
+            decision_card_id: Some(card_id.clone()),
+            asked_by: Some(principal.agent_id.clone()),
+            question: question_text.to_string(),
+            options,
+            status: PendingQuestionStatus::Pending,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.backend
+            .create_decision_card_and_question(&card, &pending_question)
+            .await?;
+
+        Ok(WorkerAskQuestionResponse {
+            question_id,
+            decision_card_id: card_id,
+            ticket_id: ticket.id,
+            status: WorkerPendingQuestionStatus::Pending,
+            created_at: now,
+        })
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/consultations`
+    pub async fn consult_agent(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+        req: WorkerConsultAgentRequest,
+    ) -> Result<WorkerConsultAgentResponse, WorkerError> {
+        let topic = validate_non_empty_bounded(&req.topic, MAX_TITLE_LEN, "topic is invalid")?;
+        let prompt = validate_non_empty_bounded(&req.prompt, MAX_PROMPT_LEN, "prompt is invalid")?;
+
+        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let roster = self.backend.load_org_roster(&principal.org_id).await?;
+        let target = validate_consultation_target(
+            &roster,
+            &principal.org_id,
+            &principal.agent_id,
+            &req.target_agent_id,
+            &req.required_actions,
+        )?;
+
+        let now = Utc::now();
+        let card_id =
+            DecisionCardId::new(generate_public_id("crd_", 12).map_err(|_| WorkerError::Internal)?)
+                .map_err(|_| WorkerError::Internal)?;
+        let consultation_id = generate_public_id("cns_", 12).map_err(|_| WorkerError::Internal)?;
+
+        let card_title = truncate_str(
+            &format!("Consultation [@{}]: {topic}", target.id()),
+            MAX_TITLE_LEN,
+        );
+        let structured_prompt = format!(
+            "Target agent: {} ({}, role: {})\nTopic: {}\nPrompt: {}",
+            target.id(),
+            target.name(),
+            target.role(),
+            topic,
+            prompt
+        );
+
+        let card = DecisionCard::new(
+            card_id.clone(),
+            principal.org_id.clone(),
+            ticket.project_id.clone(),
+            card_title,
+            DecisionCardKind::ClarificationQuestion {
+                question: structured_prompt.clone(),
+                options: Vec::new(),
+            },
+        )
+        .map_err(|_| WorkerError::BadRequest("invalid consultation decision card"))?
+        .with_context(
+            Some(ticket.goal_id.clone()),
+            Some(ticket.id.clone()),
+            Some(principal.agent_id.clone()),
+        )
+        .map_err(|_| WorkerError::Internal)?;
+
+        let record = PendingQuestionRecord {
+            id: consultation_id.clone(),
+            org_id: principal.org_id.clone(),
+            project_id: ticket.project_id.clone(),
+            goal_id: Some(ticket.goal_id.clone()),
+            ticket_id: Some(ticket.id.clone()),
+            execution_id: active_execution
+                .as_ref()
+                .map(|snap| snap.record.execution_id().clone()),
+            decision_card_id: Some(card_id.clone()),
+            asked_by: Some(principal.agent_id.clone()),
+            question: structured_prompt,
+            options: Vec::new(),
+            status: PendingQuestionStatus::Pending,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.backend
+            .create_decision_card_and_question(&card, &record)
+            .await?;
+
+        Ok(WorkerConsultAgentResponse {
+            consultation_id,
+            decision_card_id: card_id,
+            ticket_id: ticket.id,
+            requester_agent_id: principal.agent_id.clone(),
+            target_agent_id: target.id().clone(),
+            target_agent_name: target.name().to_string(),
+            target_agent_role: target.role().to_string(),
+            topic: topic.to_string(),
+            status: WorkerPendingQuestionStatus::Pending,
+            created_at: now,
+        })
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`
+    pub async fn create_child_ticket(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+        req: WorkerCreateChildTicketRequest,
+    ) -> Result<WorkerCreateChildTicketResponse, WorkerError> {
+        let title = validate_non_empty_bounded(&req.title, MAX_TITLE_LEN, "title is invalid")?;
+        if req.description.len() > MAX_DESCRIPTION_LEN
+            || req
+                .description
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err(WorkerError::BadRequest("description is invalid"));
+        }
+
+        let (parent_ticket, _active_execution) =
+            self.authorize_ticket(principal, ticket_id).await?;
+
+        let stop_controls = self.backend.list_stop_controls(&principal.org_id).await?;
+        let ticket_chain = self
+            .collect_ticket_chain(&principal.org_id, &parent_ticket)
+            .await?;
+        if !matching_stop_directives(&stop_controls, &parent_ticket.goal_id, &ticket_chain)
+            .is_empty()
+        {
+            return Err(WorkerError::TicketStopped(
+                "cannot create child ticket while goal or ancestor ticket is stopped",
+            ));
+        }
+
+        if let Some(ref assignee_id) = req.assigned_agent_id {
+            let roster = self.backend.load_org_roster(&principal.org_id).await?;
+            if assignee_id == &principal.agent_id {
+                let self_agent = roster
+                    .agent(assignee_id)
+                    .ok_or(WorkerError::DelegationRejected("assignee agent not found"))?;
+                if self_agent.status() != AgentStatus::Active {
+                    return Err(WorkerError::DelegationRejected(
+                        "assignee agent is not active",
+                    ));
+                }
+            } else {
+                validate_consultation_target(
+                    &roster,
+                    &principal.org_id,
+                    &principal.agent_id,
+                    assignee_id,
+                    &[],
+                )?;
+            }
+        }
+
+        let project_policy = self
+            .backend
+            .get_project_policy(&principal.org_id, &parent_ticket.project_id)
+            .await?;
+        let goal_scope = self
+            .backend
+            .get_goal_scope(&principal.org_id, &parent_ticket.goal_id)
+            .await?;
+        let parent_subtask_scope = self
+            .backend
+            .get_subtask_scope(&principal.org_id, &parent_ticket.id)
+            .await?;
+
+        let child_id =
+            TicketId::new(generate_public_id("tkt_", 12).map_err(|_| WorkerError::Internal)?)
+                .map_err(|_| WorkerError::Internal)?;
+
+        let (effective_scope, parent_to_materialize, child_subtask_scope) = attenuate_child_scope(
+            &parent_ticket,
+            &child_id,
+            req.scope,
+            parent_subtask_scope.as_ref(),
+            goal_scope.as_ref(),
+            project_policy.as_ref(),
+        )?;
+
+        let now = Utc::now();
+        let child_record = TicketRecord {
+            id: child_id,
+            org_id: principal.org_id.clone(),
+            project_id: parent_ticket.project_id.clone(),
+            goal_id: parent_ticket.goal_id.clone(),
+            parent_ticket_id: Some(parent_ticket.id.clone()),
+            assigned_agent_id: req.assigned_agent_id,
+            linear_issue_id: None,
+            title: title.to_string(),
+            description: req.description,
+            workflow: TicketWorkflow::new_with_kind(TicketStage::Backlog, req.kind)
+                .map_err(|_| WorkerError::Internal)?,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.backend
+            .create_child_ticket(
+                &child_record,
+                parent_to_materialize.as_ref(),
+                child_subtask_scope.as_ref(),
+            )
+            .await?;
+
+        Ok(WorkerCreateChildTicketResponse {
+            ticket: WorkerTicketSummary::from(&child_record),
+            effective_scope,
+            subtask_scope: child_subtask_scope,
+        })
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/artifacts`
+    pub async fn upload_artifact(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+        req: WorkerUploadArtifactRequest,
+    ) -> Result<WorkerUploadArtifactResponse, WorkerError> {
+        let store = self
+            .artifacts
+            .as_ref()
+            .ok_or(WorkerError::StorageUnavailable)?;
+        let (ticket, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let execution_id =
+            resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
+
+        let content_type = req.content_type.trim().to_string();
+        if content_type.is_empty() || content_type.chars().any(char::is_control) {
+            return Err(WorkerError::BadRequest("content_type is invalid"));
+        }
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_binary_media = BINARY_MEDIA_TYPES.contains(&media_type.as_str());
+
+        let max_bytes = store
+            .max_artifact_bytes()
+            .min(MAX_WORKER_ARTIFACT_BODY_BYTES);
+        let payload = match req.encoding {
+            WorkerArtifactEncoding::Utf8 => {
+                if is_binary_media {
+                    return Err(WorkerError::BadRequest(
+                        "binary image artifacts must use base64 encoding",
+                    ));
+                }
+                if req.body.len() > max_bytes {
+                    return Err(WorkerError::PayloadTooLarge);
+                }
+                ArtifactPayload::text_bytes(req.body.into_bytes(), content_type)
+            }
+            WorkerArtifactEncoding::Base64 => {
+                let max_encoded_len = max_bytes.saturating_mul(4).div_ceil(3).saturating_add(4);
+                if req.body.len() > max_encoded_len {
+                    return Err(WorkerError::PayloadTooLarge);
+                }
+                let decoded = BASE64_STANDARD
+                    .decode(req.body.trim())
+                    .map_err(|_| WorkerError::BadRequest("invalid base64 artifact payload"))?;
+                if decoded.len() > max_bytes {
+                    return Err(WorkerError::PayloadTooLarge);
+                }
+                if is_binary_media {
+                    ArtifactPayload::binary(decoded, content_type)
+                } else {
+                    ArtifactPayload::text_bytes(decoded, content_type)
+                }
+            }
+        };
+
+        let mut metadata = Map::new();
+        metadata.insert(
+            "uploaded_by_agent_id".to_string(),
+            Value::String(principal.agent_id.as_str().to_string()),
+        );
+        if let Some(raw_label) = req.label.as_deref() {
+            let label = validate_non_empty_bounded(raw_label, MAX_LABEL_LEN, "label is invalid")?;
+            metadata.insert("label".to_string(), Value::String(label.to_string()));
+        }
+
+        let scope = ArtifactScope {
+            org_id: principal.org_id.clone(),
+            project_id: ticket.project_id.clone(),
+            goal_id: Some(ticket.goal_id.clone()),
+            ticket_id: Some(ticket.id.clone()),
+            execution_id,
+        };
+        let put_req = PutArtifactRequest::new(
+            scope,
+            req.category.to_artifact_kind(),
+            req.file_name,
+            payload,
+        )
+        .with_metadata(Value::Object(metadata));
+
+        let stored = store
+            .put_artifact(put_req)
+            .await
+            .map_err(map_storage_error)?;
+        let reference = stored.to_artifact_reference().map_err(map_storage_error)?;
+        if let Err(err) = self.backend.create_artifact_reference(&reference).await {
+            let _ = store.delete_artifact(&stored.object_key).await;
+            return Err(err);
+        }
+
+        let redacted_categories = stored
+            .redacted_categories
+            .iter()
+            .filter_map(|cat| serde_json::to_value(cat).ok())
+            .filter_map(|val| val.as_str().map(str::to_string))
+            .collect();
+
+        Ok(WorkerUploadArtifactResponse {
+            artifact_id: stored.id,
+            ticket_id: ticket.id,
+            kind: stored.kind.as_str().to_string(),
+            retention_class: stored.retention_class.into(),
+            object_key: stored.object_key,
+            content_type: stored.content_type,
+            size_bytes: stored.size_bytes,
+            sha256: stored.sha256,
+            redaction_count: stored.redaction_count,
+            redacted_categories,
+            created_at: stored.created_at,
+            expires_at: stored.expires_at,
+        })
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`
+    pub async fn report_pull_request(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+        req: WorkerReportPullRequestRequest,
+    ) -> Result<WorkerReportPullRequestResponse, WorkerError> {
+        let base_branch = validate_branch_name(&req.base_branch)?;
+        let pr_url = validate_pr_url(&req.pr_url)?;
+        let pr_ref = PullRequestRef::new(req.repository.clone(), req.pr_number)
+            .map_err(|_| WorkerError::BadRequest("pull request number must be positive"))?;
+
+        let (ticket, _active_execution) = self.authorize_ticket(principal, ticket_id).await?;
+        let project_policy = self
+            .backend
+            .get_project_policy(&principal.org_id, &ticket.project_id)
+            .await?;
+        let goal_scope = self
+            .backend
+            .get_goal_scope(&principal.org_id, &ticket.goal_id)
+            .await?;
+        let subtask_scope = self
+            .backend
+            .get_subtask_scope(&principal.org_id, &ticket.id)
+            .await?;
+
+        let effective_scope = resolve_effective_scope(
+            subtask_scope.as_ref(),
+            goal_scope.as_ref(),
+            project_policy.as_ref(),
+        );
+        effective_scope
+            .authorizes(&ScopeCheck {
+                action: ActionType::OpenPullRequest,
+                repository: Some(req.repository.clone()),
+                environment: None,
+            })
+            .map_err(|_| {
+                WorkerError::ScopeViolation(
+                    "repository or open_pull_request action is outside effective policy scope",
+                )
+            })?;
+
+        let existing = self
+            .backend
+            .get_review_gate(&principal.org_id, &pr_ref)
+            .await?;
+
+        let (gate, created, head_advanced) = match existing {
+            Some(stored) => {
+                if let Some(bound_ticket) = stored.ticket_id
+                    && bound_ticket != ticket.id
+                {
+                    return Err(WorkerError::Conflict(
+                        "pull request review gate is already bound to a different ticket",
+                    ));
+                }
+                let (updated, changed) = self
+                    .backend
+                    .advance_review_gate_head(&principal.org_id, &pr_ref, req.head_sha.clone())
+                    .await?;
+                (updated, false, changed)
+            }
+            None => {
+                let author = req
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(principal.agent_id.as_str());
+                let gate = ReviewGate::new(
+                    pr_ref.clone(),
+                    author,
+                    req.head_sha.clone(),
+                    ReviewPolicy::default(),
+                )
+                .map_err(|_| WorkerError::BadRequest("invalid pull request author or head SHA"))?;
+                self.backend
+                    .create_review_gate(&principal.org_id, &ticket.id, &gate)
+                    .await?;
+                (gate, true, false)
+            }
+        };
+
+        let (gate_status, block_reasons, required_approvals, active_approvals) =
+            summarize_review_gate(&gate);
+
+        Ok(WorkerReportPullRequestResponse {
+            ticket_id: ticket.id,
+            repository: pr_ref.repository().clone(),
+            pr_number: pr_ref.number(),
+            pr_url,
+            base_branch,
+            head_sha: gate.head_sha().clone(),
+            head_generation: gate.head_generation(),
+            created,
+            head_advanced,
+            gate_status,
+            block_reasons,
+            required_approvals,
+            active_approvals,
+        })
+    }
+
+    async fn authorize_ticket(
+        &self,
+        principal: &WorkerPrincipal,
+        ticket_id: &TicketId,
+    ) -> Result<(TicketRecord, Option<ActiveExecutionSnapshot>), WorkerError> {
+        let ticket = self
+            .backend
+            .get_ticket(&principal.org_id, ticket_id)
+            .await?
+            .ok_or(WorkerError::NotFound)?;
+
+        let agent = self
+            .backend
+            .get_agent(&principal.org_id, &principal.agent_id)
+            .await?
+            .ok_or(WorkerError::Forbidden(
+                "authenticated worker agent is not registered in organization",
+            ))?;
+        if agent.status() != AgentStatus::Active {
+            return Err(WorkerError::Forbidden(
+                "authenticated worker agent is not active",
+            ));
+        }
+
+        let active_execution = self
+            .backend
+            .get_active_execution_for_ticket(&principal.org_id, &ticket.id)
+            .await?;
+
+        let authorized = match active_execution.as_ref() {
+            Some(snap) => snap.record.agent_id() == &principal.agent_id,
+            None => ticket.assigned_agent_id.as_ref() == Some(&principal.agent_id),
+        };
+        if !authorized {
+            return Err(WorkerError::Forbidden(
+                "worker token is not authorized for this ticket",
+            ));
+        }
+
+        Ok((ticket, active_execution))
+    }
+
+    async fn collect_ticket_chain(
+        &self,
+        org_id: &OrgId,
+        ticket: &TicketRecord,
+    ) -> Result<Vec<TicketId>, WorkerError> {
+        let mut chain = vec![ticket.id.clone()];
+        let mut visited = BTreeSet::new();
+        visited.insert(ticket.id.clone());
+
+        let mut cursor = ticket.parent_ticket_id.clone();
+        while let Some(parent_id) = cursor {
+            if chain.len() >= MAX_TICKET_ANCESTRY_DEPTH || !visited.insert(parent_id.clone()) {
+                return Err(WorkerError::Internal);
+            }
+            chain.push(parent_id.clone());
+            cursor = self
+                .backend
+                .get_ticket(org_id, &parent_id)
+                .await?
+                .and_then(|t| t.parent_ticket_id);
+        }
+        Ok(chain)
+    }
+
+    async fn build_directives(
+        &self,
+        org_id: &OrgId,
+        ticket: &TicketRecord,
+        goal: &GoalRecord,
+        active_execution: Option<&ActiveExecutionSnapshot>,
+        execution_guardrails: ExecutionGuardrails,
+        goal_guardrails: GoalGuardrails,
+    ) -> Result<WorkerDirectives, WorkerError> {
+        let controls = self.backend.list_stop_controls(org_id).await?;
+        let chain = self.collect_ticket_chain(org_id, ticket).await?;
+        let stop_controls = matching_stop_directives(&controls, &ticket.goal_id, &chain);
+
+        let mut stop_scope = stop_controls
+            .iter()
+            .find(|c| c.scope == StopScope::Goal)
+            .map(|_| StopScope::Goal)
+            .or_else(|| stop_controls.first().map(|c| c.scope));
+
+        let mut hold_reason = None;
+        let mut soft_checkpoint_reached = false;
+        let mut hard_ceiling_reached = false;
+        let mut run_stopping_or_held = false;
+
+        if let Some(snap) = active_execution {
+            if let Some(req_scope) = snap.record.stop_requested() {
+                stop_scope = match (stop_scope, req_scope) {
+                    (Some(StopScope::Goal), _) | (_, StopScope::Goal) => Some(StopScope::Goal),
+                    _ => Some(StopScope::Ticket),
+                };
+            }
+            if let Some(reason) = snap.record.hold_reason() {
+                hold_reason = Some(reason.to_string());
+            }
+            run_stopping_or_held = matches!(
+                snap.record.outcome(),
+                ExecutionOutcome::Cancelling | ExecutionOutcome::UnknownHold
+            );
+
+            let wall_elapsed = (Utc::now() - snap.started_at).num_seconds().max(0);
+            let effective_elapsed = wall_elapsed.max(snap.reported_elapsed_secs.max(0));
+            if let Ok(exec_status) = execution_guardrails.evaluate(0, effective_elapsed) {
+                soft_checkpoint_reached = matches!(
+                    exec_status,
+                    ExecutionGuardrailStatus::SoftCheckpointReached
+                        | ExecutionGuardrailStatus::HardCeilingReached
+                );
+                hard_ceiling_reached =
+                    matches!(exec_status, ExecutionGuardrailStatus::HardCeilingReached);
+            }
+        }
+
+        let goal_guardrail_status = goal_guardrails
+            .evaluate(goal.usage)
+            .unwrap_or(GoalGuardrailStatus::WithinAllowance);
+
+        let should_stop = !stop_controls.is_empty()
+            || stop_scope.is_some()
+            || hold_reason.is_some()
+            || run_stopping_or_held
+            || hard_ceiling_reached;
+
+        Ok(WorkerDirectives {
+            should_stop,
+            stop_scope,
+            stop_controls,
+            hold_reason,
+            soft_checkpoint_reached,
+            hard_ceiling_reached,
+            goal_guardrail_status,
+        })
+    }
+}

@@ -3134,3 +3134,438 @@ async fn linear_agent_identities_store_enforces_constraints_org_isolation_and_ca
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+
+    // Seed Org A and Org B rosters, project policies, goals, scopes, tickets, and an active run.
+    let org_a = OrgId::new("org_worker_a").unwrap();
+    let org_b = OrgId::new("org_worker_b").unwrap();
+    let team_a = TeamId::new("team_worker_a").unwrap();
+    let team_b = TeamId::new("team_worker_b").unwrap();
+    let proj_a = ProjectId::new("proj_worker_a").unwrap();
+    let goal_a = GoalId::new("goal_worker_a").unwrap();
+    let ticket_a = TicketId::new("ticket_worker_a").unwrap();
+    let lead_a = AgentId::new("agent_worker_lead_a").unwrap();
+    let worker_a = AgentId::new("agent_worker_eng_a").unwrap();
+    let peer_a = AgentId::new("agent_worker_peer_a").unwrap();
+    let agent_b = AgentId::new("agent_worker_eng_b").unwrap();
+    let exec_a = ExecutionId::new("exec_worker_a").unwrap();
+
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_a.clone(), "Worker Org A", "worker-org-a").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_b.clone(), "Worker Org B", "worker-org-b").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_a.clone(), org_a.clone(), "Core A", "WKA").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_b.clone(), org_b.clone(), "Core B", "WKB").unwrap())
+        .await
+        .unwrap();
+
+    let lead_agent = Agent::new(
+        lead_a.clone(),
+        org_a.clone(),
+        team_a.clone(),
+        "Lead A",
+        "coordinator",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_permissions([ActionType::ReadRepo, ActionType::ManageTickets]);
+    let worker_agent = Agent::new(
+        worker_a.clone(),
+        org_a.clone(),
+        team_a.clone(),
+        "Worker A",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_manager(lead_a.clone())
+    .unwrap()
+    .with_permissions([
+        ActionType::ReadRepo,
+        ActionType::PushCode,
+        ActionType::OpenPullRequest,
+        ActionType::RunTests,
+    ]);
+    let peer_agent = Agent::new(
+        peer_a.clone(),
+        org_a.clone(),
+        team_a.clone(),
+        "Peer A",
+        "reviewer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_manager(lead_a.clone())
+    .unwrap()
+    .with_permissions([ActionType::ReadRepo, ActionType::RunTests]);
+    let foreign_agent = Agent::new(
+        agent_b.clone(),
+        org_b.clone(),
+        team_b.clone(),
+        "Foreign B",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_permissions([ActionType::ReadRepo]);
+
+    repos.roster().create_agent(&lead_agent).await.unwrap();
+    repos.roster().create_agent(&worker_agent).await.unwrap();
+    repos.roster().create_agent(&peer_agent).await.unwrap();
+    repos.roster().create_agent(&foreign_agent).await.unwrap();
+
+    let repo = RepoIdentifier::parse("example-org/postgres-worker").unwrap();
+    let scope = PolicyScope::new(
+        [repo.clone()],
+        [TargetEnvironment::development()],
+        [
+            ActionType::ReadRepo,
+            ActionType::PushCode,
+            ActionType::OpenPullRequest,
+            ActionType::RunTests,
+        ],
+    )
+    .unwrap();
+    let policy = ProjectPolicy::new(org_a.clone(), proj_a.clone(), scope.clone());
+    repos.policy().upsert_project_policy(&policy).await.unwrap();
+
+    let now = Utc::now();
+    repos
+        .work()
+        .create_goal(&GoalRecord {
+            id: goal_a.clone(),
+            org_id: org_a.clone(),
+            project_id: proj_a.clone(),
+            title: "Postgres Worker Goal".into(),
+            description: "End-to-end persistence verification".into(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let goal_scope = GoalScope::derive(goal_a.clone(), &policy, scope.clone()).unwrap();
+    repos.policy().upsert_goal_scope(&goal_scope).await.unwrap();
+
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: ticket_a.clone(),
+            org_id: org_a.clone(),
+            project_id: proj_a.clone(),
+            goal_id: goal_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(worker_a.clone()),
+            linear_issue_id: None,
+            title: "Postgres Worker Ticket".into(),
+            description: "Backed by PostgresWorkerBackend".into(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let subtask_scope = SubtaskScope::derive(ticket_a.clone(), &goal_scope, scope).unwrap();
+    repos
+        .policy()
+        .upsert_subtask_scope(&subtask_scope)
+        .await
+        .unwrap();
+
+    let exec_record = ExecutionRecord::from_persisted(
+        exec_a.clone(),
+        org_a.clone(),
+        goal_a.clone(),
+        ticket_a.clone(),
+        Vec::new(),
+        worker_a.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    repos
+        .work()
+        .insert_execution_run(&exec_record)
+        .await
+        .unwrap();
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("OBJECT_STORE_PREFIX".into(), "pg-worker-test".into());
+    let config = Arc::new(ServerConfig::from_map(&env).unwrap());
+    let state = AppState::with_postgres(config, db.pool.clone());
+
+    let worker_a_token = state
+        .auth
+        .issue_worker_token(org_a.clone(), worker_a.clone(), Some("pg-a".into()), None)
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+    let agent_b_token = state
+        .auth
+        .issue_worker_token(org_b.clone(), agent_b.clone(), Some("pg-b".into()), None)
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+
+    let app = build_router(state).unwrap();
+
+    let send = |method: Method, uri: String, token: String, payload: Option<Value>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(&uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            let body = if let Some(json_body) = payload {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json_body.to_string())
+            } else {
+                Body::empty()
+            };
+            let resp = app.oneshot(req.body(body).unwrap()).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, val)
+        }
+    };
+
+    // Cross-org isolation: Org B worker cannot view Org A ticket.
+    let (status, _) = send(
+        Method::GET,
+        format!("/api/v1/worker/tasks/{ticket_a}/context"),
+        agent_b_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 1. Context
+    let (status, ctx) = send(
+        Method::GET,
+        format!("/api/v1/worker/tasks/{ticket_a}/context"),
+        worker_a_token.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ctx["active_execution_id"], exec_a.as_str());
+
+    // 2. Progress persists goal active_secs in PostgreSQL.
+    let (status, prog) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/progress"),
+        worker_a_token.clone(),
+        Some(json!({"note": "PG heartbeat", "elapsed_secs_delta": 90})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(prog["goal_usage"]["active_secs"], 90);
+    assert_eq!(
+        repos
+            .work()
+            .get_goal(&org_a, &goal_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .usage
+            .active_secs,
+        90
+    );
+
+    // 3. Questions persist in `decision_cards` and `pending_questions`.
+    let (status, q_resp) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/questions"),
+        worker_a_token.clone(),
+        Some(json!({"question": "Confirm schema freeze?", "options": ["Yes", "No"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let q_id = q_resp["question_id"].as_str().unwrap();
+    assert!(
+        repos
+            .decisions()
+            .get_pending_question(&org_a, q_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 4. Consultations validate Postgres OrgRoster and persist consultation record.
+    let (status, c_resp) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/consultations"),
+        worker_a_token.clone(),
+        Some(json!({
+            "target_agent_id": peer_a.as_str(),
+            "topic": "PG Review",
+            "prompt": "Check SQL locks.",
+            "required_actions": ["read_repo"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(c_resp["target_agent_id"], peer_a.as_str());
+
+    // 5. Child ticket + attenuated `subtask_scopes` persist in PostgreSQL.
+    let (status, child_resp) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/child-tickets"),
+        worker_a_token.clone(),
+        Some(json!({
+            "title": "PG Child Ticket",
+            "scope": {
+                "repositories": ["example-org/postgres-worker"],
+                "environments": [{"name": "development", "tier": "development"}],
+                "actions": ["read_repo"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let child_id = TicketId::new(child_resp["ticket"]["id"].as_str().unwrap()).unwrap();
+    assert!(
+        repos
+            .work()
+            .get_ticket(&org_a, &child_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        repos
+            .policy()
+            .get_subtask_scope(&org_a, &child_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 6. Artifact upload redacts secrets and persists `artifact_references`.
+    let (status, art_resp) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/artifacts"),
+        worker_a_token.clone(),
+        Some(json!({
+            "category": "evidence",
+            "file_name": "pg-proof.txt",
+            "content_type": "text/plain",
+            "body": "Authorization: Bearer pg_secret_token_999999\nok=true\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(art_resp["redaction_count"].as_u64().unwrap() >= 1);
+    let art_id = art_resp["artifact_id"].as_str().unwrap();
+    assert!(
+        repos
+            .artifacts()
+            .get_by_id(&org_a, art_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 7. Pull request creates and advances `review_gates` in PostgreSQL.
+    let sha1 = sha_fill('a');
+    let sha2 = sha_fill('b');
+    let (status, pr1) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/pull-requests"),
+        worker_a_token.clone(),
+        Some(json!({
+            "repository": "example-org/postgres-worker",
+            "pr_number": 101,
+            "head_sha": sha1.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/postgres-worker/pull/101"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pr1["created"], true);
+    assert_eq!(pr1["head_generation"], 0);
+
+    let (status, pr2) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/pull-requests"),
+        worker_a_token.clone(),
+        Some(json!({
+            "repository": "example-org/postgres-worker",
+            "pr_number": 101,
+            "head_sha": sha2.as_str(),
+            "base_branch": "main",
+            "pr_url": "https://github.com/example-org/postgres-worker/pull/101"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pr2["head_advanced"], true);
+    assert_eq!(pr2["head_generation"], 1);
+
+    let stored_gate = repos
+        .review_gates()
+        .get_gate(&org_a, &PullRequestRef::new(repo, 101).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_gate.head_generation(), 1);
+
+    // Stop ticket propagates to execution_runs and surfaces immediately on progress.
+    repos
+        .work()
+        .set_ticket_stop(
+            &org_a,
+            &ticket_a,
+            &StopControl::new(StopScope::Ticket, "PG operator stop").unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, stopped) = send(
+        Method::POST,
+        format!("/api/v1/worker/tasks/{ticket_a}/progress"),
+        worker_a_token,
+        Some(json!({"note": "Post-stop heartbeat", "elapsed_secs_delta": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped["directives"]["should_stop"], true);
+    assert_eq!(stopped["directives"]["stop_scope"], "ticket");
+
+    db.cleanup().await;
+}

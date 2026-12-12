@@ -3,8 +3,11 @@
 use std::collections::BTreeMap;
 
 use dispatch_core::{
-    AgentId, CredentialId, ExecutionGuardrails, GoalGuardrails, ObjectStoreBackend, OrgId,
-    RuntimeKind, TicketStage,
+    ActionType, AgentId, BlockerState, CredentialId, DecisionCardId, EnvironmentTier,
+    ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, GoalGuardrailStatus,
+    GoalGuardrails, GoalId, GoalLimitExceeded, GoalScope, GoalUsage, ObjectStoreBackend, OrgId,
+    PolicyScope, ProjectId, RepoIdentifier, RuntimeKind, Sha256Digest, StopScope, SubtaskScope,
+    TargetEnvironment, TicketId, TicketKind, TicketStage,
 };
 use serde_json::{Map, Value};
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
@@ -16,6 +19,16 @@ use crate::auth::handlers::{
     OwnerMeResponse, RevokeWorkerTokenResponse, WorkerMeResponse,
 };
 use crate::auth::{CSRF_HEADER_NAME, ErrorResponse, SESSION_COOKIE_NAME, SessionKind};
+use crate::worker::types::{
+    WorkerArtifactCategory, WorkerArtifactEncoding, WorkerArtifactRetentionClass,
+    WorkerAskQuestionRequest, WorkerAskQuestionResponse, WorkerConsultAgentRequest,
+    WorkerConsultAgentResponse, WorkerCreateChildTicketRequest, WorkerCreateChildTicketResponse,
+    WorkerDirectives, WorkerGoalStatus, WorkerGoalSummary, WorkerPendingQuestionStatus,
+    WorkerPendingQuestionSummary, WorkerProgressRequest, WorkerProgressResponse,
+    WorkerReportPullRequestRequest, WorkerReportPullRequestResponse, WorkerReviewGateStatus,
+    WorkerStopDirective, WorkerTaskContextResponse, WorkerTicketSummary,
+    WorkerUploadArtifactRequest, WorkerUploadArtifactResponse,
+};
 use crate::{HealthResponse, MetaResponse};
 
 /// OpenAPI v3.1 contract for the Dispatch HTTP API.
@@ -39,20 +52,48 @@ use crate::{HealthResponse, MetaResponse};
         crate::auth::handlers::auth_logout,
         crate::auth::handlers::issue_worker_token,
         crate::auth::handlers::revoke_worker_token,
-        crate::auth::handlers::worker_me
+        crate::auth::handlers::worker_me,
+        crate::worker::handlers::get_task_context,
+        crate::worker::handlers::report_progress,
+        crate::worker::handlers::ask_question,
+        crate::worker::handlers::consult_agent,
+        crate::worker::handlers::create_child_ticket,
+        crate::worker::handlers::upload_artifact,
+        crate::worker::handlers::report_pull_request
     ),
     components(
         schemas(
             HealthResponse,
             MetaResponse,
             TicketStage,
+            TicketKind,
+            BlockerState,
             RuntimeKind,
             ObjectStoreBackend,
             ExecutionGuardrails,
             GoalGuardrails,
+            GoalUsage,
+            GoalLimitExceeded,
+            GoalGuardrailStatus,
+            ExecutionOutcome,
+            StopScope,
+            ActionType,
+            EnvironmentTier,
+            TargetEnvironment,
+            RepoIdentifier,
+            PolicyScope,
+            GoalScope,
+            SubtaskScope,
             OrgId,
+            ProjectId,
+            GoalId,
+            TicketId,
+            ExecutionId,
+            DecisionCardId,
             AgentId,
             CredentialId,
+            GitCommitSha,
+            Sha256Digest,
             ErrorResponse,
             SessionKind,
             OwnerMeResponse,
@@ -65,7 +106,31 @@ use crate::{HealthResponse, MetaResponse};
             IssueWorkerTokenRequest,
             IssueWorkerTokenResponse,
             RevokeWorkerTokenResponse,
-            WorkerMeResponse
+            WorkerMeResponse,
+            WorkerGoalStatus,
+            WorkerPendingQuestionStatus,
+            WorkerStopDirective,
+            WorkerDirectives,
+            WorkerTicketSummary,
+            WorkerGoalSummary,
+            WorkerPendingQuestionSummary,
+            WorkerTaskContextResponse,
+            WorkerProgressRequest,
+            WorkerProgressResponse,
+            WorkerAskQuestionRequest,
+            WorkerAskQuestionResponse,
+            WorkerConsultAgentRequest,
+            WorkerConsultAgentResponse,
+            WorkerCreateChildTicketRequest,
+            WorkerCreateChildTicketResponse,
+            WorkerArtifactCategory,
+            WorkerArtifactEncoding,
+            WorkerArtifactRetentionClass,
+            WorkerUploadArtifactRequest,
+            WorkerUploadArtifactResponse,
+            WorkerReportPullRequestRequest,
+            WorkerReportPullRequestResponse,
+            WorkerReviewGateStatus
         )
     ),
     modifiers(&SecurityAddon),
@@ -313,6 +378,19 @@ mod tests {
             "IssueWorkerTokenResponse",
             "RevokeWorkerTokenResponse",
             "WorkerMeResponse",
+            "WorkerTaskContextResponse",
+            "WorkerProgressRequest",
+            "WorkerProgressResponse",
+            "WorkerAskQuestionRequest",
+            "WorkerAskQuestionResponse",
+            "WorkerConsultAgentRequest",
+            "WorkerConsultAgentResponse",
+            "WorkerCreateChildTicketRequest",
+            "WorkerCreateChildTicketResponse",
+            "WorkerUploadArtifactRequest",
+            "WorkerUploadArtifactResponse",
+            "WorkerReportPullRequestRequest",
+            "WorkerReportPullRequestResponse",
         ] {
             assert!(
                 schemas.contains_key(expected_schema),

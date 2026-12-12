@@ -1,0 +1,320 @@
+//! Pure-Rust outbound HTTP client for `dispatch-mcp` worker API calls.
+//!
+//! Uses `reqwest` with `rustls-tls` + `rustls-tls-native-roots`, redirects disabled, bounded
+//! response reads, and strict bearer-token redaction across all debug logs and error messages.
+
+use std::fmt;
+use std::time::Duration;
+
+use dispatch_core::TicketId;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{Client, Method, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::config::McpConfig;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum response body size buffered from `dispatch-server` (2 MiB).
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ERROR_MESSAGE_LEN: usize = 256;
+
+/// Secret-free errors produced by [`DispatchWorkerClient`].
+#[derive(Debug, Error)]
+pub enum WorkerClientError {
+    #[error("failed to construct HTTP client")]
+    ClientBuild,
+    #[error("invalid ticket_id parameter")]
+    InvalidTicketId,
+    #[error("request transport error: {0}")]
+    Transport(String),
+    #[error("dispatch-server response exceeded maximum allowed size")]
+    ResponseTooLarge,
+    #[error("dispatch-server returned invalid JSON payload")]
+    InvalidResponseJson,
+    #[error("dispatch-server rejected request ({status} {code}): {message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+/// Authenticated pure-Rust HTTP client talking to `dispatch-server` `/api/v1/worker/*`.
+#[derive(Clone)]
+pub struct DispatchWorkerClient {
+    http: Client,
+    base_url: String,
+    worker_token: Zeroizing<String>,
+}
+
+impl fmt::Debug for DispatchWorkerClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchWorkerClient")
+            .field("base_url", &self.base_url)
+            .field("worker_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl DispatchWorkerClient {
+    pub fn from_config(config: &McpConfig) -> Result<Self, WorkerClientError> {
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(config.request_timeout())
+            .user_agent(concat!("dispatch-mcp/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| WorkerClientError::ClientBuild)?;
+
+        Ok(Self {
+            http,
+            base_url: config.server_url().to_string(),
+            worker_token: config.worker_token().clone(),
+        })
+    }
+
+    pub fn server_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// `GET /api/v1/meta` (public capability metadata; no worker token sent).
+    pub async fn get_meta(&self) -> Result<Value, WorkerClientError> {
+        self.send_json::<(), Value>(Method::GET, "/api/v1/meta", None, false)
+            .await
+    }
+
+    /// `GET /api/v1/worker/me`
+    pub async fn worker_me(&self) -> Result<Value, WorkerClientError> {
+        self.send_json::<(), Value>(Method::GET, "/api/v1/worker/me", None, true)
+            .await
+    }
+
+    /// `GET /api/v1/worker/tasks/{ticket_id}/context`
+    pub async fn get_task_context(&self, ticket_id: &str) -> Result<Value, WorkerClientError> {
+        let id = validate_ticket_id(ticket_id)?;
+        let path = format!("/api/v1/worker/tasks/{}/context", id.as_str());
+        self.send_json::<(), Value>(Method::GET, &path, None, true)
+            .await
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/progress`
+    pub async fn report_progress<B: Serialize>(
+        &self,
+        ticket_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_ticket_id(ticket_id)?;
+        let path = format!("/api/v1/worker/tasks/{}/progress", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/questions`
+    pub async fn ask_question<B: Serialize>(
+        &self,
+        ticket_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_ticket_id(ticket_id)?;
+        let path = format!("/api/v1/worker/tasks/{}/questions", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/consultations`
+    pub async fn consult_agent<B: Serialize>(
+        &self,
+        ticket_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_ticket_id(ticket_id)?;
+        let path = format!("/api/v1/worker/tasks/{}/consultations", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`
+    pub async fn create_child_ticket<B: Serialize>(
+        &self,
+        ticket_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_ticket_id(ticket_id)?;
+        let path = format!("/api/v1/worker/tasks/{}/child-tickets", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/artifacts`
+    pub async fn upload_artifact<B: Serialize>(
+        &self,
+        ticket_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_ticket_id(ticket_id)?;
+        let path = format!("/api/v1/worker/tasks/{}/artifacts", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`
+    pub async fn report_pr<B: Serialize>(
+        &self,
+        ticket_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_ticket_id(ticket_id)?;
+        let path = format!("/api/v1/worker/tasks/{}/pull-requests", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    async fn send_json<B, R>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        authenticate: bool,
+    ) -> Result<R, WorkerClientError>
+    where
+        B: Serialize,
+        R: DeserializeOwned,
+    {
+        let url = format!("{}{}", self.base_url, path);
+        let mut req = self
+            .http
+            .request(method, &url)
+            .header(ACCEPT, "application/json");
+
+        if authenticate {
+            let auth_value = Zeroizing::new(format!("Bearer {}", self.worker_token.as_str()));
+            req = req.header(AUTHORIZATION, auth_value.as_str());
+        }
+
+        if let Some(payload) = body {
+            req = req.header(CONTENT_TYPE, "application/json").json(payload);
+        }
+
+        let mut response = req.send().await.map_err(|err| {
+            let detail = if err.is_timeout() {
+                "request timed out".to_string()
+            } else if err.is_connect() {
+                "failed to connect to dispatch-server".to_string()
+            } else {
+                self.redact_secret(&err.without_url().to_string())
+            };
+            WorkerClientError::Transport(detail)
+        })?;
+
+        let status = response.status();
+        let bytes = read_bounded_response(&mut response, MAX_RESPONSE_BYTES).await?;
+
+        if status.is_success() {
+            return serde_json::from_slice(&bytes)
+                .map_err(|_| WorkerClientError::InvalidResponseJson);
+        }
+
+        Err(self.build_api_error(status, &bytes))
+    }
+
+    fn build_api_error(&self, status: StatusCode, body: &[u8]) -> WorkerClientError {
+        if status.is_server_error() {
+            // Never surface arbitrary 5xx body details to MCP clients.
+            return WorkerClientError::Api {
+                status: status.as_u16(),
+                code: "server_error".to_string(),
+                message: "dispatch-server encountered an internal error".to_string(),
+            };
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return WorkerClientError::Api {
+                status: status.as_u16(),
+                code: "unauthorized".to_string(),
+                message: "worker authentication was rejected (check DISPATCH_WORKER_TOKEN)"
+                    .to_string(),
+            };
+        }
+
+        if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+            let code = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("request_rejected");
+            let message = parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("request was rejected by dispatch-server");
+            return WorkerClientError::Api {
+                status: status.as_u16(),
+                code: sanitize_text(&self.redact_secret(code), 64),
+                message: sanitize_text(&self.redact_secret(message), MAX_ERROR_MESSAGE_LEN),
+            };
+        }
+
+        WorkerClientError::Api {
+            status: status.as_u16(),
+            code: "http_error".to_string(),
+            message: status
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_string(),
+        }
+    }
+
+    fn redact_secret(&self, raw: &str) -> String {
+        let mut out = raw.to_string();
+        if !self.worker_token.is_empty() && out.contains(self.worker_token.as_str()) {
+            out = out.replace(self.worker_token.as_str(), "[REDACTED]");
+        }
+        // Scrub any accidental Bearer token or dsp_wrk_ token prefixes too.
+        if let Some(idx) = out.find("dsp_wrk_") {
+            let end = out[idx..]
+                .find(|c: char| !c.is_ascii_graphic())
+                .map_or(out.len(), |offset| idx + offset);
+            out.replace_range(idx..end, "[REDACTED]");
+        }
+        out
+    }
+}
+
+fn validate_ticket_id(raw: &str) -> Result<TicketId, WorkerClientError> {
+    TicketId::new(raw).map_err(|_| WorkerClientError::InvalidTicketId)
+}
+
+async fn read_bounded_response(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WorkerClientError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(WorkerClientError::ResponseTooLarge);
+    }
+
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| WorkerClientError::Transport("failed reading response body".to_string()))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(WorkerClientError::ResponseTooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn sanitize_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
