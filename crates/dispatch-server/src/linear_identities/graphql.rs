@@ -270,12 +270,13 @@ impl ReqwestLinearAgentGraphqlClient {
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let auth_value = HeaderValue::from_str(&auth_header_str).map_err(|_| {
+        let mut auth_value = HeaderValue::from_str(&auth_header_str).map_err(|_| {
             LinearIdentityError::InvalidField {
                 field: "access_token",
                 reason: "authorization header contains invalid characters".to_string(),
             }
         })?;
+        auth_value.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth_value);
 
         let mut req = self

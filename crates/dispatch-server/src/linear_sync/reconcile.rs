@@ -228,7 +228,10 @@ where
         // Reconcile pending local repairs BEFORE fetching catch-up issues so any diverged remote
         // state is applied immediately (even when outside `catchup_since`) and advances
         // `last_applied_updated_at` ahead of catch-up so pre-divergence snapshots cannot replay.
-        self.reconcile_pending_local_repairs(&mut report).await?;
+        // Defer committing `last_issue_watermark` from repairs until `fetch_catchup_issues` and
+        // the catch-up loop succeed so a transient failure or restart cannot jump `catchup_since`
+        // past earlier outage events.
+        let deferred_repair_watermark = self.reconcile_pending_local_repairs(&mut report).await?;
 
         let catchup_events = self
             .graphql
@@ -243,6 +246,10 @@ where
 
         for event in &catchup_events {
             self.reconcile_catchup_event(event, &mut report).await?;
+        }
+
+        if let Some(ts) = deferred_repair_watermark {
+            self.commit_issue_watermark_ts(ts, true).await;
         }
 
         // Peek buffered mutations one at a time, lock per-issue BEFORE reading/removing so
@@ -301,7 +308,8 @@ where
     async fn reconcile_pending_local_repairs(
         &self,
         report: &mut ReconciliationReport,
-    ) -> Result<(), LinearBidirectionalError> {
+    ) -> Result<Option<DateTime<Utc>>, LinearBidirectionalError> {
+        let mut deferred_watermark: Option<DateTime<Utc>> = None;
         let issue_ids: Vec<String> = self
             .state
             .lock()
@@ -419,26 +427,31 @@ where
                 // directly so external edits (and active-run stops) are never dropped even if
                 // `remote_issue.updated_at < catchup_since`.
                 let synthetic = build_synthetic_issue_event(remote_issue);
-                match self.handle_inbound_event_locked(&synthetic, false).await? {
+                let outcome = self
+                    .handle_inbound_event_locked(&synthetic, false, false)
+                    .await?;
+                match outcome {
                     InboundSyncOutcome::SuppressedEcho { .. } => {
                         report.inbound_echoes_suppressed =
                             report.inbound_echoes_suppressed.saturating_add(1);
+                        advance_watermark(&mut deferred_watermark, remote_issue.updated_at);
                     }
                     InboundSyncOutcome::Applied { external_stop, .. } => {
                         report.inbound_applied = report.inbound_applied.saturating_add(1);
                         if let Some(stop) = external_stop {
                             report.external_stops.push(stop);
                         }
+                        advance_watermark(&mut deferred_watermark, remote_issue.updated_at);
                     }
-                    InboundSyncOutcome::IgnoredUnmappedState {
-                        external_stop: Some(stop),
-                        ..
+                    InboundSyncOutcome::IgnoredUnmappedState { external_stop, .. }
+                    | InboundSyncOutcome::RemoteIssueDeleted { external_stop, .. } => {
+                        if let Some(stop) = external_stop {
+                            report.external_stops.push(stop);
+                        }
+                        advance_watermark(&mut deferred_watermark, remote_issue.updated_at);
                     }
-                    | InboundSyncOutcome::RemoteIssueDeleted {
-                        external_stop: Some(stop),
-                        ..
-                    } => {
-                        report.external_stops.push(stop);
+                    InboundSyncOutcome::IgnoredUnlinkedIssue { .. } => {
+                        advance_watermark(&mut deferred_watermark, remote_issue.updated_at);
                     }
                     _ => {}
                 }
@@ -499,7 +512,7 @@ where
             }
             state.pending_local_repairs.remove(&issue_id);
         }
-        Ok(())
+        Ok(deferred_watermark)
     }
 
     async fn complete_buffered_ticket(
@@ -674,7 +687,7 @@ where
         if let Some(reassign_reason) = reassignment {
             let synthetic_event = build_synthetic_issue_event(&remote);
             let mut stop = match self
-                .handle_inbound_event_locked(&synthetic_event, true)
+                .handle_inbound_event_locked(&synthetic_event, true, true)
                 .await?
             {
                 InboundSyncOutcome::Applied { external_stop, .. } => external_stop,
@@ -730,7 +743,7 @@ where
         {
             let synthetic_event = build_synthetic_issue_event(&remote);
             let mut stop = match self
-                .handle_inbound_event_locked(&synthetic_event, true)
+                .handle_inbound_event_locked(&synthetic_event, true, true)
                 .await?
             {
                 InboundSyncOutcome::Applied { external_stop, .. } => external_stop,
@@ -888,7 +901,7 @@ where
         if let Some((ref buffered_mut, ref _pin_guard)) = buffered_match
             && is_delete_action(&event.action)
         {
-            let stop = match self.handle_inbound_event_locked(event, false).await? {
+            let stop = match self.handle_inbound_event_locked(event, false, true).await? {
                 InboundSyncOutcome::RemoteIssueDeleted { external_stop, .. } => external_stop,
                 _ => None,
             };
@@ -949,7 +962,7 @@ where
 
             // External conflict during outage: apply inbound conflict & stop FIRST, then remove
             // the buffered mutation so a transient DB error never drops the outbox entry or stop.
-            let mut stop = match self.handle_inbound_event_locked(event, true).await? {
+            let mut stop = match self.handle_inbound_event_locked(event, true, true).await? {
                 InboundSyncOutcome::IgnoredStaleEvent { .. } => return Ok(()),
                 InboundSyncOutcome::Applied { external_stop, .. } => {
                     report.inbound_applied = report.inbound_applied.saturating_add(1);
@@ -1041,7 +1054,7 @@ where
             return Ok(());
         }
 
-        match self.handle_inbound_event_locked(event, false).await? {
+        match self.handle_inbound_event_locked(event, false, true).await? {
             InboundSyncOutcome::SuppressedEcho { .. } => {
                 report.inbound_echoes_suppressed =
                     report.inbound_echoes_suppressed.saturating_add(1);

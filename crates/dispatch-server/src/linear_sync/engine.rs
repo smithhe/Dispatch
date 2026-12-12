@@ -968,13 +968,14 @@ where
             return Ok(InboundSyncOutcome::IgnoredNonIssue);
         }
         let _issue_guard = self.lock_issue(&event.entity_id).await;
-        self.handle_inbound_event_locked(event, false).await
+        self.handle_inbound_event_locked(event, false, true).await
     }
 
     pub(crate) async fn handle_inbound_event_locked(
         &self,
         event: &NormalizedLinearEvent,
         defer_assignment_expectation_update: bool,
+        commit_watermark: bool,
     ) -> Result<InboundSyncOutcome, LinearBidirectionalError> {
         if event.resource != ResourceKind::Issue {
             return Ok(InboundSyncOutcome::IgnoredNonIssue);
@@ -998,13 +999,25 @@ where
                     snapshot.as_ref(),
                     effective_updated_at,
                     has_authoritative_ts,
+                    commit_watermark,
                 )
                 .await;
         }
 
+        let has_prior_applied_or_confirmed_ts = !has_authoritative_ts && {
+            let state = self.state.lock().expect("lock sync state");
+            state.last_applied_updated_at.contains_key(&event.entity_id)
+                || state
+                    .pending_local_repairs
+                    .get(&event.entity_id)
+                    .and_then(|r| r.pushed_updated_at)
+                    .is_some()
+                || state.echo_cache.has_confirmed_marker(&event.entity_id)
+        };
         let needs_hydration = snapshot
             .as_ref()
-            .is_none_or(|s| s.state_id.is_none() || s.team_id.is_none());
+            .is_none_or(|s| s.state_id.is_none() || s.team_id.is_none())
+            || has_prior_applied_or_confirmed_ts;
         if needs_hydration && self.config.fetch_missing_inbound_fields {
             match self.graphql.get_issue(&event.entity_id).await? {
                 Some(fetched) => {
@@ -1033,6 +1046,7 @@ where
                             snapshot.as_ref(),
                             effective_updated_at,
                             has_authoritative_ts,
+                            commit_watermark,
                         )
                         .await;
                 }
@@ -1065,8 +1079,10 @@ where
             .get_ticket_by_linear_issue_id(&org_id, &event.entity_id)
             .await?
         else {
-            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
-                .await;
+            if commit_watermark {
+                self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                    .await;
+            }
             return Ok(InboundSyncOutcome::IgnoredUnlinkedIssue {
                 linear_issue_id: event.entity_id.clone(),
             });
@@ -1158,8 +1174,10 @@ where
                     );
                 }
             }
-            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
-                .await;
+            if commit_watermark {
+                self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                    .await;
+            }
             return Ok(InboundSyncOutcome::IgnoredUnmappedState {
                 linear_state_id: linear_state_id.clone(),
                 external_stop,
@@ -1285,8 +1303,10 @@ where
                     self.config.echo_marker_capacity,
                 );
             }
-            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
-                .await;
+            if commit_watermark {
+                self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                    .await;
+            }
             return Ok(InboundSyncOutcome::SuppressedEcho {
                 ticket_id: ticket.id,
                 linear_issue_id: event.entity_id.clone(),
@@ -1295,13 +1315,14 @@ where
         }
 
         // Preserve buffered outage transitions when a live non-stage edit arrives while Linear
-        // still reflects `expected_prior_stage`: apply metadata and advance timestamps/watermarks
-        // without reverting local stage or firing a false `StageMovedOutOfInProgress` stop.
+        // still reflects `expected_prior_stage` and local state still holds `target_stage`: apply
+        // metadata and advance timestamps/watermarks without reverting local stage or firing a
+        // false `StageMovedOutOfInProgress` stop.
         if !defer_assignment_expectation_update
             && reassignment_reason.is_none()
-            && buffered_outage
-                .as_ref()
-                .is_some_and(|m| m.expected_prior_stage == Some(observed_stage))
+            && buffered_outage.as_ref().is_some_and(|m| {
+                m.expected_prior_stage == Some(observed_stage) && current_stage == m.target_stage
+            })
         {
             let metadata_updated = self
                 .apply_metadata_updates(&org_id, &ticket.id, &ticket, &snapshot)
@@ -1315,8 +1336,10 @@ where
                     self.config.echo_marker_capacity,
                 );
             }
-            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
-                .await;
+            if commit_watermark {
+                self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                    .await;
+            }
             return Ok(InboundSyncOutcome::Applied {
                 ticket_id: ticket.id,
                 linear_issue_id: event.entity_id.clone(),
@@ -1425,8 +1448,10 @@ where
                 self.config.echo_marker_capacity,
             );
         }
-        self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
-            .await;
+        if commit_watermark {
+            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                .await;
+        }
 
         Ok(InboundSyncOutcome::Applied {
             ticket_id: ticket.id,
@@ -1509,13 +1534,16 @@ where
         snapshot: Option<&LinearIssueEventSnapshot>,
         effective_updated_at: DateTime<Utc>,
         has_authoritative_ts: bool,
+        commit_watermark: bool,
     ) -> Result<InboundSyncOutcome, LinearBidirectionalError> {
         let Some((org_id, ticket)) = self
             .resolve_ticket_for_deleted_issue(&event.entity_id, snapshot)
             .await?
         else {
-            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
-                .await;
+            if commit_watermark {
+                self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                    .await;
+            }
             return Ok(InboundSyncOutcome::IgnoredUnlinkedIssue {
                 linear_issue_id: event.entity_id.clone(),
             });
@@ -1568,8 +1596,10 @@ where
                 );
             }
         }
-        self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
-            .await;
+        if commit_watermark {
+            self.commit_issue_watermark_ts(effective_updated_at, has_authoritative_ts)
+                .await;
+        }
 
         Ok(InboundSyncOutcome::RemoteIssueDeleted {
             ticket_id: ticket.id,
@@ -1860,7 +1890,11 @@ where
         }
     }
 
-    async fn commit_issue_watermark_ts(&self, ts: DateTime<Utc>, has_authoritative_ts: bool) {
+    pub(crate) async fn commit_issue_watermark_ts(
+        &self,
+        ts: DateTime<Utc>,
+        has_authoritative_ts: bool,
+    ) {
         if !has_authoritative_ts {
             return;
         }
@@ -1881,12 +1915,15 @@ where
 }
 
 pub(crate) fn is_create_action(action: &str) -> bool {
-    action.trim().eq_ignore_ascii_case("create")
+    crate::linear_subscriptions::is_create_action(action.trim())
 }
 
 pub(crate) fn is_delete_action(action: &str) -> bool {
     let trimmed = action.trim();
-    trimmed.eq_ignore_ascii_case("delete") || trimmed.eq_ignore_ascii_case("remove")
+    trimmed.eq_ignore_ascii_case("delete")
+        || trimmed.eq_ignore_ascii_case("deleted")
+        || trimmed.eq_ignore_ascii_case("remove")
+        || trimmed.eq_ignore_ascii_case("removed")
 }
 
 /// Returns `true` only when `event.updated_at` is an authoritative server modification timestamp
@@ -1949,7 +1986,46 @@ pub(crate) fn record_applied_timestamp(
 
 #[cfg(test)]
 mod tests {
-    use super::is_transient_pg_sqlstate;
+    use super::{is_create_action, is_delete_action, is_transient_pg_sqlstate};
+
+    #[test]
+    fn action_helpers_match_trimmed_case_insensitive_create_and_delete_variants() {
+        for action in ["create", "CREATE", "created", " Created ", "\tCREATED\n"] {
+            assert!(
+                is_create_action(action),
+                "expected `{action}` to match create action"
+            );
+            assert!(
+                !is_delete_action(action),
+                "expected `{action}` not to match delete action"
+            );
+        }
+
+        for action in [
+            "delete",
+            "DELETE",
+            "deleted",
+            " Deleted ",
+            "remove",
+            "REMOVE",
+            "removed",
+            " Removed ",
+        ] {
+            assert!(
+                is_delete_action(action),
+                "expected `{action}` to match delete action"
+            );
+            assert!(
+                !is_create_action(action),
+                "expected `{action}` not to match create action"
+            );
+        }
+
+        for action in ["", " ", "update", "updated", "restore", "archive"] {
+            assert!(!is_create_action(action));
+            assert!(!is_delete_action(action));
+        }
+    }
 
     #[test]
     fn transient_pg_sqlstate_classifies_connection_resource_lock_and_operator_codes() {

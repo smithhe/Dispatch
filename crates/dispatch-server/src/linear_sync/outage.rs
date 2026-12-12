@@ -613,6 +613,18 @@ impl EchoSuppressionCache {
         EchoMatchResult::External
     }
 
+    /// Returns `true` when `linear_issue_id` has at least one unexpired confirmed outbound write
+    /// marker carrying a server `updatedAt` timestamp.
+    pub fn has_confirmed_marker(&self, linear_issue_id: &str) -> bool {
+        let now = Instant::now();
+        self.by_issue.get(linear_issue_id).is_some_and(|markers| {
+            markers.iter().any(|marker| {
+                now.saturating_duration_since(marker.recorded_at) < self.ttl
+                    && marker.server_updated_at.is_some()
+            })
+        })
+    }
+
     /// Returns `true` when `event_updated_at` is strictly older than an unexpired confirmed
     /// outbound write marker for `linear_issue_id`.
     pub fn is_older_than_confirmed(

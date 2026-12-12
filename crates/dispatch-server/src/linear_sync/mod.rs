@@ -344,12 +344,62 @@ impl LinearBidirectionalError {
 
 /// Classifies an HTTP-200 GraphQL error message (enriched with any structured `extensions.code`,
 /// `extensions.type`, or `extensions.statusCode` tags by `extract_graphql_errors`) as transient vs.
-/// permanent. Fails closed (`true`, transient) on unrecognized errors so durable outbox rows are
-/// never silently dropped during an unfamiliar server-side incident.
+/// permanent. Each `;`-delimited segment is classified independently: explicit structured
+/// `[code=..., type=..., status=...]` tags take precedence over that segment's free-text body so
+/// permanent errors mentioning words like `"unavailable"` or `"timeout"` are not misclassified as
+/// transient, while transient or unknown-tagged sibling errors still fail closed (`true`).
 pub(crate) fn is_transient_graphql_error_message(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
+    let mut saw_permanent = false;
 
-    // Known transient rate-limit, timeout, or server-side errors always retry.
+    for segment in msg.split(';') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((tags, body)) = parse_structured_tag_header(trimmed) {
+            let mut header_transient = false;
+            let mut header_permanent = false;
+            for (key, val) in tags {
+                match classify_single_graphql_tag(&key, val) {
+                    Some(true) => header_transient = true,
+                    Some(false) => header_permanent = true,
+                    None => {}
+                }
+            }
+            if header_transient {
+                return true;
+            }
+            if header_permanent {
+                saw_permanent = true;
+                continue;
+            }
+            // All tags in this error's structured header were unrecognized: fall back to the
+            // segment body substrings and fail closed (`true`) if still unrecognized.
+            match classify_untagged_graphql_text(body) {
+                Some(false) => saw_permanent = true,
+                Some(true) | None => return true,
+            }
+        } else {
+            // Untagged segment: check narrow transient/permanent substrings without fail-closing
+            // immediately so benign semicolons inside a single permanent error's message do not
+            // override its classification.
+            match classify_untagged_graphql_text(trimmed) {
+                Some(true) => return true,
+                Some(false) => saw_permanent = true,
+                None => {}
+            }
+        }
+    }
+
+    // Fail closed: treat unrecognized GraphQL errors as transient so outbox rows stay durable.
+    !saw_permanent
+}
+
+fn classify_untagged_graphql_text(text: &str) -> Option<bool> {
+    let lower = text.to_ascii_lowercase();
+
+    // Known transient rate-limit, timeout, or server-side message substrings when no structured
+    // tag applies.
     const TRANSIENT_MARKERS: &[&str] = &[
         "ratelimited",
         "rate_limited",
@@ -368,22 +418,16 @@ pub(crate) fn is_transient_graphql_error_message(msg: &str) -> bool {
         "gateway_timeout",
         "gateway timeout",
         "request_timeout",
-        "timeout",
+        "request timeout",
         "timed out",
         "overloaded",
-        "unavailable",
         "try again later",
-        "status=429",
-        "status=500",
-        "status=502",
-        "status=503",
-        "status=504",
     ];
     if TRANSIENT_MARKERS.iter().any(|m| lower.contains(m)) {
-        return true;
+        return Some(true);
     }
 
-    // Confirmed permanent client/domain/schema/auth errors do not retry.
+    // Confirmed permanent client/domain/schema/auth message substrings when no structured tag applies.
     const PERMANENT_MARKERS: &[&str] = &[
         "authentication",
         "unauthenticated",
@@ -402,7 +446,6 @@ pub(crate) fn is_transient_graphql_error_message(msg: &str) -> bool {
         "schema",
         "unknown field",
         "cannot query field",
-        "argument",
         "entity_not_found",
         "entitynotfound",
         "entity not found",
@@ -410,23 +453,195 @@ pub(crate) fn is_transient_graphql_error_message(msg: &str) -> bool {
         "not found",
         "complexity",
         "usage_limit",
+        "usagelimitexceeded",
         "feature_not_enabled",
+        "featurenotenabled",
         "issueupdate returned success=false",
+        "workflowstatecreate returned success=false",
         "conflict",
         "invalid_argument",
         "invalid state",
         "unsupported",
-        "status=400",
-        "status=401",
-        "status=403",
-        "status=404",
-        "status=409",
-        "status=422",
     ];
     if PERMANENT_MARKERS.iter().any(|m| lower.contains(m)) {
-        return false;
+        return Some(false);
     }
 
-    // Fail closed: treat unrecognized GraphQL errors as transient so outbox rows stay durable.
-    true
+    None
+}
+
+fn parse_structured_tag_header(trimmed: &str) -> Option<(Vec<(String, &str)>, &str)> {
+    let rest = trimmed.strip_prefix('[')?;
+    let close_idx = rest.find(']')?;
+    let header = &rest[..close_idx];
+    let body = &rest[close_idx + 1..];
+    let mut parsed_tags = Vec::new();
+    for part in header.split(',') {
+        let (raw_key, raw_val) = part.trim().split_once('=')?;
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if val.is_empty() || !matches!(key.as_str(), "code" | "type" | "status") {
+            return None;
+        }
+        parsed_tags.push((key, val));
+    }
+    if parsed_tags.is_empty() {
+        return None;
+    }
+    Some((parsed_tags, body))
+}
+
+fn classify_single_graphql_tag(key: &str, val: &str) -> Option<bool> {
+    match key {
+        "status" => {
+            let code = val.parse::<u16>().ok()?;
+            if matches!(code, 408 | 429) || (500..600).contains(&code) {
+                Some(true)
+            } else if (400..500).contains(&code) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        "code" | "type" => {
+            let normalized: String = val
+                .chars()
+                .filter(|c| !matches!(c, '_' | '-'))
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            match normalized.as_str() {
+                "ratelimited"
+                | "toomanyrequests"
+                | "internalservererror"
+                | "internalerror"
+                | "serviceunavailable"
+                | "temporarilyunavailable"
+                | "badgateway"
+                | "gatewaytimeout"
+                | "requesttimeout"
+                | "timeout"
+                | "overloaded" => Some(true),
+                "baduserinput"
+                | "invalidinput"
+                | "inputerror"
+                | "graphqlvalidationfailed"
+                | "graphqlparsefailed"
+                | "validationerror"
+                | "forbidden"
+                | "unauthenticated"
+                | "unauthorized"
+                | "authenticationerror"
+                | "permissiondenied"
+                | "entitynotfound"
+                | "notfound"
+                | "usagelimitexceeded"
+                | "usagelimit"
+                | "featurenotenabled"
+                | "complexitylimitexceeded"
+                | "conflict"
+                | "invalidargument"
+                | "unsupported" => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_graphql_error_message;
+
+    #[test]
+    fn structured_tags_take_precedence_over_misleading_message_substrings() {
+        assert!(!is_transient_graphql_error_message(
+            "[code=FORBIDDEN, status=403] Feature unavailable"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[code=BAD_USER_INPUT, status=400] timeout must be positive"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[code=BAD_USER_INPUT, status=400] invalid field; must be positive"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[type=EntityNotFound] Resource temporarily unavailable"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[type=UsageLimitExceeded] Rate limit exceeded for plan"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[code=FEATURE_NOT_ENABLED] Service unavailable on this tier"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[code=INVALID_INPUT] timeout value out of range"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[code=UNAUTHENTICATED, status=401] upstream unavailable"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "[code=CUSTOM_CLIENT_ERROR, status=422] timeout must be >= 1"
+        ));
+    }
+
+    #[test]
+    fn structured_transient_tags_win_even_with_permanent_words_or_mixed_errors() {
+        assert!(is_transient_graphql_error_message(
+            "[code=RATELIMITED, status=429] Validation failed due to quota"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[status=408] Request Timeout"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[code=CUSTOM_CLIENT, status=408] Invalid state"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[code=INTERNAL_SERVER_ERROR, status=500] Invalid state"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[code=CUSTOM_UPSTREAM, status=503] Bad user input"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[code=FORBIDDEN, status=403] Denied; [code=INTERNAL_SERVER_ERROR, status=500] Upstream down"
+        ));
+        // Mixed permanent + untagged transient sibling MUST retry.
+        assert!(is_transient_graphql_error_message(
+            "[code=FORBIDDEN, status=403] Denied; Rate limit exceeded"
+        ));
+        // Mixed permanent + unknown-tagged transient or unrecognized sibling MUST retry (fail closed).
+        assert!(is_transient_graphql_error_message(
+            "[code=FORBIDDEN, status=403] Denied; [code=UNKNOWN_UPSTREAM_CODE] Request timed out"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[code=FORBIDDEN, status=403] Denied; [code=UNKNOWN_FUTURE_CODE] Mystery failure"
+        ));
+        // Mixed permanent + unknown-tagged sibling with confirmed permanent body stays permanent.
+        assert!(!is_transient_graphql_error_message(
+            "[code=FORBIDDEN, status=403] Denied; [code=UNKNOWN_CUSTOM_CODE] Entity not found"
+        ));
+    }
+
+    #[test]
+    fn fallback_substrings_and_fail_closed_behavior_when_no_structured_tag_applies() {
+        assert!(is_transient_graphql_error_message("Rate limit exceeded"));
+        assert!(is_transient_graphql_error_message(
+            "Service temporarily unavailable"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[code=UNKNOWN_CUSTOM_CODE] Request timed out"
+        ));
+        assert!(!is_transient_graphql_error_message("Entity not found"));
+        assert!(!is_transient_graphql_error_message(
+            "schema error: unknown field"
+        ));
+        assert!(!is_transient_graphql_error_message(
+            "issueUpdate returned success=false"
+        ));
+        // Unknown errors with or without unrecognized structured tags fail closed (transient).
+        assert!(is_transient_graphql_error_message(
+            "Unexpected server-side anomaly"
+        ));
+        assert!(is_transient_graphql_error_message(
+            "[code=UNKNOWN_FUTURE_CODE] Mystery failure"
+        ));
+    }
 }
