@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
+use chrono::{DateTime, Utc};
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
 use url::{Host, Url};
 
 pub use antigravity::{
@@ -102,6 +103,22 @@ pub trait RuntimeAdapter: Send + Sync {
         _host_id: Option<&HostId>,
     ) {
     }
+
+    /// Checks whether the adapter already holds a durable local terminal tombstone for `handle`
+    /// without performing remote network I/O, returning `(outcome, exited_at, detail)` so
+    /// cancellation or post-crash reconciliation preserves natural `Completed`/`Failed` exits and
+    /// their exact confirmation timestamp.
+    async fn cached_terminal_outcome(
+        &self,
+        _handle: &RuntimeSessionHandle,
+    ) -> Option<(TerminalOutcome, Option<DateTime<Utc>>, String)> {
+        None
+    }
+
+    /// Notifies the adapter that `handle` was recovered from durable storage on coordinator
+    /// restart so adapter-local cleanup mappings (such as local state tombstones) stay
+    /// synchronized across restarts.
+    async fn on_session_rehydrated(&self, _handle: &RuntimeSessionHandle) {}
 }
 
 /// Registry mapping [`RuntimeKind`] variants to concrete [`RuntimeAdapter`] implementations.

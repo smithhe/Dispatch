@@ -474,7 +474,7 @@ struct InMemoryStoreInner {
     stopped_tickets: BTreeMap<TicketId, StopControl>,
     fail_next_usage_delta: bool,
     fail_next_save_session: bool,
-    fail_next_update_execution_run: bool,
+    fail_next_update_execution_runs: usize,
 }
 
 /// Deterministic in-memory [`ExecutionRuntimeStore`] for offline tests, mirroring PostgreSQL
@@ -518,10 +518,15 @@ impl InMemoryExecutionRuntimeStore {
     /// Forces the next `update_execution_run` call to fail with a transient conflict error
     /// (for testing persist-before-mutate reconciliation resilience).
     pub fn fail_next_update_execution_run(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fail_next_update_execution_run = true;
+        self.fail_next_n_update_execution_runs(1);
+    }
+
+    /// Forces the next `count` calls to `update_execution_run` to fail with a transient conflict
+    /// error (for simulating multi-call DB outages across terminal and hold persistence attempts).
+    pub fn fail_next_n_update_execution_runs(&self, count: usize) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.fail_next_update_execution_runs =
+            guard.fail_next_update_execution_runs.saturating_add(count);
     }
 
     /// Overrides the persisted `execution_runs.started_at` timestamp for an execution (useful for
@@ -660,8 +665,8 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
         record: &ExecutionRecord,
     ) -> Result<bool, RuntimeStoreError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.fail_next_update_execution_run {
-            guard.fail_next_update_execution_run = false;
+        if guard.fail_next_update_execution_runs > 0 {
+            guard.fail_next_update_execution_runs -= 1;
             return Err(RuntimeStoreError::Conflict(
                 "injected transient execution update error".to_string(),
             ));

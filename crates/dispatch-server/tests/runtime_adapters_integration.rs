@@ -5333,8 +5333,14 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
         ExecutionOutcome::Completed
     );
 
-    // 3) Durable `StdAcpProcessTransport` exit tombstone survives coordinator crash during DB
-    //    outage AND is deleted from `state_dir` once reconciliation commits the DB row!
+    // 3) Durable `StdAcpProcessTransport` exit tombstone survives a REAL full DB outage +
+    //    coordinator crash (DB row stays `Running`, NO manual `UnknownHold` seeding), preserves
+    //    `Completed` and its original `exited_at` timestamp even when post-restart `tick_all`
+    //    triggers a stall-timeout cancellation, and deletes the tombstone file after DB commit!
+    let usage_before_tc = store
+        .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+        .unwrap()
+        .active_secs;
     let state_dir = tempfile::tempdir().unwrap();
     let fast_cfg = AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
@@ -5345,7 +5351,12 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
     }
     .with_state_dir(state_dir.path());
 
-    let std_before = Arc::new(AntigravityAdapter::with_std_process(fast_cfg.clone()).unwrap());
+    let std_transport_before = Arc::new(
+        StdAcpProcessTransport::with_state_dir(state_dir.path())
+            .with_clock(Arc::clone(&clock) as _),
+    );
+    let std_before =
+        Arc::new(AntigravityAdapter::new(fast_cfg.clone(), std_transport_before as _).unwrap());
     let mut reg_before = RuntimeRegistry::new();
     reg_before.register(std_before);
     let sup_before = ExecutionSupervisor::new(
@@ -5371,7 +5382,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
                 domain.agent_antigravity.clone(),
                 None,
                 RuntimeKind::Antigravity,
-                "Tombstone survives DB outage + crash",
+                "Tombstone survives full DB outage + crash",
             ),
         )
         .await
@@ -5380,23 +5391,31 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
         .path()
         .join(format!("{}.json", r_tc.handle.session_id));
     tokio::time::sleep(Duration::from_millis(80)).await;
+    clock.advance(Duration::from_secs(30));
 
-    // Poll observes natural exit (writing tombstone to `state_dir`), then DB update fails!
-    store.fail_next_update_execution_run();
+    // Full DB outage: BOTH terminal commit AND best-effort `UnknownHold` persist fail, so DB
+    // remains `Running` while `state_dir/{pid}.json` holds `exited_success` + `exited_at` at +30s!
+    store.fail_next_n_update_execution_runs(2);
     assert!(sup_before.poll_execution(&exec_tc).await.is_err());
     assert!(
         tombstone_path.exists(),
         "tombstone must remain on disk until DB transition commits"
     );
+    assert_eq!(
+        store.get_execution(&exec_tc).unwrap().outcome(),
+        ExecutionOutcome::Running,
+        "DB row must genuinely remain Running across the full outage + crash"
+    );
 
-    // Simulate coordinator crash + fresh restart pointing at same `store` and `state_dir`!
-    // Persist the UnknownHold row (or simulate Cancelling/UnknownHold persisted before crash)
-    // and verify `reconcile_unknown_holds` reads the durable tombstone and cleans it up!
-    let held_rec = sup_before.execution_record(&exec_tc).await.unwrap();
-    store.update_execution_run(&held_rec).await.unwrap();
+    // Simulate coordinator crash + 700s outage (exceeding 600s stall timeout) + fresh restart!
     drop(sup_before);
+    clock.advance(Duration::from_secs(700));
 
-    let std_after = Arc::new(AntigravityAdapter::with_std_process(fast_cfg).unwrap());
+    let std_transport_after = Arc::new(
+        StdAcpProcessTransport::with_state_dir(state_dir.path())
+            .with_clock(Arc::clone(&clock) as _),
+    );
+    let std_after = Arc::new(AntigravityAdapter::new(fast_cfg, std_transport_after as _).unwrap());
     let mut reg_after = RuntimeRegistry::new();
     reg_after.register(std_after);
     let sup_after = ExecutionSupervisor::new(
@@ -5407,17 +5426,198 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
     )
     .unwrap();
     assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
-    let rec_tc = sup_after.reconcile_unknown_holds().await.unwrap();
-    assert_eq!(
-        rec_tc.reconciled,
-        vec![(exec_tc.clone(), TerminalOutcome::Completed)]
-    );
+    // `tick_all` hits stall timeout on the rehydrated `Running` row -> invokes cancel path ->
+    // MUST consult the durable tombstone, commit `Completed` (NOT `Cancelled`), bill ONLY the
+    // 30s up to `exited_at` (NOT the 700s crash downtime), and delete the tombstone file!
+    let _ = sup_after.tick_all().await.unwrap();
     assert_eq!(
         store.get_execution(&exec_tc).unwrap().outcome(),
         ExecutionOutcome::Completed
     );
+    let usage_after_tc = store
+        .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+        .unwrap()
+        .active_secs;
+    assert_eq!(
+        usage_after_tc - usage_before_tc,
+        30,
+        "post-termination crash downtime must not be billed when tombstone records exited_at"
+    );
     assert!(
         !tombstone_path.exists(),
-        "tombstone must be cleaned up after durable DB reconciliation commits"
+        "tombstone must be cleaned up after durable DB finalization commits"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 15. Round 8 hardening regression tests (force_kill preserves exited_success
+//     tombstone, post-restart poll_execution cleans up tombstone via
+//     on_session_rehydrated, and orphaned sessionless Cancelling rows are
+//     quarantined into UnknownHold on rehydrate_from_store)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_cancelling_quarantine()
+ {
+    let domain = TestDomain::new();
+    let store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    domain.register_store_fixtures(
+        &store,
+        &["ticket-r8-poll-cleanup", "ticket-r8-orphan-cancelling"],
+    );
+    let clock = Arc::new(ManualClock::new(anchor_time()));
+
+    // 1) Launch real fast-exit process with `state_dir`, probe during DB outage to persist
+    //    `exited_success`, verify `force_kill` does NOT overwrite `exited_success` with
+    //    `exited_cancelled`, then restart and verify `poll_execution` commits `Completed` AND
+    //    deletes the tombstone file via `on_session_rehydrated`!
+    let state_dir = tempfile::tempdir().unwrap();
+    let fast_cfg = AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+        cancel_grace_period: Duration::from_millis(60),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    }
+    .with_state_dir(state_dir.path());
+
+    let transport_before = Arc::new(
+        StdAcpProcessTransport::with_state_dir(state_dir.path())
+            .with_clock(Arc::clone(&clock) as _),
+    );
+    let adapter_before = Arc::new(
+        AntigravityAdapter::new(fast_cfg.clone(), Arc::clone(&transport_before) as _).unwrap(),
+    );
+    let mut reg_before = RuntimeRegistry::new();
+    reg_before.register(adapter_before);
+    let sup_before = ExecutionSupervisor::new(
+        Arc::new(reg_before),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+
+    let sub_pc = domain.subtask("ticket-r8-poll-cleanup");
+    let exec_pc = ExecutionId::new("exec-r8-poll-cleanup").unwrap();
+    let r_pc = sup_before
+        .launch_execution(
+            &sub_pc,
+            &domain.agent_antigravity,
+            &domain.roster,
+            RuntimeLaunchRequest::new(
+                exec_pc.clone(),
+                domain.org_id.clone(),
+                domain.goal_id.clone(),
+                sub_pc.ticket_id().clone(),
+                domain.agent_antigravity.clone(),
+                None,
+                RuntimeKind::Antigravity,
+                "Post-restart poll tombstone cleanup",
+            ),
+        )
+        .await
+        .unwrap();
+    let tombstone_path = state_dir
+        .path()
+        .join(format!("{}.json", r_pc.handle.session_id));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    clock.advance(Duration::from_secs(20));
+
+    store.fail_next_n_update_execution_runs(2);
+    assert!(sup_before.poll_execution(&exec_pc).await.is_err());
+    assert!(tombstone_path.exists());
+
+    // Calling `force_kill` on an already-tombstoned `exited_success` process MUST preserve
+    // `Completed` and never overwrite the tombstone to `exited_cancelled`!
+    let fk = transport_before
+        .force_kill(&r_pc.handle.session_id)
+        .await
+        .unwrap();
+    assert!(matches!(fk, ForceKillResult::ConfirmedKilled { .. }));
+    let cached = transport_before
+        .cached_terminal_outcome(&r_pc.handle.session_id)
+        .await
+        .expect("exited_success tombstone must still exist");
+    assert_eq!(cached.0, TerminalOutcome::Completed);
+
+    // Crash & restart -> `rehydrate_from_store` + `poll_execution` commits `Completed` AND deletes
+    // the tombstone file!
+    drop(sup_before);
+    clock.advance(Duration::from_secs(300));
+    let transport_after = Arc::new(
+        StdAcpProcessTransport::with_state_dir(state_dir.path())
+            .with_clock(Arc::clone(&clock) as _),
+    );
+    let adapter_after = Arc::new(AntigravityAdapter::new(fast_cfg, transport_after as _).unwrap());
+    let mut reg_after = RuntimeRegistry::new();
+    reg_after.register(adapter_after);
+    let sup_after = ExecutionSupervisor::new(
+        Arc::new(reg_after),
+        Arc::clone(&store) as _,
+        Arc::clone(&clock) as _,
+        SupervisorConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
+    let status = sup_after.poll_execution(&exec_pc).await.unwrap();
+    assert!(matches!(status, RuntimeSessionStatus::Succeeded { .. }));
+    assert_eq!(
+        store.get_execution(&exec_pc).unwrap().outcome(),
+        ExecutionOutcome::Completed
+    );
+    assert!(
+        !tombstone_path.exists(),
+        "post-restart poll_execution must clean up persisted tombstone via on_session_rehydrated"
+    );
+
+    // 2) Orphaned sessionless `Cancelling` row in durable storage is quarantined into
+    //    `UnknownHold` by `rehydrate_from_store` and manually reconcilable.
+    let sub_oc = domain.subtask("ticket-r8-orphan-cancelling");
+    let exec_oc = ExecutionId::new("exec-r8-orphan-cancelling").unwrap();
+    let orphan_cancelling = dispatch_core::ExecutionRecord::from_persisted(
+        exec_oc.clone(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        sub_oc.ticket_id().clone(),
+        vec![],
+        domain.agent_codex.clone(),
+        None,
+        ExecutionOutcome::Cancelling,
+        Some(StopScope::Ticket),
+        None,
+        None,
+    )
+    .unwrap();
+    store
+        .insert_execution_run(&orphan_cancelling)
+        .await
+        .unwrap();
+
+    assert_eq!(sup_after.rehydrate_from_store(false).await.unwrap(), 1);
+    assert_eq!(
+        sup_after
+            .execution_record(&exec_oc)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::UnknownHold
+    );
+    assert_eq!(
+        store.get_execution(&exec_oc).unwrap().outcome(),
+        ExecutionOutcome::UnknownHold
+    );
+    assert!(sup_after.unknown_hold_executions().await.contains(&exec_oc));
+
+    let reconciled = sup_after
+        .reconcile_unknown_hold_manually(
+            &exec_oc,
+            RuntimeKind::Codex,
+            TerminalOutcome::Cancelled,
+            "verified orphaned cancelling run terminated",
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconciled.outcome(), ExecutionOutcome::Cancelled);
+    assert!(!sup_after.is_agent_locked(&domain.agent_codex).await);
 }

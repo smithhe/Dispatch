@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
-use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
+use chrono::{DateTime, Utc};
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
 use tokio::sync::Mutex;
 
 pub use super::antigravity_transport::{
@@ -349,6 +349,12 @@ impl RuntimeAdapter for AntigravityAdapter {
             Err(err) => return Err(err),
         };
         if status.is_terminal() {
+            {
+                let mut guard = self.state.lock().await;
+                guard
+                    .reconcilable_process_ids
+                    .insert(handle.execution_id.clone(), handle.session_id.clone());
+            }
             self.release_agent_if_owned(
                 &handle.agent_id,
                 &handle.execution_id,
@@ -392,6 +398,12 @@ impl RuntimeAdapter for AntigravityAdapter {
 
         match graceful {
             GracefulCancelResult::AlreadyExited { detail } => {
+                {
+                    let mut guard = self.state.lock().await;
+                    guard
+                        .reconcilable_process_ids
+                        .insert(handle.execution_id.clone(), handle.session_id.clone());
+                }
                 self.release_agent_if_owned(
                     &handle.agent_id,
                     &handle.execution_id,
@@ -415,6 +427,12 @@ impl RuntimeAdapter for AntigravityAdapter {
                     | ProcessProbeState::ExitedFailure { .. }
                     | ProcessProbeState::ExitedCancelled { .. },
                 ) => {
+                    {
+                        let mut guard = self.state.lock().await;
+                        guard
+                            .reconcilable_process_ids
+                            .insert(handle.execution_id.clone(), handle.session_id.clone());
+                    }
                     self.release_agent_if_owned(
                         &handle.agent_id,
                         &handle.execution_id,
@@ -459,6 +477,12 @@ impl RuntimeAdapter for AntigravityAdapter {
 
         match self.transport.force_kill(&handle.session_id).await {
             Ok(ForceKillResult::ConfirmedKilled { detail }) => {
+                {
+                    let mut guard = self.state.lock().await;
+                    guard
+                        .reconcilable_process_ids
+                        .insert(handle.execution_id.clone(), handle.session_id.clone());
+                }
                 self.release_agent_if_owned(
                     &handle.agent_id,
                     &handle.execution_id,
@@ -531,5 +555,29 @@ impl RuntimeAdapter for AntigravityAdapter {
         if let Some(pid) = process_id {
             self.transport.cleanup_reconciled_state(&pid).await;
         }
+    }
+
+    async fn cached_terminal_outcome(
+        &self,
+        handle: &RuntimeSessionHandle,
+    ) -> Option<(TerminalOutcome, Option<DateTime<Utc>>, String)> {
+        let cached = self
+            .transport
+            .cached_terminal_outcome(&handle.session_id)
+            .await?;
+        {
+            let mut guard = self.state.lock().await;
+            guard
+                .reconcilable_process_ids
+                .insert(handle.execution_id.clone(), handle.session_id.clone());
+        }
+        Some(cached)
+    }
+
+    async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
+        let mut guard = self.state.lock().await;
+        guard
+            .reconcilable_process_ids
+            .insert(handle.execution_id.clone(), handle.session_id.clone());
     }
 }

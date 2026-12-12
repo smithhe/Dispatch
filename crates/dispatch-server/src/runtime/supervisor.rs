@@ -375,7 +375,7 @@ impl ExecutionSupervisor {
             .map(|r| r.execution_id().clone())
             .collect();
 
-        let orphaned_holds = {
+        let (rehydrated_handles, orphaned_holds) = {
             let mut state = self.state.lock().await;
             state.locks = rehydrated;
             state.sessions.retain(|id, _| active_ids.contains(id));
@@ -383,6 +383,7 @@ impl ExecutionSupervisor {
                 .idempotency_to_exec
                 .retain(|_, exec_id| active_ids.contains(exec_id));
 
+            let mut rehydrated_handles = Vec::new();
             for persisted in persisted_sessions {
                 let exec_id = persisted.handle.execution_id.clone();
                 if let Some(rec) = state.locks.execution(&exec_id).cloned()
@@ -399,6 +400,7 @@ impl ExecutionSupervisor {
                             last_accounted_at = d.accounted_through;
                         }
                     }
+                    rehydrated_handles.push(persisted.handle.clone());
                     state
                         .idempotency_to_exec
                         .insert(persisted.handle.idempotency_key.clone(), exec_id.clone());
@@ -426,25 +428,28 @@ impl ExecutionSupervisor {
                 }
             }
 
-            // Transition orphaned sessionless `Running` rows (e.g., coordinator crash between
-            // `insert_execution_run` and `save_runtime_session`, or a failed pre-launch rollback
-            // before restart) into `UnknownHold` so they are surfaced in `unknown_hold_executions`
-            // and manually reconcilable instead of holding locks invisibly forever.
-            let orphaned_running_ids: Vec<ExecutionId> = state
+            // Transition orphaned sessionless `Running` and `Cancelling` rows (e.g., coordinator
+            // crash between `insert_execution_run` and `save_runtime_session`, a failed pre-launch
+            // rollback, or a stop requested before session metadata was persisted) into
+            // `UnknownHold` so they are surfaced in `unknown_hold_executions` and manually
+            // reconcilable instead of holding locks invisibly forever.
+            let orphaned_active_ids: Vec<(ExecutionId, ExecutionOutcome)> = state
                 .locks
                 .active_executions()
                 .into_iter()
                 .filter(|rec| {
-                    rec.outcome() == ExecutionOutcome::Running
-                        && !state.sessions.contains_key(rec.execution_id())
+                    matches!(
+                        rec.outcome(),
+                        ExecutionOutcome::Running | ExecutionOutcome::Cancelling
+                    ) && !state.sessions.contains_key(rec.execution_id())
                 })
-                .map(|rec| rec.execution_id().clone())
+                .map(|rec| (rec.execution_id().clone(), rec.outcome()))
                 .collect();
             let mut orphaned_holds = Vec::new();
-            for exec_id in orphaned_running_ids {
-                let hold_reason =
-                    "orphaned running execution with no persisted runtime session metadata after restart"
-                        .to_string();
+            for (exec_id, prev_outcome) in orphaned_active_ids {
+                let hold_reason = format!(
+                    "orphaned {prev_outcome:?} execution with no persisted runtime session metadata after restart"
+                );
                 if state
                     .locks
                     .mark_unknown_hold(&exec_id, hold_reason.clone())
@@ -459,8 +464,13 @@ impl ExecutionSupervisor {
                     }
                 }
             }
-            orphaned_holds
+            (rehydrated_handles, orphaned_holds)
         };
+        for handle in rehydrated_handles {
+            if let Ok(adapter) = self.registry.adapter(handle.runtime_kind) {
+                adapter.on_session_rehydrated(&handle).await;
+            }
+        }
         for rec in orphaned_holds {
             let _ = self.store.update_execution_run(&rec).await;
         }
@@ -469,12 +479,16 @@ impl ExecutionSupervisor {
 
     /// Attaches a recovered [`RuntimeSessionHandle`] to a rehydrated active/held execution.
     ///
-    /// If a persisted runtime session record exists in storage, its exact `started_at`,
-    /// `last_activity_at`, `last_accounted_at`, and `next_checkpoint_secs` are restored.
-    /// Otherwise (falling back to `execution_runs.started_at`), the original `started_at` is
-    /// preserved for the 90m hard safety ceiling while `last_activity_at` and `last_accounted_at`
-    /// start at `now` so long-running executions are neither immediately stall-killed nor
-    /// double-billed on restart.
+    /// Note that [`Self::rehydrate_from_store`] quarantines orphaned sessionless `Running` and
+    /// `Cancelling` rows into `UnknownHold` for safe reconciliation rather than allowing
+    /// `tick_execution` to resume them without session metadata. When an explicit recovery flow
+    /// calls `attach_rehydrated_session` with a recovered handle:
+    /// - If a persisted runtime session record exists in storage, its exact `started_at`,
+    ///   `last_activity_at`, `last_accounted_at`, and `next_checkpoint_secs` are restored.
+    /// - Otherwise (falling back to `execution_runs.started_at`), the original `started_at` is
+    ///   preserved for the 90m hard safety ceiling while `last_activity_at` and
+    ///   `last_accounted_at` start at `now.max(started_at)` so recovered executions are neither
+    ///   immediately stall-killed nor double-billed on restart.
     pub async fn attach_rehydrated_session(
         &self,
         handle: RuntimeSessionHandle,
@@ -596,34 +610,39 @@ impl ExecutionSupervisor {
         let persisted = session.to_persisted();
         self.store.save_runtime_session(&persisted).await?;
 
-        let mut state = self.state.lock().await;
-        if let Some(current) = state.locks.execution(&handle.execution_id)
-            && !current.outcome().holds_ownership_lock()
         {
-            return Err(ExecutionError::InvalidTransition {
-                execution_id: handle.execution_id.clone(),
-                from: current.outcome(),
-                to: ExecutionOutcome::Running,
+            let mut state = self.state.lock().await;
+            if let Some(current) = state.locks.execution(&handle.execution_id)
+                && !current.outcome().holds_ownership_lock()
+            {
+                return Err(ExecutionError::InvalidTransition {
+                    execution_id: handle.execution_id.clone(),
+                    from: current.outcome(),
+                    to: ExecutionOutcome::Running,
+                }
+                .into());
             }
-            .into());
-        }
-        let mut pending_delta_count = 0usize;
-        let mut restored_last_accounted_at = session.last_accounted_at;
-        for d in state
-            .all_uncommitted_deltas()
-            .filter(|d| d.execution_id == handle.execution_id)
-        {
-            pending_delta_count += 1;
-            if d.accounted_through > restored_last_accounted_at {
-                restored_last_accounted_at = d.accounted_through;
+            let mut pending_delta_count = 0usize;
+            let mut restored_last_accounted_at = session.last_accounted_at;
+            for d in state
+                .all_uncommitted_deltas()
+                .filter(|d| d.execution_id == handle.execution_id)
+            {
+                pending_delta_count += 1;
+                if d.accounted_through > restored_last_accounted_at {
+                    restored_last_accounted_at = d.accounted_through;
+                }
             }
+            session.pending_delta_count = pending_delta_count;
+            session.last_accounted_at = restored_last_accounted_at;
+            state
+                .idempotency_to_exec
+                .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
+            state.sessions.insert(handle.execution_id.clone(), session);
         }
-        session.pending_delta_count = pending_delta_count;
-        session.last_accounted_at = restored_last_accounted_at;
-        state
-            .idempotency_to_exec
-            .insert(handle.idempotency_key.clone(), handle.execution_id.clone());
-        state.sessions.insert(handle.execution_id.clone(), session);
+        if let Ok(adapter) = self.registry.adapter(handle.runtime_kind) {
+            adapter.on_session_rehydrated(&handle).await;
+        }
         Ok(())
     }
 
@@ -1110,7 +1129,13 @@ impl ExecutionSupervisor {
             )
         } else {
             let adapter = self.registry.adapter(handle.runtime_kind)?;
-            (adapter.poll_status(&handle).await?, None)
+            if let Some((outcome, exited_at, detail)) =
+                adapter.cached_terminal_outcome(&handle).await
+            {
+                (terminal_outcome_to_status(outcome, detail), exited_at)
+            } else {
+                (adapter.poll_status(&handle).await?, None)
+            }
         };
         self.apply_observed_status_at(execution_id, &status, false, effective_at)
             .await?;
@@ -1138,7 +1163,13 @@ impl ExecutionSupervisor {
             )
         } else {
             let adapter = self.registry.adapter(handle.runtime_kind)?;
-            (adapter.reattach(&handle).await?, None)
+            if let Some((outcome, exited_at, detail)) =
+                adapter.cached_terminal_outcome(&handle).await
+            {
+                (terminal_outcome_to_status(outcome, detail), exited_at)
+            } else {
+                (adapter.reattach(&handle).await?, None)
+            }
         };
         self.apply_observed_status_at(execution_id, &status, true, effective_at)
             .await?;
