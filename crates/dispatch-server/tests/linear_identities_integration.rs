@@ -4417,6 +4417,106 @@ async fn oauth_refresh_cas_prevents_clobbering_or_deleting_concurrent_reauth_tok
         .expect_err("deleted token must not be resurrected by in-flight refresh");
     assert!(matches!(err_3, LinearIdentityError::TokenNotFound { .. }));
     assert!(token_store.get_token(&org, &agent).await.unwrap().is_none());
+
+    // 4. Concurrent deletion during a failing proactive refresh (`!force && !expired`) MUST return
+    //    `TokenNotFound` instead of falling back to the revoked `current` token.
+    let old_token_4 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_old_4_leeway"),
+        Some(OAuthSecret::new_secret("lin_refresh_old_4")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() + ChronoDuration::seconds(30)),
+        Utc::now(),
+    );
+    token_store
+        .put_token(&org, &agent, old_token_4)
+        .await
+        .unwrap();
+
+    let (refresh4_entered, refresh4_release) = state.enqueue_oauth_gate();
+    let client_4 = Arc::clone(&oauth_client);
+    let store_4 = Arc::clone(&token_store);
+    let org_4 = org.clone();
+    let agent_4 = agent.clone();
+    let refresh_task_4 = tokio::spawn(async move {
+        client_4
+            .get_valid_access_token_detached(store_4, org_4, agent_4, Utc::now())
+            .await
+    });
+    refresh4_entered.await.unwrap();
+
+    assert!(token_store.delete_token(&org, &agent).await.unwrap());
+    refresh4_release
+        .send(Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth transient 503".into(),
+        )))
+        .unwrap();
+    let err_4 = refresh_task_4
+        .await
+        .unwrap()
+        .expect_err("proactive refresh failure must not return concurrently revoked token");
+    assert!(matches!(err_4, LinearIdentityError::TokenNotFound { .. }));
+    assert!(token_store.get_token(&org, &agent).await.unwrap().is_none());
+
+    // 5. Transient refresh error (`503`) during a forced refresh returns a fresh token installed by
+    //    a concurrent interactive re-auth rather than failing the caller with the stale error.
+    let old_token_5 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_old_5"),
+        Some(OAuthSecret::new_secret("lin_refresh_old_5")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() + ChronoDuration::hours(1)),
+        Utc::now(),
+    );
+    token_store
+        .put_token(&org, &agent, old_token_5.clone())
+        .await
+        .unwrap();
+
+    let (refresh5_entered, refresh5_release) = state.enqueue_oauth_gate();
+    let client_5 = Arc::clone(&oauth_client);
+    let store_5 = Arc::clone(&token_store);
+    let org_5 = org.clone();
+    let agent_5 = agent.clone();
+    let failed_access_5 = old_token_5.access_token.clone();
+    let refresh_task_5 = tokio::spawn(async move {
+        client_5
+            .force_refresh_access_token_detached(store_5, org_5, agent_5, failed_access_5)
+            .await
+    });
+    refresh5_entered.await.unwrap();
+
+    let reauth_token_5 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_reauth_fresh_5"),
+        Some(OAuthSecret::new_secret("lin_refresh_reauth_5")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() + ChronoDuration::hours(2)),
+        Utc::now(),
+    );
+    token_store
+        .put_token(&org, &agent, reauth_token_5)
+        .await
+        .unwrap();
+
+    refresh5_release
+        .send(Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth transient 503".into(),
+        )))
+        .unwrap();
+    let returned_5 = refresh_task_5.await.unwrap().expect(
+        "transient refresh error should return fresh token installed by concurrent re-auth",
+    );
+    assert_eq!(returned_5.access_token.expose(), "lin_oauth_reauth_fresh_5");
+    assert_eq!(
+        token_store
+            .get_token(&org, &agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .access_token
+            .expose(),
+        "lin_oauth_reauth_fresh_5"
+    );
 }
 
 #[tokio::test]

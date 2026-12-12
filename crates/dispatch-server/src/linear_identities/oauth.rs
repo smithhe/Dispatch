@@ -891,30 +891,28 @@ impl LinearOAuthClient {
                         org_id = %org_id,
                         agent_id = %agent_id,
                         error = %err,
-                        "proactive Linear OAuth token refresh failed; falling back to still-valid cached token"
+                        "proactive Linear OAuth token refresh failed; checking cached token state before fallback"
                     );
-                    if let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
-                        && latest.access_token != current.access_token
-                        && !latest.is_expired_at(now)
-                    {
-                        return Ok(latest);
-                    }
-                    return Ok(current);
+                    return match store.get_token(org_id, agent_id).await {
+                        Ok(None) => Err(LinearIdentityError::TokenNotFound {
+                            org_id: org_id.clone(),
+                            agent_id: agent_id.clone(),
+                        }),
+                        Ok(Some(latest))
+                            if latest.access_token != current.access_token
+                                && !latest.is_expired_at(now) =>
+                        {
+                            Ok(latest)
+                        }
+                        Ok(Some(_)) | Err(_) => Ok(current),
+                    };
                 }
                 if force && is_permanent_oauth_rejection(&err) {
-                    let deleted = store
+                    let _ = store
                         .delete_token_if_current(org_id, agent_id, &current.access_token)
-                        .await
-                        .unwrap_or(false);
-                    if !deleted
-                        && let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
-                        && latest.access_token != current.access_token
-                        && !latest.is_expired_at(now)
-                    {
-                        return Ok(latest);
-                    }
-                } else if is_permanent_oauth_rejection(&err)
-                    && let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
+                        .await;
+                }
+                if let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
                     && latest.access_token != current.access_token
                     && !latest.is_expired_at(now)
                 {
@@ -1124,9 +1122,18 @@ mod tests {
         );
         // `Duration::MAX` exceeds `chrono::Duration::from_std` bounds and must return `true`
         // rather than silently collapsing to 0s.
+        assert!(ChronoDuration::from_std(Duration::MAX).is_err());
         assert!(token.needs_refresh_at(now, Duration::MAX));
-        // Near-max `chrono::Duration` must not panic on `now + leeway`.
-        assert!(token.needs_refresh_at(now, Duration::from_secs(i64::MAX as u64 / 2)));
+        // Leeway that fits in `chrono::Duration` yet overflows `DateTime<Utc>::MAX_UTC` must
+        // exercise the `checked_add_signed => None` path without panicking.
+        let overflow_leeway = Duration::from_secs(10_000_000_000_000);
+        let overflow_chrono =
+            ChronoDuration::from_std(overflow_leeway).expect("must fit chrono::Duration");
+        assert!(
+            now.checked_add_signed(overflow_chrono).is_none(),
+            "leeway must overflow DateTime<Utc>::MAX_UTC"
+        );
+        assert!(token.needs_refresh_at(now, overflow_leeway));
         // Normal leeway behavior remains exact.
         assert!(!token.needs_refresh_at(now, Duration::from_secs(120)));
         assert!(token.needs_refresh_at(now, Duration::from_secs(3600)));
