@@ -3583,6 +3583,95 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
                 .unwrap()
                 .is_none()
         );
+
+        // 5c. DB-backed reported_elapsed cache pruning reclaims completed executions without
+        //     evicting live active executions.
+        use dispatch_server::worker::WorkerProgressEntry;
+
+        let done_exec_id = ExecutionId::new("exe_pg_done_prune").unwrap();
+        let done_exec = ExecutionRecord::from_persisted(
+            done_exec_id.clone(),
+            org_a.clone(),
+            race_goal_id.clone(),
+            race_parent_id.clone(),
+            Vec::new(),
+            peer_a.clone(),
+            None,
+            ExecutionOutcome::Running,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        repos.work().insert_execution_run(&done_exec).await.unwrap();
+        pg_worker_backend
+            .record_progress(
+                &org_a,
+                &goal_a,
+                WorkerProgressEntry {
+                    ticket_id: ticket_a.clone(),
+                    execution_id: Some(exec_a.clone()),
+                    agent_id: worker_a.clone(),
+                    note: "active run progress".into(),
+                    elapsed_secs_delta: 45,
+                    percent_complete: Some(25),
+                    recorded_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        pg_worker_backend
+            .record_progress(
+                &org_a,
+                &race_goal_id,
+                WorkerProgressEntry {
+                    ticket_id: race_parent_id.clone(),
+                    execution_id: Some(done_exec_id.clone()),
+                    agent_id: peer_a.clone(),
+                    note: "run about to complete".into(),
+                    elapsed_secs_delta: 30,
+                    percent_complete: Some(100),
+                    recorded_at: now,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Transition `done_exec` to Completed out-of-band (normal completion path).
+        let completed_exec = ExecutionRecord::from_persisted(
+            done_exec_id.clone(),
+            org_a.clone(),
+            race_goal_id.clone(),
+            race_parent_id.clone(),
+            Vec::new(),
+            peer_a.clone(),
+            None,
+            ExecutionOutcome::Completed,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            repos
+                .work()
+                .update_execution_run(&completed_exec)
+                .await
+                .unwrap()
+        );
+
+        let pruned = pg_worker_backend
+            .prune_completed_reported_elapsed()
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+
+        let active_snap = pg_worker_backend
+            .get_active_execution_for_ticket(&org_a, &ticket_a)
+            .await
+            .unwrap()
+            .expect("live execution still active");
+        assert_eq!(active_snap.reported_elapsed_secs, 45);
     }
 
     // 6. Artifact upload redacts secrets and persists `artifact_references`.

@@ -337,6 +337,14 @@ pub(crate) fn validate_branch_name(raw: &str) -> Result<String, WorkerError> {
     Ok(trimmed.to_string())
 }
 
+/// Validates and canonicalizes a pull request URL against the declared repository and PR number.
+///
+/// Enforces `https`, rejects embedded credentials, query parameters, and fragments, strips
+/// trailing slashes, and verifies the path matches `<owner>/<repo>/(pull|pulls|-/merge_requests)/<n>`.
+///
+/// Trust boundary: any syntactically valid HTTPS forge host (cloud or self-hosted) is accepted
+/// because `ProjectPolicy` does not yet model an explicit forge host allowlist, and `pr_url` is
+/// echoed in the worker response rather than persisted to `review_gates`.
 pub(crate) fn validate_pr_url(
     raw: &str,
     repository: &RepoIdentifier,

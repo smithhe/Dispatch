@@ -1,7 +1,7 @@
 //! PostgreSQL-backed [`WorkerBackend`] wired to existing SQLx repositories with atomic
 //! multi-table transactions.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -27,31 +27,33 @@ use super::backend::{
     ActiveExecutionSnapshot, StoredReviewGate, WorkerBackend, WorkerProgressEntry,
 };
 
-/// Maximum number of per-execution elapsed-time entries retained in-process.
-const MAX_REPORTED_ELAPSED_ENTRIES: usize = 4_096;
+/// Entry count threshold at which [`PostgresWorkerBackend`] sweeps completed executions from
+/// [`ReportedElapsedCache`] against PostgreSQL `execution_runs`.
+const REPORTED_ELAPSED_PRUNE_THRESHOLD: usize = 4_096;
 
-/// Entries untouched for longer than 24 hours are eligible for eviction on write.
-const REPORTED_ELAPSED_TTL_SECS: i64 = 86_400;
-
-#[derive(Debug, Clone, Copy)]
-struct ReportedElapsedEntry {
-    elapsed_secs: i64,
-    updated_at: DateTime<Utc>,
+/// In-process cache tracking cumulative worker-reported elapsed seconds per active execution so
+/// execution guardrails stay aligned with [`super::InMemoryWorkerBackend`] without growing
+/// unboundedly as executions complete and without ever evicting live active executions.
+#[derive(Debug)]
+struct ReportedElapsedCache {
+    entries: HashMap<(OrgId, ExecutionId), i64>,
+    next_prune_at: usize,
 }
 
-/// Bounded in-process cache tracking cumulative worker-reported elapsed seconds per active
-/// execution so execution guardrails stay aligned with [`super::InMemoryWorkerBackend`] without
-/// unbounded memory growth over long-running server lifetimes.
-#[derive(Debug, Default)]
-struct ReportedElapsedCache {
-    entries: HashMap<(OrgId, ExecutionId), ReportedElapsedEntry>,
+impl Default for ReportedElapsedCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_prune_at: REPORTED_ELAPSED_PRUNE_THRESHOLD,
+        }
+    }
 }
 
 impl ReportedElapsedCache {
     fn get(&self, org_id: &OrgId, execution_id: &ExecutionId) -> i64 {
         self.entries
             .get(&(org_id.clone(), execution_id.clone()))
-            .map(|entry| entry.elapsed_secs)
+            .copied()
             .unwrap_or(0)
     }
 
@@ -64,33 +66,42 @@ impl ReportedElapsedCache {
         org_id: OrgId,
         execution_id: ExecutionId,
         delta_secs: i64,
-        recorded_at: DateTime<Utc>,
-        max_entries: usize,
-    ) {
-        if delta_secs <= 0 || max_entries == 0 {
-            return;
+        prune_threshold: usize,
+    ) -> Option<Vec<(OrgId, ExecutionId)>> {
+        if delta_secs <= 0 {
+            return None;
         }
-        let key = (org_id, execution_id);
-        let cutoff = recorded_at - chrono::Duration::seconds(REPORTED_ELAPSED_TTL_SECS);
-        if self.entries.len() >= max_entries {
-            self.entries.retain(|_, v| v.updated_at >= cutoff);
+        let counter = self.entries.entry((org_id, execution_id)).or_insert(0);
+        *counter = counter.saturating_add(delta_secs);
+        if self.entries.len() >= self.next_prune_at {
+            // Bump threshold temporarily while a DB sweep is in flight so concurrent heartbeats
+            // do not stampede PostgreSQL with duplicate prune queries.
+            self.next_prune_at = self.entries.len().saturating_add(prune_threshold.max(1));
+            Some(self.entries.keys().cloned().collect())
+        } else {
+            None
         }
-        if !self.entries.contains_key(&key)
-            && self.entries.len() >= max_entries
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.updated_at)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&oldest_key);
-        }
-        let entry = self.entries.entry(key).or_insert(ReportedElapsedEntry {
-            elapsed_secs: 0,
-            updated_at: recorded_at,
-        });
-        entry.elapsed_secs = entry.elapsed_secs.saturating_add(delta_secs);
-        entry.updated_at = recorded_at;
+    }
+
+    fn prune_inactive(
+        &mut self,
+        checked_keys: &HashSet<(OrgId, ExecutionId)>,
+        active_keys: &HashSet<(OrgId, ExecutionId)>,
+        min_threshold: usize,
+    ) -> usize {
+        let before = self.entries.len();
+        // Retain any key still active in PostgreSQL AND any key inserted concurrently after the
+        // snapshot was taken (`!checked_keys.contains(k)`). Only executions confirmed terminal in
+        // PostgreSQL are removed, so live runs (including runs past `hard_ceiling_secs`) are never
+        // evicted.
+        self.entries
+            .retain(|k, _| !checked_keys.contains(k) || active_keys.contains(k));
+        self.next_prune_at = self
+            .entries
+            .len()
+            .saturating_mul(2)
+            .max(min_threshold.max(1));
+        before.saturating_sub(self.entries.len())
     }
 }
 
@@ -99,8 +110,8 @@ impl ReportedElapsedCache {
 ///
 /// Durable `goals.active_secs` and `execution_runs.updated_at` are updated atomically in
 /// PostgreSQL without requiring new schema migrations; per-execution `reported_elapsed_secs` is
-/// tracked in a bounded in-process cache alongside persisted `execution_runs.started_at` to keep
-/// execution guardrail evaluation consistent with [`super::InMemoryWorkerBackend`].
+/// tracked in-process alongside persisted `execution_runs.started_at` and pruned against
+/// `execution_runs` so completed runs are reclaimed without ever evicting live active executions.
 #[derive(Debug, Clone)]
 pub struct PostgresWorkerBackend {
     repos: Repositories,
@@ -113,6 +124,65 @@ impl PostgresWorkerBackend {
             repos,
             reported_elapsed: Arc::new(RwLock::new(ReportedElapsedCache::default())),
         }
+    }
+
+    /// Sweeps any cached `reported_elapsed` entries whose executions are no longer active in
+    /// PostgreSQL (`outcome NOT IN ('running', 'cancelling', 'unknown_hold')`). Live executions
+    /// are never evicted.
+    pub async fn prune_completed_reported_elapsed(&self) -> Result<usize, WorkerError> {
+        let candidates: Vec<(OrgId, ExecutionId)> = {
+            let guard = self.reported_elapsed.read().await;
+            guard.entries.keys().cloned().collect()
+        };
+        self.prune_completed_reported_elapsed_keys(candidates).await
+    }
+
+    async fn prune_completed_reported_elapsed_keys(
+        &self,
+        candidates: Vec<(OrgId, ExecutionId)>,
+    ) -> Result<usize, WorkerError> {
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = candidates
+            .iter()
+            .map(|(_, exec_id)| exec_id.as_str().to_string())
+            .collect();
+        let rows = sqlx::query(
+            r#"
+            SELECT org_id, id
+            FROM execution_runs
+            WHERE id = ANY($1)
+              AND outcome IN ('running', 'cancelling', 'unknown_hold')
+            "#,
+        )
+        .bind(&ids)
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|err| map_db_error(DbError::from(err)))?;
+
+        let mut active_keys = HashSet::with_capacity(rows.len());
+        for row in rows {
+            let org = OrgId::new(
+                row.try_get::<String, _>("org_id")
+                    .map_err(|err| map_db_error(DbError::from(err)))?,
+            )
+            .map_err(|_| WorkerError::Internal)?;
+            let exec = ExecutionId::new(
+                row.try_get::<String, _>("id")
+                    .map_err(|err| map_db_error(DbError::from(err)))?,
+            )
+            .map_err(|_| WorkerError::Internal)?;
+            active_keys.insert((org, exec));
+        }
+
+        let checked_keys: HashSet<(OrgId, ExecutionId)> = candidates.into_iter().collect();
+        let mut guard = self.reported_elapsed.write().await;
+        Ok(guard.prune_inactive(
+            &checked_keys,
+            &active_keys,
+            REPORTED_ELAPSED_PRUNE_THRESHOLD,
+        ))
     }
 }
 
@@ -373,19 +443,32 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        if let Some(ref execution_id) = entry.execution_id {
+        let prune_candidates = if let Some(ref execution_id) = entry.execution_id {
             let mut guard = self.reported_elapsed.write().await;
             if !execution_still_active {
                 guard.remove(org_id, execution_id);
+                None
             } else if entry.elapsed_secs_delta > 0 {
                 guard.record_delta(
                     org_id.clone(),
                     execution_id.clone(),
                     entry.elapsed_secs_delta,
-                    entry.recorded_at,
-                    MAX_REPORTED_ELAPSED_ENTRIES,
-                );
+                    REPORTED_ELAPSED_PRUNE_THRESHOLD,
+                )
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        if let Some(candidates) = prune_candidates
+            && let Err(err) = self.prune_completed_reported_elapsed_keys(candidates).await
+        {
+            tracing::warn!(
+                error = ?err,
+                "failed to sweep completed executions from reported_elapsed cache"
+            );
         }
 
         tracing::info!(
@@ -1181,46 +1264,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reported_elapsed_cache_evicts_expired_and_enforces_capacity() {
-        let mut cache = ReportedElapsedCache::default();
-        let org = OrgId::new("org_cache").expect("valid org id");
-        let e1 = ExecutionId::new("exe_1").expect("valid exec id");
-        let e2 = ExecutionId::new("exe_2").expect("valid exec id");
-        let e3 = ExecutionId::new("exe_3").expect("valid exec id");
+    fn reported_elapsed_cache_prunes_completed_without_evicting_active_or_concurrent_entries() {
+        let mut cache = ReportedElapsedCache {
+            entries: HashMap::new(),
+            next_prune_at: 2,
+        };
+        let org_a = OrgId::new("org_a").expect("valid org id");
+        let org_b = OrgId::new("org_b").expect("valid org id");
+        let live_hard_ceiling = ExecutionId::new("exe_live_ceiling").expect("valid exec id");
+        let completed = ExecutionId::new("exe_completed").expect("valid exec id");
+        let concurrent_new = ExecutionId::new("exe_concurrent_new").expect("valid exec id");
 
-        let base = Utc::now();
-        let stale = base - chrono::Duration::seconds(REPORTED_ELAPSED_TTL_SECS + 10);
-
-        cache.record_delta(org.clone(), e1.clone(), 15, stale, 2);
-        cache.record_delta(org.clone(), e2.clone(), 20, base, 2);
-        assert_eq!(cache.get(&org, &e1), 15);
-        assert_eq!(cache.get(&org, &e2), 20);
-
-        // Capacity reached: inserting e3 prunes stale e1 while preserving active e2.
-        cache.record_delta(
-            org.clone(),
-            e3.clone(),
-            30,
-            base + chrono::Duration::seconds(5),
-            2,
+        assert!(
+            cache
+                .record_delta(org_a.clone(), live_hard_ceiling.clone(), 7_500, 2)
+                .is_none()
         );
-        assert_eq!(cache.get(&org, &e1), 0);
-        assert_eq!(cache.get(&org, &e2), 20);
-        assert_eq!(cache.get(&org, &e3), 30);
+        let candidates = cache
+            .record_delta(org_b.clone(), completed.clone(), 120, 2)
+            .expect("reaching next_prune_at triggers candidate snapshot");
+        assert_eq!(candidates.len(), 2);
 
-        // Inserting e1 again when all entries are fresh evicts the oldest active entry (e2).
-        cache.record_delta(
-            org.clone(),
-            e1.clone(),
-            5,
-            base + chrono::Duration::seconds(10),
-            2,
+        // Simulate a concurrent heartbeat inserting a brand-new active run while the DB sweep runs.
+        assert!(
+            cache
+                .record_delta(org_a.clone(), concurrent_new.clone(), 30, 2)
+                .is_none()
         );
-        assert_eq!(cache.get(&org, &e2), 0);
-        assert_eq!(cache.get(&org, &e3), 30);
-        assert_eq!(cache.get(&org, &e1), 5);
 
-        cache.remove(&org, &e1);
-        assert_eq!(cache.get(&org, &e1), 0);
+        let checked: HashSet<_> = candidates.into_iter().collect();
+        let active: HashSet<_> = HashSet::from([(org_a.clone(), live_hard_ceiling.clone())]);
+
+        let removed = cache.prune_inactive(&checked, &active, 2);
+        assert_eq!(removed, 1);
+        // Live run (even though untouched since hitting hard ceiling) is preserved.
+        assert_eq!(cache.get(&org_a, &live_hard_ceiling), 7_500);
+        // Completed run from another org is reclaimed.
+        assert_eq!(cache.get(&org_b, &completed), 0);
+        // Concurrently inserted run not in the checked snapshot is preserved.
+        assert_eq!(cache.get(&org_a, &concurrent_new), 30);
+
+        cache.remove(&org_a, &concurrent_new);
+        assert_eq!(cache.get(&org_a, &concurrent_new), 0);
     }
 }
