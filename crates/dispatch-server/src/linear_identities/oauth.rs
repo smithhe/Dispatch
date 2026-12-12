@@ -180,9 +180,15 @@ impl LinearAgentToken {
         let Some(exp) = self.expires_at else {
             return false;
         };
-        let leeway_chrono =
-            ChronoDuration::from_std(leeway).unwrap_or_else(|_| ChronoDuration::seconds(0));
-        exp <= now + leeway_chrono
+        let Ok(leeway_chrono) = ChronoDuration::from_std(leeway) else {
+            // A leeway beyond `chrono::Duration`'s range spans every finite expiration timestamp.
+            return true;
+        };
+        match now.checked_add_signed(leeway_chrono) {
+            Some(threshold) => exp <= threshold,
+            // Overflowing `DateTime<Utc>::MAX_UTC` means `exp` is strictly within `leeway` of `now`.
+            None => true,
+        }
     }
 
     /// Returns the zeroizing `Authorization: Bearer <token>` header value.
@@ -218,6 +224,19 @@ pub trait LinearAgentTokenStore: Send + Sync {
         token: LinearAgentToken,
     ) -> Result<(), LinearIdentityError>;
 
+    /// Atomically replaces the stored token for `(org_id, agent_id)` only when its current
+    /// `access_token` matches `expected_access_token` (constant-time equality).
+    ///
+    /// Returns `Ok(true)` when the swap succeeded, or `Ok(false)` when no token is present or a
+    /// concurrent caller already replaced it.
+    async fn put_token_if_current(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        expected_access_token: &OAuthSecret,
+        token: LinearAgentToken,
+    ) -> Result<bool, LinearIdentityError>;
+
     async fn get_token(
         &self,
         org_id: &OrgId,
@@ -228,6 +247,18 @@ pub trait LinearAgentTokenStore: Send + Sync {
         &self,
         org_id: &OrgId,
         agent_id: &AgentId,
+    ) -> Result<bool, LinearIdentityError>;
+
+    /// Atomically deletes the stored token for `(org_id, agent_id)` only when its current
+    /// `access_token` matches `expected_access_token` (constant-time equality).
+    ///
+    /// Returns `Ok(true)` when the matching token was removed, or `Ok(false)` when no token is
+    /// present or a concurrent caller already replaced it.
+    async fn delete_token_if_current(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        expected_access_token: &OAuthSecret,
     ) -> Result<bool, LinearIdentityError>;
 
     async fn put_app_credentials(
@@ -291,6 +322,30 @@ impl LinearAgentTokenStore for InMemoryLinearAgentTokenStore {
         Ok(())
     }
 
+    async fn put_token_if_current(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        expected_access_token: &OAuthSecret,
+        token: LinearAgentToken,
+    ) -> Result<bool, LinearIdentityError> {
+        token.access_token.validate_non_empty("access_token")?;
+        if let Some(ref refresh) = token.refresh_token {
+            refresh.validate_non_empty("refresh_token")?;
+        }
+        let mut guard = self.state.write().expect("lock poisoned");
+        let key = (org_id.clone(), agent_id.clone());
+        let matches = guard
+            .tokens
+            .get(&key)
+            .is_some_and(|existing| existing.access_token == *expected_access_token);
+        if !matches {
+            return Ok(false);
+        }
+        guard.tokens.insert(key, token);
+        Ok(true)
+    }
+
     async fn get_token(
         &self,
         org_id: &OrgId,
@@ -313,6 +368,25 @@ impl LinearAgentTokenStore for InMemoryLinearAgentTokenStore {
             .tokens
             .remove(&(org_id.clone(), agent_id.clone()))
             .is_some())
+    }
+
+    async fn delete_token_if_current(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        expected_access_token: &OAuthSecret,
+    ) -> Result<bool, LinearIdentityError> {
+        let mut guard = self.state.write().expect("lock poisoned");
+        let key = (org_id.clone(), agent_id.clone());
+        let matches = guard
+            .tokens
+            .get(&key)
+            .is_some_and(|existing| existing.access_token == *expected_access_token);
+        if !matches {
+            return Ok(false);
+        }
+        guard.tokens.remove(&key);
+        Ok(true)
     }
 
     async fn put_app_credentials(
@@ -757,20 +831,53 @@ impl LinearOAuthClient {
 
         match refresh_result {
             Ok(Some(next_token)) => {
-                store
-                    .put_token(org_id, agent_id, next_token.clone())
+                let swapped = store
+                    .put_token_if_current(
+                        org_id,
+                        agent_id,
+                        &current.access_token,
+                        next_token.clone(),
+                    )
                     .await?;
-                Ok(next_token)
+                if swapped {
+                    Ok(next_token)
+                } else if let Some(latest) = store.get_token(org_id, agent_id).await? {
+                    // A concurrent re-authorization (e.g. interactive `authorization_code`)
+                    // replaced `current` while our refresh RPC was in flight; preserve and return
+                    // the newer stored token instead of clobbering it.
+                    Ok(latest)
+                } else {
+                    Err(LinearIdentityError::TokenNotFound {
+                        org_id: org_id.clone(),
+                        agent_id: agent_id.clone(),
+                    })
+                }
             }
             Ok(None) => {
                 if force {
-                    let _ = store.delete_token(org_id, agent_id).await;
+                    let deleted = store
+                        .delete_token_if_current(org_id, agent_id, &current.access_token)
+                        .await
+                        .unwrap_or(false);
+                    if !deleted
+                        && let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
+                        && latest.access_token != current.access_token
+                        && !latest.is_expired_at(now)
+                    {
+                        return Ok(latest);
+                    }
                     return Err(LinearIdentityError::TokenExpired {
                         org_id: org_id.clone(),
                         agent_id: agent_id.clone(),
                     });
                 }
                 if current.is_expired_at(now) {
+                    if let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
+                        && latest.access_token != current.access_token
+                        && !latest.is_expired_at(now)
+                    {
+                        return Ok(latest);
+                    }
                     return Err(LinearIdentityError::TokenExpired {
                         org_id: org_id.clone(),
                         agent_id: agent_id.clone(),
@@ -786,10 +893,32 @@ impl LinearOAuthClient {
                         error = %err,
                         "proactive Linear OAuth token refresh failed; falling back to still-valid cached token"
                     );
+                    if let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
+                        && latest.access_token != current.access_token
+                        && !latest.is_expired_at(now)
+                    {
+                        return Ok(latest);
+                    }
                     return Ok(current);
                 }
                 if force && is_permanent_oauth_rejection(&err) {
-                    let _ = store.delete_token(org_id, agent_id).await;
+                    let deleted = store
+                        .delete_token_if_current(org_id, agent_id, &current.access_token)
+                        .await
+                        .unwrap_or(false);
+                    if !deleted
+                        && let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
+                        && latest.access_token != current.access_token
+                        && !latest.is_expired_at(now)
+                    {
+                        return Ok(latest);
+                    }
+                } else if is_permanent_oauth_rejection(&err)
+                    && let Ok(Some(latest)) = store.get_token(org_id, agent_id).await
+                    && latest.access_token != current.access_token
+                    && !latest.is_expired_at(now)
+                {
+                    return Ok(latest);
                 }
                 Err(err)
             }
@@ -838,8 +967,9 @@ impl LinearOAuthClient {
             });
         }
 
-        let bytes =
-            read_bounded_strict(&mut response, self.config.max_response_bytes, secrets).await?;
+        let bytes = Zeroizing::new(
+            read_bounded_strict(&mut response, self.config.max_response_bytes, secrets).await?,
+        );
         let raw: RawOAuthTokenResponse = serde_json::from_slice(&bytes).map_err(|err| {
             LinearIdentityError::Decode(redact_secrets(&err.to_string(), secrets))
         })?;
@@ -980,5 +1110,34 @@ mod tests {
             query.get("scope").map(String::as_str),
             Some("read,write,app:assignable")
         );
+    }
+
+    #[test]
+    fn needs_refresh_at_handles_extreme_leeway_without_panic_or_zero_collapse() {
+        let now = Utc::now();
+        let token = LinearAgentToken::new(
+            OAuthSecret::new_bearer_token("lin_oauth_leeway_test"),
+            None,
+            vec!["read".into()],
+            Some(now + ChronoDuration::hours(1)),
+            now,
+        );
+        // `Duration::MAX` exceeds `chrono::Duration::from_std` bounds and must return `true`
+        // rather than silently collapsing to 0s.
+        assert!(token.needs_refresh_at(now, Duration::MAX));
+        // Near-max `chrono::Duration` must not panic on `now + leeway`.
+        assert!(token.needs_refresh_at(now, Duration::from_secs(i64::MAX as u64 / 2)));
+        // Normal leeway behavior remains exact.
+        assert!(!token.needs_refresh_at(now, Duration::from_secs(120)));
+        assert!(token.needs_refresh_at(now, Duration::from_secs(3600)));
+
+        let non_expiring = LinearAgentToken::new(
+            OAuthSecret::new_bearer_token("lin_oauth_no_exp"),
+            None,
+            vec!["read".into()],
+            None,
+            now,
+        );
+        assert!(!non_expiring.needs_refresh_at(now, Duration::MAX));
     }
 }

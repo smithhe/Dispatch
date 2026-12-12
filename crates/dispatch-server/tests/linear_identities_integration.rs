@@ -54,6 +54,7 @@ struct MockLinearState {
     fail_next_oauth_with: Mutex<Option<(StatusCode, String)>>,
     fail_next_graphql_with: Mutex<Option<(StatusCode, String)>>,
     oauth_delay: Mutex<Option<Duration>>,
+    oauth_gates: Mutex<VecDeque<GraphqlGate>>,
     oauth_custom_response: Mutex<Option<Value>>,
     graphql_delay: Mutex<Option<Duration>>,
     graphql_gates: Mutex<VecDeque<GraphqlGate>>,
@@ -77,6 +78,41 @@ impl MockLinearState {
         });
         (entered_rx, release_tx)
     }
+
+    fn enqueue_oauth_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<Option<(StatusCode, String)>>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.oauth_gates.lock().unwrap().push_back(GraphqlGate {
+            entered_tx,
+            release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+}
+
+async fn wait_until_token_access_equals(
+    token_store: &InMemoryLinearAgentTokenStore,
+    org: &OrgId,
+    agent: &AgentId,
+    expected_access: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(Some(tok)) = token_store.get_token(org, agent).await
+                && tok.access_token.expose() == expected_access
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected token update did not commit in time");
 }
 
 async fn wait_until_waiter_registered(
@@ -116,6 +152,14 @@ async fn handle_mock_oauth_token(
     Form(form): Form<HashMap<String, String>>,
 ) -> axum::response::Response {
     state.oauth_forms.lock().unwrap().push(form.clone());
+
+    let gate = state.oauth_gates.lock().unwrap().pop_front();
+    if let Some(gate) = gate {
+        let _ = gate.entered_tx.send(());
+        if let Ok(Some((status, err_body))) = gate.release_rx.await {
+            return (status, err_body).into_response();
+        }
+    }
 
     let delay = state.oauth_delay.lock().unwrap().take();
     if let Some(delay) = delay {
@@ -1255,9 +1299,7 @@ async fn agent_session_ack_service_acks_all_availability_states_under_2s_and_ded
 
     // 4. Concurrent duplicate delivery coalesces on leader outcome: when leader fails, follower
     //    takes over and succeeds instead of being silently dropped.
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
-    *state.fail_next_graphql_with.lock().unwrap() =
-        Some((StatusCode::INTERNAL_SERVER_ERROR, "transient 500".into()));
+    let (leader_entered, leader_release) = state.enqueue_graphql_gate();
     let concurrent_event = make_session_event("sess-concurrent-retry", "created", None);
     let svc_a = ack_svc.clone();
     let svc_b = ack_svc.clone();
@@ -1265,13 +1307,18 @@ async fn agent_session_ack_service_acks_all_availability_states_under_2s_and_ded
     let org_b = org.clone();
     let evt_a = concurrent_event.clone();
     let evt_b = concurrent_event.clone();
-    let (res_a, res_b) = tokio::join!(
-        async move { svc_a.handle_event(&org_a, &evt_a).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            svc_b.handle_event(&org_b, &evt_b).await
-        }
-    );
+    let task_a = tokio::spawn(async move { svc_a.handle_event(&org_a, &evt_a).await });
+    leader_entered.await.unwrap();
+    let task_b = tokio::spawn(async move { svc_b.handle_event(&org_b, &evt_b).await });
+    wait_until_waiter_registered(&ack_svc, &org, "sess-concurrent-retry", 1).await;
+    leader_release
+        .send(Some((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "transient 500".into(),
+        )))
+        .unwrap();
+    let res_a = task_a.await.unwrap();
+    let res_b = task_b.await.unwrap();
     assert!(res_a.is_err(), "leader should see the transient 500");
     assert!(
         matches!(res_b.unwrap(), AgentSessionAckOutcome::Acked(_)),
@@ -1622,8 +1669,8 @@ async fn oauth_singleflight_leeway_fallback_expires_in_bounds_401_retry_and_canc
         LinearIdentityError::AckTimeout { .. }
     ));
 
-    // Wait briefly for the detached refresh task to complete and assert rotated credentials persisted.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait deterministically for the detached refresh task to persist rotated credentials.
+    wait_until_token_access_equals(&token_store, &org, &agent, "lin_oauth_rotated_access").await;
     let persisted = token_store
         .get_token(&org, &agent)
         .await
@@ -1691,7 +1738,7 @@ async fn oauth_singleflight_leeway_fallback_expires_in_bounds_401_retry_and_canc
         )
         .await
         .unwrap();
-    *state.oauth_delay.lock().unwrap() = Some(Duration::from_millis(250));
+    let (bg_oauth_entered, bg_oauth_release) = state.enqueue_oauth_gate();
     *state.oauth_custom_response.lock().unwrap() = Some(json!({
         "access_token": "lin_oauth_bg_refreshed",
         "refresh_token": "lin_refresh_bg_rotated",
@@ -1729,7 +1776,9 @@ async fn oauth_singleflight_leeway_fallback_expires_in_bounds_401_retry_and_canc
         ),
         "unexpired leeway token must ack immediately without waiting for slow proactive refresh"
     );
-    tokio::time::sleep(Duration::from_millis(320)).await;
+    bg_oauth_entered.await.unwrap();
+    bg_oauth_release.send(None).unwrap();
+    wait_until_token_access_equals(&token_store, &org, &agent, "lin_oauth_bg_refreshed").await;
     assert_eq!(
         token_store
             .get_token(&org, &agent)
@@ -2029,20 +2078,20 @@ async fn round2_routing_envelope_prompt_priority_and_ack_prompt_coalescing() {
     )
     .unwrap();
 
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let (create_entered, create_release) = state.enqueue_graphql_gate();
     let inflight_create = make_session_evt("d-inflight-1", "create", "retry");
     let inflight_echo = make_session_evt("d-inflight-2", "update", "retry");
     let svc_1 = ack_svc.clone();
     let svc_2 = ack_svc.clone();
     let org_1 = org.clone();
     let org_2 = org.clone();
-    let (res_1, res_2) = tokio::join!(
-        async move { svc_1.handle_event(&org_1, &inflight_create).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            svc_2.handle_event(&org_2, &inflight_echo).await
-        }
-    );
+    let t_create = tokio::spawn(async move { svc_1.handle_event(&org_1, &inflight_create).await });
+    create_entered.await.unwrap();
+    let t_echo = tokio::spawn(async move { svc_2.handle_event(&org_2, &inflight_echo).await });
+    wait_until_waiter_registered(&ack_svc, &org, "as-echo-1", 1).await;
+    create_release.send(None).unwrap();
+    let res_1 = t_create.await.unwrap();
+    let res_2 = t_echo.await.unwrap();
     assert!(matches!(res_1.unwrap(), AgentSessionAckOutcome::Acked(_)));
     assert!(
         matches!(
@@ -2124,7 +2173,7 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
 
     // 1. Multiple fast-path calls during leeway with a slow OAuth endpoint spawn ONLY ONE
     //    background refresh task (no FIFO mutex queue buildup).
-    *state.oauth_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let (r3_oauth_entered, r3_oauth_release) = state.enqueue_oauth_gate();
     *state.oauth_custom_response.lock().unwrap() = Some(json!({
         "access_token": "lin_oauth_r3_refreshed",
         "refresh_token": "lin_refresh_r3_next",
@@ -2132,7 +2181,18 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
         "expires_in": 3600
     }));
     let now = Utc::now();
-    for _ in 0..4 {
+    let first_tok = oauth_client
+        .get_valid_access_token_for_fast_path(
+            token_store.clone(),
+            org.clone(),
+            planner.clone(),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_tok.access_token.expose(), "lin_oauth_planner_token");
+    r3_oauth_entered.await.unwrap();
+    for _ in 0..3 {
         let tok = oauth_client
             .get_valid_access_token_for_fast_path(
                 token_store.clone(),
@@ -2144,7 +2204,8 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
             .unwrap();
         assert_eq!(tok.access_token.expose(), "lin_oauth_planner_token");
     }
-    tokio::time::sleep(Duration::from_millis(140)).await;
+    r3_oauth_release.send(None).unwrap();
+    wait_until_token_access_equals(&token_store, &org, &planner, "lin_oauth_r3_refreshed").await;
     assert_eq!(
         state.oauth_forms.lock().unwrap().len(),
         1,
@@ -2328,7 +2389,7 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
     .unwrap();
     state.graphql_requests.lock().unwrap().clear();
 
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let (upd_entered, upd_release) = state.enqueue_graphql_gate();
     let ts_2way = Utc::now();
     let upd_in_flight = make_session_evt("as-2way", "k-u1", "update", Some("same prompt"), ts_2way);
     let prompted_trailing =
@@ -2337,13 +2398,13 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
     let s2 = ack_svc.clone();
     let o1 = org.clone();
     let o2 = org.clone();
-    let (r_u, r_p) = tokio::join!(
-        async move { s1.handle_event(&o1, &upd_in_flight).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            s2.handle_event(&o2, &prompted_trailing).await
-        }
-    );
+    let t_u = tokio::spawn(async move { s1.handle_event(&o1, &upd_in_flight).await });
+    upd_entered.await.unwrap();
+    let t_p = tokio::spawn(async move { s2.handle_event(&o2, &prompted_trailing).await });
+    wait_until_waiter_registered(&ack_svc, &org, "as-2way", 1).await;
+    upd_release.send(None).unwrap();
+    let r_u = t_u.await.unwrap();
+    let r_p = t_p.await.unwrap();
     assert!(matches!(r_u.unwrap(), AgentSessionAckOutcome::Acked(_)));
     assert!(
         matches!(
@@ -2355,7 +2416,7 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 1);
 
     // Out-of-order completion test: prompt A (slow) starts before prompt B (fast).
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(100));
+    let (ooo_a_entered, ooo_a_release) = state.enqueue_graphql_gate();
     let evt_a = make_session_evt(
         "as-ooo",
         "k-ooo-a",
@@ -2371,16 +2432,12 @@ async fn round3_concurrency_fast_path_oauth_activity_type_and_dual_stream_dedupe
         Utc::now(),
     );
     let sa = ack_svc.clone();
-    let sb = ack_svc.clone();
     let oa = org.clone();
-    let ob = org.clone();
-    let (ra, rb) = tokio::join!(
-        async move { sa.handle_event(&oa, &evt_a).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            sb.handle_event(&ob, &evt_b).await
-        }
-    );
+    let task_a = tokio::spawn(async move { sa.handle_event(&oa, &evt_a).await });
+    ooo_a_entered.await.unwrap();
+    let rb = ack_svc.handle_event(&org, &evt_b).await;
+    ooo_a_release.send(None).unwrap();
+    let ra = task_a.await.unwrap();
     assert!(matches!(ra.unwrap(), AgentSessionAckOutcome::Acked(_)));
     assert!(matches!(rb.unwrap(), AgentSessionAckOutcome::Acked(_)));
 
@@ -2574,7 +2631,7 @@ async fn round4_non_prompt_short_circuit_ack_dual_stream_and_oauth_clock() {
     //    success so a subsequent WebSocket reconnect replay of `k-coal-p1` stays suppressed even
     //    after `latest_prompts` moves on to a newer prompt.
     state.graphql_requests.lock().unwrap().clear();
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(80));
+    let (coal_entered, coal_release) = state.enqueue_graphql_gate();
     let t_coal = Utc::now();
     let coal_upd = make_session_evt(
         "as-coal-replay",
@@ -2594,13 +2651,13 @@ async fn round4_non_prompt_short_circuit_ack_dual_stream_and_oauth_clock() {
     let s2 = ack_svc.clone();
     let o1 = org.clone();
     let o2 = org.clone();
-    let (r_u, r_p) = tokio::join!(
-        async move { s1.handle_event(&o1, &coal_upd).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            s2.handle_event(&o2, &coal_p).await
-        }
-    );
+    let t_u = tokio::spawn(async move { s1.handle_event(&o1, &coal_upd).await });
+    coal_entered.await.unwrap();
+    let t_p = tokio::spawn(async move { s2.handle_event(&o2, &coal_p).await });
+    wait_until_waiter_registered(&ack_svc, &org, "as-coal-replay", 1).await;
+    coal_release.send(None).unwrap();
+    let r_u = t_u.await.unwrap();
+    let r_p = t_p.await.unwrap();
     assert!(matches!(r_u.unwrap(), AgentSessionAckOutcome::Acked(_)));
     assert!(matches!(
         r_p.unwrap(),
@@ -2639,7 +2696,7 @@ async fn round4_non_prompt_short_circuit_ack_dual_stream_and_oauth_clock() {
     //    `A#3` onto stale in-flight `A#1`: all three ack independently and `A#3` wins
     //    `latest_prompts`.
     state.graphql_requests.lock().unwrap().clear();
-    *state.graphql_delay.lock().unwrap() = Some(Duration::from_millis(120));
+    let (ov_a1_entered, ov_a1_release) = state.enqueue_graphql_gate();
     let t_overlap = Utc::now();
     let turn_a1 = make_session_evt(
         "as-overlap",
@@ -2663,22 +2720,13 @@ async fn round4_non_prompt_short_circuit_ack_dual_stream_and_oauth_clock() {
         t_overlap + ChronoDuration::seconds(2),
     );
     let sa1 = ack_svc.clone();
-    let sb2 = ack_svc.clone();
-    let sa3 = ack_svc.clone();
     let oa1 = org.clone();
-    let ob2 = org.clone();
-    let oa3 = org.clone();
-    let (ra1, rb2, ra3) = tokio::join!(
-        async move { sa1.handle_event(&oa1, &turn_a1).await },
-        async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            sb2.handle_event(&ob2, &turn_b2).await
-        },
-        async move {
-            tokio::time::sleep(Duration::from_millis(45)).await;
-            sa3.handle_event(&oa3, &turn_a3).await
-        },
-    );
+    let task_a1 = tokio::spawn(async move { sa1.handle_event(&oa1, &turn_a1).await });
+    ov_a1_entered.await.unwrap();
+    let rb2 = ack_svc.handle_event(&org, &turn_b2).await;
+    let ra3 = ack_svc.handle_event(&org, &turn_a3).await;
+    ov_a1_release.send(None).unwrap();
+    let ra1 = task_a1.await.unwrap();
     assert!(matches!(ra1.unwrap(), AgentSessionAckOutcome::Acked(_)));
     assert!(matches!(rb2.unwrap(), AgentSessionAckOutcome::Acked(_)));
     assert!(
@@ -2737,7 +2785,13 @@ async fn round4_non_prompt_short_circuit_ack_dual_stream_and_oauth_clock() {
         .await
         .unwrap();
     assert_eq!(fast_tok.access_token.expose(), "lin_oauth_r4_cached");
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_until_token_access_equals(
+        &token_store,
+        &org,
+        &planner,
+        "lin_oauth_r4_future_clock_refreshed",
+    )
+    .await;
     assert_eq!(
         state.oauth_forms.lock().unwrap().len(),
         1,
@@ -4113,4 +4167,383 @@ async fn round9_shared_dedupe_key_and_sequential_failed_twin_retry() {
         AgentSessionAckOutcome::DuplicateSuppressed { .. }
     ));
     assert_eq!(state.graphql_requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn oauth_refresh_cas_prevents_clobbering_or_deleting_concurrent_reauth_token() {
+    let (base_url, state) = spawn_mock_linear_server().await;
+    let cfg = mock_config(&base_url);
+    let token_store = Arc::new(InMemoryLinearAgentTokenStore::new());
+    let oauth_client = Arc::new(LinearOAuthClient::new(cfg).unwrap());
+
+    let org = OrgId::new("org_cas").unwrap();
+    let agent = AgentId::new("agent_cas").unwrap();
+
+    token_store
+        .put_app_credentials(
+            &org,
+            &agent,
+            LinearOAuthAppCredentials {
+                client_id: "client-cas".into(),
+                client_secret: OAuthSecret::new_secret("client_secret_cas"),
+                redirect_uri: Some("https://dispatch.example.com/oauth/callback".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Direct CAS primitive sanity checks: mismatch/missing returns false, exact match returns true.
+    let seed_tok = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_cas_seed"),
+        Some(OAuthSecret::new_secret("lin_refresh_cas_seed")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() + ChronoDuration::hours(1)),
+        Utc::now(),
+    );
+    assert!(
+        !token_store
+            .put_token_if_current(
+                &org,
+                &agent,
+                &OAuthSecret::new_bearer_token("lin_oauth_cas_seed"),
+                seed_tok.clone(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !token_store
+            .delete_token_if_current(
+                &org,
+                &agent,
+                &OAuthSecret::new_bearer_token("lin_oauth_cas_seed"),
+            )
+            .await
+            .unwrap()
+    );
+    token_store
+        .put_token(&org, &agent, seed_tok.clone())
+        .await
+        .unwrap();
+    assert!(
+        !token_store
+            .put_token_if_current(
+                &org,
+                &agent,
+                &OAuthSecret::new_bearer_token("lin_oauth_wrong"),
+                seed_tok.clone(),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !token_store
+            .delete_token_if_current(
+                &org,
+                &agent,
+                &OAuthSecret::new_bearer_token("lin_oauth_wrong")
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        token_store
+            .delete_token_if_current(
+                &org,
+                &agent,
+                &OAuthSecret::new_bearer_token("lin_oauth_cas_seed"),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(token_store.get_token(&org, &agent).await.unwrap().is_none());
+
+    // 1. Overwrite-prevention: an in-flight refresh of an expired old token MUST NOT clobber a
+    //    newly installed token written by a concurrent interactive `authorization_code` re-auth.
+    let old_token_1 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_old_1"),
+        Some(OAuthSecret::new_secret("lin_refresh_old_1")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() - ChronoDuration::seconds(10)),
+        Utc::now() - ChronoDuration::hours(1),
+    );
+    token_store
+        .put_token(&org, &agent, old_token_1)
+        .await
+        .unwrap();
+
+    let (refresh1_entered, refresh1_release) = state.enqueue_oauth_gate();
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_stale_refreshed_1",
+        "refresh_token": "lin_refresh_stale_1",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+
+    let client_1 = Arc::clone(&oauth_client);
+    let store_1 = Arc::clone(&token_store);
+    let org_1 = org.clone();
+    let agent_1 = agent.clone();
+    let refresh_task_1 = tokio::spawn(async move {
+        client_1
+            .get_valid_access_token_detached(store_1, org_1, agent_1, Utc::now())
+            .await
+    });
+    refresh1_entered.await.unwrap();
+
+    // Concurrent interactive `authorization_code` re-auth installs a fresh token while refresh is paused.
+    let reauth_token_1 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_reauth_fresh_1"),
+        Some(OAuthSecret::new_secret("lin_refresh_reauth_1")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() + ChronoDuration::hours(2)),
+        Utc::now(),
+    );
+    token_store
+        .put_token(&org, &agent, reauth_token_1)
+        .await
+        .unwrap();
+
+    refresh1_release.send(None).unwrap();
+    let returned_1 = refresh_task_1
+        .await
+        .unwrap()
+        .expect("returns latest reauth token");
+    assert_eq!(returned_1.access_token.expose(), "lin_oauth_reauth_fresh_1");
+    let stored_1 = token_store
+        .get_token(&org, &agent)
+        .await
+        .unwrap()
+        .expect("reauth token must remain stored");
+    assert_eq!(stored_1.access_token.expose(), "lin_oauth_reauth_fresh_1");
+    assert_eq!(
+        stored_1.refresh_token.as_ref().map(OAuthSecret::expose),
+        Some("lin_refresh_reauth_1")
+    );
+
+    // 2. Delete-prevention on `400 invalid_grant`: an in-flight forced refresh of an old token that
+    //    returns `400 invalid_grant` MUST NOT delete a newly installed interactive re-auth token!
+    let old_token_2 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_old_2"),
+        Some(OAuthSecret::new_secret("lin_refresh_old_2")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() + ChronoDuration::hours(1)),
+        Utc::now(),
+    );
+    token_store
+        .put_token(&org, &agent, old_token_2.clone())
+        .await
+        .unwrap();
+
+    let (refresh2_entered, refresh2_release) = state.enqueue_oauth_gate();
+    let client_2 = Arc::clone(&oauth_client);
+    let store_2 = Arc::clone(&token_store);
+    let org_2 = org.clone();
+    let agent_2 = agent.clone();
+    let failed_access_2 = old_token_2.access_token.clone();
+    let refresh_task_2 = tokio::spawn(async move {
+        client_2
+            .force_refresh_access_token_detached(store_2, org_2, agent_2, failed_access_2)
+            .await
+    });
+    refresh2_entered.await.unwrap();
+
+    let reauth_token_2 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_reauth_fresh_2"),
+        Some(OAuthSecret::new_secret("lin_refresh_reauth_2")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() + ChronoDuration::hours(2)),
+        Utc::now(),
+    );
+    token_store
+        .put_token(&org, &agent, reauth_token_2)
+        .await
+        .unwrap();
+
+    refresh2_release
+        .send(Some((
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#.into(),
+        )))
+        .unwrap();
+    let returned_2 = refresh_task_2
+        .await
+        .unwrap()
+        .expect("forced refresh returns concurrent reauth token instead of deleting it");
+    assert_eq!(returned_2.access_token.expose(), "lin_oauth_reauth_fresh_2");
+    let stored_2 = token_store
+        .get_token(&org, &agent)
+        .await
+        .unwrap()
+        .expect("reauth token must NOT be deleted by stale 400 invalid_grant");
+    assert_eq!(stored_2.access_token.expose(), "lin_oauth_reauth_fresh_2");
+
+    // 3. Concurrent explicit deletion (revocation/disconnect) during an in-flight refresh MUST NOT
+    //    be resurrected by the completing refresh.
+    let old_token_3 = LinearAgentToken::new(
+        OAuthSecret::new_bearer_token("lin_oauth_old_3"),
+        Some(OAuthSecret::new_secret("lin_refresh_old_3")),
+        vec!["read".into(), "write".into()],
+        Some(Utc::now() - ChronoDuration::seconds(10)),
+        Utc::now() - ChronoDuration::hours(1),
+    );
+    token_store
+        .put_token(&org, &agent, old_token_3)
+        .await
+        .unwrap();
+
+    let (refresh3_entered, refresh3_release) = state.enqueue_oauth_gate();
+    *state.oauth_custom_response.lock().unwrap() = Some(json!({
+        "access_token": "lin_oauth_should_not_resurrect",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }));
+    let client_3 = Arc::clone(&oauth_client);
+    let store_3 = Arc::clone(&token_store);
+    let org_3 = org.clone();
+    let agent_3 = agent.clone();
+    let refresh_task_3 = tokio::spawn(async move {
+        client_3
+            .get_valid_access_token_detached(store_3, org_3, agent_3, Utc::now())
+            .await
+    });
+    refresh3_entered.await.unwrap();
+
+    assert!(token_store.delete_token(&org, &agent).await.unwrap());
+    refresh3_release.send(None).unwrap();
+    let err_3 = refresh_task_3
+        .await
+        .unwrap()
+        .expect_err("deleted token must not be resurrected by in-flight refresh");
+    assert!(matches!(err_3, LinearIdentityError::TokenNotFound { .. }));
+    assert!(token_store.get_token(&org, &agent).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn router_dual_stream_fallback_suppression_requires_authoritative_updated_at() {
+    let identity_store = Arc::new(InMemoryLinearIdentityStore::new());
+    let registry = LinearIdentityRegistry::new(identity_store);
+    let router = LinearEventRouter::new(registry.clone());
+
+    let org = OrgId::new("org_router_ts").unwrap();
+    let planner = AgentId::new("agent_router_ts").unwrap();
+    registry
+        .register(RegisterLinearAgentIdentityRequest {
+            org_id: org.clone(),
+            agent_id: planner.clone(),
+            eligibility: AgentIdentityEligibility::addressable(),
+            linear_app_id: "app-router-ts".into(),
+            linear_actor_id: "lin-actor-router-ts".into(),
+            oauth_client_id: "client-router-ts".into(),
+            mention_handle: "planner".into(),
+            oauth_scopes: vec!["read".into(), "write".into()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+    let make_evt = |session_id: &str,
+                    action: &str,
+                    prompt: &str,
+                    ts: chrono::DateTime<Utc>,
+                    has_server_timestamp: bool,
+                    has_updated_at: bool| {
+        NormalizedLinearEvent {
+            dedupe_key: format!("{session_id}:{action}:{ts}"),
+            resource: ResourceKind::AgentSession,
+            action: action.into(),
+            entity_id: session_id.into(),
+            created_at: Some(ts),
+            updated_at: ts,
+            has_server_timestamp,
+            has_updated_at,
+            observed_at: ts,
+            source: EventSource::Subscription,
+            field_shape: vec!["id".into()],
+            issue: None,
+            comment: None,
+            agent_session: Some(LinearAgentSessionEventSnapshot {
+                issue_id: Some("lin-issue-1".into()),
+                app_user_id: Some("lin-actor-router-ts".into()),
+                actor_id: None,
+                status: Some("active".into()),
+                prompt_body: Some(prompt.into()),
+                assignee_id: None,
+                delegate_id: None,
+            }),
+        }
+    };
+
+    let t0 = Utc::now();
+
+    // 1. Untimestamped `update` fallback (`has_updated_at: false`, e.g. `createdAt` fallback) MUST
+    //    NOT suppress a trailing `prompted` turn sharing the same `createdAt` and prompt text.
+    let unauth_upd = make_evt("as-rtr-unauth", "update", "retry", t0, true, false);
+    assert_eq!(
+        router.route_event(&org, &unauth_upd).await.unwrap().len(),
+        1
+    );
+    let unauth_prompted = make_evt("as-rtr-unauth", "prompted", "retry", t0, true, false);
+    assert_eq!(
+        router
+            .route_event(&org, &unauth_prompted)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "non-authoritative createdAt-fallback update must not suppress trailing prompted turn"
+    );
+
+    // 2. Authoritative `update` fallback (`has_updated_at: true`) followed by a `prompted` payload
+    //    missing `updatedAt` (`has_updated_at: false`) MUST NOT suppress the `prompted` turn.
+    let auth_upd_only = make_evt("as-rtr-mixed", "update", "deploy", t0, true, true);
+    assert_eq!(
+        router
+            .route_event(&org, &auth_upd_only)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let unauth_prompted_mixed = make_evt("as-rtr-mixed", "prompted", "deploy", t0, true, false);
+    assert_eq!(
+        router
+            .route_event(&org, &unauth_prompted_mixed)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "prompted missing authoritative updatedAt must not be falsely suppressed"
+    );
+
+    // 3. Authoritative `update` fallback followed by authoritative `prompted` with identical
+    //    `(prompt_hash, updated_at)` STILL suppresses the dual-stream duplicate, while a later
+    //    authoritative `prompted` at `t1 > t0` routes normally.
+    let auth_upd = make_evt("as-rtr-auth", "update", "status", t0, true, true);
+    assert_eq!(router.route_event(&org, &auth_upd).await.unwrap().len(), 1);
+    let auth_dup_prompted = make_evt("as-rtr-auth", "prompted", "status", t0, true, true);
+    assert!(
+        router
+            .route_event(&org, &auth_dup_prompted)
+            .await
+            .unwrap()
+            .is_empty(),
+        "authoritative dual-stream duplicate with same (prompt, updated_at) must still suppress"
+    );
+    let auth_next_prompted = make_evt(
+        "as-rtr-auth",
+        "prompted",
+        "status",
+        t0 + ChronoDuration::seconds(2),
+        true,
+        true,
+    );
+    assert_eq!(
+        router
+            .route_event(&org, &auth_next_prompted)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

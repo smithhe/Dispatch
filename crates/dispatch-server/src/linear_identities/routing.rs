@@ -314,6 +314,7 @@ impl KeyedAsyncLocks {
 struct ObservedSessionPromptState {
     prompt_hash: [u8; 32],
     updated_at: DateTime<Utc>,
+    has_authoritative_updated_at: bool,
     from_update_fallback: bool,
 }
 
@@ -384,6 +385,8 @@ impl LinearEventRouter {
 
         let is_create_or_prompted =
             is_create_action(&event.action) || is_prompted_action(&event.action);
+        let has_authoritative_updated_at =
+            event.has_server_timestamp && (event.has_updated_at || is_create_action(&event.action));
         let prompt_hash = snapshot
             .prompt_body
             .as_deref()
@@ -400,8 +403,9 @@ impl LinearEventRouter {
         // For `agentSessionUpdated` echoes (e.g. triggered by Dispatch's own `agentActivityCreate`
         // bumping `updatedAt`), skip routing unless a newly changed prompt body is present.
         // Conversely, if an `update` fallback raced ahead of a trailing `created`/`prompted` event
-        // for the exact same `(prompt_hash, updated_at)`, suppress the dual-stream duplicate without
-        // blocking legitimate sequential identical `prompted` turns.
+        // for the exact same authoritative `(prompt_hash, updated_at)`, suppress the dual-stream
+        // duplicate without blocking legitimate sequential identical `prompted` turns (or
+        // untimestamped `createdAt`-fallback payloads).
         if !is_create_or_prompted {
             let Some(hash) = prompt_hash else {
                 return Ok(Vec::new());
@@ -409,9 +413,11 @@ impl LinearEventRouter {
             if prev_state.is_some_and(|prev| prev.prompt_hash == hash) {
                 return Ok(Vec::new());
             }
-        } else if let Some(hash) = prompt_hash
+        } else if has_authoritative_updated_at
+            && let Some(hash) = prompt_hash
             && prev_state.is_some_and(|prev| {
                 prev.from_update_fallback
+                    && prev.has_authoritative_updated_at
                     && prev.prompt_hash == hash
                     && prev.updated_at == event.updated_at
             })
@@ -492,6 +498,7 @@ impl LinearEventRouter {
                 ObservedSessionPromptState {
                     prompt_hash: hash,
                     updated_at: event.updated_at,
+                    has_authoritative_updated_at,
                     from_update_fallback: !is_create_or_prompted,
                 },
             );

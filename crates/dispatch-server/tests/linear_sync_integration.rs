@@ -4387,6 +4387,19 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
     //    within the 60s echo TTL!) MUST NOT match the disarmed repair or a stale echo marker: it
     //    MUST apply as an external edit and trigger `Stop Ticket`!
     let ext_ts = pushed_ts + ChronoDuration::seconds(10);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r4-disarm".into(),
+        team_id: Some("lin-team-r4".into()),
+        project_id: None,
+        state_id: Some("st-in-review".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Disarm".into()),
+        description: None,
+        updated_at: ext_ts,
+    });
     let ext_review_event = NormalizedLinearEvent {
         dedupe_key: NormalizedLinearEvent::build_dedupe_key(
             ResourceKind::Issue,
@@ -4469,6 +4482,21 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
 
     // Untimestamped external revert back to `st-in-progress` within 60s TTL MUST NOT return
     // `SuppressedEcho` and MUST disarm the `st-in-review` repair + invalidate echo cache.
+    let rapid_revert_ts =
+        graphql.get_issue_sync("lin-r6-rapid").unwrap().updated_at + ChronoDuration::seconds(2);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-rapid".into(),
+        team_id: Some("lin-team-r4".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Rapid".into()),
+        description: None,
+        updated_at: rapid_revert_ts,
+    });
     let untimestamped_revert = NormalizedLinearEvent {
         dedupe_key: "untimestamped-revert-r6".into(),
         resource: ResourceKind::Issue,
@@ -4623,6 +4651,20 @@ async fn external_move_back_to_unhealed_stage_disarms_pending_repair_while_stale
     ));
     assert!(mem_store.get_ticket_stop(&org, &tkt_rec_inv.id).is_none());
 
+    let rec_inv_t3 = rec_inv_t2 + ChronoDuration::seconds(15);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-r6-rec-inv".into(),
+        team_id: Some("lin-team-r4".into()),
+        project_id: None,
+        state_id: Some("st-in-review".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Rec Inv".into()),
+        description: None,
+        updated_at: rec_inv_t3,
+    });
     let untimestamped_ext = NormalizedLinearEvent {
         dedupe_key: "untimestamped-rec-inv-r6".into(),
         resource: ResourceKind::Issue,
@@ -4723,8 +4765,13 @@ async fn rapid_outbound_transitions_external_revert_without_or_with_timestamp_st
         .inner
         .set_team_states("lin-team-echo", standard_five_states());
     let store = Arc::new(InMemorySyncStore::default());
+    // Disable inbound hydration here so Case A directly exercises untimestamped echo-cache matching
+    // on rapid transitions even when `fetch_missing_inbound_fields` is turned off.
     let engine = LinearSyncEngine::new(
-        LinearSyncConfig::default(),
+        LinearSyncConfig {
+            fetch_missing_inbound_fields: false,
+            ..LinearSyncConfig::default()
+        },
         Arc::clone(&graphql),
         Arc::clone(&store),
     )
@@ -6706,7 +6753,10 @@ async fn slim_hydration_preserves_fetched_timestamp_and_created_at_fallback_upda
     );
 
     // 3. `createdAt`-fallback `update` payload (`has_server_timestamp: true, has_updated_at: false`,
-    //    `updated_at = t0 < t3`) MUST NOT be falsely dropped as `IgnoredStaleEvent` and MUST apply.
+    //    `updated_at = t0 < t3`) MUST hydrate via `get_issue` when a prior applied timestamp exists:
+    //    while Linear still holds `InReview` at `t3`, a delayed untimestamped snapshot claiming
+    //    `st-ready` MUST NOT rewind `InReview`; once Linear genuinely moves to `Ready` at `t4 > t3`,
+    //    the `createdAt`-fallback update hydrates `t4`, is NOT falsely dropped as stale, and applies.
     let created_at_fallback_update = NormalizedLinearEvent {
         dedupe_key: "created-at-fallback-update".into(),
         resource: ResourceKind::Issue,
@@ -6738,10 +6788,44 @@ async fn slim_hydration_preserves_fetched_timestamp_and_created_at_fallback_upda
             .await
             .unwrap(),
         InboundSyncOutcome::Applied {
+            current_stage: TicketStage::InReview,
+            ..
+        }
+    ));
+    assert_eq!(
+        store
+            .get_ticket_sync(&org, &tkt.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InReview
+    );
+
+    let t4 = t3 + ChronoDuration::seconds(10);
+    graphql.upsert_issue(LinearIssueSnapshot {
+        id: "lin-ts-hyd".into(),
+        team_id: Some("lin-team-ts".into()),
+        project_id: None,
+        state_id: Some("st-ready".into()),
+        state_name: Some("Ready".into()),
+        state_type: Some("unstarted".into()),
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Hydrated T4".into()),
+        description: None,
+        updated_at: t4,
+    });
+    assert!(matches!(
+        engine
+            .handle_inbound_event(&created_at_fallback_update)
+            .await
+            .unwrap(),
+        InboundSyncOutcome::Applied {
             current_stage: TicketStage::Ready,
             ..
         }
     ));
+    assert_eq!(engine.last_issue_watermark(), Some(t4));
     assert_eq!(
         store
             .get_ticket_sync(&org, &tkt.id)
@@ -6818,4 +6902,757 @@ async fn enroll_team_prevalidates_overrides_and_binding_before_creating_blocked_
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn reconcile_pending_local_repairs_defers_watermark_until_catchup_succeeds() {
+    struct FlakyCatchupGraphql {
+        inner: InMemoryLinearGraphqlClient,
+        fail_catchup_remaining: Mutex<usize>,
+        recorded_since: Mutex<Vec<chrono::DateTime<Utc>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinearGraphqlClient for FlakyCatchupGraphql {
+        async fn list_team_workflow_states(
+            &self,
+            linear_team_id: &str,
+        ) -> Result<Vec<LinearWorkflowState>, LinearBidirectionalError> {
+            self.inner.list_team_workflow_states(linear_team_id).await
+        }
+
+        async fn create_workflow_state(
+            &self,
+            input: CreateWorkflowStateInput,
+        ) -> Result<LinearWorkflowState, LinearBidirectionalError> {
+            self.inner.create_workflow_state(input).await
+        }
+
+        async fn update_issue(
+            &self,
+            input: UpdateLinearIssueInput,
+        ) -> Result<LinearIssueUpdateResult, LinearBidirectionalError> {
+            self.inner.update_issue(input).await
+        }
+
+        async fn get_issue(
+            &self,
+            linear_issue_id: &str,
+        ) -> Result<Option<LinearIssueSnapshot>, LinearBidirectionalError> {
+            self.inner.get_issue(linear_issue_id).await
+        }
+
+        async fn fetch_catchup_issues(
+            &self,
+            since: chrono::DateTime<Utc>,
+            limit: usize,
+            max_pages: usize,
+        ) -> Result<Vec<NormalizedLinearEvent>, LinearBidirectionalError> {
+            self.recorded_since.lock().unwrap().push(since);
+            let should_fail = {
+                let mut rem = self.fail_catchup_remaining.lock().unwrap();
+                if *rem > 0 {
+                    *rem -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fail {
+                return Err(LinearSyncError::HttpStatus {
+                    status: 503,
+                    body_snippet: "transient catchup failure".into(),
+                }
+                .into());
+            }
+            self.inner
+                .fetch_catchup_issues(since, limit, max_pages)
+                .await
+        }
+    }
+
+    let graphql = Arc::new(FlakyCatchupGraphql {
+        inner: InMemoryLinearGraphqlClient::default(),
+        fail_catchup_remaining: Mutex::new(1),
+        recorded_since: Mutex::new(Vec::new()),
+    });
+    graphql
+        .inner
+        .set_team_states("lin-team-wm", standard_five_states());
+    let mem_store = Arc::new(InMemorySyncStore::default());
+    let store = Arc::new(FaultySyncStore::new(Arc::clone(&mem_store)));
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig {
+            catchup_overlap: Duration::from_secs(0),
+            ..LinearSyncConfig::default()
+        },
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+
+    let org = OrgId::new("org_rep_wm").unwrap();
+    let team = TeamId::new("team_rep_wm").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-wm", None)
+        .await
+        .expect("enroll");
+
+    let t0 = Utc::now() - ChronoDuration::seconds(120);
+    let t_later = t0 + ChronoDuration::seconds(90);
+
+    // Seed Ticket A and Ticket B; establish pre-outage watermark at `t0`.
+    let tkt_a = make_ticket(
+        &org,
+        "tkt_wm_a",
+        Some("lin-wm-a"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    let tkt_b = make_ticket(
+        &org,
+        "tkt_wm_b",
+        Some("lin-wm-b"),
+        TicketStage::Ready,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_a.clone());
+    mem_store.insert_ticket(tkt_b.clone());
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-wm-a".into(),
+        team_id: Some("lin-team-wm".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Ticket A".into()),
+        description: None,
+        updated_at: t0,
+    });
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-wm-b".into(),
+        team_id: Some("lin-team-wm".into()),
+        project_id: None,
+        state_id: Some("st-ready".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Ticket B".into()),
+        description: None,
+        updated_at: t0,
+    });
+
+    // Establish initial persisted watermark `t0` via an inbound event.
+    let seed_evt = NormalizedLinearEvent {
+        dedupe_key: "seed-wm-t0".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-wm-b".into(),
+        created_at: None,
+        updated_at: t0,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: t0,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-wm".into()),
+            state_id: Some("st-ready".into()),
+            ..Default::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    engine.handle_inbound_event(&seed_evt).await.unwrap();
+    assert_eq!(engine.last_issue_watermark(), Some(t0));
+    assert_eq!(mem_store.load_issue_watermark().await.unwrap(), Some(t0));
+
+    // Arm a `PendingLocalRepair` on Ticket A by failing the local DB write after GraphQL succeeds,
+    // without advancing the issue watermark (we keep `t0` as the persisted pre-outage watermark).
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_stage_transition(&org, &team, &tkt_a.id, TicketStage::InReview)
+            .await
+            .is_err()
+    );
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+
+    // Reset watermark back to `t0` to model pre-outage watermark before the diverged repair.
+    let t_repair = Utc::now() + ChronoDuration::seconds(60);
+    let t_outage_b = Utc::now() + ChronoDuration::seconds(20);
+    let pre_outage_wm = engine.last_issue_watermark().unwrap();
+    assert!(pre_outage_wm < t_outage_b && t_outage_b < t_repair);
+
+    // During outage: Ticket B moves to `Backlog` at `t_outage_b`, and Ticket A diverges to `Backlog`
+    // at `t_repair > t_outage_b`.
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-wm-b".into(),
+        team_id: Some("lin-team-wm".into()),
+        project_id: None,
+        state_id: Some("st-backlog".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Ticket B".into()),
+        description: None,
+        updated_at: t_outage_b,
+    });
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-wm-a".into(),
+        team_id: Some("lin-team-wm".into()),
+        project_id: None,
+        state_id: Some("st-backlog".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Ticket A".into()),
+        description: None,
+        updated_at: t_repair,
+    });
+
+    engine.mark_degraded("outage before catchup failure");
+    // 1. First reconnect: Ticket A repair applies immediately, then `fetch_catchup_issues` fails
+    //    transiently. Watermark in BOTH memory and store MUST remain `pre_outage_wm` (not `t_repair`).
+    let err = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect_err("transient catchup error must abort reconcile");
+    assert!(err.is_transient_transport_error());
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt_a.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Backlog,
+        "diverged Ticket A repair must still apply immediately"
+    );
+    assert_eq!(
+        engine.last_issue_watermark(),
+        Some(pre_outage_wm),
+        "in-memory watermark must NOT jump to t_repair before catch-up succeeds"
+    );
+    assert_eq!(
+        mem_store.load_issue_watermark().await.unwrap(),
+        Some(pre_outage_wm),
+        "persisted watermark must NOT jump to t_repair before catch-up succeeds"
+    );
+
+    // Per-issue `last_applied_updated_at` for Ticket A DID advance immediately to `t_repair`, so a
+    // delayed pre-divergence event for Ticket A is ignored as stale.
+    let stale_a = NormalizedLinearEvent {
+        dedupe_key: "stale-a-before-repair".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-wm-a".into(),
+        created_at: None,
+        updated_at: t_repair - ChronoDuration::seconds(5),
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-wm".into()),
+            state_id: Some("st-in-review".into()),
+            ..Default::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    assert!(matches!(
+        engine.handle_inbound_event(&stale_a).await.unwrap(),
+        InboundSyncOutcome::IgnoredStaleEvent { .. }
+    ));
+
+    // 2. Second reconnect succeeds: `catchup_since` starts from `pre_outage_wm` (NOT `t_repair`),
+    //    so Ticket B's earlier outage edit at `t_outage_b` is NOT skipped!
+    let report = engine
+        .reconcile_after_reconnect(None)
+        .await
+        .expect("second reconnect succeeds");
+    assert_eq!(
+        graphql.recorded_since.lock().unwrap().as_slice(),
+        &[pre_outage_wm, pre_outage_wm]
+    );
+    assert_eq!(
+        mem_store
+            .get_ticket_sync(&org, &tkt_b.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Backlog,
+        "Ticket B outage edit at t_outage_b must be applied during retry catch-up"
+    );
+    assert!(report.catchup_events_fetched >= 1);
+
+    // 3. Clean reconnect with a diverged repair commits the deferred repair watermark AFTER
+    //    `fetch_catchup_issues` and the catch-up loop succeed (even when catch-up returns 0 events).
+    let tkt_c = make_ticket(
+        &org,
+        "tkt_wm_c",
+        Some("lin-wm-c"),
+        TicketStage::InProgress,
+        TicketKind::Code,
+    );
+    mem_store.insert_ticket(tkt_c.clone());
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-wm-c".into(),
+        team_id: Some("lin-team-wm".into()),
+        project_id: None,
+        state_id: Some("st-in-progress".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Ticket C".into()),
+        description: None,
+        updated_at: t_later,
+    });
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 5;
+    assert!(
+        engine
+            .push_stage_transition(&org, &team, &tkt_c.id, TicketStage::InReview)
+            .await
+            .is_err()
+    );
+    *store.fail_apply_steps_retryable_remaining.lock().unwrap() = 0;
+
+    let t_c_div = t_repair + ChronoDuration::seconds(30);
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-wm-c".into(),
+        team_id: Some("lin-team-wm".into()),
+        project_id: None,
+        state_id: Some("st-backlog".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Ticket C".into()),
+        description: None,
+        updated_at: t_c_div,
+    });
+    engine.mark_degraded("clean reconnect commits deferred repair watermark");
+    let clean_report = engine
+        .reconcile_after_reconnect(Some(t_c_div + ChronoDuration::seconds(5)))
+        .await
+        .expect("clean reconcile succeeds");
+    assert_eq!(clean_report.catchup_events_fetched, 0);
+    assert_eq!(engine.last_issue_watermark(), Some(t_c_div));
+    assert_eq!(
+        mem_store.load_issue_watermark().await.unwrap(),
+        Some(t_c_div)
+    );
+}
+
+#[tokio::test]
+async fn live_non_stage_outage_guard_allows_move_back_to_expected_prior_when_local_stage_superseded()
+ {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::default());
+    graphql.set_team_states("lin-team-sup", standard_five_states());
+    let store = Arc::new(InMemorySyncStore::default());
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig::default(),
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+
+    let org = OrgId::new("org_sup_guard").unwrap();
+    let team = TeamId::new("team_sup_guard").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-sup", None)
+        .await
+        .expect("enroll");
+
+    let tkt = make_ticket(
+        &org,
+        "tkt_sup_guard",
+        Some("lin-sup-guard"),
+        TicketStage::Ready,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt.clone());
+
+    // During outage, Dispatch buffers `Ready -> InProgress` (`expected_prior_stage = Ready`,
+    // `target_stage = InProgress`).
+    engine.mark_degraded("outage");
+    engine
+        .push_stage_transition(&org, &team, &tkt.id, TicketStage::InProgress)
+        .await
+        .expect("buffered Ready -> InProgress");
+    assert_eq!(
+        store
+            .get_ticket_sync(&org, &tkt.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InProgress
+    );
+
+    let t1 = Utc::now();
+    // Before reconnect, a live external move transitions the ticket to `Backlog` so local
+    // `current_stage` (`Backlog`) is no longer `m.target_stage` (`InProgress`).
+    let move_to_backlog = NormalizedLinearEvent {
+        dedupe_key: "sup-move-backlog".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-sup-guard".into(),
+        created_at: None,
+        updated_at: t1,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: t1,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-sup".into()),
+            state_id: Some("st-backlog".into()),
+            ..Default::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    assert!(matches!(
+        engine.handle_inbound_event(&move_to_backlog).await.unwrap(),
+        InboundSyncOutcome::Applied {
+            previous_stage: TicketStage::InProgress,
+            current_stage: TicketStage::Backlog,
+            ..
+        }
+    ));
+
+    // Now Linear moves the issue back to `Ready` (`observed_stage == m.expected_prior_stage`):
+    // because `current_stage` (`Backlog`) != `m.target_stage` (`InProgress`), the non-stage outage
+    // guard MUST NOT block the move back to `Ready`!
+    let t2 = t1 + ChronoDuration::seconds(5);
+    let move_back_to_ready = NormalizedLinearEvent {
+        dedupe_key: "sup-move-ready".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-sup-guard".into(),
+        created_at: None,
+        updated_at: t2,
+        has_server_timestamp: true,
+        has_updated_at: true,
+        observed_at: t2,
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-sup".into()),
+            state_id: Some("st-ready".into()),
+            ..Default::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    assert!(matches!(
+        engine
+            .handle_inbound_event(&move_back_to_ready)
+            .await
+            .unwrap(),
+        InboundSyncOutcome::Applied {
+            previous_stage: TicketStage::Backlog,
+            current_stage: TicketStage::Ready,
+            ..
+        }
+    ));
+    assert_eq!(
+        store
+            .get_ticket_sync(&org, &tkt.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::Ready
+    );
+}
+
+#[tokio::test]
+async fn action_variants_deleted_removed_and_created_are_handled_consistently() {
+    let graphql = Arc::new(InMemoryLinearGraphqlClient::default());
+    graphql.set_team_states("lin-team-act", standard_five_states());
+    let store = Arc::new(InMemorySyncStore::default());
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig::default(),
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+
+    let org = OrgId::new("org_act_var").unwrap();
+    let team = TeamId::new("team_act_var").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-act", None)
+        .await
+        .expect("enroll");
+
+    // 1. `"created"` action with `has_server_timestamp: true, has_updated_at: false` treats
+    //    `createdAt` as authoritative and advances `last_issue_watermark`.
+    let t_create = Utc::now() - ChronoDuration::seconds(30);
+    let tkt_created = make_ticket(
+        &org,
+        "tkt_act_created",
+        Some("lin-act-created"),
+        TicketStage::Backlog,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt_created.clone());
+    let created_evt = NormalizedLinearEvent {
+        dedupe_key: "act-created-1".into(),
+        resource: ResourceKind::Issue,
+        action: " Created ".into(),
+        entity_id: "lin-act-created".into(),
+        created_at: Some(t_create),
+        updated_at: t_create,
+        has_server_timestamp: true,
+        has_updated_at: false,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-act".into()),
+            state_id: Some("st-ready".into()),
+            ..Default::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    assert!(matches!(
+        engine.handle_inbound_event(&created_evt).await.unwrap(),
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::Ready,
+            ..
+        }
+    ));
+    assert_eq!(engine.last_issue_watermark(), Some(t_create));
+
+    // 2. `"deleted"` and `"removed"` action variants trigger `RemoteIssueDeleted` and stop runs.
+    for (idx, action) in ["deleted", " REMOVED "].into_iter().enumerate() {
+        let tkt_id = format!("tkt_act_del_{idx}");
+        let issue_id = format!("lin-act-del-{idx}");
+        let exec_id = format!("exec_act_del_{idx}");
+        let tkt = make_ticket(
+            &org,
+            &tkt_id,
+            Some(&issue_id),
+            TicketStage::InProgress,
+            TicketKind::Code,
+        );
+        store.insert_ticket(tkt.clone());
+        store.insert_execution(make_running_execution(&org, &exec_id, &tkt_id));
+
+        let ts = t_create + ChronoDuration::seconds((idx as i64 + 1) * 5);
+        let del_evt = NormalizedLinearEvent {
+            dedupe_key: format!("act-del-{idx}"),
+            resource: ResourceKind::Issue,
+            action: action.into(),
+            entity_id: issue_id.clone(),
+            created_at: None,
+            updated_at: ts,
+            has_server_timestamp: true,
+            has_updated_at: true,
+            observed_at: ts,
+            source: EventSource::Subscription,
+            field_shape: vec!["id".into()],
+            issue: None,
+            comment: None,
+            agent_session: None,
+        };
+        assert!(matches!(
+            engine.handle_inbound_event(&del_evt).await.unwrap(),
+            InboundSyncOutcome::RemoteIssueDeleted {
+                external_stop: Some(ref stop),
+                ..
+            } if matches!(stop.reason, ExternalStopReason::RemoteIssueDeleted { .. })
+        ));
+        assert!(store.get_ticket_stop(&org, &tkt.id).is_some());
+    }
+}
+
+#[tokio::test]
+async fn untimestamped_full_snapshot_update_hydrates_when_prior_timestamp_or_echo_exists() {
+    struct CountingGetIssueGraphql {
+        inner: InMemoryLinearGraphqlClient,
+        get_issue_calls: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl LinearGraphqlClient for CountingGetIssueGraphql {
+        async fn list_team_workflow_states(
+            &self,
+            linear_team_id: &str,
+        ) -> Result<Vec<LinearWorkflowState>, LinearBidirectionalError> {
+            self.inner.list_team_workflow_states(linear_team_id).await
+        }
+
+        async fn create_workflow_state(
+            &self,
+            input: CreateWorkflowStateInput,
+        ) -> Result<LinearWorkflowState, LinearBidirectionalError> {
+            self.inner.create_workflow_state(input).await
+        }
+
+        async fn update_issue(
+            &self,
+            input: UpdateLinearIssueInput,
+        ) -> Result<LinearIssueUpdateResult, LinearBidirectionalError> {
+            self.inner.update_issue(input).await
+        }
+
+        async fn get_issue(
+            &self,
+            linear_issue_id: &str,
+        ) -> Result<Option<LinearIssueSnapshot>, LinearBidirectionalError> {
+            *self.get_issue_calls.lock().unwrap() += 1;
+            self.inner.get_issue(linear_issue_id).await
+        }
+
+        async fn fetch_catchup_issues(
+            &self,
+            since: chrono::DateTime<Utc>,
+            limit: usize,
+            max_pages: usize,
+        ) -> Result<Vec<NormalizedLinearEvent>, LinearBidirectionalError> {
+            self.inner
+                .fetch_catchup_issues(since, limit, max_pages)
+                .await
+        }
+    }
+
+    let graphql = Arc::new(CountingGetIssueGraphql {
+        inner: InMemoryLinearGraphqlClient::default(),
+        get_issue_calls: Mutex::new(0),
+    });
+    graphql
+        .inner
+        .set_team_states("lin-team-unthyd", standard_five_states());
+    let store = Arc::new(InMemorySyncStore::default());
+    let engine = LinearSyncEngine::new(
+        LinearSyncConfig::default(),
+        Arc::clone(&graphql),
+        Arc::clone(&store),
+    )
+    .expect("engine");
+
+    let org = OrgId::new("org_unthyd").unwrap();
+    let team = TeamId::new("team_unthyd").unwrap();
+    engine
+        .enroll_team(org.clone(), team.clone(), "lin-team-unthyd", None)
+        .await
+        .expect("enroll");
+
+    let tkt = make_ticket(
+        &org,
+        "tkt_unthyd",
+        Some("lin-unthyd-1"),
+        TicketStage::Ready,
+        TicketKind::Code,
+    );
+    store.insert_ticket(tkt.clone());
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-unthyd-1".into(),
+        team_id: Some("lin-team-unthyd".into()),
+        project_id: None,
+        state_id: Some("st-ready".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Untimestamped Hyd".into()),
+        description: None,
+        updated_at: Utc::now() - ChronoDuration::seconds(30),
+    });
+
+    // Outbound push `Ready -> InProgress` confirms echo marker and advances `last_applied_updated_at`.
+    let pushed = engine
+        .push_stage_transition(&org, &team, &tkt.id, TicketStage::InProgress)
+        .await
+        .expect("push InProgress");
+    let t_pushed = match pushed {
+        OutboundSyncOutcome::Pushed { updated_at, .. } => updated_at.expect("pushed updated_at"),
+        other => panic!("expected Pushed, got {other:?}"),
+    };
+    store.insert_execution(make_running_execution(&org, "exec_unthyd", "tkt_unthyd"));
+    assert_eq!(*graphql.get_issue_calls.lock().unwrap(), 0);
+
+    // Delayed untimestamped full-snapshot `update` claiming stale `st-ready` MUST hydrate via
+    // `graphql.get_issue`, observe authoritative `st-in-progress` at `t_pushed`, suppress as echo,
+    // and NEVER rewind state or fire a false `Stop Ticket`.
+    let delayed_untimestamped = NormalizedLinearEvent {
+        dedupe_key: "unthyd-delayed-ready".into(),
+        resource: ResourceKind::Issue,
+        action: "update".into(),
+        entity_id: "lin-unthyd-1".into(),
+        created_at: None,
+        updated_at: Utc::now(),
+        has_server_timestamp: false,
+        has_updated_at: false,
+        observed_at: Utc::now(),
+        source: EventSource::Subscription,
+        field_shape: vec!["id".into(), "state".into(), "team".into()],
+        issue: Some(LinearIssueEventSnapshot {
+            team_id: Some("lin-team-unthyd".into()),
+            state_id: Some("st-ready".into()),
+            ..Default::default()
+        }),
+        comment: None,
+        agent_session: None,
+    };
+    assert!(matches!(
+        engine
+            .handle_inbound_event(&delayed_untimestamped)
+            .await
+            .unwrap(),
+        InboundSyncOutcome::SuppressedEcho {
+            stage: TicketStage::InProgress,
+            ..
+        }
+    ));
+    assert_eq!(*graphql.get_issue_calls.lock().unwrap(), 1);
+    assert_eq!(
+        store
+            .get_ticket_sync(&org, &tkt.id)
+            .unwrap()
+            .workflow
+            .stage(),
+        TicketStage::InProgress
+    );
+    assert!(store.get_ticket_stop(&org, &tkt.id).is_none());
+
+    // Once Linear genuinely moves to `st-ready` at `t_newer > t_pushed`, an untimestamped update
+    // hydrates the authoritative `st-ready` snapshot, applies `Ready`, and triggers `Stop Ticket`.
+    let t_newer = t_pushed + ChronoDuration::seconds(10);
+    graphql.inner.upsert_issue(LinearIssueSnapshot {
+        id: "lin-unthyd-1".into(),
+        team_id: Some("lin-team-unthyd".into()),
+        project_id: None,
+        state_id: Some("st-ready".into()),
+        state_name: None,
+        state_type: None,
+        assignee_id: None,
+        delegate_id: None,
+        title: Some("Untimestamped Hyd".into()),
+        description: None,
+        updated_at: t_newer,
+    });
+    assert!(matches!(
+        engine
+            .handle_inbound_event(&delayed_untimestamped)
+            .await
+            .unwrap(),
+        InboundSyncOutcome::Applied {
+            current_stage: TicketStage::Ready,
+            external_stop: Some(ref stop),
+            ..
+        } if matches!(stop.reason, ExternalStopReason::StageMovedOutOfInProgress { .. })
+    ));
+    assert_eq!(*graphql.get_issue_calls.lock().unwrap(), 2);
+    assert_eq!(engine.last_issue_watermark(), Some(t_newer));
+    assert!(store.get_ticket_stop(&org, &tkt.id).is_some());
 }

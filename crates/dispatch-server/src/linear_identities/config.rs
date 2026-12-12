@@ -27,6 +27,9 @@ pub const DEFAULT_ACK_SLA: Duration = Duration::from_secs(2);
 pub const DEFAULT_ACK_HTTP_TIMEOUT: Duration = Duration::from_millis(1_400);
 /// Default proactive OAuth token refresh window prior to token expiration.
 pub const DEFAULT_TOKEN_REFRESH_LEEWAY: Duration = Duration::from_secs(120);
+/// Maximum allowed proactive OAuth token refresh window (7 days), preventing overflow in timestamp
+/// arithmetic and avoiding degenerate refresh loops on every request.
+pub const MAX_TOKEN_REFRESH_LEEWAY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Default maximum HTTP response body size (4 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Default bounded capacity for idempotent `AgentSession` ack deduplication.
@@ -187,6 +190,15 @@ impl LinearIdentitiesConfig {
             return Err(LinearIdentityError::InvalidConfig {
                 field: "ack_http_timeout",
                 reason: "ack_http_timeout must not exceed ack_sla".to_string(),
+            });
+        }
+        if self.token_refresh_leeway > MAX_TOKEN_REFRESH_LEEWAY {
+            return Err(LinearIdentityError::InvalidConfig {
+                field: "token_refresh_leeway",
+                reason: format!(
+                    "must not exceed {} seconds",
+                    MAX_TOKEN_REFRESH_LEEWAY.as_secs()
+                ),
             });
         }
         if self.max_response_bytes < MIN_MAX_RESPONSE_BYTES {
@@ -444,6 +456,34 @@ mod tests {
             cfg.validate(),
             Err(LinearIdentityError::InvalidConfig {
                 field: "ack_dedupe_capacity",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_excessive_token_refresh_leeway() {
+        let cfg = LinearIdentitiesConfig {
+            token_refresh_leeway: MAX_TOKEN_REFRESH_LEEWAY + Duration::from_secs(1),
+            ..LinearIdentitiesConfig::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(LinearIdentityError::InvalidConfig {
+                field: "token_refresh_leeway",
+                ..
+            })
+        ));
+
+        let mut env = HashMap::new();
+        env.insert(
+            "LINEAR_IDENTITIES_REFRESH_LEEWAY_SECS".to_string(),
+            u64::MAX.to_string(),
+        );
+        assert!(matches!(
+            LinearIdentitiesConfig::from_map(&env),
+            Err(LinearIdentityError::InvalidConfig {
+                field: "token_refresh_leeway",
                 ..
             })
         ));
