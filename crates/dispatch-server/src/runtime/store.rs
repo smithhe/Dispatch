@@ -2,7 +2,7 @@
 //! storage (`WorkRepository` in PostgreSQL or deterministic in-memory store for offline tests).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -17,7 +17,6 @@ use dispatch_core::{
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use thiserror::Error;
-use tokio::sync::OnceCell;
 
 use super::types::RuntimeSessionHandle;
 use crate::db::{DbError, WorkRepository};
@@ -158,61 +157,23 @@ pub trait ExecutionRuntimeStore: Send + Sync {
 /// PostgreSQL-backed [`ExecutionRuntimeStore`] wrapping [`WorkRepository`].
 ///
 /// Runtime session metadata (`handle_json` and guardrail timer anchors) is durably persisted in
-/// the PostgreSQL `runtime_sessions` table (lazily ensured with `CREATE TABLE IF NOT EXISTS` on
-/// first access) so coordinator restarts recover handles, `started_at`, `last_activity_at`,
-/// `last_accounted_at`, and `next_checkpoint_secs` without losing state.
+/// the PostgreSQL `runtime_sessions` table created by `migrations/0005_runtime_sessions.sql` so
+/// coordinator restarts recover handles, `started_at`, `last_activity_at`, `last_accounted_at`,
+/// and `next_checkpoint_secs` without running DDL on the request path.
 #[derive(Debug, Clone)]
 pub struct PostgresExecutionRuntimeStore {
     repo: WorkRepository,
-    runtime_sessions_schema_ready: Arc<OnceCell<()>>,
 }
 
 impl PostgresExecutionRuntimeStore {
     /// Wraps a [`WorkRepository`] as an [`ExecutionRuntimeStore`].
     pub fn new(repo: WorkRepository) -> Self {
-        Self {
-            repo,
-            runtime_sessions_schema_ready: Arc::new(OnceCell::new()),
-        }
+        Self { repo }
     }
 
     /// Returns a reference to the underlying [`WorkRepository`].
     pub fn repo(&self) -> &WorkRepository {
         &self.repo
-    }
-
-    async fn ensure_runtime_sessions_table(&self) -> Result<(), RuntimeStoreError> {
-        self.runtime_sessions_schema_ready
-            .get_or_try_init(|| async {
-                let result = sqlx::query(
-                    r#"
-                    CREATE TABLE IF NOT EXISTS runtime_sessions (
-                        execution_id TEXT PRIMARY KEY REFERENCES execution_runs (id) ON DELETE CASCADE,
-                        handle_json JSONB NOT NULL,
-                        started_at TIMESTAMPTZ NOT NULL,
-                        last_activity_at TIMESTAMPTZ NOT NULL,
-                        last_accounted_at TIMESTAMPTZ NOT NULL,
-                        next_checkpoint_secs BIGINT NOT NULL,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                    )
-                    "#,
-                )
-                .execute(self.repo.pool())
-                .await;
-
-                match result {
-                    Ok(_) => Ok(()),
-                    Err(sqlx::Error::Database(db_err))
-                        if matches!(db_err.code().as_deref(), Some("23505" | "42P07")) =>
-                    {
-                        // Concurrent first-time CREATE TABLE IF NOT EXISTS race on PostgreSQL.
-                        Ok(())
-                    }
-                    Err(err) => Err(RuntimeStoreError::from(DbError::from(err))),
-                }
-            })
-            .await
-            .map(|_| ())
     }
 }
 
@@ -370,7 +331,6 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
         &self,
         session: &PersistedRuntimeSession,
     ) -> Result<(), RuntimeStoreError> {
-        self.ensure_runtime_sessions_table().await?;
         let handle_json = serde_json::to_value(&session.handle).map_err(DbError::from)?;
         sqlx::query(
             r#"
@@ -409,7 +369,6 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
         &self,
         execution_id: &ExecutionId,
     ) -> Result<(), RuntimeStoreError> {
-        self.ensure_runtime_sessions_table().await?;
         sqlx::query(
             r#"
             DELETE FROM runtime_sessions
@@ -427,7 +386,6 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
         &self,
         execution_id: &ExecutionId,
     ) -> Result<Option<PersistedRuntimeSession>, RuntimeStoreError> {
-        self.ensure_runtime_sessions_table().await?;
         let row = sqlx::query(
             r#"
             SELECT
@@ -450,7 +408,6 @@ impl ExecutionRuntimeStore for PostgresExecutionRuntimeStore {
     async fn list_runtime_sessions(
         &self,
     ) -> Result<Vec<PersistedRuntimeSession>, RuntimeStoreError> {
-        self.ensure_runtime_sessions_table().await?;
         let rows = sqlx::query(
             r#"
             SELECT
@@ -506,6 +463,7 @@ struct InMemoryStoreInner {
     stopped_tickets: BTreeMap<TicketId, StopControl>,
     fail_next_usage_delta: bool,
     fail_next_save_session: bool,
+    fail_next_update_execution_run: bool,
 }
 
 /// Deterministic in-memory [`ExecutionRuntimeStore`] for offline tests, mirroring PostgreSQL
@@ -544,6 +502,15 @@ impl InMemoryExecutionRuntimeStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .fail_next_save_session = true;
+    }
+
+    /// Forces the next `update_execution_run` call to fail with a transient conflict error
+    /// (for testing persist-before-mutate reconciliation resilience).
+    pub fn fail_next_update_execution_run(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_next_update_execution_run = true;
     }
 
     /// Overrides the persisted `execution_runs.started_at` timestamp for an execution (useful for
@@ -682,6 +649,12 @@ impl ExecutionRuntimeStore for InMemoryExecutionRuntimeStore {
         record: &ExecutionRecord,
     ) -> Result<bool, RuntimeStoreError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.fail_next_update_execution_run {
+            guard.fail_next_update_execution_run = false;
+            return Err(RuntimeStoreError::Conflict(
+                "injected transient execution update error".to_string(),
+            ));
+        }
         let Some(existing) = guard.executions.get(record.execution_id()) else {
             return Ok(false);
         };

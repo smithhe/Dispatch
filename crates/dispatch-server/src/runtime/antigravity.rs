@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,9 @@ pub struct AntigravityAdapterConfig {
     pub cancel_grace_period: Duration,
     /// Poll interval while waiting for graceful shutdown during `cancel_grace_period`.
     pub cancel_poll_interval: Duration,
+    /// Optional directory where [`StdAcpProcessTransport`] persists process PID/PGID and
+    /// start-time identity anchors so surviving local workers can be recovered across restarts.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for AntigravityAdapterConfig {
@@ -44,11 +48,18 @@ impl Default for AntigravityAdapterConfig {
             base_args: vec!["acp".to_string()],
             cancel_grace_period: Duration::from_secs(5),
             cancel_poll_interval: Duration::from_millis(250),
+            state_dir: None,
         }
     }
 }
 
 impl AntigravityAdapterConfig {
+    /// Sets the process-state persistence directory for coordinator restart recovery.
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
+    }
+
     /// Validates binary path and grace-period settings.
     pub fn validate(&self) -> Result<(), RuntimeError> {
         if self.binary.trim().is_empty() {
@@ -110,9 +121,14 @@ impl AntigravityAdapter {
         })
     }
 
-    /// Creates a production [`AntigravityAdapter`] using [`StdAcpProcessTransport`].
+    /// Creates a production [`AntigravityAdapter`] using [`StdAcpProcessTransport`], wiring
+    /// `config.state_dir` into the transport when configured for restart recovery.
     pub fn with_std_process(config: AntigravityAdapterConfig) -> Result<Self, RuntimeError> {
-        Self::new(config, Arc::new(StdAcpProcessTransport::new()))
+        let transport = match config.state_dir.clone() {
+            Some(dir) => StdAcpProcessTransport::with_state_dir(dir),
+            None => StdAcpProcessTransport::new(),
+        };
+        Self::new(config, Arc::new(transport))
     }
 
     /// Returns the execution currently occupying `agent_id` at the adapter layer, if any.

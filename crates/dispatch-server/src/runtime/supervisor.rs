@@ -160,6 +160,7 @@ pub(super) struct SupervisedSession {
     pub(super) seen_event_ids: HashSet<String>,
     pub(super) tick_lock: Arc<Mutex<()>>,
     pub(super) accounting_lock: Arc<Mutex<()>>,
+    pub(super) session_save_dirty: bool,
 }
 
 impl SupervisedSession {
@@ -358,6 +359,7 @@ impl ExecutionSupervisor {
                         seen_event_ids: HashSet::new(),
                         tick_lock: Arc::new(Mutex::new(())),
                         accounting_lock: Arc::new(Mutex::new(())),
+                        session_save_dirty: false,
                     },
                 );
             }
@@ -485,6 +487,7 @@ impl ExecutionSupervisor {
             seen_event_ids: HashSet::new(),
             tick_lock: Arc::new(Mutex::new(())),
             accounting_lock: Arc::new(Mutex::new(())),
+            session_save_dirty: false,
         };
         let persisted = session.to_persisted();
         self.store.save_runtime_session(&persisted).await?;
@@ -755,6 +758,7 @@ impl ExecutionSupervisor {
                         seen_event_ids: HashSet::new(),
                         tick_lock: Arc::new(Mutex::new(())),
                         accounting_lock: Arc::new(Mutex::new(())),
+                        session_save_dirty: false,
                     };
                     let persisted = session.to_persisted();
                     state
@@ -900,7 +904,8 @@ impl ExecutionSupervisor {
             });
             persisted
         };
-        let _ = self.store.save_runtime_session(&persisted).await;
+        self.save_or_mark_session_dirty(execution_id, &persisted)
+            .await;
         Ok(true)
     }
 

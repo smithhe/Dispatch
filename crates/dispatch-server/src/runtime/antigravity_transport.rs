@@ -351,10 +351,16 @@ fn read_process_start_ticks(_pid: u32) -> Option<u64> {
     None
 }
 
-/// Checks whether any non-zombie process still belongs to `pgid` on Linux.
+/// Checks whether any non-zombie process still belongs to `pgid` on Linux, verifying that
+/// surviving group members have `start_ticks >= expected_leader_ticks`.
 #[cfg(target_os = "linux")]
-fn has_live_process_in_group(pgid: u32) -> Option<bool> {
-    let entries = std::fs::read_dir("/proc").ok()?;
+fn probe_live_group_members(pgid: u32, expected_leader_ticks: u64) -> RestartProbe {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return RestartProbe::Unknown(format!(
+            "failed to read /proc while verifying descendants in process group {pgid}"
+        ));
+    };
+    let mut saw_live = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -363,14 +369,21 @@ fn has_live_process_in_group(pgid: u32) -> Option<bool> {
         let Ok(pid) = name_str.parse::<u32>() else {
             continue;
         };
-        if let Some((state, proc_pgrp, _)) = read_linux_proc_stat(pid)
+        if let Some((state, proc_pgrp, member_ticks)) = read_linux_proc_stat(pid)
             && proc_pgrp == pgid
             && !matches!(state, 'Z' | 'X')
         {
-            return Some(true);
+            if member_ticks < expected_leader_ticks {
+                return RestartProbe::PidReused;
+            }
+            saw_live = true;
         }
     }
-    Some(false)
+    if saw_live {
+        RestartProbe::Running
+    } else {
+        RestartProbe::Exited
+    }
 }
 
 enum RestartProbe {
@@ -381,37 +394,122 @@ enum RestartProbe {
 }
 
 fn probe_persisted_process(record: &PersistedProcessRecord) -> RestartProbe {
+    let Some(expected) = record.start_ticks else {
+        // Without a process start-time anchor, only confirm exit if the PGID is demonstrably
+        // gone; never report `Running` or signal an unverified PGID.
+        return match signal_process_group(record.pgid, "0") {
+            Some(false) => RestartProbe::Exited,
+            Some(true) => RestartProbe::Unknown(format!(
+                "cannot verify identity of process group {} without start_ticks anchor",
+                record.pgid
+            )),
+            None => RestartProbe::Unknown(format!("failed to probe process group {}", record.pgid)),
+        };
+    };
+
     #[cfg(target_os = "linux")]
-    if let (Some(expected), Some((state, _, actual))) =
-        (record.start_ticks, read_linux_proc_stat(record.leader_pid))
     {
-        if expected != actual {
-            return match signal_process_group(record.pgid, "0") {
-                Some(false) => RestartProbe::Exited,
-                Some(true) => RestartProbe::PidReused,
-                None => RestartProbe::Unknown(format!(
-                    "failed to probe process group {} after PID reuse check",
-                    record.pgid
-                )),
-            };
+        if let Some((state, proc_pgrp, actual)) = read_linux_proc_stat(record.leader_pid) {
+            if actual != expected || proc_pgrp != record.pgid {
+                return match signal_process_group(record.pgid, "0") {
+                    Some(false) => RestartProbe::Exited,
+                    Some(true) => RestartProbe::PidReused,
+                    None => RestartProbe::Unknown(format!(
+                        "failed to probe process group {} after PID reuse check",
+                        record.pgid
+                    )),
+                };
+            }
+            if matches!(state, 'Z' | 'X') {
+                return probe_live_group_members(record.pgid, expected);
+            }
+            return RestartProbe::Running;
         }
-        if matches!(state, 'Z' | 'X') {
-            return match has_live_process_in_group(record.pgid) {
-                Some(true) => RestartProbe::Running,
-                Some(false) => RestartProbe::Exited,
-                None => RestartProbe::Unknown(format!(
-                    "failed to verify descendants in process group {}",
-                    record.pgid
-                )),
-            };
+
+        // Leader process has already exited and been reaped. Only confirm exit if the entire
+        // process group is gone; if any process still exists in `record.pgid`, fail closed so we
+        // never signal an unrelated process group after PGID reuse.
+        match signal_process_group(record.pgid, "0") {
+            Some(false) => RestartProbe::Exited,
+            Some(true) => RestartProbe::Unknown(format!(
+                "leader PID {} exited and remaining members of process group {} cannot be positively verified",
+                record.leader_pid, record.pgid
+            )),
+            None => RestartProbe::Unknown(format!("failed to probe process group {}", record.pgid)),
         }
-        return RestartProbe::Running;
     }
 
-    match signal_process_group(record.pgid, "0") {
-        Some(true) => RestartProbe::Running,
-        Some(false) => RestartProbe::Exited,
-        None => RestartProbe::Unknown(format!("failed to probe process group {}", record.pgid)),
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected;
+        match signal_process_group(record.pgid, "0") {
+            Some(false) => RestartProbe::Exited,
+            Some(true) => RestartProbe::Unknown(format!(
+                "cannot positively verify process group {} identity on this platform",
+                record.pgid
+            )),
+            None => RestartProbe::Unknown(format!("failed to probe process group {}", record.pgid)),
+        }
+    }
+}
+
+fn force_kill_managed_entry(entry: &ManagedEntry, pid: &str) -> ForceKillResult {
+    entry.close_stdin();
+    let pgid = entry.pgid;
+    let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+
+    let _ = signal_process_group(pgid, "KILL");
+    let _ = child.kill();
+
+    let deadline = Instant::now() + FORCE_KILL_REAP_TIMEOUT;
+    let mut leader_reaped = false;
+    let mut leader_detail = String::from("process group force-killed");
+
+    loop {
+        if !leader_reaped {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    leader_reaped = true;
+                    leader_detail = format!("process group force-killed ({status})");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return ForceKillResult::Unknown {
+                        reason: format!("try_wait after kill failed for `{pid}`: {err}"),
+                    };
+                }
+            }
+        }
+
+        let group_alive = match signal_process_group(pgid, "0") {
+            Some(alive) => alive,
+            None => {
+                return ForceKillResult::Unknown {
+                    reason: format!(
+                        "unable to verify process group {pgid} termination for `{pid}`"
+                    ),
+                };
+            }
+        };
+
+        if leader_reaped && !group_alive {
+            return ForceKillResult::ConfirmedKilled {
+                detail: Some(leader_detail),
+            };
+        }
+
+        if Instant::now() >= deadline {
+            return ForceKillResult::StillAlive {
+                detail: Some(format!(
+                    "process `{pid}` (pgid {pgid}) or descendants still alive after bounded kill wait"
+                )),
+            };
+        }
+
+        if group_alive {
+            let _ = signal_process_group(pgid, "KILL");
+        }
+        std::thread::sleep(FORCE_KILL_REAP_POLL);
     }
 }
 
@@ -606,8 +704,8 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pid_key.clone(), Arc::clone(&entry));
 
-            if let Some(ref dir) = state_dir {
-                let _ = save_process_state_file(
+            if let Some(ref dir) = state_dir
+                && let Err(save_err) = save_process_state_file(
                     dir,
                     &pid_key,
                     &PersistedProcessRecord {
@@ -615,7 +713,42 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         pgid,
                         start_ticks,
                     },
-                );
+                )
+            {
+                // Fail closed: if restart-recovery state cannot be durably persisted, terminate
+                // the spawned process group before returning. Only drop tracking if termination
+                // is confirmed; otherwise return `AmbiguousLaunch`.
+                match force_kill_managed_entry(&entry, &pid_key) {
+                    ForceKillResult::ConfirmedKilled { .. } => {
+                        children
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid_key);
+                        return Err(RuntimeError::Transport {
+                            runtime: RuntimeKind::Antigravity,
+                            message: format!(
+                                "failed to persist process state file in state_dir: {save_err}"
+                            ),
+                        });
+                    }
+                    ForceKillResult::StillAlive { detail } => {
+                        return Err(RuntimeError::AmbiguousLaunch {
+                            runtime: RuntimeKind::Antigravity,
+                            message: format!(
+                                "failed to persist process state file ({save_err}) and spawned process group remains alive ({})",
+                                detail.unwrap_or_else(|| "still alive".to_string())
+                            ),
+                        });
+                    }
+                    ForceKillResult::Unknown { reason } => {
+                        return Err(RuntimeError::AmbiguousLaunch {
+                            runtime: RuntimeKind::Antigravity,
+                            message: format!(
+                                "failed to persist process state file ({save_err}) and could not confirm termination: {reason}"
+                            ),
+                        });
+                    }
+                }
             }
 
             let launch_msg = json!({
@@ -744,24 +877,46 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         process_id: &str,
         reason: &str,
     ) -> Result<CheckpointAck, RuntimeError> {
-        let Some(entry) = self.get_child(process_id) else {
-            return Err(RuntimeError::SessionNotFound {
-                session_id: process_id.to_string(),
+        if let Some(entry) = self.get_child(process_id) {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "method": "session/checkpoint",
+                "params": { "reason": reason },
             });
-        };
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "method": "session/checkpoint",
-            "params": { "reason": reason },
-        });
-        match entry.try_send_stdin(msg.to_string()) {
-            Ok(()) => Ok(CheckpointAck::Accepted {
-                checkpoint_id: format!("ckpt-{process_id}"),
-            }),
-            Err(reason) => Ok(CheckpointAck::Deferred {
-                reason: reason.to_string(),
-            }),
+            return match entry.try_send_stdin(msg.to_string()) {
+                Ok(()) => Ok(CheckpointAck::Deferred {
+                    reason: "checkpoint request queued to worker stdin; awaiting worker activity"
+                        .to_string(),
+                }),
+                Err(reason) => Ok(CheckpointAck::Deferred {
+                    reason: reason.to_string(),
+                }),
+            };
         }
+
+        // Coordinator restart recovery path: a surviving process group recovered from `state_dir`
+        // has no live stdin pipe, so report `Unsupported` while running so supervisor soft
+        // checkpoint accounting and stop/budget guardrails still execute without resetting stall.
+        if let Some(dir) = self.state_dir.clone() {
+            let pid = process_id.to_string();
+            let recovered_running = tokio::task::spawn_blocking(move || {
+                load_process_state_file(&dir, &pid).is_some_and(|record| {
+                    matches!(probe_persisted_process(&record), RestartProbe::Running)
+                })
+            })
+            .await
+            .map_err(|err| RuntimeError::Transport {
+                runtime: RuntimeKind::Antigravity,
+                message: format!("checkpoint probe task failed: {err}"),
+            })?;
+            if recovered_running {
+                return Ok(CheckpointAck::Unsupported);
+            }
+        }
+
+        Err(RuntimeError::SessionNotFound {
+            session_id: process_id.to_string(),
+        })
     }
 
     async fn request_graceful_cancel(
@@ -881,65 +1036,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
 
         let result = tokio::task::spawn_blocking(move || {
             if let Some(entry) = entry {
-                entry.close_stdin();
-                let pgid = entry.pgid;
-                let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
-
-                let _ = signal_process_group(pgid, "KILL");
-                let _ = child.kill();
-
-                let deadline = Instant::now() + FORCE_KILL_REAP_TIMEOUT;
-                let mut leader_reaped = false;
-                let mut leader_detail = String::from("process group force-killed");
-
-                loop {
-                    if !leader_reaped {
-                        match child.try_wait() {
-                            Ok(Some(status)) => {
-                                leader_reaped = true;
-                                leader_detail = format!("process group force-killed ({status})");
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                return Ok(ForceKillResult::Unknown {
-                                    reason: format!(
-                                        "try_wait after kill failed for `{pid}`: {err}"
-                                    ),
-                                });
-                            }
-                        }
-                    }
-
-                    let group_alive = match signal_process_group(pgid, "0") {
-                        Some(alive) => alive,
-                        None => {
-                            return Ok(ForceKillResult::Unknown {
-                                reason: format!(
-                                    "unable to verify process group {pgid} termination for `{pid}`"
-                                ),
-                            });
-                        }
-                    };
-
-                    if leader_reaped && !group_alive {
-                        return Ok(ForceKillResult::ConfirmedKilled {
-                            detail: Some(leader_detail),
-                        });
-                    }
-
-                    if Instant::now() >= deadline {
-                        return Ok(ForceKillResult::StillAlive {
-                            detail: Some(format!(
-                                "process `{pid}` (pgid {pgid}) or descendants still alive after bounded kill wait"
-                            )),
-                        });
-                    }
-
-                    if group_alive {
-                        let _ = signal_process_group(pgid, "KILL");
-                    }
-                    std::thread::sleep(FORCE_KILL_REAP_POLL);
-                }
+                return Ok(force_kill_managed_entry(&entry, &pid));
             }
 
             // Coordinator restart recovery path: force-kill persisted process group safely.

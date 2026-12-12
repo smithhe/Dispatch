@@ -281,9 +281,12 @@ impl CodexAdapter {
                                 message: redact_secrets(&err.to_string(), &secrets),
                             })
                         })?;
-                        if parsed.get("id").and_then(Value::as_u64) != Some(rpc_id) {
-                            // Unsolicited notification or server-initiated request (arbitrary
-                            // shape or string id); skip without failing this RPC.
+                        if parsed.get("method").is_some()
+                            || parsed.get("id").and_then(Value::as_u64) != Some(rpc_id)
+                        {
+                            // Unsolicited notification or server-initiated request (even if its
+                            // numeric `id` collides with our client `rpc_id` sequence); skip
+                            // without failing or desynchronizing this RPC.
                             continue;
                         }
                         if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
@@ -299,7 +302,14 @@ impl CodexAdapter {
                                 message: redact_secrets(&msg, &secrets),
                             }));
                         }
-                        return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
+                        if let Some(result) = parsed.get("result") {
+                            return Ok(result.clone());
+                        }
+                        return Err(RpcCallError::PostSendAmbiguous(RuntimeError::Protocol {
+                            runtime: RuntimeKind::Codex,
+                            message: "JSON-RPC response missing both result and error fields"
+                                .to_string(),
+                        }));
                     }
                     Message::Ping(data) => {
                         let _ = stream.send(Message::Pong(data)).await;
