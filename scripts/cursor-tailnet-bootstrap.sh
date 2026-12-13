@@ -119,6 +119,9 @@ tailscale_daemon_alive() {
 # 1. Validate required environment variables & tools (never echoing secrets)
 # ---------------------------------------------------------------------------
 
+# Ensure non-login Debian/Ubuntu shells can locate `/usr/sbin/tailscaled` and user-installed bins.
+export PATH="${HOME:+${HOME}/.local/bin:}${PATH}:/usr/sbin:/sbin"
+
 require_cmd curl
 require_cmd tailscale
 require_cmd tailscaled
@@ -253,10 +256,10 @@ fi
 
 DISPATCH_MCP_BIN="${DISPATCH_MCP_BIN:-dispatch-mcp}"
 MCP_BIN_PATH="$(command -v "$DISPATCH_MCP_BIN" 2>/dev/null || true)"
-if [[ -z "$MCP_BIN_PATH" && "$DISPATCH_MCP_BIN" == "dispatch-mcp" && -n "${HOME:-}" && -x "${HOME}/.local/bin/dispatch-mcp" ]]; then
+if [[ -z "$MCP_BIN_PATH" && "$DISPATCH_MCP_BIN" == "dispatch-mcp" && -n "${HOME:-}" && -f "${HOME}/.local/bin/dispatch-mcp" && -x "${HOME}/.local/bin/dispatch-mcp" ]]; then
   MCP_BIN_PATH="${HOME}/.local/bin/dispatch-mcp"
 fi
-[[ -n "$MCP_BIN_PATH" && -x "$MCP_BIN_PATH" ]] || die "DISPATCH_MCP_BIN is not executable: ${DISPATCH_MCP_BIN}"
+[[ -n "$MCP_BIN_PATH" && -f "$MCP_BIN_PATH" && -x "$MCP_BIN_PATH" ]] || die "DISPATCH_MCP_BIN is not an executable file: ${DISPATCH_MCP_BIN}"
 
 TAILSCALE_USERSPACE_NETWORKING="${TAILSCALE_USERSPACE_NETWORKING:-auto}"
 TAILSCALE_SOCKS5_PORT="${TAILSCALE_SOCKS5_PORT:-1055}"

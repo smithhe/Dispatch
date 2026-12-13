@@ -495,8 +495,14 @@ async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
 
     async fn handle_status(
         State(st): State<Arc<MockCursorState>>,
+        headers: HeaderMap,
         Path(tid): Path<String>,
     ) -> (StatusCode, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(auth, format!("Bearer {}", st.expected_api_key));
         if st.fail_status_with_503.load(Ordering::SeqCst) {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -515,8 +521,14 @@ async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
 
     async fn handle_stop(
         State(st): State<Arc<MockCursorState>>,
+        headers: HeaderMap,
         Path(tid): Path<String>,
     ) -> (StatusCode, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(auth, format!("Bearer {}", st.expected_api_key));
         st.stop_count.fetch_add(1, Ordering::SeqCst);
         if st.fail_stop_with_503.load(Ordering::SeqCst) {
             return (
@@ -710,8 +722,11 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
     // Verify real Cursor Cloud `/v0/agents` request payload.
     let body = state.last_launch_body.lock().await.clone().unwrap();
     assert_eq!(body["prompt"]["text"], "Run cloud refactor");
-    assert_eq!(body["source"]["repository"], "example-org/sample-repo");
-    assert_eq!(body["source"]["ref"], "main");
+    assert_eq!(
+        body["source"]["repository"],
+        "https://github.com/example-org/sample-repo"
+    );
+    assert!(body["source"].get("ref").is_none());
     assert_eq!(body["target"]["autoCreatePr"], Value::Bool(false));
 
     // Idempotent duplicate delivery.
@@ -1897,14 +1912,21 @@ async fn std_process_transport_clears_env_drains_large_output_and_kills_process_
     // verify `env_clear()` did NOT inherit arbitrary parent env vars.
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let env_dump_path = tmp.path().to_string_lossy().to_string();
-    let script = acp_mock_script(&format!(
-        "env > \"{env_dump_path}\"; \
+    let session_new_tmp = tempfile::NamedTempFile::new().unwrap();
+    let session_new_path = session_new_tmp.path().to_string_lossy().to_string();
+    let script = format!(
+        "read -r _init; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+         read -r snew; printf '%s\\n' \"$snew\" > \"{session_new_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-pgroup-1\"}}}}\\n'; \
+         read -r _prompt; \
+         env > \"{env_dump_path}\"; \
          head -c 131072 /dev/zero | tr '\\0' 'A'; \
          head -c 131072 /dev/zero | tr '\\0' 'B' >&2; \
          printf '\\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"update\":{{\"sessionUpdate\":\"agent_thought_chunk\"}}}}}}\\n'; \
          sleep 60 & \
          wait"
-    ));
+    );
 
     let adapter = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
@@ -1935,20 +1957,46 @@ async fn std_process_transport_clears_env_drains_large_output_and_kills_process_
     let receipt = adapter.launch(req).await.unwrap();
     assert!(receipt.handle.session_id.starts_with("agy-exec-pgroup-1-"));
 
-    // Allow child to finish emitting >256 KiB across stdout/stderr without blocking on full pipes.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let st = adapter.poll_status(&receipt.handle).await.unwrap();
-    assert!(matches!(
-        st,
-        RuntimeSessionStatus::Running | RuntimeSessionStatus::Heartbeat { .. }
-    ));
+    // Poll until the child finishes draining >256 KiB across stdout/stderr and emits `session/update`.
+    let mut saw_heartbeat = false;
+    for _ in 0..80 {
+        match adapter.poll_status(&receipt.handle).await.unwrap() {
+            RuntimeSessionStatus::Heartbeat { detail, .. } => {
+                assert_eq!(detail.as_deref(), Some("agent_thought_chunk"));
+                saw_heartbeat = true;
+                break;
+            }
+            RuntimeSessionStatus::Running => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => panic!("unexpected probe status during large output drain: {other:?}"),
+        }
+    }
+    assert!(
+        saw_heartbeat,
+        "expected strict Heartbeat from session/update after draining >256 KiB"
+    );
 
-    // Verify env_clear() injected DISPATCH_MCP_URL & DISPATCH_WORKER_TOKEN while omitting
-    // non-allowlisted variables such as CARGO_PKG_NAME / RUSTC / DATABASE_URL.
+    // Verify `env_clear()` omitted non-allowlisted parent vars AND kept Dispatch MCP credentials
+    // out of `agy`'s own shell environment, delivering them strictly inside `session/new`
+    // `params.mcpServers[0].env` for the `dispatch-mcp` subprocess.
     let env_contents = std::fs::read_to_string(&env_dump_path).unwrap();
-    assert!(env_contents.contains("DISPATCH_MCP_URL=http://127.0.0.1:9998/mcp"));
-    assert!(env_contents.contains("DISPATCH_WORKER_TOKEN=pgroup_worker_tok_123"));
+    assert!(!env_contents.contains("DISPATCH_MCP_URL="));
+    assert!(!env_contents.contains("DISPATCH_WORKER_TOKEN="));
+    assert!(!env_contents.contains("DISPATCH_SERVER_URL="));
     assert!(!env_contents.contains("CARGO_PKG_NAME="));
+
+    let session_new_frame: Value =
+        serde_json::from_str(std::fs::read_to_string(&session_new_path).unwrap().trim()).unwrap();
+    let mcp_env = session_new_frame["params"]["mcpServers"][0]["env"]
+        .as_array()
+        .expect("mcpServers[0].env array");
+    assert!(mcp_env.iter().any(|entry| {
+        entry["name"] == "DISPATCH_SERVER_URL" && entry["value"] == "http://127.0.0.1:9998/mcp"
+    }));
+    assert!(mcp_env.iter().any(|entry| {
+        entry["name"] == "DISPATCH_WORKER_TOKEN" && entry["value"] == "pgroup_worker_tok_123"
+    }));
 
     // Cancel terminates both the direct shell AND its background `sleep 60` grandchild!
     let stop = adapter.cancel(&receipt.handle, "stop group").await.unwrap();
@@ -3792,14 +3840,14 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
         .await
         .unwrap();
 
-    // Live worker checkpoint must be honest `Deferred`, not `Accepted`.
-    assert!(matches!(
+    // Live worker checkpoint must be honest `Unsupported` (ACP v1 has no `session/checkpoint`).
+    assert_eq!(
         adapter_before
             .request_checkpoint(&receipt.handle, "45m checkpoint")
             .await
             .unwrap(),
-        CheckpointAck::Deferred { .. }
-    ));
+        CheckpointAck::Unsupported
+    );
 
     drop(adapter_before);
     let adapter_after = AntigravityAdapter::with_std_process(cfg).unwrap();
@@ -7057,7 +7105,7 @@ async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_curs
          printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-live-sess-42\"}}}}\\n'; \
          read -r l3; printf '%s\\n' \"$l3\" >> \"{log_path}\"; \
          printf '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-live-sess-42\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\"}}}}}}\\n'; \
-         sleep 0.15; \
+         sleep 0.25; \
          printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n'; \
          sleep 30"
     );
@@ -7084,21 +7132,44 @@ async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_curs
         .await
         .unwrap();
 
-    // Observe `session/update` heartbeat before `session/prompt` finishes.
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let mid = std_agy.poll_status(&receipt.handle).await.unwrap();
-    assert!(matches!(
-        mid,
-        RuntimeSessionStatus::Heartbeat { .. } | RuntimeSessionStatus::Running
-    ));
+    // Poll until we strictly observe `session/update` heartbeat before `session/prompt` finishes.
+    let mut saw_hb = false;
+    let mut saw_done = false;
+    for _ in 0..80 {
+        match std_agy.poll_status(&receipt.handle).await.unwrap() {
+            RuntimeSessionStatus::Heartbeat { detail, .. } => {
+                assert_eq!(detail.as_deref(), Some("agent_message_chunk"));
+                saw_hb = true;
+                break;
+            }
+            RuntimeSessionStatus::Running => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            RuntimeSessionStatus::Succeeded { .. } => {
+                saw_done = true;
+                break;
+            }
+            other => panic!("unexpected mid-turn ACP status: {other:?}"),
+        }
+    }
+    assert!(saw_hb, "expected strict Heartbeat from ACP session/update");
 
-    // Wait for `session/prompt` `stopReason: "end_turn"` -> transitions to Succeeded and releases slot!
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let done = std_agy.poll_status(&receipt.handle).await.unwrap();
-    assert!(
-        matches!(done, RuntimeSessionStatus::Succeeded { .. }),
-        "expected Succeeded after ACP end_turn, got {done:?}"
-    );
+    // Poll until `session/prompt` `stopReason: "end_turn"` transitions to Succeeded and releases slot!
+    if !saw_done {
+        for _ in 0..80 {
+            match std_agy.poll_status(&receipt.handle).await.unwrap() {
+                RuntimeSessionStatus::Succeeded { .. } => {
+                    saw_done = true;
+                    break;
+                }
+                RuntimeSessionStatus::Running | RuntimeSessionStatus::Heartbeat { .. } => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => panic!("expected Succeeded after ACP end_turn, got {other:?}"),
+            }
+        }
+    }
+    assert!(saw_done, "expected Succeeded after ACP end_turn");
     assert!(
         std_agy
             .active_execution_for_agent(&domain.agent_antigravity)
@@ -7196,8 +7267,24 @@ async fn council_round6_acp_stdio_mcp_permissions_natural_outcome_codex_async_st
         RuntimeSecret::new("acp_stdio_tok_123"),
     ));
     let agy_receipt = agy.launch(agy_req).await.unwrap();
-    // Wait for permission exchange + unsupported reply + `end_turn` response while process stays alive.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait via bounded poll on the log file until all 5 frames (init, session/new, prompt,
+    // permission reply, unsupported-method reply) have been received and `end_turn` emitted.
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(contents) = std::fs::read_to_string(&log_path)
+            && contents.lines().count() >= 5
+        {
+            // Give the stdout reader thread a tiny slice to process the `end_turn` line.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        ready,
+        "expected all 5 ACP frames before late cancel assertion"
+    );
     // Call `cancel()` directly BEFORE `poll_status()`: MUST preserve `AlreadyTerminal { Completed }`!
     let agy_stop = agy.cancel(&agy_receipt.handle, "late stop").await.unwrap();
     assert!(
@@ -7634,18 +7721,23 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
     );
 
     // 2b) ACP live child that replies to `session/cancel` with a JSON-RPC error on `session/prompt`
-    //     while still alive must classify as `ConfirmedStopped` (not `AlreadyTerminal(Failed)`).
-    let cancel_err_script = "trap '' TERM; \
-        read -r _l1; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'; \
-        read -r _l2; printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-r7-cancel\"}}\\n'; \
-        read -r _l3; \
-        read -r _cancel_line; \
-        printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"request aborted by cancel\"}}\\n'; \
-        while IFS= read -r _rest; do :; done; \
-        exit 0";
+    //     while still alive must classify as `ConfirmedStopped` (not `AlreadyTerminal(Failed)`),
+    //     and `session/cancel` must be a well-formed JSON-RPC notification carrying `sessionId`.
+    let cancel_frame_path = tmp.path().join("acp-r7-cancel-frame.json");
+    let cancel_err_script = format!(
+        "trap '' TERM; \
+         read -r _l1; printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+         read -r _l2; printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-r7-cancel\"}}}}\\n'; \
+         read -r _l3; \
+         read -r cancel_line; printf '%s\\n' \"$cancel_line\" > '{cancel_path}'; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{{\"code\":-32000,\"message\":\"request aborted by cancel\"}}}}\\n'; \
+         while IFS= read -r _rest; do :; done; \
+         exit 0",
+        cancel_path = cancel_frame_path.display(),
+    );
     let agy_cancel = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), cancel_err_script.to_string()],
+        base_args: vec!["-c".to_string(), cancel_err_script],
         cancel_grace_period: Duration::from_millis(500),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -7673,6 +7765,11 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
         matches!(cancel_ver, RuntimeStopVerification::ConfirmedStopped { .. }),
         "expected ConfirmedStopped when ACP prompt errors after session/cancel, got {cancel_ver:?}"
     );
+    let cancel_frame: Value =
+        serde_json::from_str(std::fs::read_to_string(&cancel_frame_path).unwrap().trim()).unwrap();
+    assert!(cancel_frame.get("id").is_none());
+    assert_eq!(cancel_frame["method"], "session/cancel");
+    assert_eq!(cancel_frame["params"]["sessionId"], "acp-r7-cancel");
 
     // 3) Codex v2:
     //    - `CodexAdapterConfig::with_mcp_bin` sets trusted command; blank `mcp_bin` is rejected.
@@ -7968,4 +8065,319 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
         "expected ConfirmedStopped after 409 + STOPPING -> STOPPED polling, got {cur_stop:?}"
     );
     assert!(cur_get_calls.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
+async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_cancel_grace() {
+    let domain = TestDomain::new();
+
+    // 1) Cursor Cloud:
+    //    - Accepts already-normalized `https://...` repo URL, omits `"ref"` when branch is blank,
+    //      trims `model`, rejects non-HTTPS repo URLs, and redacts `api_key` in malformed 2xx
+    //      `serde_json` parse errors on both `launch()` and `poll_status()`.
+    let cur_secret = "cur_audit_2xx_secret_888";
+    let captured_launch = Arc::new(Mutex::new(None::<Value>));
+    let captured_launch_srv = Arc::clone(&captured_launch);
+    let cur_mode = Arc::new(AtomicUsize::new(0));
+    let cur_mode_post = Arc::clone(&cur_mode);
+    let cur_mode_get = Arc::clone(&cur_mode);
+    let cur_router = Router::new()
+        .route(
+            "/v0/agents",
+            post(move |Json(body): Json<Value>| {
+                let cap = Arc::clone(&captured_launch_srv);
+                let m = cur_mode_post.load(Ordering::SeqCst);
+                async move {
+                    *cap.lock().await = Some(body);
+                    if m == 0 {
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({ "id": "bc-audit-1", "status": "CREATING" })),
+                        )
+                    } else {
+                        // Malformed 2xx JSON echoing `cur_secret` as an invalid type for `deduplicated`.
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({
+                                "id": "bc-audit-bad",
+                                "deduplicated": format!("leaked_{cur_secret}")
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v0/agents/{tid}",
+            get(move || {
+                let m = cur_mode_get.load(Ordering::SeqCst);
+                async move {
+                    if m == 0 {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "id": "bc-audit-1", "status": "RUNNING" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "bc-audit-1",
+                                "deduplicated": format!("poll_leaked_{cur_secret}")
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+    let cur_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cur_addr = cur_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cur_listener, cur_router).await;
+    });
+    let cur_adapter = CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+        format!("http://{cur_addr}"),
+        RuntimeSecret::new(cur_secret),
+    ))
+    .unwrap();
+
+    // Non-HTTPS repo URL is rejected fail-closed.
+    let mut http_repo_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-cur-bad-url").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-cur-bad-url").unwrap(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Reject http repo URL",
+    );
+    http_repo_req.repository = Some("http://github.com/example-org/sample-repo".to_string());
+    assert!(matches!(
+        cur_adapter.launch(http_repo_req).await.unwrap_err(),
+        RuntimeError::InvalidRequest { .. }
+    ));
+
+    // Full `https://` URL + blank branch (omits `"ref"`) + padded `model` (trimmed).
+    let mut ok_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-cur-ok-url").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-cur-ok-url").unwrap(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Verify HTTPS repo passthrough and trimmed model",
+    );
+    ok_req.repository = Some("https://github.com/example-org/sample-repo/".to_string());
+    ok_req.branch = Some("   ".to_string());
+    ok_req
+        .metadata
+        .insert("model".to_string(), "  claude-4-sonnet  ".to_string());
+    let ok_receipt = cur_adapter.launch(ok_req).await.unwrap();
+    let sent = captured_launch.lock().await.clone().unwrap();
+    assert_eq!(
+        sent["source"]["repository"],
+        "https://github.com/example-org/sample-repo"
+    );
+    assert!(sent["source"].get("ref").is_none());
+    assert_eq!(sent["model"], "claude-4-sonnet");
+
+    // 2xx malformed JSON echoing `cur_secret` is redacted on BOTH `poll_status()` and `launch()`.
+    cur_mode.store(1, Ordering::SeqCst);
+    let poll_parse_err = cur_adapter
+        .poll_status(&ok_receipt.handle)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!poll_parse_err.contains(cur_secret));
+    assert!(poll_parse_err.contains("[REDACTED]"));
+
+    let mut bad_2xx_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-cur-bad-2xx").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-cur-bad-2xx").unwrap(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Malformed 2xx redaction check",
+    );
+    bad_2xx_req.repository = Some("example-org/sample-repo".to_string());
+    bad_2xx_req.branch = Some("feature/demo".to_string());
+    let launch_parse_err = cur_adapter
+        .launch(bad_2xx_req)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!launch_parse_err.contains(cur_secret));
+    assert!(launch_parse_err.contains("[REDACTED]"));
+    let sent_with_branch = captured_launch.lock().await.clone().unwrap();
+    assert_eq!(sent_with_branch["source"]["ref"], "feature/demo");
+
+    // 2) Codex: stale `active_turns` refresh on `turn/interrupt` `ServerRejected` retries once
+    //    with the newer live `turnId` and confirms `ConfirmedStopped`.
+    let interrupt_turn_ids = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let interrupt_turn_ids_srv = Arc::clone(&interrupt_turn_ids);
+    let turn2_interrupted = Arc::new(AtomicBool::new(false));
+    let turn2_interrupted_srv = Arc::clone(&turn2_interrupted);
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(
+            stream,
+            |_r: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> { Ok(resp) },
+        )
+        .await
+        .unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(text.as_str()).unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let resp = match method {
+                "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                "thread/start" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "thread": { "id": "codex-stale-turn-thread", "status": { "type": "idle" }, "turns": [] } }
+                }),
+                "turn/start" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "turn": { "id": "turn-stale-1", "status": "inProgress", "items": [] } }
+                }),
+                "turn/interrupt" => {
+                    let tid = req["params"]["turnId"].as_str().unwrap_or("").to_string();
+                    interrupt_turn_ids_srv.lock().unwrap().push(tid.clone());
+                    if tid == "turn-stale-1" {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "turn-stale-1 is no longer active" }
+                        })
+                    } else {
+                        turn2_interrupted_srv.store(true, Ordering::SeqCst);
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                    }
+                }
+                "thread/read" => {
+                    if turn2_interrupted_srv.load(Ordering::SeqCst) {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "thread": {
+                                    "id": "codex-stale-turn-thread",
+                                    "status": { "type": "idle" },
+                                    "turns": [
+                                        { "id": "turn-stale-1", "status": "completed", "items": [] },
+                                        { "id": "turn-live-2", "status": "interrupted", "items": [] }
+                                    ]
+                                }
+                            }
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "thread": {
+                                    "id": "codex-stale-turn-thread",
+                                    "status": { "type": "active" },
+                                    "turns": [
+                                        { "id": "turn-stale-1", "status": "completed", "items": [] },
+                                        { "id": "turn-live-2", "status": "inProgress", "items": [] }
+                                    ]
+                                }
+                            }
+                        })
+                    }
+                }
+                _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            };
+            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        }
+    });
+    let mut codex_cfg = CodexAdapterConfig::new(format!("ws://{ws_addr}"));
+    codex_cfg.cancel_grace_period = Duration::from_millis(300);
+    codex_cfg.cancel_poll_interval = Duration::from_millis(20);
+    let codex = CodexAdapter::new(codex_cfg).unwrap();
+    let codex_receipt = codex
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-codex-stale").unwrap(),
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
+            TicketId::new("ticket-codex-stale").unwrap(),
+            domain.agent_codex.clone(),
+            None,
+            RuntimeKind::Codex,
+            "Verify stale turnId refresh on turn/interrupt rejection",
+        ))
+        .await
+        .unwrap();
+    let codex_stop = codex
+        .cancel(&codex_receipt.handle, "stop stale turn")
+        .await
+        .unwrap();
+    assert!(matches!(
+        codex_stop,
+        RuntimeStopVerification::ConfirmedStopped { .. }
+    ));
+    assert_eq!(
+        *interrupt_turn_ids.lock().unwrap(),
+        vec!["turn-stale-1".to_string(), "turn-live-2".to_string()]
+    );
+
+    // 3) Antigravity: `request_graceful_cancel` gives the ACP server time to receive and process
+    //    `session/cancel` BEFORE sending `SIGTERM`.
+    let tmp = tempfile::tempdir().unwrap();
+    let signal_order_path = tmp.path().join("acp-cancel-order.txt");
+    let cancel_grace_script = format!(
+        "trap 'printf \"sigterm-first\\n\" > \"{out}\"; exit 143' TERM; \
+         read -r _l1; printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+         read -r _l2; printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-grace-1\"}}}}\\n'; \
+         read -r _l3; \
+         read -r _cancel_line; \
+         printf 'session-cancel-first\\n' > '{out}'; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"cancelled\"}}}}\\n'; \
+         while IFS= read -r _eof; do :; done; \
+         exit 0",
+        out = signal_order_path.display(),
+    );
+    let agy_grace = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), cancel_grace_script],
+        cancel_grace_period: Duration::from_millis(300),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+        ..AntigravityAdapterConfig::default()
+    })
+    .unwrap();
+    let agy_grace_receipt = agy_grace
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-acp-grace").unwrap(),
+            domain.org_id,
+            domain.goal_id,
+            TicketId::new("ticket-acp-grace").unwrap(),
+            domain.agent_antigravity,
+            None,
+            RuntimeKind::Antigravity,
+            "Verify session/cancel arrives before SIGTERM",
+        ))
+        .await
+        .unwrap();
+    let agy_grace_stop = agy_grace
+        .cancel(&agy_grace_receipt.handle, "graceful cancel first")
+        .await
+        .unwrap();
+    assert!(matches!(
+        agy_grace_stop,
+        RuntimeStopVerification::ConfirmedStopped { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&signal_order_path).unwrap().trim(),
+        "session-cancel-first"
+    );
 }

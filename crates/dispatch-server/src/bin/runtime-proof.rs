@@ -17,8 +17,9 @@
 //!   interrupt/cancel.
 //! - `cursor-proof2`: Opt-in live Proof #2 runner (`CURSOR_API_KEY` / `--cursor-key-file`,
 //!   `DISPATCH_TAILNET_URL`, `DISPATCH_WORKER_TOKEN` / `--token-file`, `CURSOR_REPOSITORY`),
-//!   launching a Cursor Cloud task configured with an MCP bridge pointing at
-//!   `DISPATCH_TAILNET_URL` and verifying task lifecycle and stop confirmation.
+//!   preflighting `DISPATCH_TAILNET_URL` + `DISPATCH_WORKER_TOKEN` and launching a Cursor Cloud
+//!   agent (whose VM-side MCP bridge is provisioned via Cursor Cloud environment secrets and
+//!   `scripts/cursor-tailnet-bootstrap.sh`) to verify task lifecycle and stop confirmation.
 
 #[path = "runtime_proof/live_probes.rs"]
 mod live_probes;

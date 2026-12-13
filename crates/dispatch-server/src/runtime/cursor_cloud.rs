@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
+use dispatch_core::{AgentId, ExecutionId, HostId, RepoIdentifier, RuntimeKind, TerminalOutcome};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -241,7 +241,10 @@ impl CursorCloudAdapter {
         let wire: CursorAgentResponse =
             serde_json::from_slice(&bytes).map_err(|err| RuntimeError::Protocol {
                 runtime: RuntimeKind::CursorCloud,
-                message: format!("invalid cursor cloud agent status payload: {err}"),
+                message: redact_secrets(
+                    &format!("invalid cursor cloud agent status payload: {err}"),
+                    &secrets,
+                ),
             })?;
         let is_stopping = wire
             .status
@@ -277,21 +280,12 @@ impl RuntimeAdapter for CursorCloudAdapter {
             });
         }
 
-        let repository = req
-            .repository
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .ok_or_else(|| RuntimeError::InvalidRequest {
-                reason: "cursor_cloud launch requires a non-empty repository".to_string(),
-            })?
-            .to_string();
+        let repository = normalize_cursor_repository(req.repository.as_deref())?;
         let git_ref = req
             .branch
             .as_deref()
             .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .unwrap_or("main");
+            .filter(|b| !b.is_empty());
 
         {
             let guard = self.idempotency.lock().await;
@@ -321,16 +315,20 @@ impl RuntimeAdapter for CursorCloudAdapter {
         let url = self.launch_url()?;
         let mut body_map = Map::new();
         body_map.insert("prompt".to_string(), json!({ "text": req.prompt }));
-        body_map.insert(
-            "source".to_string(),
-            json!({
-                "repository": repository,
-                "ref": git_ref,
-            }),
-        );
+        let mut source_map = Map::new();
+        source_map.insert("repository".to_string(), Value::String(repository));
+        if let Some(branch) = git_ref {
+            source_map.insert("ref".to_string(), Value::String(branch.to_string()));
+        }
+        body_map.insert("source".to_string(), Value::Object(source_map));
         body_map.insert("target".to_string(), json!({ "autoCreatePr": false }));
-        if let Some(model) = req.metadata.get("model").filter(|m| !m.trim().is_empty()) {
-            body_map.insert("model".to_string(), Value::String(model.clone()));
+        if let Some(model) = req
+            .metadata
+            .get("model")
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+        {
+            body_map.insert("model".to_string(), Value::String(model.to_string()));
         }
 
         let builder = self.apply_auth(
@@ -390,7 +388,10 @@ impl RuntimeAdapter for CursorCloudAdapter {
         let parsed: CursorAgentResponse =
             serde_json::from_slice(&bytes).map_err(|err| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::CursorCloud,
-                message: format!("invalid cursor cloud launch response after HTTP 2xx: {err}"),
+                message: redact_secrets(
+                    &format!("invalid cursor cloud launch response after HTTP 2xx: {err}"),
+                    &secrets,
+                ),
             })?;
 
         let agent_id = parsed
@@ -696,6 +697,58 @@ fn parse_cursor_agent_status(wire: &CursorAgentResponse, secrets: &[&str]) -> Ru
             ),
         },
     }
+}
+
+fn normalize_cursor_repository(raw: Option<&str>) -> Result<String, RuntimeError> {
+    let trimmed = raw
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| RuntimeError::InvalidRequest {
+            reason: "cursor_cloud launch requires a non-empty repository".to_string(),
+        })?;
+
+    if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).map_err(|err| RuntimeError::InvalidRequest {
+            reason: format!("invalid cursor_cloud repository URL: {err}"),
+        })?;
+        if parsed.scheme() != "https" {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "cursor_cloud repository URL must use https://".to_string(),
+            });
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "cursor_cloud repository URL must not embed credentials".to_string(),
+            });
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "cursor_cloud repository URL must not contain query or fragment"
+                    .to_string(),
+            });
+        }
+        if parsed.host_str().is_none_or(str::is_empty) {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "cursor_cloud repository URL missing host".to_string(),
+            });
+        }
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        if segments.len() < 2 {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "cursor_cloud repository URL must include owner and repository path"
+                    .to_string(),
+            });
+        }
+        return Ok(trimmed.trim_end_matches('/').to_string());
+    }
+
+    let slug = RepoIdentifier::parse(trimmed).map_err(|err| RuntimeError::InvalidRequest {
+        reason: format!("invalid cursor_cloud repository `{trimmed}`: {err}"),
+    })?;
+    Ok(format!("https://github.com/{slug}"))
 }
 
 fn status_to_stop_verification(status: &RuntimeSessionStatus) -> Option<RuntimeStopVerification> {

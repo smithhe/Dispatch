@@ -17,6 +17,7 @@ use dispatch_server::runtime::{
     RuntimeSecret, RuntimeSessionStatus, RuntimeStopVerification,
 };
 use serde_json::{Value, json};
+use url::Url;
 use zeroize::Zeroizing;
 
 use super::{
@@ -197,9 +198,15 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
         loop {
             if let Some(status) = child.try_wait()? {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let out = out_rx
-                    .recv_timeout(remaining.min(Duration::from_millis(250)))
-                    .unwrap_or_default();
+                let out = match out_rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        // A descendant may still be holding stdout open after the leader exited;
+                        // tear down the probe process group so nothing leaks.
+                        kill_probe_group(pgid);
+                        String::new()
+                    }
+                };
                 if !status.success() {
                     kill_probe_group(pgid);
                     bail!("`{bin_for_ver} --version` exited with {status}");
@@ -792,8 +799,8 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         .clone()
         .or_else(|| non_empty_env("CURSOR_REPOSITORY"))
     {
-        Some(r) => match RepoIdentifier::parse(&r) {
-            Ok(valid) => valid.to_string(),
+        Some(r) => match normalize_cursor_probe_repository(&r) {
+            Ok(valid) => valid,
             Err(err) => {
                 return (
                     finalize_report(
@@ -994,4 +1001,36 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         finalize_report(ProofMode::CursorProof2, total_started, steps, None),
         secrets,
     )
+}
+
+fn normalize_cursor_probe_repository(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("repository must not be empty");
+    }
+    if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).context("invalid repository URL")?;
+        if parsed.scheme() != "https" {
+            bail!("repository URL must use https://");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("repository URL must not embed credentials");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("repository URL must not include query parameters or fragments");
+        }
+        if parsed.host_str().is_none_or(str::is_empty) {
+            bail!("repository URL missing host");
+        }
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        if segments.len() < 2 {
+            bail!("repository URL must include owner and repository path");
+        }
+        return Ok(trimmed.trim_end_matches('/').to_string());
+    }
+    let slug = RepoIdentifier::parse(trimmed)?;
+    Ok(format!("https://github.com/{slug}"))
 }

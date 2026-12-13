@@ -357,7 +357,16 @@ impl CodexCacheState {
     }
 
     fn clear_thread_caches(&mut self, handle: &RuntimeSessionHandle) {
-        self.idempotency.remove(&handle.idempotency_key);
+        if self
+            .idempotency
+            .get(&handle.idempotency_key)
+            .is_some_and(|existing| {
+                existing.execution_id == handle.execution_id
+                    && existing.session_id == handle.session_id
+            })
+        {
+            self.idempotency.remove(&handle.idempotency_key);
+        }
         self.session_secrets
             .retire(&handle.execution_id, &handle.session_id);
         if !self.is_session_actively_tracked(&handle.session_id) {
@@ -1123,8 +1132,9 @@ impl RuntimeAdapter for CodexAdapter {
         };
 
         // 2. Send `turn/interrupt` for `(threadId, turnId)`. If the server rejects `turn/interrupt`
-        //    (e.g., the turn finished naturally right before cancel arrived), inspect `thread/read`
-        //    before failing closed so natural `Completed`/`Failed` outcomes are preserved!
+        //    (e.g., the turn finished naturally right before cancel arrived, or a newer turn started
+        //    on the thread), inspect `thread/read` before failing closed so natural terminal
+        //    outcomes are preserved and stale cached `turnId`s retry once with the live `turnId`.
         match self
             .rpc_call(
                 "turn/interrupt",
@@ -1139,15 +1149,61 @@ impl RuntimeAdapter for CodexAdapter {
         {
             Ok(_) => {}
             Err(RpcCallError::ServerRejected(err)) => {
-                if let Ok(thread) = self.read_thread_wire(&handle.session_id, &extra_refs).await
-                    && let Some(ver) = verify_thread_already_stopped(&thread, &secrets)
-                {
-                    self.clear_thread_caches(handle).await;
-                    return Ok(ver);
+                if let Ok(thread) = self.read_thread_wire(&handle.session_id, &extra_refs).await {
+                    if let Some(ver) = verify_thread_already_stopped(&thread, &secrets) {
+                        self.clear_thread_caches(handle).await;
+                        return Ok(ver);
+                    }
+                    if let Some(newer_turn_id) = latest_in_progress_turn_id(&thread.turns)
+                        && newer_turn_id != turn_id
+                    {
+                        self.cache
+                            .lock()
+                            .await
+                            .active_turns
+                            .insert(handle.session_id.clone(), newer_turn_id.clone());
+                        match self
+                            .rpc_call(
+                                "turn/interrupt",
+                                json!({
+                                    "threadId": handle.session_id,
+                                    "turnId": newer_turn_id,
+                                }),
+                                false,
+                                &extra_refs,
+                            )
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(RpcCallError::ServerRejected(retry_err)) => {
+                                if let Ok(rechecked) =
+                                    self.read_thread_wire(&handle.session_id, &extra_refs).await
+                                    && let Some(ver) =
+                                        verify_thread_already_stopped(&rechecked, &secrets)
+                                {
+                                    self.clear_thread_caches(handle).await;
+                                    return Ok(ver);
+                                }
+                                return Ok(RuntimeStopVerification::Unknown {
+                                    reason: retry_err.to_string(),
+                                });
+                            }
+                            Err(retry_err) => {
+                                return Ok(RuntimeStopVerification::Unknown {
+                                    reason: retry_err.into_runtime_error().to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        return Ok(RuntimeStopVerification::Unknown {
+                            reason: err.to_string(),
+                        });
+                    }
+                } else {
+                    return Ok(RuntimeStopVerification::Unknown {
+                        reason: err.to_string(),
+                    });
                 }
-                return Ok(RuntimeStopVerification::Unknown {
-                    reason: err.to_string(),
-                });
             }
             Err(err) => {
                 return Ok(RuntimeStopVerification::Unknown {
@@ -1371,9 +1427,7 @@ fn map_codex_thread_status(thread: &CodexThreadWire, secrets: &[&str]) -> Runtim
     let status_type = thread.status.as_ref().map(|s| s.kind.as_str());
     let latest_turn = thread.turns.last();
 
-    if status_type == Some("active") || latest_turn.is_some_and(|t| t.status == "inProgress") {
-        return RuntimeSessionStatus::Running;
-    }
+    // 1. Thread-level fatal errors take precedence over stale turn statuses.
     if status_type == Some("systemError") {
         let reason = thread
             .status
@@ -1381,6 +1435,17 @@ fn map_codex_thread_status(thread: &CodexThreadWire, secrets: &[&str]) -> Runtim
             .map(|s| extract_error_text(&s.error, "codex thread system error", secrets))
             .unwrap_or_else(|| "codex thread system error".to_string());
         return RuntimeSessionStatus::Failed { reason };
+    }
+    // 2. Active threads are running.
+    if status_type == Some("active") {
+        return RuntimeSessionStatus::Running;
+    }
+    // 3. Unloaded threads without a terminal latest turn report `Disconnected` so the supervisor
+    //    triggers `reattach()` (`thread/resume`) instead of waiting out the stall timeout.
+    if status_type == Some("notLoaded") && latest_turn.is_none_or(|t| t.status == "inProgress") {
+        return RuntimeSessionStatus::Disconnected {
+            reason: "codex thread is not loaded".to_string(),
+        };
     }
 
     if let Some(turn) = latest_turn {
@@ -1390,9 +1455,6 @@ fn map_codex_thread_status(thread: &CodexThreadWire, secrets: &[&str]) -> Runtim
     match status_type {
         Some("idle") => RuntimeSessionStatus::Unknown {
             reason: "codex thread is idle with no turns".to_string(),
-        },
-        Some("notLoaded") => RuntimeSessionStatus::Disconnected {
-            reason: "codex thread is not loaded".to_string(),
         },
         Some(other) => RuntimeSessionStatus::Unknown {
             reason: format!(
@@ -1423,6 +1485,9 @@ fn verify_thread_already_stopped(
             outcome: TerminalOutcome::Failed,
             detail,
         });
+    }
+    if !matches!(status_type, Some("idle" | "notLoaded")) {
+        return None;
     }
     let latest = thread.turns.last()?;
     match latest.status.as_str() {
@@ -1663,5 +1728,93 @@ mod tests {
         // Releasing `exec_a` drops the final retired secret.
         state.release_reconciled_slot(&exec_a);
         assert!(state.session_secrets.get("thread-shared").is_empty());
+    }
+
+    #[test]
+    fn clear_thread_caches_guards_idempotency_removal_and_thread_status_precedence() {
+        let mut state = CodexCacheState::default();
+        let make_handle = |exec: &str, sid: &str| RuntimeSessionHandle {
+            session_id: sid.to_string(),
+            execution_id: ExecutionId::new(exec).unwrap(),
+            ticket_id: dispatch_core::TicketId::new("ticket-guard").unwrap(),
+            agent_id: AgentId::new("agent-guard").unwrap(),
+            host_id: None,
+            runtime_kind: RuntimeKind::Codex,
+            idempotency_key: "shared-idem-key".to_string(),
+            profile: None,
+        };
+        let h1 = make_handle("exec-dup", "thread-1");
+        let h2 = make_handle("exec-dup", "thread-2");
+        state
+            .idempotency
+            .insert("shared-idem-key".to_string(), h2.clone());
+
+        // Clearing stale `h1` must NOT evict `h2`'s idempotency entry.
+        state.clear_thread_caches(&h1);
+        assert_eq!(
+            state
+                .idempotency
+                .get("shared-idem-key")
+                .map(|h| h.session_id.as_str()),
+            Some("thread-2")
+        );
+
+        // Clearing matching `h2` removes it cleanly.
+        state.clear_thread_caches(&h2);
+        assert!(!state.idempotency.contains_key("shared-idem-key"));
+
+        // `systemError` takes precedence over a stale `inProgress` turn.
+        let sys_err_thread = CodexThreadWire {
+            id: "t-sys".to_string(),
+            status: Some(CodexThreadStatusWire {
+                kind: "systemError".to_string(),
+                error: Some(json!({ "message": "worker crashed" })),
+            }),
+            turns: vec![CodexTurnWire {
+                id: "turn-1".to_string(),
+                status: "inProgress".to_string(),
+                items: vec![],
+                error: None,
+            }],
+        };
+        assert!(matches!(
+            map_codex_thread_status(&sys_err_thread, &[]),
+            RuntimeSessionStatus::Failed { .. }
+        ));
+
+        // `notLoaded` with a stale `inProgress` turn reports `Disconnected` (triggers reattach).
+        let unloaded_thread = CodexThreadWire {
+            id: "t-unloaded".to_string(),
+            status: Some(CodexThreadStatusWire {
+                kind: "notLoaded".to_string(),
+                error: None,
+            }),
+            turns: vec![CodexTurnWire {
+                id: "turn-1".to_string(),
+                status: "inProgress".to_string(),
+                items: vec![],
+                error: None,
+            }],
+        };
+        assert!(matches!(
+            map_codex_thread_status(&unloaded_thread, &[]),
+            RuntimeSessionStatus::Disconnected { .. }
+        ));
+
+        // `verify_thread_already_stopped` fails closed on unknown/missing thread status.
+        let unknown_status_thread = CodexThreadWire {
+            id: "t-unknown".to_string(),
+            status: Some(CodexThreadStatusWire {
+                kind: "mysteryState".to_string(),
+                error: None,
+            }),
+            turns: vec![CodexTurnWire {
+                id: "turn-1".to_string(),
+                status: "completed".to_string(),
+                items: vec![],
+                error: None,
+            }],
+        };
+        assert!(verify_thread_already_stopped(&unknown_status_thread, &[]).is_none());
     }
 }

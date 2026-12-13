@@ -121,8 +121,14 @@ pub async fn spawn_mock_cursor_http(
 
     async fn handle_status(
         State(st): State<Arc<MockCursorState>>,
+        headers: HeaderMap,
         Path(tid): Path<String>,
     ) -> (StatusCode, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(auth, format!("Bearer {}", st.expected_api_key));
         if st.fail_status_with_503.load(Ordering::SeqCst) {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -141,8 +147,14 @@ pub async fn spawn_mock_cursor_http(
 
     async fn handle_stop(
         State(st): State<Arc<MockCursorState>>,
+        headers: HeaderMap,
         Path(tid): Path<String>,
     ) -> (StatusCode, Json<Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(auth, format!("Bearer {}", st.expected_api_key));
         st.stop_count.fetch_add(1, Ordering::SeqCst);
         if st.fail_stop_with_503.load(Ordering::SeqCst) {
             return (

@@ -147,8 +147,11 @@ async fn proof2_cursor_cloud_bridge_and_real_dispatch_mcp_subprocess_e2e() {
         wire_body["prompt"]["text"],
         "Verify Cursor Cloud MCP bridge end-to-end"
     );
-    assert_eq!(wire_body["source"]["repository"], "example-org/sample-repo");
-    assert_eq!(wire_body["source"]["ref"], "main");
+    assert_eq!(
+        wire_body["source"]["repository"],
+        "https://github.com/example-org/sample-repo"
+    );
+    assert!(wire_body["source"].get("ref").is_none());
     assert_eq!(wire_body["target"]["autoCreatePr"], Value::Bool(false));
     assert!(
         harness
