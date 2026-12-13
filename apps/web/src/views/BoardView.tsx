@@ -96,6 +96,18 @@ function serializeBoardSearch(search: BoardSearchParams): string {
   ]);
 }
 
+function readBoardLocalNavId(state: unknown): number | null {
+  if (
+    state &&
+    typeof state === "object" &&
+    "boardLocalNavId" in state &&
+    typeof (state as { boardLocalNavId?: unknown }).boardLocalNavId === "number"
+  ) {
+    return (state as { boardLocalNavId: number }).boardLocalNavId;
+  }
+  return null;
+}
+
 function savedViewMatches(
   view: SavedViewItem,
   filters: BoardFilterState,
@@ -159,7 +171,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   );
 
   const debounceTimerRef = useRef<number | null>(null);
-  const pendingLocalNavQueueRef = useRef<string[]>([]);
+  const nextLocalNavIdRef = useRef(0);
+  const pendingLocalNavIdsRef = useRef<Set<number>>(new Set());
   const prevNavRef = useRef<{ searchKey: string; locationState: unknown }>({
     searchKey,
     locationState,
@@ -183,15 +196,23 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     options?: { replace?: boolean },
   ) {
     const nextKey = serializeBoardSearch(nextSearch);
-    const queue = pendingLocalNavQueueRef.current;
-    if (queue.length === 0 && nextKey === searchKeyRef.current) {
+    if (
+      pendingLocalNavIdsRef.current.size === 0 &&
+      nextKey === searchKeyRef.current
+    ) {
       return;
     }
-    queue.push(nextKey);
+    const navId = ++nextLocalNavIdRef.current;
+    pendingLocalNavIdsRef.current.add(navId);
     void navigate({
       to: "/board",
       search: nextSearch,
       replace: options?.replace,
+      state: (prev) =>
+        ({
+          ...prev,
+          boardLocalNavId: navId,
+        }) as typeof prev,
     });
   }
 
@@ -204,17 +225,23 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     }
     prevNavRef.current = { searchKey, locationState };
 
-    const queue = pendingLocalNavQueueRef.current;
-    const matchIdx = queue.indexOf(searchKey);
-    if (matchIdx !== -1) {
-      // Echo of a locally initiated BoardView navigation; discard it and any superseded earlier entries.
-      queue.splice(0, matchIdx + 1);
+    const committedNavId = readBoardLocalNavId(locationState);
+    if (
+      committedNavId !== null &&
+      pendingLocalNavIdsRef.current.has(committedNavId)
+    ) {
+      // Echo of a locally initiated BoardView navigation; retire this token and all earlier superseded tokens.
+      for (const id of pendingLocalNavIdsRef.current) {
+        if (id <= committedNavId) {
+          pendingLocalNavIdsRef.current.delete(id);
+        }
+      }
       return;
     }
 
-    // External navigation (sidebar link, Global Search, Dashboard, browser Back/Forward):
-    // clear pending local nav queue, cancel debounce, and reset searchDraft to the destination route.
-    queue.length = 0;
+    // External navigation (sidebar link, Global Search, Dashboard, or Back/Forward to a retired token):
+    // clear pending local nav tokens, cancel debounce, and reset searchDraft to the destination route.
+    pendingLocalNavIdsRef.current.clear();
     cancelSearchDebounce();
     setSearchDraft(filters.q);
   }, [searchKey, locationState, filters.q]);
@@ -224,7 +251,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     setSearchDraft(nextQ);
     cancelSearchDebounce();
     if (
-      pendingLocalNavQueueRef.current.length === 0 &&
+      pendingLocalNavIdsRef.current.size === 0 &&
       nextQ === filtersRef.current.q
     ) {
       return;

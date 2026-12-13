@@ -192,7 +192,10 @@ export function TicketDetailPane({
       });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
 
-      if (activeTicketIdRef.current !== vars.ticketId) {
+      if (
+        activeTicketIdRef.current !== vars.ticketId ||
+        loadedTicketIdRef.current !== vars.ticketId
+      ) {
         return;
       }
       if (
@@ -212,7 +215,10 @@ export function TicketDetailPane({
         err instanceof ApiError ? err.message : "Failed to update ticket.";
       const pendingDraft = pendingDraftsByTicketRef.current[vars.ticketId];
       delete pendingDraftsByTicketRef.current[vars.ticketId];
-      if (activeTicketIdRef.current !== vars.ticketId) {
+      if (
+        activeTicketIdRef.current !== vars.ticketId ||
+        loadedTicketIdRef.current !== vars.ticketId
+      ) {
         failedSaveByTicketRef.current[vars.ticketId] = {
           error: message,
           draft: pendingDraft

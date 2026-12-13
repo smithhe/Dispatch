@@ -1038,5 +1038,22 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(within(reopenedPane).getByLabelText("Title")).toHaveValue(
       "Failed offscreen title draft",
     );
+    await user.click(within(reopenedPane).getByRole("button", { name: "Close" }));
+
+    // 6. Duplicate/coalesced local navigations (rapidly toggling filters/All Org Tickets)
+    // do not strand tokens or break subsequent external sidebar navigation reset
+    const kindSelect = screen.getByLabelText("Filter by ticket kind");
+    await user.selectOptions(kindSelect, "code");
+    const allOrgBtn = screen.getByRole("button", { name: "All Org Tickets" });
+    await user.click(allOrgBtn);
+    await user.click(allOrgBtn);
+    await user.type(filterInput, "transient");
+    expect(filterInput).toHaveValue("transient");
+    await user.click(within(nav).getByRole("link", { name: "Board" }));
+    await waitFor(() => {
+      expect(filterInput).toHaveValue("");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    expect(filterInput).toHaveValue("");
   });
 });
