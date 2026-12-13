@@ -105,6 +105,15 @@ pub struct PersistedStopControls {
     pub tickets: Vec<(TicketId, StopControl)>,
 }
 
+/// Persisted execution run paired with its durable timestamps for workspace views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRunRecord {
+    pub record: ExecutionRecord,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkRepository {
     pool: PgPool,
@@ -391,52 +400,9 @@ impl WorkRepository {
     }
 
     pub async fn create_ticket(&self, ticket: &TicketRecord) -> Result<(), DbError> {
-        let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
-
-        sqlx::query(
-            r#"
-            INSERT INTO tickets (
-                id,
-                org_id,
-                project_id,
-                goal_id,
-                parent_ticket_id,
-                assigned_agent_id,
-                linear_issue_id,
-                title,
-                description,
-                kind,
-                stage,
-                blocker_reason,
-                blocker_owner,
-                blocker_next_action,
-                blocker_prior_stage,
-                created_at,
-                updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-            "#,
-        )
-        .bind(ticket.id.as_str())
-        .bind(ticket.org_id.as_str())
-        .bind(ticket.project_id.as_str())
-        .bind(ticket.goal_id.as_str())
-        .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
-        .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
-        .bind(ticket.linear_issue_id.as_deref())
-        .bind(&ticket.title)
-        .bind(&ticket.description)
-        .bind(ticket_kind_to_str(ticket.workflow.kind()))
-        .bind(ticket.workflow.stage().as_str())
-        .bind(b_reason)
-        .bind(b_owner)
-        .bind(b_next)
-        .bind(b_prior)
-        .bind(ticket.created_at)
-        .bind(ticket.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_write_error)?;
+        let mut tx = self.pool.begin().await?;
+        insert_ticket_in_tx(&mut tx, ticket).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -520,6 +486,51 @@ impl WorkRepository {
         .await
         .map_err(map_write_error)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_tickets_for_org(&self, org_id: &OrgId) -> Result<Vec<TicketRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1
+            ORDER BY updated_at DESC, created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_ticket_row).collect()
+    }
+
+    pub async fn list_child_tickets(
+        &self,
+        org_id: &OrgId,
+        parent_ticket_id: &TicketId,
+    ) -> Result<Vec<TicketRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1 AND parent_ticket_id = $2
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(parent_ticket_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_ticket_row).collect()
     }
 
     pub async fn list_tickets_for_goal(
@@ -1027,6 +1038,53 @@ impl WorkRepository {
         .await?;
 
         rows.iter().map(map_execution_row).collect()
+    }
+
+    pub async fn list_active_execution_run_records_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ExecutionRunRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note,
+                started_at, updated_at, finished_at
+            FROM execution_runs
+            WHERE org_id = $1
+              AND outcome IN ('running', 'cancelling', 'unknown_hold')
+            ORDER BY started_at DESC, id DESC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_execution_run_record_row).collect()
+    }
+
+    pub async fn list_execution_run_records_for_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Vec<ExecutionRunRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note,
+                started_at, updated_at, finished_at
+            FROM execution_runs
+            WHERE org_id = $1 AND ticket_id = $2
+            ORDER BY started_at DESC, id DESC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_execution_run_record_row).collect()
     }
 
     /// Returns `true` when any active or held execution (`running`, `cancelling`, or
@@ -1617,7 +1675,7 @@ fn validate_execution_transition(
     Ok(())
 }
 
-fn split_blocker(
+pub(crate) fn split_blocker(
     blocker: Option<&BlockerState>,
 ) -> (Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
     match blocker {
@@ -1673,7 +1731,7 @@ fn map_routine_row(row: &sqlx::postgres::PgRow) -> Result<RoutineRecord, DbError
     })
 }
 
-fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord, DbError> {
+pub(crate) fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord, DbError> {
     let kind = ticket_kind_from_str(&row.try_get::<String, _>("kind")?)?;
     let stage = ticket_stage_from_str(&row.try_get::<String, _>("stage")?)?;
     let b_reason: Option<String> = row.try_get("blocker_reason")?;
@@ -1720,6 +1778,59 @@ fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord, DbError> 
     })
 }
 
+pub(crate) async fn insert_ticket_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ticket: &TicketRecord,
+) -> Result<(), DbError> {
+    let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
+
+    sqlx::query(
+        r#"
+        INSERT INTO tickets (
+            id,
+            org_id,
+            project_id,
+            goal_id,
+            parent_ticket_id,
+            assigned_agent_id,
+            linear_issue_id,
+            title,
+            description,
+            kind,
+            stage,
+            blocker_reason,
+            blocker_owner,
+            blocker_next_action,
+            blocker_prior_stage,
+            created_at,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        "#,
+    )
+    .bind(ticket.id.as_str())
+    .bind(ticket.org_id.as_str())
+    .bind(ticket.project_id.as_str())
+    .bind(ticket.goal_id.as_str())
+    .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
+    .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
+    .bind(ticket.linear_issue_id.as_deref())
+    .bind(&ticket.title)
+    .bind(&ticket.description)
+    .bind(ticket_kind_to_str(ticket.workflow.kind()))
+    .bind(ticket.workflow.stage().as_str())
+    .bind(b_reason)
+    .bind(b_owner)
+    .bind(b_next)
+    .bind(b_prior)
+    .bind(ticket.created_at)
+    .bind(ticket.updated_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_error)?;
+    Ok(())
+}
+
 fn map_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionRecord, DbError> {
     let ancestor_raw: Vec<String> = row.try_get("ancestor_ticket_ids")?;
     let mut ancestors = Vec::with_capacity(ancestor_raw.len());
@@ -1748,6 +1859,17 @@ fn map_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionRecord, DbE
         row.try_get("hold_reason")?,
         row.try_get("reconciliation_note")?,
     )?)
+}
+
+fn map_execution_run_record_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ExecutionRunRecord, DbError> {
+    Ok(ExecutionRunRecord {
+        record: map_execution_row(row)?,
+        started_at: row.try_get("started_at")?,
+        updated_at: row.try_get("updated_at")?,
+        finished_at: row.try_get("finished_at")?,
+    })
 }
 
 fn parse_stop_control_rows(

@@ -363,6 +363,30 @@ impl DecisionRepository {
         rows.iter().map(map_pending_question_row).collect()
     }
 
+    pub async fn list_questions_for_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Vec<PendingQuestionRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                decision_card_id, asked_by, question, options, status,
+                answer, answered_by, answered_at, created_at, updated_at
+            FROM pending_questions
+            WHERE org_id = $1 AND ticket_id = $2
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_pending_question_row).collect()
+    }
+
     pub async fn answer_pending_question(
         &self,
         org_id: &OrgId,

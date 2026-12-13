@@ -1,0 +1,66 @@
+//! Authenticated owner workspace API service, persistence abstractions, and HTTP handlers.
+//!
+//! Covers Dashboard summaries, Kanban board ticket CRUD & stage transitions, stop controls,
+//! global workspace search, and persisted saved board views.
+
+pub mod backend;
+pub mod handlers;
+pub mod memory;
+pub mod postgres;
+pub mod service;
+pub mod types;
+
+use axum::Json;
+use axum::http::header::{CACHE_CONTROL, PRAGMA};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use thiserror::Error;
+
+use crate::auth::ErrorResponse;
+
+pub use backend::OwnerBackend;
+pub use memory::InMemoryOwnerBackend;
+pub use postgres::PostgresOwnerBackend;
+pub use service::OwnerService;
+pub use types::*;
+
+/// Secret-free errors produced by owner workspace API handlers and [`OwnerService`].
+#[derive(Debug, Error)]
+pub enum OwnerError {
+    #[error("{0}")]
+    BadRequest(&'static str),
+    #[error("{0}")]
+    NotFound(&'static str),
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("internal owner API error")]
+    Internal,
+}
+
+impl IntoResponse for OwnerError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = match self {
+            Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
+            Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "An internal error occurred while processing the owner request.",
+            ),
+        };
+
+        let mut response = (
+            status,
+            Json(ErrorResponse {
+                error: code,
+                message,
+            }),
+        )
+            .into_response();
+        let headers = response.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+        response
+    }
+}

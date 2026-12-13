@@ -175,6 +175,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dashboard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/dashboard` — returns Attention Required counts & top items, Agent Pulse across
+         *     Dispatch's three runtimes, Active Goals with guardrail usage, and stage counts across the org.
+         */
+        get: operations["get_dashboard"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/meta": {
         parameters: {
             query?: never;
@@ -186,6 +206,140 @@ export interface paths {
         get: operations["meta"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/saved-views": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/saved-views` — lists persisted saved board views for the organization. */
+        get: operations["list_saved_views"];
+        put?: never;
+        /** `POST /api/v1/saved-views` — persists a new saved board view (filters + layout mode). */
+        post: operations["create_saved_view"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/saved-views/{view_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** `DELETE /api/v1/saved-views/{view_id}` — deletes a persisted saved board view. */
+        delete: operations["delete_saved_view"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/search` — searches tickets, goals, projects, and agents within the organization. */
+        get: operations["search_workspace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tickets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/tickets` — lists tickets org-wide by default with optional board filters. */
+        get: operations["list_tickets"];
+        put?: never;
+        /** `POST /api/v1/tickets` — quick-creates a ticket in `backlog` or `ready` stage. */
+        post: operations["create_ticket"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tickets/{ticket_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/tickets/{ticket_id}` — returns full ticket detail including blocker metadata,
+         *     executions, pending questions, review gate status, stop controls, and child tickets.
+         */
+        get: operations["get_ticket_detail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * `PATCH /api/v1/tickets/{ticket_id}` — updates ticket title, description, assignee, stage, or
+         *     blocker metadata while preserving workflow invariants.
+         */
+        patch: operations["update_ticket"];
+        trace?: never;
+    };
+    "/api/v1/tickets/{ticket_id}/stage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/tickets/{ticket_id}/stage` — performs an explicit Kanban stage transition
+         *     enforcing `TicketWorkflow` rules, `Blocked` metadata capture, and `prior_stage` restoration.
+         */
+        post: operations["transition_ticket_stage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tickets/{ticket_id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/tickets/{ticket_id}/stop` — records a durable `StopScope::Ticket` control and
+         *     propagates cancellation to active executions on the ticket and its descendant subtree.
+         */
+        post: operations["stop_ticket"];
         delete?: never;
         options?: never;
         head?: never;
@@ -375,8 +529,73 @@ export interface components {
          * @enum {string}
          */
         ActionType: "read_repo" | "create_branch" | "push_code" | "open_pull_request" | "comment_pull_request" | "merge_pull_request" | "run_tests" | "deploy_staging" | "deploy_production" | "modify_infrastructure" | "manage_tickets";
+        /** @description Active or held execution summary surfaced in Agent Pulse. */
+        ActiveExecutionSummary: {
+            agent_id: components["schemas"]["AgentId"];
+            agent_name: string;
+            execution_id: components["schemas"]["ExecutionId"];
+            goal_id: components["schemas"]["GoalId"];
+            hold_reason?: string;
+            outcome: components["schemas"]["ExecutionOutcome"];
+            runtime: components["schemas"]["RuntimeKind"];
+            /** Format: date-time */
+            started_at: string;
+            stop_requested?: components["schemas"]["StopScope"];
+            ticket_id: components["schemas"]["TicketId"];
+            ticket_title: string;
+        };
         /** @description Strongly typed persistent agent identifier. */
         AgentId: string;
+        /**
+         * @description Live presence state derived for an agent in Agent Pulse.
+         * @enum {string}
+         */
+        AgentPresenceState: "busy" | "idle" | "offline";
+        /** @description Agent presence summary across the organization. */
+        AgentPulseSummary: {
+            active_executions: components["schemas"]["ActiveExecutionSummary"][];
+            /** Format: int64 */
+            busy: number;
+            by_runtime: components["schemas"]["RuntimePulseSummary"][];
+            /** Format: int64 */
+            idle: number;
+            /** Format: int64 */
+            offline: number;
+            /** Format: int64 */
+            online: number;
+            /** Format: int64 */
+            total_agents: number;
+        };
+        /** @description Individual attention item surfaced in `GET /api/v1/dashboard`. */
+        AttentionItem: {
+            /** Format: date-time */
+            created_at?: string;
+            decision_card_id?: components["schemas"]["DecisionCardId"];
+            goal_id?: components["schemas"]["GoalId"];
+            id: string;
+            kind: components["schemas"]["AttentionItemKind"];
+            project_id?: components["schemas"]["ProjectId"];
+            severity: components["schemas"]["AttentionSeverity"];
+            summary: string;
+            ticket_id?: components["schemas"]["TicketId"];
+            title: string;
+        };
+        /**
+         * @description Category of item surfaced in Dashboard Attention Required.
+         * @enum {string}
+         */
+        AttentionItemKind: "blocked_ticket" | "pending_decision" | "pending_question" | "execution_hold" | "stop_control";
+        /**
+         * @description Severity level for Dashboard Attention Required items.
+         * @enum {string}
+         */
+        AttentionSeverity: "high" | "medium";
+        /** @description Blocker details supplied when moving a ticket into `Blocked` or updating an active blocker. */
+        BlockerInput: {
+            next_action: string;
+            owner: string;
+            reason: string;
+        };
         /** @description Blocker metadata retained while a ticket occupies the dedicated `Blocked` column. */
         BlockerState: {
             next_action: string;
@@ -384,14 +603,94 @@ export interface components {
             prior_stage: components["schemas"]["TicketStage"];
             reason: string;
         };
+        /**
+         * @description Board display layout stored with a saved view.
+         * @enum {string}
+         */
+        BoardLayoutMode: "board" | "list";
+        /** @description Request body for `POST /api/v1/saved-views`. */
+        CreateSavedViewRequest: {
+            filters?: components["schemas"]["SavedViewFilters"];
+            layout?: components["schemas"]["BoardLayoutMode"];
+            name: string;
+            org_id?: components["schemas"]["OrgId"] | null;
+        };
+        /** @description Request body for `POST /api/v1/tickets` (`+ Quick Add`). */
+        CreateTicketRequest: {
+            assigned_agent_id?: components["schemas"]["AgentId"] | null;
+            description?: string | null;
+            goal_id: components["schemas"]["GoalId"];
+            kind?: components["schemas"]["TicketKind"] | null;
+            org_id?: components["schemas"]["OrgId"] | null;
+            parent_ticket_id?: components["schemas"]["TicketId"] | null;
+            project_id: components["schemas"]["ProjectId"];
+            stage?: components["schemas"]["TicketStage"] | null;
+            title: string;
+        };
         /** @description Opaque handle referencing a stored credential; never contains raw secret material. */
         CredentialId: string;
         /** @description Session-bound CSRF token returned for browser cookie sessions. */
         CsrfTokenResponse: {
             csrf_token: string;
         };
+        /** @description Summary counts and top actionable items for the Dashboard Attention Required panel. */
+        DashboardAttentionSummary: {
+            /** Format: int64 */
+            active_holds: number;
+            /** Format: int64 */
+            blocked_tickets: number;
+            items: components["schemas"]["AttentionItem"][];
+            /** Format: int64 */
+            pending_decisions: number;
+            /** Format: int64 */
+            pending_questions: number;
+            /** Format: int64 */
+            stopped_goals: number;
+            /** Format: int64 */
+            stopped_tickets: number;
+            /** Format: int64 */
+            total_attention_count: number;
+        };
+        /** @description Active goal summary paired with guardrail ceilings and ticket completion progress. */
+        DashboardGoalSummary: {
+            /** Format: int64 */
+            blocked_tickets: number;
+            description: string;
+            /** Format: int64 */
+            done_tickets: number;
+            guardrail_status: components["schemas"]["GoalGuardrailStatus"];
+            guardrails: components["schemas"]["GoalGuardrails"];
+            id: components["schemas"]["GoalId"];
+            /** Format: int64 */
+            in_progress_tickets: number;
+            project_id: components["schemas"]["ProjectId"];
+            status: components["schemas"]["OwnerGoalStatus"];
+            stopped: boolean;
+            title: string;
+            /** Format: int64 */
+            total_tickets: number;
+            /** Format: date-time */
+            updated_at: string;
+            usage: components["schemas"]["GoalUsage"];
+        };
+        /** @description Response returned by `GET /api/v1/dashboard`. */
+        DashboardResponse: {
+            active_goals: components["schemas"]["DashboardGoalSummary"][];
+            agent_pulse: components["schemas"]["AgentPulseSummary"];
+            agents: components["schemas"]["OwnerAgentSummary"][];
+            attention: components["schemas"]["DashboardAttentionSummary"];
+            org_id?: components["schemas"]["OrgId"];
+            org_name?: string;
+            projects: components["schemas"]["OwnerProjectSummary"][];
+            stage_counts: components["schemas"]["StageCount"][];
+        };
         /** @description Strongly typed Decision Inbox card identifier. */
         DecisionCardId: string;
+        /** @description Response returned by `DELETE /api/v1/saved-views/{view_id}`. */
+        DeleteSavedViewResponse: {
+            deleted: boolean;
+            view_id: string;
+        };
         /** @description Payload submitted by a native desktop or mobile client to exchange an OIDC authorization code. */
         DesktopExchangeRequest: {
             code: string;
@@ -575,6 +874,26 @@ export interface components {
         ObjectStoreBackend: "memory" | "local" | "s3";
         /** @description Strongly typed organization identifier. */
         OrgId: string;
+        /**
+         * @description Agent roster lifecycle status exposed in owner workspace API payloads.
+         * @enum {string}
+         */
+        OwnerAgentStatus: "active" | "paused" | "disabled";
+        /** @description Agent summary exposed for Agent Pulse and board filter selectors. */
+        OwnerAgentSummary: {
+            active_ticket_id?: components["schemas"]["TicketId"];
+            id: components["schemas"]["AgentId"];
+            name: string;
+            presence: components["schemas"]["AgentPresenceState"];
+            role: string;
+            runtime: components["schemas"]["RuntimeKind"];
+            status: components["schemas"]["OwnerAgentStatus"];
+        };
+        /**
+         * @description Goal lifecycle status exposed in owner workspace API payloads.
+         * @enum {string}
+         */
+        OwnerGoalStatus: "active" | "paused" | "completed" | "cancelled";
         /** @description Summary of the currently authenticated owner session. */
         OwnerMeResponse: {
             auth_method: components["schemas"]["SessionKind"];
@@ -584,6 +903,59 @@ export interface components {
             name?: string;
             session_id: string;
             subject: string;
+        };
+        /** @description Project summary exposed for workspace navigation and filter selectors. */
+        OwnerProjectSummary: {
+            allowed_repositories: string[];
+            execution_guardrails: components["schemas"]["ExecutionGuardrails"];
+            /** Format: int64 */
+            goal_count: number;
+            goal_guardrails: components["schemas"]["GoalGuardrails"];
+            project_id: components["schemas"]["ProjectId"];
+            /** Format: int64 */
+            ticket_count: number;
+        };
+        /**
+         * @description Pending question status exposed in ticket detail payloads.
+         * @enum {string}
+         */
+        OwnerQuestionStatus: "pending" | "answered" | "dismissed" | "expired";
+        /** @description Full ticket detail response returned by `GET /api/v1/tickets/{ticket_id}`. */
+        OwnerTicketDetailResponse: {
+            child_tickets: components["schemas"]["OwnerTicketSummary"][];
+            executions: components["schemas"]["TicketExecutionItem"][];
+            pending_questions: components["schemas"]["TicketPendingQuestionItem"][];
+            review_gates: components["schemas"]["TicketReviewGateItem"][];
+            stop_controls: components["schemas"]["TicketStopControlItem"][];
+            ticket: components["schemas"]["OwnerTicketSummary"];
+        };
+        /** @description Ticket card summary returned by list, create, update, and detail endpoints. */
+        OwnerTicketSummary: {
+            active_execution_outcome?: components["schemas"]["ExecutionOutcome"];
+            assigned_agent_id?: components["schemas"]["AgentId"];
+            assigned_agent_name?: string;
+            assigned_agent_runtime?: components["schemas"]["RuntimeKind"];
+            blocker?: components["schemas"]["BlockerState"];
+            /** Format: int64 */
+            child_ticket_count: number;
+            /** Format: date-time */
+            created_at: string;
+            description: string;
+            goal_id: components["schemas"]["GoalId"];
+            goal_title?: string;
+            id: components["schemas"]["TicketId"];
+            kind: components["schemas"]["TicketKind"];
+            linear_issue_id?: string;
+            org_id: components["schemas"]["OrgId"];
+            parent_ticket_id?: components["schemas"]["TicketId"];
+            /** Format: int64 */
+            pending_question_count: number;
+            project_id: components["schemas"]["ProjectId"];
+            stage: components["schemas"]["TicketStage"];
+            stopped: boolean;
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
         };
         /**
          * @description Policy scope boundary governing allowed repositories, target environments, and action types.
@@ -601,6 +973,11 @@ export interface components {
         ProjectId: string;
         /** @description Canonical lowercase `<owner>/<repo>` repository identifier. */
         RepoIdentifier: string;
+        /**
+         * @description Evaluated status of a pull-request review gate.
+         * @enum {string}
+         */
+        ReviewGateStatusKind: "approved" | "changes_requested" | "pending_approvals";
         /** @description Confirmation returned after revoking a worker bearer token. */
         RevokeWorkerTokenResponse: {
             revoked: boolean;
@@ -611,6 +988,76 @@ export interface components {
          * @enum {string}
          */
         RuntimeKind: "codex" | "cursor_cloud" | "antigravity";
+        /** @description Per-runtime distribution across Dispatch's three first-class execution runtimes. */
+        RuntimePulseSummary: {
+            /** Format: int64 */
+            busy: number;
+            /** Format: int64 */
+            idle: number;
+            /** Format: int64 */
+            offline: number;
+            /** Format: int64 */
+            online: number;
+            runtime: components["schemas"]["RuntimeKind"];
+            /** Format: int64 */
+            total: number;
+        };
+        /** @description Filter criteria persisted as part of a saved board view. */
+        SavedViewFilters: {
+            agent_id?: components["schemas"]["AgentId"];
+            blocked_only?: boolean;
+            goal_id?: components["schemas"]["GoalId"];
+            kind?: components["schemas"]["TicketKind"];
+            project_id?: components["schemas"]["ProjectId"];
+            q?: string;
+            stage?: components["schemas"]["TicketStage"];
+        };
+        /** @description Persisted board saved view exposed via `/api/v1/saved-views`. */
+        SavedViewItem: {
+            /** Format: date-time */
+            created_at: string;
+            filters: components["schemas"]["SavedViewFilters"];
+            id: string;
+            layout: components["schemas"]["BoardLayoutMode"];
+            name: string;
+            org_id: components["schemas"]["OrgId"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description Response returned by `GET /api/v1/saved-views`. */
+        SavedViewListResponse: {
+            org_id?: components["schemas"]["OrgId"];
+            views: components["schemas"]["SavedViewItem"][];
+        };
+        /** @description Agent match returned by `GET /api/v1/search`. */
+        SearchAgentHit: {
+            id: components["schemas"]["AgentId"];
+            name: string;
+            role: string;
+            runtime: components["schemas"]["RuntimeKind"];
+            status: components["schemas"]["OwnerAgentStatus"];
+        };
+        /** @description Goal match returned by `GET /api/v1/search`. */
+        SearchGoalHit: {
+            id: components["schemas"]["GoalId"];
+            project_id: components["schemas"]["ProjectId"];
+            status: components["schemas"]["OwnerGoalStatus"];
+            title: string;
+        };
+        /** @description Project match returned by `GET /api/v1/search`. */
+        SearchProjectHit: {
+            allowed_repositories: string[];
+            project_id: components["schemas"]["ProjectId"];
+        };
+        /** @description Ticket match returned by `GET /api/v1/search`. */
+        SearchTicketHit: {
+            goal_id: components["schemas"]["GoalId"];
+            id: components["schemas"]["TicketId"];
+            kind: components["schemas"]["TicketKind"];
+            project_id: components["schemas"]["ProjectId"];
+            stage: components["schemas"]["TicketStage"];
+            title: string;
+        };
         /**
          * @description Transport mechanism used to present an owner session.
          * @enum {string}
@@ -618,11 +1065,32 @@ export interface components {
         SessionKind: "web_cookie" | "native_bearer";
         /** @description Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals). */
         Sha256Digest: string;
+        /** @description Ticket count for a single canonical workflow stage. */
+        StageCount: {
+            /** Format: int64 */
+            count: number;
+            stage: components["schemas"]["TicketStage"];
+        };
         /**
          * @description Scope of an operator stop request.
          * @enum {string}
          */
         StopScope: "goal" | "ticket";
+        /** @description Request body for `POST /api/v1/tickets/{ticket_id}/stop`. */
+        StopTicketRequest: {
+            /** @description Reason recorded on the durable `StopControl` entry. */
+            reason?: string | null;
+        };
+        /** @description Response returned by `POST /api/v1/tickets/{ticket_id}/stop`. */
+        StopTicketResponse: {
+            /** Format: int64 */
+            affected_executions: number;
+            reason: string;
+            scope: components["schemas"]["StopScope"];
+            /** Format: date-time */
+            stopped_at: string;
+            ticket_id: components["schemas"]["TicketId"];
+        };
         /**
          * @description Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].
          *
@@ -646,6 +1114,23 @@ export interface components {
             name: string;
             tier: components["schemas"]["EnvironmentTier"];
         };
+        /** @description Execution run entry displayed in `GET /api/v1/tickets/{ticket_id}`. */
+        TicketExecutionItem: {
+            agent_id: components["schemas"]["AgentId"];
+            agent_name: string;
+            execution_id: components["schemas"]["ExecutionId"];
+            /** Format: date-time */
+            finished_at?: string;
+            hold_reason?: string;
+            outcome: components["schemas"]["ExecutionOutcome"];
+            reconciliation_note?: string;
+            runtime: components["schemas"]["RuntimeKind"];
+            /** Format: date-time */
+            started_at: string;
+            stop_requested?: components["schemas"]["StopScope"];
+            /** Format: date-time */
+            updated_at: string;
+        };
         /** @description Strongly typed ticket or subtask identifier. */
         TicketId: string;
         /**
@@ -654,11 +1139,75 @@ export interface components {
          * @enum {string}
          */
         TicketKind: "code" | "non_code";
+        /** @description Response returned by `GET /api/v1/tickets`. */
+        TicketListResponse: {
+            org_id?: components["schemas"]["OrgId"];
+            stage_counts: components["schemas"]["StageCount"][];
+            tickets: components["schemas"]["OwnerTicketSummary"][];
+            /** Format: int64 */
+            total: number;
+        };
+        /** @description Clarification question displayed in `GET /api/v1/tickets/{ticket_id}`. */
+        TicketPendingQuestionItem: {
+            answer?: string;
+            answered_by?: string;
+            asked_by?: components["schemas"]["AgentId"];
+            /** Format: date-time */
+            created_at: string;
+            decision_card_id?: components["schemas"]["DecisionCardId"];
+            id: string;
+            options: string[];
+            question: string;
+            status: components["schemas"]["OwnerQuestionStatus"];
+        };
+        /** @description Pull request review gate summary displayed in `GET /api/v1/tickets/{ticket_id}`. */
+        TicketReviewGateItem: {
+            author: string;
+            block_on_request_changes: boolean;
+            /** Format: int64 */
+            current_approvals: number;
+            /** Format: int64 */
+            head_generation: number;
+            head_sha: components["schemas"]["GitCommitSha"];
+            /** Format: int64 */
+            pr_number: number;
+            repository: string;
+            /** Format: int32 */
+            required_approvals: number;
+            status: components["schemas"]["ReviewGateStatusKind"];
+        };
         /**
          * @description Canonical 6-column workflow stages synchronized with per-team issue tracker states.
          * @enum {string}
          */
         TicketStage: "backlog" | "ready" | "in_progress" | "blocked" | "in_review" | "done";
+        /** @description Active stop control affecting a ticket (either directly, via an ancestor ticket, or via its goal). */
+        TicketStopControlItem: {
+            reason: string;
+            scope: components["schemas"]["StopScope"];
+            target_id: string;
+        };
+        /** @description Request body for `POST /api/v1/tickets/{ticket_id}/stage`. */
+        TransitionTicketStageRequest: {
+            blocker?: components["schemas"]["BlockerInput"] | null;
+            /** @description Pull request merge confirmation required when transitioning a `code` ticket to `done`. */
+            pr_merged?: boolean | null;
+            target_stage?: components["schemas"]["TicketStage"] | null;
+            /** @description Verification confirmation required when transitioning to `done`. */
+            verified?: boolean | null;
+        };
+        /** @description Request body for `PATCH /api/v1/tickets/{ticket_id}`. */
+        UpdateTicketRequest: {
+            assigned_agent_id?: components["schemas"]["AgentId"] | null;
+            blocker?: components["schemas"]["BlockerInput"] | null;
+            /** @description Set `true` to unassign the currently assigned agent. */
+            clear_assigned_agent?: boolean;
+            description?: string | null;
+            pr_merged?: boolean | null;
+            stage?: components["schemas"]["TicketStage"] | null;
+            title?: string | null;
+            verified?: boolean | null;
+        };
         /**
          * @description Artifact retention category accepted from workers.
          * @enum {string}
@@ -911,6 +1460,15 @@ export interface components {
             /** Format: int64 */
             size_bytes: number;
             ticket_id: components["schemas"]["TicketId"];
+        };
+        /** @description Response returned by `GET /api/v1/search`. */
+        WorkspaceSearchResponse: {
+            agents: components["schemas"]["SearchAgentHit"][];
+            goals: components["schemas"]["SearchGoalHit"][];
+            org_id?: components["schemas"]["OrgId"];
+            projects: components["schemas"]["SearchProjectHit"][];
+            query: string;
+            tickets: components["schemas"]["SearchTicketHit"][];
         };
     };
     responses: never;
@@ -1171,9 +1729,11 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Active owner session revoked */
+            /** @description Active owner session revoked; clears browser session and CSRF cookies when authenticated via web cookie. */
             200: {
                 headers: {
+                    /** @description Cleared session and CSRF cookies for browser cookie sessions */
+                    "Set-Cookie"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1330,6 +1890,56 @@ export interface operations {
             };
         };
     };
+    get_dashboard: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner workspace dashboard summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DashboardResponse"];
+                };
+            };
+            /** @description Invalid organization query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Requested organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     meta: {
         parameters: {
             query?: never;
@@ -1346,6 +1956,634 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MetaResponse"];
+                };
+            };
+        };
+    };
+    list_saved_views: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Saved board views for the organization */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedViewListResponse"];
+                };
+            };
+            /** @description Invalid organization query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Requested organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_saved_view: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSavedViewRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved board view created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedViewItem"];
+                };
+            };
+            /** @description Invalid saved view payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_saved_view: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Saved view identifier to delete */
+                view_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Saved board view deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSavedViewResponse"];
+                };
+            };
+            /** @description Invalid saved view or organization identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Saved view or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    search_workspace: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+                /** @description Non-empty search text matched across tickets, goals, projects, and agents. */
+                q?: string;
+                /** @description Optional maximum number of matches returned per entity category (1..=50, default 20). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Global workspace search results */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSearchResponse"];
+                };
+            };
+            /** @description Missing or invalid search query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Requested organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_tickets: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+                /** @description Filter tickets belonging to a specific project. */
+                project_id?: string;
+                /** @description Filter tickets belonging to a specific goal. */
+                goal_id?: string;
+                /** @description Filter tickets currently in a canonical workflow stage. */
+                stage?: components["schemas"]["TicketStage"];
+                /** @description Filter tickets assigned to a specific agent. */
+                agent_id?: string;
+                /** @description Filter tickets by kind (`code` or `non_code`). */
+                kind?: components["schemas"]["TicketKind"];
+                /** @description Restrict results to tickets in the `blocked` stage. */
+                blocked_only?: boolean;
+                /** @description Case-insensitive substring query matching ticket ID, title, description, or blocker details. */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Filtered organization ticket list and stage counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TicketListResponse"];
+                };
+            };
+            /** @description Invalid filter query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Requested organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_ticket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTicketRequest"];
+            };
+        };
+        responses: {
+            /** @description Ticket created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerTicketSummary"];
+                };
+            };
+            /** @description Invalid ticket payload or unsupported initial stage */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization, project, goal, or parent ticket not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Target goal is completed or cancelled */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_ticket_detail: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Ticket identifier to inspect */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Detailed ticket view */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerTicketDetailResponse"];
+                };
+            };
+            /** @description Invalid ticket or organization identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_ticket: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Ticket identifier to update */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTicketRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated ticket summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerTicketSummary"];
+                };
+            };
+            /** @description Invalid update payload or blocker metadata */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Requested workflow transition violates domain rules */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    transition_ticket_stage: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Ticket identifier to transition */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TransitionTicketStageRequest"];
+            };
+        };
+        responses: {
+            /** @description Ticket transitioned to target stage */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerTicketSummary"];
+                };
+            };
+            /** @description Invalid stage transition payload or missing blocker metadata */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Workflow transition or completion gate rejected */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    stop_ticket: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Ticket identifier to stop */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StopTicketRequest"];
+            };
+        };
+        responses: {
+            /** @description Ticket stop control recorded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StopTicketResponse"];
+                };
+            };
+            /** @description Invalid ticket identifier or stop reason */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

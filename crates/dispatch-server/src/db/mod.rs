@@ -11,6 +11,7 @@ pub mod linear_mappings;
 pub mod policy;
 pub mod review;
 pub mod roster;
+pub mod saved_views;
 pub mod work;
 
 use std::time::Duration;
@@ -32,8 +33,10 @@ pub use linear_mappings::{LinearStatusMappingRepository, LinearTeamStatusMapping
 pub use policy::PolicyRepository;
 pub use review::ReviewGateRepository;
 pub use roster::RosterRepository;
+pub use saved_views::{BoardLayoutMode, SavedViewFilters, SavedViewRecord, SavedViewRepository};
 pub use work::{
-    GoalRecord, GoalStatus, PersistedStopControls, RoutineRecord, TicketRecord, WorkRepository,
+    ExecutionRunRecord, GoalRecord, GoalStatus, PersistedStopControls, RoutineRecord, TicketRecord,
+    WorkRepository,
 };
 
 /// Embedded SQLx migrator for `crates/dispatch-server/migrations`.
@@ -221,6 +224,10 @@ impl Repositories {
 
     pub fn worker_tokens(&self) -> PostgresWorkerTokenStore {
         PostgresWorkerTokenStore::new(self.pool.clone())
+    }
+
+    pub fn saved_views(&self) -> SavedViewRepository {
+        SavedViewRepository::new(self.pool.clone())
     }
 }
 

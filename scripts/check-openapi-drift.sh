@@ -22,7 +22,7 @@ echo "==> Exporting OpenAPI v3.1 specification to temporary file..."
 cargo run --locked -p dispatch-server --bin export-openapi -- --output "${TMP_SPEC}"
 
 echo "==> Generating TypeScript API types to temporary file..."
-pnpm --dir "${REPO_ROOT}/apps/web" exec openapi-typescript "${TMP_SPEC}" -o "${TMP_TS_SCHEMA}"
+"${SCRIPT_DIR}/generate-web-api-types.sh" "${TMP_SPEC}" "${TMP_TS_SCHEMA}"
 
 DRIFT=0
 

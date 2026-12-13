@@ -3954,3 +3954,350 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_owner_workspace_api_and_saved_views_migration() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    let repos = Repositories::new(db.pool.clone());
+    let org_id = OrgId::new("org_owner_pg").unwrap();
+    let team_id = TeamId::new("team_owner_pg").unwrap();
+    let agent_id = AgentId::new("agent_owner_pg").unwrap();
+    let project_id = ProjectId::new("proj_owner_pg").unwrap();
+    let goal_id = GoalId::new("goal_owner_pg").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_id.clone(), "Owner PG", "owner-pg").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "PG Codex Builder",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .upsert_project_policy(&ProjectPolicy {
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            scope: PolicyScope::new(
+                [RepoIdentifier::parse("acme/pg-dispatch").unwrap()],
+                [TargetEnvironment::new("dev", EnvironmentTier::Development).unwrap()],
+                [ActionType::ReadRepo, ActionType::OpenPullRequest],
+            )
+            .unwrap(),
+            execution_guardrails: ExecutionGuardrails::default(),
+            goal_guardrails: GoalGuardrails::default(),
+        })
+        .await
+        .unwrap();
+    let now = Utc::now();
+    repos
+        .work()
+        .create_goal(&GoalRecord {
+            id: goal_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            title: "PG Owner Goal".into(),
+            description: "Backed by Postgres".into(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}pg_owner_workspace_test");
+    repos
+        .sessions()
+        .create(OwnerSession::new(
+            "sess_pg_owner_1".into(),
+            hash_native_owner_token(&bearer),
+            SessionKind::NativeBearer,
+            "owner-pg-sub".into(),
+            None,
+            Some("PG Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+
+    let config = Arc::new(
+        ServerConfig::from_map(&std::collections::HashMap::new()).expect("default server config"),
+    );
+    let state = AppState::with_postgres(config, db.pool.clone());
+    let app = build_router(state).expect("router");
+
+    let send = |method: Method, uri: String, body: Option<Value>| {
+        let app = app.clone();
+        let bearer = bearer.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+            let payload = if let Some(b) = body {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&b).unwrap())
+            } else {
+                Body::empty()
+            };
+            let resp = app.oneshot(req.body(payload).unwrap()).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, parsed)
+        }
+    };
+
+    // Quick-create ticket -> block -> restore prior_stage -> stop ticket.
+    let (status, created) = send(
+        Method::POST,
+        "/api/v1/tickets".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "project_id": project_id.as_str(),
+            "goal_id": goal_id.as_str(),
+            "title": "PG Kanban Ticket",
+            "stage": "ready",
+            "assigned_agent_id": agent_id.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let ticket_id = created["id"].as_str().unwrap().to_string();
+
+    let (status, blocked) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({
+            "target_stage": "blocked",
+            "blocker": {
+                "reason": "Waiting on schema review",
+                "owner": "owner",
+                "next_action": "Approve migration"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(blocked["stage"], "blocked");
+    assert_eq!(blocked["blocker"]["prior_stage"], "ready");
+
+    let (status, restored) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["stage"], "ready");
+
+    // Atomic PATCH rollback in Postgres: failing transition to Done leaves title unchanged.
+    let (status, _) = send(
+        Method::PATCH,
+        format!("/api/v1/tickets/{ticket_id}?org_id={org_id}"),
+        Some(json!({
+            "title": "Must roll back in PG",
+            "stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, after_rollback) = send(
+        Method::GET,
+        format!("/api/v1/tickets/{ticket_id}?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_rollback["ticket"]["title"], "PG Kanban Ticket");
+    assert_eq!(after_rollback["ticket"]["stage"], "ready");
+
+    // Move to in_review and verify multi-PR review gate lock inside the same transaction.
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({ "target_stage": "in_review" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let pg_repo = RepoIdentifier::parse("acme/pg-dispatch").unwrap();
+    let pg_sha = sha_fill('c');
+    let pg_tkt = TicketId::new(&ticket_id).unwrap();
+    let pr_a = PullRequestRef::new(pg_repo.clone(), 10).unwrap();
+    let mut gate_a = ReviewGate::new(
+        pr_a.clone(),
+        "author",
+        pg_sha.clone(),
+        ReviewPolicy::default(),
+    )
+    .unwrap();
+    gate_a
+        .record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_pg_10").unwrap(),
+                pr_a,
+                "rev1",
+                pg_sha.clone(),
+                ReviewVerdict::Approve,
+                1,
+                "lgtm",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    repos
+        .review_gates()
+        .create_gate(&org_id, Some(&pg_tkt), &gate_a)
+        .await
+        .unwrap();
+
+    let pr_b = PullRequestRef::new(pg_repo, 11).unwrap();
+    let gate_b = ReviewGate::new(
+        pr_b.clone(),
+        "author",
+        pg_sha.clone(),
+        ReviewPolicy::default(),
+    )
+    .unwrap();
+    repos
+        .review_gates()
+        .create_gate(&org_id, Some(&pg_tkt), &gate_b)
+        .await
+        .unwrap();
+
+    // Unapproved sibling PR #11 blocks completion even though PR #10 is approved.
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({
+            "target_stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Approving PR #11 unlocks completion atomically.
+    repos
+        .review_gates()
+        .record_review(
+            &org_id,
+            &pr_b,
+            ReviewRecord::new(
+                ReviewId::new("rev_pg_11").unwrap(),
+                pr_b.clone(),
+                "rev2",
+                pg_sha,
+                ReviewVerdict::Approve,
+                1,
+                "lgtm",
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let (status, pg_done) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({
+            "target_stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_done["stage"], "done");
+
+    let (status, stopped) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stop?org_id={org_id}"),
+        Some(json!({ "reason": "Hold for audit" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped["scope"], "ticket");
+
+    // Dashboard & Search.
+    let (status, dash) = send(
+        Method::GET,
+        format!("/api/v1/dashboard?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dash["attention"]["stopped_tickets"], 1);
+    assert_eq!(dash["agent_pulse"]["total_agents"], 1);
+
+    let (status, search) = send(
+        Method::GET,
+        format!("/api/v1/search?org_id={org_id}&q=Kanban"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(search["tickets"].as_array().unwrap().len(), 1);
+
+    // Saved views CRUD backed by 0007_saved_views.sql.
+    let (status, view) = send(
+        Method::POST,
+        "/api/v1/saved-views".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "name": "PG List View",
+            "layout": "list",
+            "filters": { "blocked_only": false, "project_id": project_id.as_str() }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let view_id = view["id"].as_str().unwrap().to_string();
+
+    let (status, views) = send(
+        Method::GET,
+        format!("/api/v1/saved-views?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(views["views"].as_array().unwrap().len(), 1);
+
+    let (status, deleted) = send(
+        Method::DELETE,
+        format!("/api/v1/saved-views/{view_id}?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["deleted"], true);
+
+    db.cleanup().await;
+}

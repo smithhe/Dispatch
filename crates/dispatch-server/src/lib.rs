@@ -8,6 +8,7 @@ pub mod linear_identities;
 pub mod linear_subscriptions;
 pub mod linear_sync;
 pub mod openapi;
+pub mod owner;
 pub mod runtime;
 pub mod storage;
 pub mod worker;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, Method, Request, header};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{
@@ -30,6 +31,7 @@ use utoipa::ToSchema;
 
 use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
+use crate::owner::{InMemoryOwnerBackend, OwnerBackend, OwnerService, PostgresOwnerBackend};
 use crate::storage::ArtifactStore;
 use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
 
@@ -39,6 +41,7 @@ pub struct AppState {
     pub auth: AuthService,
     pub db: Option<Repositories>,
     pub worker: WorkerService,
+    pub owner: OwnerService,
 }
 
 fn init_artifact_store(config: &ServerConfig) -> Option<Arc<ArtifactStore>> {
@@ -61,27 +64,32 @@ impl AppState {
         let auth = AuthService::in_memory(Arc::clone(&config));
         let artifacts = init_artifact_store(&config);
         let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
+        let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         Self {
             config,
             auth,
             db: None,
             worker,
+            owner,
         }
     }
 
     pub fn with_auth(config: Arc<ServerConfig>, auth: AuthService) -> Self {
         let artifacts = init_artifact_store(&config);
         let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
+        let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         Self {
             config,
             auth,
             db: None,
             worker,
+            owner,
         }
     }
 
     /// Constructs [`AppState`] backed by a PostgreSQL [`sqlx::PgPool`], wiring
-    /// [`PostgresSessionStore`], [`PostgresWorkerTokenStore`], and [`PostgresWorkerBackend`].
+    /// [`PostgresSessionStore`], [`PostgresWorkerTokenStore`], [`PostgresWorkerBackend`],
+    /// and [`PostgresOwnerBackend`].
     pub fn with_postgres(config: Arc<ServerConfig>, pool: sqlx::PgPool) -> Self {
         let repos = Repositories::new(pool.clone());
         let auth = AuthService::new(
@@ -96,11 +104,16 @@ impl AppState {
             Arc::new(PostgresWorkerBackend::new(repos.clone())),
             artifacts,
         );
+        let owner = OwnerService::new(
+            Arc::new(PostgresOwnerBackend::new(repos.clone())),
+            Arc::clone(&config),
+        );
         Self {
             config,
             auth,
             db: Some(repos),
             worker,
+            owner,
         }
     }
 
@@ -108,6 +121,12 @@ impl AppState {
     pub fn with_worker_backend(mut self, backend: Arc<dyn WorkerBackend>) -> Self {
         let artifacts = self.worker.artifacts().cloned();
         self.worker = WorkerService::new(backend, artifacts);
+        self
+    }
+
+    /// Replaces the owner workspace persistence backend.
+    pub fn with_owner_backend(mut self, backend: Arc<dyn OwnerBackend>) -> Self {
+        self.owner = OwnerService::new(backend, Arc::clone(&self.config));
         self
     }
 
@@ -184,6 +203,45 @@ define_api_routes!(
         post,
         "/api/v1/auth/worker-tokens/{token_id}/revoke",
         auth::handlers::revoke_worker_token
+    ),
+    (get, "/api/v1/dashboard", owner::handlers::get_dashboard),
+    (get, "/api/v1/tickets", owner::handlers::list_tickets),
+    (post, "/api/v1/tickets", owner::handlers::create_ticket),
+    (
+        get,
+        "/api/v1/tickets/{ticket_id}",
+        owner::handlers::get_ticket_detail
+    ),
+    (
+        patch,
+        "/api/v1/tickets/{ticket_id}",
+        owner::handlers::update_ticket
+    ),
+    (
+        post,
+        "/api/v1/tickets/{ticket_id}/stage",
+        owner::handlers::transition_ticket_stage
+    ),
+    (
+        post,
+        "/api/v1/tickets/{ticket_id}/stop",
+        owner::handlers::stop_ticket
+    ),
+    (get, "/api/v1/search", owner::handlers::search_workspace),
+    (
+        get,
+        "/api/v1/saved-views",
+        owner::handlers::list_saved_views
+    ),
+    (
+        post,
+        "/api/v1/saved-views",
+        owner::handlers::create_saved_view
+    ),
+    (
+        delete,
+        "/api/v1/saved-views/{view_id}",
+        owner::handlers::delete_saved_view
     ),
     (get, "/api/v1/worker/me", auth::handlers::worker_me),
     (

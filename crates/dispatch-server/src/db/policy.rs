@@ -163,6 +163,39 @@ impl PolicyRepository {
         Ok(policy)
     }
 
+    pub async fn list_project_policies_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ProjectPolicy>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let id_rows = sqlx::query(
+            r#"
+            SELECT project_id
+            FROM project_policies
+            WHERE org_id = $1
+            ORDER BY project_id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut policies = Vec::with_capacity(id_rows.len());
+        for row in id_rows {
+            let project_id = ProjectId::new(row.try_get::<String, _>("project_id")?)?;
+            if let Some(policy) =
+                get_project_policy_in_tx(&mut tx, Some(org_id), &project_id, false).await?
+            {
+                policies.push(policy);
+            }
+        }
+        tx.commit().await?;
+        Ok(policies)
+    }
+
     /// Inserts or updates a [`GoalScope`] after locking and verifying it narrows its authoritative
     /// [`ProjectPolicy`] (`FOR SHARE`) and verifying existing direct top-level child
     /// [`SubtaskScope`] rows still narrow the updated goal scope.
