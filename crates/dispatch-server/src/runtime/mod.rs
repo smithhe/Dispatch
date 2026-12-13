@@ -25,7 +25,7 @@ pub use antigravity::{
     ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
-pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig};
+pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig, normalize_cursor_repository};
 pub use store::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PersistedRuntimeSession,
     PostgresExecutionRuntimeStore, RuntimeStoreError,

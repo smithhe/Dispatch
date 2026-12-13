@@ -699,7 +699,10 @@ fn parse_cursor_agent_status(wire: &CursorAgentResponse, secrets: &[&str]) -> Ru
     }
 }
 
-fn normalize_cursor_repository(raw: Option<&str>) -> Result<String, RuntimeError> {
+/// Normalizes a Cursor Cloud repository specification (`owner/repo` slug or `https://...` URL)
+/// into a canonical HTTPS repository URL while rejecting control characters, whitespace, `@`,
+/// embedded credentials, query/fragment components, and unnormalized dot-segments.
+pub fn normalize_cursor_repository(raw: Option<&str>) -> Result<String, RuntimeError> {
     let trimmed = raw
         .map(str::trim)
         .filter(|r| !r.is_empty())
@@ -707,7 +710,39 @@ fn normalize_cursor_repository(raw: Option<&str>) -> Result<String, RuntimeError
             reason: "cursor_cloud launch requires a non-empty repository".to_string(),
         })?;
 
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) || trimmed.chars().any(char::is_whitespace) {
+        return Err(RuntimeError::InvalidRequest {
+            reason: "cursor_cloud repository must not contain whitespace or control characters"
+                .to_string(),
+        });
+    }
+    if trimmed.contains('@') {
+        return Err(RuntimeError::InvalidRequest {
+            reason: "cursor_cloud repository must not contain `@`".to_string(),
+        });
+    }
+
     if trimmed.contains("://") {
+        // Reject raw dot-segments (`.` / `..` and percent-encoded variants) before WHATWG
+        // `Url::parse` silently collapses them.
+        if let Some((_, after_scheme)) = trimmed.split_once("://")
+            && let Some((_, raw_path)) = after_scheme.split_once('/')
+        {
+            for seg in raw_path.split('/') {
+                if seg == "."
+                    || seg == ".."
+                    || seg.eq_ignore_ascii_case("%2e")
+                    || seg.eq_ignore_ascii_case("%2e%2e")
+                    || seg.eq_ignore_ascii_case(".%2e")
+                    || seg.eq_ignore_ascii_case("%2e.")
+                {
+                    return Err(RuntimeError::InvalidRequest {
+                        reason: "cursor_cloud repository URL must not contain dot-segments"
+                            .to_string(),
+                    });
+                }
+            }
+        }
         let parsed = Url::parse(trimmed).map_err(|err| RuntimeError::InvalidRequest {
             reason: format!("invalid cursor_cloud repository URL: {err}"),
         })?;
@@ -742,7 +777,7 @@ fn normalize_cursor_repository(raw: Option<&str>) -> Result<String, RuntimeError
                     .to_string(),
             });
         }
-        return Ok(trimmed.trim_end_matches('/').to_string());
+        return Ok(parsed.as_str().trim_end_matches('/').to_string());
     }
 
     let slug = RepoIdentifier::parse(trimmed).map_err(|err| RuntimeError::InvalidRequest {
@@ -769,5 +804,45 @@ fn status_to_stop_verification(status: &RuntimeSessionStatus) -> Option<RuntimeS
             detail: Some(reason.clone()),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cursor_repository_canonicalizes_and_rejects_unsafe_inputs() {
+        assert_eq!(
+            normalize_cursor_repository(Some("example-org/sample-repo")).unwrap(),
+            "https://github.com/example-org/sample-repo"
+        );
+        assert_eq!(
+            normalize_cursor_repository(Some("https://GitHub.COM/example-org/sample-repo///"))
+                .unwrap(),
+            "https://github.com/example-org/sample-repo"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "https://github.com/example-org/\tsample-repo",
+            "https://github.com/example-org/\nsample-repo",
+            "https://github.com/example-org/\rsample-repo",
+            "https://@github.com/example-org/sample-repo",
+            "https://user:pass@github.com/example-org/sample-repo",
+            "https://github.com/example-org/sample-repo/../other",
+            "https://github.com/example-org/%2e%2e/other",
+            "http://github.com/example-org/sample-repo",
+            "https://github.com/only-owner",
+        ] {
+            assert!(
+                matches!(
+                    normalize_cursor_repository(Some(invalid)),
+                    Err(RuntimeError::InvalidRequest { .. })
+                ),
+                "expected InvalidRequest for `{invalid:?}`"
+            );
+        }
     }
 }

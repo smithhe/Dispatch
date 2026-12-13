@@ -1448,23 +1448,28 @@ fn map_codex_thread_status(thread: &CodexThreadWire, secrets: &[&str]) -> Runtim
         };
     }
 
+    // 4. Fail closed on missing or unrecognized thread statuses before inspecting prior turns,
+    //    matching `verify_thread_already_stopped`.
+    if !matches!(status_type, Some("idle" | "notLoaded")) {
+        return match status_type {
+            Some(other) => RuntimeSessionStatus::Unknown {
+                reason: format!(
+                    "unrecognized codex thread status `{}`",
+                    redact_secrets(other, secrets)
+                ),
+            },
+            None => RuntimeSessionStatus::Unknown {
+                reason: "codex thread payload missing status".to_string(),
+            },
+        };
+    }
+
     if let Some(turn) = latest_turn {
         return map_codex_turn_status(turn, secrets);
     }
 
-    match status_type {
-        Some("idle") => RuntimeSessionStatus::Unknown {
-            reason: "codex thread is idle with no turns".to_string(),
-        },
-        Some(other) => RuntimeSessionStatus::Unknown {
-            reason: format!(
-                "unrecognized codex thread status `{}`",
-                redact_secrets(other, secrets)
-            ),
-        },
-        None => RuntimeSessionStatus::Unknown {
-            reason: "codex thread payload missing status and turns".to_string(),
-        },
+    RuntimeSessionStatus::Unknown {
+        reason: "codex thread is idle with no turns".to_string(),
     }
 }
 
@@ -1801,7 +1806,8 @@ mod tests {
             RuntimeSessionStatus::Disconnected { .. }
         ));
 
-        // `verify_thread_already_stopped` fails closed on unknown/missing thread status.
+        // Both `map_codex_thread_status` and `verify_thread_already_stopped` fail closed on
+        // unknown/missing thread status even when `turns` contains a prior `completed` turn.
         let unknown_status_thread = CodexThreadWire {
             id: "t-unknown".to_string(),
             status: Some(CodexThreadStatusWire {
@@ -1815,6 +1821,10 @@ mod tests {
                 error: None,
             }],
         };
+        assert!(matches!(
+            map_codex_thread_status(&unknown_status_thread, &[]),
+            RuntimeSessionStatus::Unknown { .. }
+        ));
         assert!(verify_thread_already_stopped(&unknown_status_thread, &[]).is_none());
     }
 }

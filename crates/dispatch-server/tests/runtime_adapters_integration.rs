@@ -8340,6 +8340,7 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
          read -r _l2; printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-grace-1\"}}}}\\n'; \
          read -r _l3; \
          read -r _cancel_line; \
+         trap - TERM; \
          printf 'session-cancel-first\\n' > '{out}'; \
          printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"cancelled\"}}}}\\n'; \
          while IFS= read -r _eof; do :; done; \
@@ -8358,10 +8359,10 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
     let agy_grace_receipt = agy_grace
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-acp-grace").unwrap(),
-            domain.org_id,
-            domain.goal_id,
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
             TicketId::new("ticket-acp-grace").unwrap(),
-            domain.agent_antigravity,
+            domain.agent_antigravity.clone(),
             None,
             RuntimeKind::Antigravity,
             "Verify session/cancel arrives before SIGTERM",
@@ -8379,5 +8380,52 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
     assert_eq!(
         std::fs::read_to_string(&signal_order_path).unwrap().trim(),
         "session-cancel-first"
+    );
+
+    // 4) Antigravity: if an in-flight `end_turn` (`Completed`) response arrives during the
+    //    `ACP_CANCEL_NOTIFY_GRACE` window right as `session/cancel` is queued, preserve
+    //    `AlreadyTerminal { Completed }` instead of clobbering it to `ConfirmedStopped`.
+    let in_flight_end_turn_script = "read -r _l1; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'; \
+         read -r _l2; printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-end-turn-race\"}}\\n'; \
+         read -r _l3; \
+         read -r _cancel_line; \
+         printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\\n'; \
+         while IFS= read -r _eof; do :; done; \
+         exit 0";
+    let agy_race = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), in_flight_end_turn_script.to_string()],
+        cancel_grace_period: Duration::from_millis(300),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+        ..AntigravityAdapterConfig::default()
+    })
+    .unwrap();
+    let agy_race_receipt = agy_race
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-acp-end-turn-race").unwrap(),
+            domain.org_id,
+            domain.goal_id,
+            TicketId::new("ticket-acp-end-turn-race").unwrap(),
+            domain.agent_antigravity,
+            None,
+            RuntimeKind::Antigravity,
+            "Preserve natural end_turn during cancel notify grace",
+        ))
+        .await
+        .unwrap();
+    let agy_race_stop = agy_race
+        .cancel(&agy_race_receipt.handle, "cancel during end_turn")
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            agy_race_stop,
+            RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Completed,
+                ..
+            }
+        ),
+        "expected AlreadyTerminal(Completed) for in-flight end_turn, got {agy_race_stop:?}"
     );
 }

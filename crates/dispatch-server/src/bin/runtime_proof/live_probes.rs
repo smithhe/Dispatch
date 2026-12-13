@@ -7,17 +7,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use dispatch_core::{
-    AgentId, ExecutionId, GoalId, OrgId, RepoIdentifier, RuntimeKind, TerminalOutcome, TicketId,
-};
+use dispatch_core::{AgentId, ExecutionId, GoalId, OrgId, RuntimeKind, TerminalOutcome, TicketId};
 use dispatch_server::auth::crypto::generate_public_id;
 use dispatch_server::runtime::{
     AntigravityAdapter, AntigravityAdapterConfig, CodexAdapter, CodexAdapterConfig,
     CursorCloudAdapter, CursorCloudAdapterConfig, RuntimeAdapter, RuntimeLaunchRequest,
-    RuntimeSecret, RuntimeSessionStatus, RuntimeStopVerification,
+    RuntimeSecret, RuntimeSessionStatus, RuntimeStopVerification, normalize_cursor_repository,
 };
 use serde_json::{Value, json};
-use url::Url;
 use zeroize::Zeroizing;
 
 use super::{
@@ -799,7 +796,7 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         .clone()
         .or_else(|| non_empty_env("CURSOR_REPOSITORY"))
     {
-        Some(r) => match normalize_cursor_probe_repository(&r) {
+        Some(r) => match normalize_cursor_repository(Some(&r)) {
             Ok(valid) => valid,
             Err(err) => {
                 return (
@@ -1001,36 +998,4 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         finalize_report(ProofMode::CursorProof2, total_started, steps, None),
         secrets,
     )
-}
-
-fn normalize_cursor_probe_repository(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("repository must not be empty");
-    }
-    if trimmed.contains("://") {
-        let parsed = Url::parse(trimmed).context("invalid repository URL")?;
-        if parsed.scheme() != "https" {
-            bail!("repository URL must use https://");
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            bail!("repository URL must not embed credentials");
-        }
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            bail!("repository URL must not include query parameters or fragments");
-        }
-        if parsed.host_str().is_none_or(str::is_empty) {
-            bail!("repository URL missing host");
-        }
-        let segments: Vec<&str> = parsed
-            .path_segments()
-            .map(|it| it.filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default();
-        if segments.len() < 2 {
-            bail!("repository URL must include owner and repository path");
-        }
-        return Ok(trimmed.trim_end_matches('/').to_string());
-    }
-    let slug = RepoIdentifier::parse(trimmed)?;
-    Ok(format!("https://github.com/{slug}"))
 }
