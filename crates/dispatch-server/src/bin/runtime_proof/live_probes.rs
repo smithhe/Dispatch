@@ -139,7 +139,8 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
         cli.agy_args.clone()
     };
 
-    // 1. Verify binary availability with bounded `--version` probe (clean env + kill on timeout).
+    // 1. Verify binary availability with bounded `--version` probe (clean env + process group +
+    //    bounded stdout channel so lingering descendants can never block `join()`).
     let t = Instant::now();
     let bin_for_ver = agy_bin.clone();
     let version_timeout = cli.timeout.min(Duration::from_secs(10));
@@ -151,6 +152,11 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
                 cmd.env(key, val);
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .arg("--version")
             .stdin(Stdio::null())
@@ -158,30 +164,52 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("failed to execute `{bin_for_ver} --version`"))?;
-        let stdout_thread = child.stdout.take().map(|stdout| {
-            std::thread::spawn(move || {
-                let mut raw = Vec::new();
-                let _ = stdout.take(MAX_VERSION_STDOUT_BYTES).read_to_end(&mut raw);
-                String::from_utf8_lossy(&raw).into_owned()
-            })
-        });
+        let pgid = child.id();
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = std::thread::Builder::new()
+                .name("runtime-proof-agy-version".to_string())
+                .spawn(move || {
+                    let mut raw = Vec::new();
+                    let _ = stdout.take(MAX_VERSION_STDOUT_BYTES).read_to_end(&mut raw);
+                    let _ = out_tx.send(String::from_utf8_lossy(&raw).into_owned());
+                });
+        }
+        let kill_probe_group = |pid: u32| {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "kill -KILL \"-$1\" 2>/dev/null || true",
+                        "_",
+                        &pid.to_string(),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+        };
         let deadline = Instant::now() + version_timeout;
         loop {
             if let Some(status) = child.try_wait()? {
-                let out = stdout_thread
-                    .and_then(|h| h.join().ok())
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let out = out_rx
+                    .recv_timeout(remaining.min(Duration::from_millis(250)))
                     .unwrap_or_default();
                 if !status.success() {
+                    kill_probe_group(pgid);
                     bail!("`{bin_for_ver} --version` exited with {status}");
                 }
                 return Ok(out.lines().next().unwrap_or("").trim().to_string());
             }
             if Instant::now() >= deadline {
+                kill_probe_group(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(h) = stdout_thread {
-                    let _ = h.join();
-                }
                 bail!("`{bin_for_ver} --version` timed out after {version_timeout:?}");
             }
             std::thread::sleep(Duration::from_millis(25));

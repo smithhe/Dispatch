@@ -128,6 +128,10 @@ TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dispatch-cursor-bootstrap.XXXXXX")"
 AUTHKEY_TMP_FILE=""
 CURL_CFG_TMP_FILE=""
 TOKEN_TMP_FILE=""
+PROXY_ENV_TMP_FILE=""
+PENDING_TSD_PID=""
+TS_SOCKET=""
+TS_MODE_FILE=""
 MCP_PID=""
 
 stop_mcp_process() {
@@ -159,6 +163,19 @@ cleanup_secrets() {
   fi
   if [[ -n "$TOKEN_TMP_FILE" && -f "$TOKEN_TMP_FILE" ]]; then
     rm -f "$TOKEN_TMP_FILE"
+  fi
+  if [[ -n "$PROXY_ENV_TMP_FILE" && -f "$PROXY_ENV_TMP_FILE" ]]; then
+    rm -f "$PROXY_ENV_TMP_FILE"
+  fi
+  if [[ -n "$PENDING_TSD_PID" ]]; then
+    stop_mcp_process "$PENDING_TSD_PID"
+    PENDING_TSD_PID=""
+    if [[ -n "$TS_SOCKET" ]]; then
+      rm -f "$TS_SOCKET"
+    fi
+    if [[ -n "$TS_MODE_FILE" ]]; then
+      rm -f "$TS_MODE_FILE"
+    fi
   fi
   if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
     rm -rf "$TMP_WORK_DIR"
@@ -320,11 +337,13 @@ if ! tailscale_daemon_alive "$TS_SOCKET"; then
 
   nohup tailscaled "${TSD_ARGS[@]}" >"$TS_LOG" 2>&1 </dev/null &
   TSD_PID=$!
+  PENDING_TSD_PID="$TSD_PID"
 
   ready=0
   deadline=$((SECONDS + TAILSCALE_UP_TIMEOUT_SECS))
   while (( SECONDS < deadline )); do
     if ! kill -0 "$TSD_PID" 2>/dev/null; then
+      PENDING_TSD_PID=""
       die "tailscaled exited prematurely while starting (check ${TS_LOG})"
     fi
     if tailscale_daemon_alive "$TS_SOCKET"; then
@@ -334,22 +353,14 @@ if ! tailscale_daemon_alive "$TS_SOCKET"; then
     sleep 0.5
   done
   if (( ready == 0 )); then
-    kill "$TSD_PID" 2>/dev/null || true
-    for (( i = 0; i < 10; i++ )); do
-      if ! kill -0 "$TSD_PID" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-    if kill -0 "$TSD_PID" 2>/dev/null; then
-      kill -KILL "$TSD_PID" 2>/dev/null || true
-    fi
-    wait "$TSD_PID" 2>/dev/null || true
+    stop_mcp_process "$TSD_PID"
+    PENDING_TSD_PID=""
     rm -f "$TS_SOCKET" "$TS_MODE_FILE"
     die "tailscaled did not become ready within ${TAILSCALE_UP_TIMEOUT_SECS}s (check ${TS_LOG})"
   fi
   printf '%s\n' "$REQUESTED_MODE_SPEC" > "$TS_MODE_FILE"
   chmod 600 "$TS_MODE_FILE"
+  PENDING_TSD_PID=""
 else
   if [[ ! -f "$TS_MODE_FILE" || -L "$TS_MODE_FILE" || ! -O "$TS_MODE_FILE" ]]; then
     die "running tailscaled at ${TS_SOCKET} is missing a valid owned daemon.mode file (${TS_MODE_FILE}); stop the unmanaged daemon or specify a dedicated TAILSCALE_STATE_DIR"
@@ -400,11 +411,16 @@ if (( USE_USERSPACE == 1 )); then
     die "DISPATCH_PROXY_ENV_FILE parent directory must not be a symlink: ${PROXY_ENV_DIR}"
   fi
   mkdir -p "$PROXY_ENV_DIR"
-  if [[ -L "$PROXY_ENV_FILE" ]] || { [[ -e "$PROXY_ENV_FILE" ]] && [[ ! -f "$PROXY_ENV_FILE" || ! -O "$PROXY_ENV_FILE" ]]; }; then
+  if [[ ! -d "$PROXY_ENV_DIR" || -L "$PROXY_ENV_DIR" ]] || [[ ! -O "$PROXY_ENV_DIR" && ! -k "$PROXY_ENV_DIR" ]]; then
+    die "DISPATCH_PROXY_ENV_FILE parent directory must be an owned or sticky non-symlink directory: ${PROXY_ENV_DIR}"
+  fi
+  if [[ -L "$PROXY_ENV_FILE" || -d "$PROXY_ENV_FILE" ]] || { [[ -e "$PROXY_ENV_FILE" ]] && [[ ! -f "$PROXY_ENV_FILE" || ! -O "$PROXY_ENV_FILE" ]]; }; then
     die "DISPATCH_PROXY_ENV_FILE must be an owned, non-symlink regular file: ${PROXY_ENV_FILE}"
   fi
   HTTP_PROXY_URL="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
   ALL_PROXY_URL="socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
+  PROXY_ENV_TMP_FILE="$(mktemp "${PROXY_ENV_DIR}/.proxy.env.XXXXXX")"
+  chmod 600 "$PROXY_ENV_TMP_FILE"
   {
     printf 'export HTTP_PROXY=%q\n' "$HTTP_PROXY_URL"
     printf 'export http_proxy=%q\n' "$HTTP_PROXY_URL"
@@ -414,8 +430,12 @@ if (( USE_USERSPACE == 1 )); then
     printf 'export all_proxy=%q\n' "$ALL_PROXY_URL"
     printf 'export NO_PROXY=%q\n' "$COMBINED_NO_PROXY"
     printf 'export no_proxy=%q\n' "$COMBINED_NO_PROXY"
-  } > "$PROXY_ENV_FILE"
-  chmod 600 "$PROXY_ENV_FILE"
+  } > "$PROXY_ENV_TMP_FILE"
+  if [[ -L "$PROXY_ENV_FILE" || -d "$PROXY_ENV_FILE" ]]; then
+    die "DISPATCH_PROXY_ENV_FILE cannot replace a symlink or directory: ${PROXY_ENV_FILE}"
+  fi
+  mv -f "$PROXY_ENV_TMP_FILE" "$PROXY_ENV_FILE"
+  PROXY_ENV_TMP_FILE=""
   log_info "Persisted userspace Tailscale proxy settings to ${PROXY_ENV_FILE} (source before invoking dispatch-mcp)"
   if ! is_loopback_url "$SERVER_URL"; then
     export HTTP_PROXY="$HTTP_PROXY_URL"
