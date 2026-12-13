@@ -282,6 +282,25 @@ impl OwnerBackend for InMemoryOwnerBackend {
 
     async fn create_ticket(&self, ticket: &TicketRecord) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
+        let Some(goal) = guard
+            .goals
+            .get(&(ticket.org_id.clone(), ticket.goal_id.clone()))
+        else {
+            return Err(OwnerError::NotFound("goal not found in organization"));
+        };
+        if goal.project_id != ticket.project_id {
+            return Err(OwnerError::BadRequest(
+                "goal does not belong to the specified project",
+            ));
+        }
+        if matches!(
+            goal.status,
+            crate::db::GoalStatus::Completed | crate::db::GoalStatus::Cancelled
+        ) {
+            return Err(OwnerError::Conflict(
+                "cannot create tickets under a completed or cancelled goal",
+            ));
+        }
         let key = (ticket.org_id.clone(), ticket.id.clone());
         if guard.tickets.contains_key(&key) {
             return Err(OwnerError::Conflict("ticket identifier already exists"));
@@ -298,6 +317,14 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
 
+        let Some(existing_workflow) = guard
+            .tickets
+            .get(&(org_id.clone(), ticket_id.clone()))
+            .map(|t| t.workflow.clone())
+        else {
+            return Ok(false);
+        };
+
         if let Some(Some(ref agent_id)) = mutation.assign_agent
             && !guard
                 .roster
@@ -308,14 +335,6 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 "assigned agent does not exist in organization",
             ));
         }
-
-        let Some(existing_workflow) = guard
-            .tickets
-            .get(&(org_id.clone(), ticket_id.clone()))
-            .map(|t| t.workflow.clone())
-        else {
-            return Ok(false);
-        };
 
         let linked_gates: Vec<ReviewGate> = if mutation.workflow.targets_done() {
             let mut gates: Vec<ReviewGate> = guard

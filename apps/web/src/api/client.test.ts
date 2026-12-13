@@ -179,4 +179,17 @@ describe("createApiClient", () => {
       message: "ticket workflow transition rejected",
     } satisfies Partial<ApiError>);
   });
+
+  it("throws a structured ApiError when the auto-fetched CSRF payload is malformed", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ unexpected: true }),
+    );
+    const client = createApiClient({ fetchImpl });
+
+    await expect(client.logout()).rejects.toMatchObject({
+      name: "ApiError",
+      status: 500,
+      code: "invalid_csrf_response",
+    } satisfies Partial<ApiError>);
+  });
 });

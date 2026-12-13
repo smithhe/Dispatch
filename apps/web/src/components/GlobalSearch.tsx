@@ -23,19 +23,34 @@ export function GlobalSearch() {
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      const hasModal = Boolean(
+        document.querySelector('[role="dialog"][aria-modal="true"]'),
+      );
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        if (hasModal) {
+          return;
+        }
         event.preventDefault();
         inputRef.current?.focus();
         inputRef.current?.select();
         setOpen(true);
       } else if (event.key === "Escape" && open) {
+        if (hasModal || event.defaultPrevented) {
+          return;
+        }
+        if (
+          debouncedQuery.length > 0 ||
+          document.activeElement === inputRef.current
+        ) {
+          event.preventDefault();
+        }
         setOpen(false);
         inputRef.current?.blur();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open]);
+  }, [open, debouncedQuery]);
 
   useEffect(() => {
     function onPointerDown(event: MouseEvent) {

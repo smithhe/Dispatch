@@ -104,6 +104,9 @@ jobs:
       - name: Typecheck web app
         run: pnpm --filter @dispatch/web typecheck
 
+      - name: Test web app
+        run: pnpm --filter @dispatch/web test
+
       - name: Build web app
         run: pnpm --filter @dispatch/web build
 

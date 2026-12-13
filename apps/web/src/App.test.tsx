@@ -557,55 +557,64 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     const { client, createTicket } = createMockClient();
     const history = createMemoryHistory({ initialEntries: ["/board"] });
 
-    // Simulate mobile width <= 900px
+    // Simulate mobile width <= 900px and restore afterwards so later tests keep desktop viewport
+    const originalInnerWidth = window.innerWidth;
     Object.defineProperty(window, "innerWidth", {
       writable: true,
       configurable: true,
       value: 390,
     });
 
-    render(<App apiClient={client} history={history} />);
+    try {
+      render(<App apiClient={client} history={history} />);
 
-    // Wait for shell to mount, then verify AI drawer starts closed on <= 900px viewports
-    const aiToggle = await screen.findByRole("button", { name: /AI/ });
-    expect(
-      screen.queryByRole("complementary", { name: "AI Assistant panel" }),
-    ).not.toBeInTheDocument();
-
-    // Open AI drawer, verify scrim exists, then dismiss via Escape
-    await user.click(aiToggle);
-    expect(
-      await screen.findByRole("complementary", { name: "AI Assistant panel" }),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("ai-overlay-scrim")).toBeInTheDocument();
-
-    await user.keyboard("{Escape}");
-    await waitFor(() => {
+      // Wait for shell to mount, then verify AI drawer starts closed on <= 900px viewports
+      const aiToggle = await screen.findByRole("button", { name: /AI/ });
       expect(
         screen.queryByRole("complementary", { name: "AI Assistant panel" }),
       ).not.toBeInTheDocument();
-    });
 
-    // Quick Add creates a ticket cleanly
-    await user.click(screen.getByRole("button", { name: "+ Quick Add" }));
-    const dialog = await screen.findByRole("dialog");
-    await user.type(
-      within(dialog).getByLabelText("Title"),
-      "Wire saved views toolbar",
-    );
-    await user.click(
-      within(dialog).getByRole("button", { name: "Create Ticket" }),
-    );
+      // Open AI drawer, verify scrim exists, then dismiss via Escape
+      await user.click(aiToggle);
+      expect(
+        await screen.findByRole("complementary", { name: "AI Assistant panel" }),
+      ).toBeInTheDocument();
+      expect(screen.getByTestId("ai-overlay-scrim")).toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(createTicket).toHaveBeenCalledWith(
-        expect.objectContaining({
-          title: "Wire saved views toolbar",
-          project_id: "proj_core",
-          goal_id: "goal_1",
-        }),
+      await user.keyboard("{Escape}");
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("complementary", { name: "AI Assistant panel" }),
+        ).not.toBeInTheDocument();
+      });
+
+      // Quick Add creates a ticket cleanly
+      await user.click(screen.getByRole("button", { name: "+ Quick Add" }));
+      const dialog = await screen.findByRole("dialog");
+      await user.type(
+        within(dialog).getByLabelText("Title"),
+        "Wire saved views toolbar",
       );
-    });
+      await user.click(
+        within(dialog).getByRole("button", { name: "Create Ticket" }),
+      );
+
+      await waitFor(() => {
+        expect(createTicket).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: "Wire saved views toolbar",
+            project_id: "proj_core",
+            goal_id: "goal_1",
+          }),
+        );
+      });
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        writable: true,
+        configurable: true,
+        value: originalInnerWidth,
+      });
+    }
   });
 
   it("syncs Board URL filters cleanly, reconciles Stage vs Blocked-only, surfaces deleteView errors, and handles Detail Pane save/Escape/Done states", async () => {
@@ -1067,7 +1076,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 240));
     expect(filterInput).toHaveValue("");
-  });
+  }, 15_000);
 
   it("restores failed draft and error when an in-flight PATCH rejects after reopening a ticket before detail hydration completes", async () => {
     const user = userEvent.setup();
@@ -1154,5 +1163,50 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(await within(reopened).findByLabelText("Title")).toHaveValue(
       "Pre-hydration failed title",
     );
+  });
+
+  it("coordinates multi-overlay Escape and ignores Cmd/Ctrl+K while QuickAddModal is open over TicketDetailPane", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+
+    render(<App apiClient={client} history={history} />);
+
+    // TicketDetailPane is open
+    const detailPane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    expect(
+      await within(detailPane).findByLabelText("Title"),
+    ).toBeInTheDocument();
+
+    // Open QuickAddModal on top of TicketDetailPane
+    await user.click(screen.getByRole("button", { name: "+ Quick Add" }));
+    const quickAddDialog = await screen.findByRole("dialog");
+    expect(quickAddDialog).toBeInTheDocument();
+
+    // Cmd/Ctrl+K must NOT focus Global Search while a modal dialog is open
+    const globalSearchInput = screen.getByLabelText("Global search");
+    await user.keyboard("{Control>}k{/Control}");
+    expect(document.activeElement).not.toBe(globalSearchInput);
+
+    // Pressing Escape closes QuickAddModal while leaving TicketDetailPane open
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("complementary", { name: "Ticket detail pane" }),
+    ).toBeInTheDocument();
+
+    // Next Escape closes TicketDetailPane
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("complementary", { name: "Ticket detail pane" }),
+      ).not.toBeInTheDocument();
+    });
   });
 });

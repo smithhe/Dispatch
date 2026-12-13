@@ -299,6 +299,13 @@ export function createApiClient(
           auth: "owner-cookie",
           signal: init.signal,
         });
+        if (typeof fetched?.csrf_token !== "string") {
+          throw new ApiError(
+            500,
+            "invalid_csrf_response",
+            "CSRF endpoint returned an invalid token payload.",
+          );
+        }
         csrf = fetched.csrf_token.trim() || undefined;
       }
       if (csrf !== undefined) {

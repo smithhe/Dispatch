@@ -1350,4 +1350,18 @@ async fn blocker_metadata_rejected_for_non_blocked_transitions() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unchanged["ticket"]["stage"], "in_progress");
+
+    // 4. PATCH on a missing ticket returns 404 Not Found even when assigned_agent_id is nonexistent
+    //    (matching PostgresOwnerBackend's existence-first ordering).
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        "/api/v1/tickets/tkt_missing_parity",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "assigned_agent_id": "agent_does_not_exist"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

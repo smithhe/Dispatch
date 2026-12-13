@@ -161,7 +161,15 @@ export function TicketDetailPane({
   useEffect(() => {
     if (!ticketId || modalOpen) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (
+        document.querySelector('[role="dialog"][aria-modal="true"]') ||
+        document.getElementById("global-search-results")
+      ) {
+        return;
+      }
+      e.preventDefault();
+      onClose();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

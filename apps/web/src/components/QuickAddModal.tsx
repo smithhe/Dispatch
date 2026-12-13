@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -41,6 +41,14 @@ export function QuickAddModal({
   const [stage, setStage] = useState<TicketStage>("backlog");
   const [assignedAgentId, setAssignedAgentId] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const openRef = useRef(open);
+  const openSessionRef = useRef(0);
+  openRef.current = open;
+
+  useEffect(() => {
+    openSessionRef.current += 1;
+    setErrorMessage(null);
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -64,6 +72,7 @@ export function QuickAddModal({
     if (!open) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
+        event.preventDefault();
         onClose();
       }
     }
@@ -72,8 +81,9 @@ export function QuickAddModal({
   }, [open, onClose]);
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      api.createTicket({
+    mutationFn: (vars: { session: number }) => {
+      void vars.session;
+      return api.createTicket({
         org_id: orgId || undefined,
         project_id: projectId.trim(),
         goal_id: goalId.trim(),
@@ -82,10 +92,14 @@ export function QuickAddModal({
         kind,
         stage,
         assigned_agent_id: assignedAgentId || undefined,
-      }),
-    onSuccess: (created) => {
+      });
+    },
+    onSuccess: (created, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      if (!openRef.current || openSessionRef.current !== vars.session) {
+        return;
+      }
       setTitle("");
       setDescription("");
       setAssignedAgentId("");
@@ -93,7 +107,10 @@ export function QuickAddModal({
       onClose();
       void navigate({ to: "/board", search: { ticket: created.id } });
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      if (!openRef.current || openSessionRef.current !== vars.session) {
+        return;
+      }
       setErrorMessage(
         err instanceof ApiError
           ? err.message
@@ -121,7 +138,7 @@ export function QuickAddModal({
       return;
     }
     setErrorMessage(null);
-    createMutation.mutate();
+    createMutation.mutate({ session: openSessionRef.current });
   }
 
   return (

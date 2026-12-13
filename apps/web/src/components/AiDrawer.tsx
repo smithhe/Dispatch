@@ -60,11 +60,21 @@ export function AiDrawer({
     if (!open) return;
     function onKeyDown(event: KeyboardEvent) {
       if (
-        event.key === "Escape" &&
-        window.innerWidth <= AI_OVERLAY_BREAKPOINT
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        window.innerWidth > AI_OVERLAY_BREAKPOINT
       ) {
-        onClose();
+        return;
       }
+      if (
+        document.querySelector('[role="dialog"][aria-modal="true"]') ||
+        document.getElementById("global-search-results") ||
+        document.querySelector(".detail-pane")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      onClose();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

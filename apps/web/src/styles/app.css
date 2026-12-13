@@ -61,6 +61,7 @@ a {
   border-radius: 999px;
   background: var(--accent-primary);
   box-shadow: 0 0 8px rgba(110, 168, 254, 0.55);
+  flex-shrink: 0;
 }
 
 .brand-badge {
@@ -71,6 +72,10 @@ a {
   border: 1px solid var(--border-subtle);
   color: var(--text-muted);
   background: var(--bg-elevated);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .search-container {
@@ -1371,7 +1376,7 @@ a {
   /* Two-row mobile topbar so 360–390px viewports never overflow or crush search/buttons */
   .topbar {
     height: auto;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     grid-template-rows: auto auto;
     gap: 8px;
     padding: 8px 10px;
@@ -1380,6 +1385,8 @@ a {
   .brand {
     grid-column: 1;
     grid-row: 1;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .topbar-actions {

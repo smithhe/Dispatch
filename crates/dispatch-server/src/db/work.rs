@@ -400,52 +400,9 @@ impl WorkRepository {
     }
 
     pub async fn create_ticket(&self, ticket: &TicketRecord) -> Result<(), DbError> {
-        let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
-
-        sqlx::query(
-            r#"
-            INSERT INTO tickets (
-                id,
-                org_id,
-                project_id,
-                goal_id,
-                parent_ticket_id,
-                assigned_agent_id,
-                linear_issue_id,
-                title,
-                description,
-                kind,
-                stage,
-                blocker_reason,
-                blocker_owner,
-                blocker_next_action,
-                blocker_prior_stage,
-                created_at,
-                updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-            "#,
-        )
-        .bind(ticket.id.as_str())
-        .bind(ticket.org_id.as_str())
-        .bind(ticket.project_id.as_str())
-        .bind(ticket.goal_id.as_str())
-        .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
-        .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
-        .bind(ticket.linear_issue_id.as_deref())
-        .bind(&ticket.title)
-        .bind(&ticket.description)
-        .bind(ticket_kind_to_str(ticket.workflow.kind()))
-        .bind(ticket.workflow.stage().as_str())
-        .bind(b_reason)
-        .bind(b_owner)
-        .bind(b_next)
-        .bind(b_prior)
-        .bind(ticket.created_at)
-        .bind(ticket.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_write_error)?;
+        let mut tx = self.pool.begin().await?;
+        insert_ticket_in_tx(&mut tx, ticket).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1819,6 +1776,59 @@ pub(crate) fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+pub(crate) async fn insert_ticket_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ticket: &TicketRecord,
+) -> Result<(), DbError> {
+    let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
+
+    sqlx::query(
+        r#"
+        INSERT INTO tickets (
+            id,
+            org_id,
+            project_id,
+            goal_id,
+            parent_ticket_id,
+            assigned_agent_id,
+            linear_issue_id,
+            title,
+            description,
+            kind,
+            stage,
+            blocker_reason,
+            blocker_owner,
+            blocker_next_action,
+            blocker_prior_stage,
+            created_at,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        "#,
+    )
+    .bind(ticket.id.as_str())
+    .bind(ticket.org_id.as_str())
+    .bind(ticket.project_id.as_str())
+    .bind(ticket.goal_id.as_str())
+    .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
+    .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
+    .bind(ticket.linear_issue_id.as_deref())
+    .bind(&ticket.title)
+    .bind(&ticket.description)
+    .bind(ticket_kind_to_str(ticket.workflow.kind()))
+    .bind(ticket.workflow.stage().as_str())
+    .bind(b_reason)
+    .bind(b_owner)
+    .bind(b_next)
+    .bind(b_prior)
+    .bind(ticket.created_at)
+    .bind(ticket.updated_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_error)?;
+    Ok(())
 }
 
 fn map_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionRecord, DbError> {

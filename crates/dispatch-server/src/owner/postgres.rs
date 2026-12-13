@@ -7,11 +7,12 @@ use dispatch_core::{
 };
 
 use crate::db::review::load_gates_for_ticket_in_tx;
-use crate::db::work::{map_ticket_row, split_blocker};
+use crate::db::work::{insert_ticket_in_tx, map_ticket_row, split_blocker};
 use crate::db::{
     DbError, ExecutionRunRecord, GoalRecord, PendingQuestionRecord, PersistedStopControls,
     Repositories, SavedViewRecord, TicketRecord, map_write_error,
 };
+use sqlx::Row;
 
 use super::OwnerError;
 use super::backend::{OwnerBackend, TicketMutation, resolve_locked_workflow};
@@ -37,6 +38,7 @@ fn map_db_err(err: DbError) -> OwnerError {
             _ => OwnerError::NotFound("resource not found"),
         },
         DbError::Conflict(_) => OwnerError::Conflict("database constraint conflict"),
+        DbError::Retryable(_) => OwnerError::Conflict("transient database conflict, please retry"),
         DbError::Workflow(wf_err) => match wf_err {
             WorkflowError::IncompleteBlockerMetadata
             | WorkflowError::BlockedRequiresMetadata
@@ -169,11 +171,55 @@ impl OwnerBackend for PostgresOwnerBackend {
     }
 
     async fn create_ticket(&self, ticket: &TicketRecord) -> Result<(), OwnerError> {
-        self.repos
-            .work()
-            .create_ticket(ticket)
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_err)
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock the target goal row `FOR SHARE` inside the same transaction as the ticket
+        // insert so concurrent goal completion/cancellation cannot race with ticket creation.
+        let goal_row = sqlx::query(
+            r#"
+            SELECT project_id, status
+            FROM goals
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(ticket.org_id.as_str())
+        .bind(ticket.goal_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(goal_row) = goal_row else {
+            return Err(OwnerError::NotFound("goal not found in organization"));
+        };
+        let goal_project_id: String = goal_row
+            .try_get("project_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        if goal_project_id != ticket.project_id.as_str() {
+            return Err(OwnerError::BadRequest(
+                "goal does not belong to the specified project",
+            ));
+        }
+        let goal_status: String = goal_row
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        if matches!(goal_status.as_str(), "completed" | "cancelled") {
+            return Err(OwnerError::Conflict(
+                "cannot create tickets under a completed or cancelled goal",
+            ));
+        }
+
+        insert_ticket_in_tx(&mut tx, ticket)
+            .await
+            .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(())
     }
 
     async fn mutate_ticket(

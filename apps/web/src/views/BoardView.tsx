@@ -176,6 +176,13 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     useState<OwnerTicketSummary | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const blockPromptTicketRef = useRef<OwnerTicketSummary | null>(null);
+  const completePromptTicketRef = useRef<OwnerTicketSummary | null>(null);
+  const stopPromptTicketRef = useRef<OwnerTicketSummary | null>(null);
+  blockPromptTicketRef.current = blockPromptTicket;
+  completePromptTicketRef.current = completePromptTicket;
+  stopPromptTicketRef.current = stopPromptTicket;
+
   const selectedTicketId = initialSearch.ticket ?? null;
   const hasOpenModal = Boolean(
     blockPromptTicket || completePromptTicket || stopPromptTicket,
@@ -346,16 +353,29 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         pr_merged: vars.prMerged,
       }),
     onSuccess: (_updated, vars) => {
-      setActionError(null);
-      setBlockPromptTicket(null);
-      setCompletePromptTicket(null);
+      const openStageTicketId =
+        blockPromptTicketRef.current?.id ?? completePromptTicketRef.current?.id;
+      if (!openStageTicketId || openStageTicketId === vars.ticketId) {
+        setActionError(null);
+      }
+      setBlockPromptTicket((curr) =>
+        curr?.id === vars.ticketId ? null : curr,
+      );
+      setCompletePromptTicket((curr) =>
+        curr?.id === vars.ticketId ? null : curr,
+      );
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({
         queryKey: ["ticket-detail", vars.ticketId],
       });
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      const openStageTicketId =
+        blockPromptTicketRef.current?.id ?? completePromptTicketRef.current?.id;
+      if (openStageTicketId && openStageTicketId !== vars.ticketId) {
+        return;
+      }
       setActionError(
         err instanceof ApiError
           ? err.message
@@ -368,15 +388,20 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     mutationFn: (vars: { ticketId: string; reason: string }) =>
       api.stopTicket(vars.ticketId, { reason: vars.reason }),
     onSuccess: (_res, vars) => {
-      setActionError(null);
-      setStopPromptTicket(null);
+      const openStopTicketId = stopPromptTicketRef.current?.id;
+      if (!openStopTicketId || openStopTicketId === vars.ticketId) {
+        setActionError(null);
+      }
+      setStopPromptTicket((curr) => (curr?.id === vars.ticketId ? null : curr));
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      void queryClient.invalidateQueries({
-        queryKey: ["ticket-detail", vars.ticketId],
-      });
+      void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      const openStopTicketId = stopPromptTicketRef.current?.id;
+      if (openStopTicketId && openStopTicketId !== vars.ticketId) {
+        return;
+      }
       setActionError(
         err instanceof ApiError ? err.message : "Unable to stop ticket.",
       );
@@ -400,6 +425,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         },
       }),
     onSuccess: (created) => {
+      setActionError(null);
       setNewViewName("");
       setSavingViewOpen(false);
       setActiveViewId(created.id);
@@ -742,7 +768,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
           <span className="ticket-id">Views:</span>
           <button
             type="button"
-            className={`saved-view-pill${effectiveActiveViewId === null ? " active" : ""}`}
+            className={`saved-view-pill${effectiveActiveViewId === null && !hasActiveFilters ? " active" : ""}`}
             onClick={handleClearFilters}
           >
             All Org Tickets
@@ -832,8 +858,11 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                     setDragOverStage(col.id);
                   }
                 }}
-                onDragLeave={() => {
-                  if (dragOverStage === col.id) {
+                onDragLeave={(e) => {
+                  if (
+                    !e.currentTarget.contains(e.relatedTarget as Node | null) &&
+                    dragOverStage === col.id
+                  ) {
                     setDragOverStage(null);
                   }
                 }}
