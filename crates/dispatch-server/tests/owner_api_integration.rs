@@ -1274,3 +1274,80 @@ async fn council_review_regressions_atomic_patch_multi_pr_gates_goal_status_and_
         "high-severity goal stop must not be truncated behind medium-severity items"
     );
 }
+
+#[tokio::test]
+async fn blocker_metadata_rejected_for_non_blocked_transitions() {
+    let h = setup_harness().await;
+
+    let blocker_payload = json!({
+        "reason": "Unexpected blocker payload",
+        "owner": "owner",
+        "next_action": "Should be rejected"
+    });
+
+    // 1. POST /stage omitting target_stage (prior_stage restore) rejects blocker metadata with 400
+    //    and leaves the ticket blocked with its original blocker intact.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{}/stage", h.ticket_blocked),
+        Some(&h.owner_bearer),
+        Some(json!({ "blocker": blocker_payload })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, still_blocked) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/tickets/{}", h.ticket_blocked),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(still_blocked["ticket"]["stage"], "blocked");
+    assert_eq!(
+        still_blocked["ticket"]["blocker"]["reason"],
+        "Awaiting OIDC redirect approval"
+    );
+
+    // 2. POST /stage targeting a non-Blocked stage rejects blocker metadata with 400.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{}/stage", h.ticket_code),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "target_stage": "ready",
+            "blocker": blocker_payload
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. PATCH targeting a non-Blocked stage rejects blocker metadata with 400 and leaves stage intact.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/tickets/{}", h.ticket_code),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "stage": "ready",
+            "blocker": blocker_payload
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, unchanged) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/tickets/{}", h.ticket_code),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unchanged["ticket"]["stage"], "in_progress");
+}

@@ -1,5 +1,16 @@
-import { type DragEvent, type FormEvent, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type DragEvent,
+  type FormEvent,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
@@ -23,6 +34,7 @@ import {
   type BoardLayoutMode,
   type OwnerTicketSummary,
   type SavedViewItem,
+  type SavedViewListResponse,
   type TicketKind,
   type TicketStage,
 } from "../types";
@@ -70,6 +82,25 @@ function filtersToSearchParams(
   };
 }
 
+function savedViewMatches(
+  view: SavedViewItem,
+  filters: BoardFilterState,
+  layout: BoardLayoutMode,
+): boolean {
+  const viewBlockedOnly = Boolean(view.filters.blocked_only);
+  const viewStage = viewBlockedOnly ? "" : (view.filters.stage ?? "");
+  return (
+    view.layout === layout &&
+    (view.filters.project_id ?? "") === filters.projectId &&
+    (view.filters.goal_id ?? "") === filters.goalId &&
+    viewStage === filters.stage &&
+    (view.filters.agent_id ?? "") === filters.agentId &&
+    (view.filters.kind ?? "") === filters.kind &&
+    viewBlockedOnly === filters.blockedOnly &&
+    (view.filters.q ?? "").trim() === filters.q.trim()
+  );
+}
+
 export interface BoardViewProps {
   initialSearch: BoardSearchParams;
 }
@@ -87,6 +118,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   );
   const [layout, setLayout] = useState<BoardLayoutMode>("board");
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const [searchDraft, setSearchDraft] = useState(filters.q);
   const [savingViewOpen, setSavingViewOpen] = useState(false);
   const [newViewName, setNewViewName] = useState("");
   const [draggedTicketId, setDraggedTicketId] = useState<string | null>(null);
@@ -105,6 +137,28 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     blockPromptTicket || completePromptTicket || stopPromptTicket,
   );
 
+  useEffect(() => {
+    setSearchDraft(filters.q);
+  }, [filters.q, initialSearch]);
+
+  useEffect(() => {
+    if (searchDraft === filters.q) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setActiveViewId(null);
+      void navigate({
+        to: "/board",
+        search: filtersToSearchParams(
+          { ...filters, q: searchDraft },
+          initialSearch.ticket,
+        ),
+        replace: true,
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [searchDraft, filters, initialSearch.ticket, navigate]);
+
   function updateFilters(next: BoardFilterState) {
     setActiveViewId(null);
     void navigate({
@@ -118,6 +172,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     queryKey: ["dashboard"],
     queryFn: ({ signal }) => api.getDashboard(undefined, signal),
     staleTime: 15_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 
@@ -136,7 +192,10 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         },
         signal,
       ),
+    placeholderData: keepPreviousData,
     staleTime: 10_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 
@@ -212,13 +271,21 @@ export function BoardView({ initialSearch }: BoardViewProps) {
           agent_id: filters.agentId || undefined,
           kind: filters.kind || undefined,
           blocked_only: filters.blockedOnly,
-          q: filters.q.trim() || undefined,
+          q: searchDraft.trim() || undefined,
         },
       }),
     onSuccess: (created) => {
       setNewViewName("");
       setSavingViewOpen(false);
       setActiveViewId(created.id);
+      queryClient.setQueryData<SavedViewListResponse>(["saved-views"], (prev) =>
+        prev
+          ? {
+              ...prev,
+              views: [...prev.views.filter((v) => v.id !== created.id), created],
+            }
+          : { org_id: created.org_id, views: [created] },
+      );
       void queryClient.invalidateQueries({ queryKey: ["saved-views"] });
     },
     onError: (err) => {
@@ -249,6 +316,13 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   const goals = dashboardQuery.data?.active_goals ?? [];
   const agents = dashboardQuery.data?.agents ?? [];
   const savedViews = savedViewsQuery.data?.views ?? [];
+
+  const effectiveActiveViewId = useMemo(() => {
+    if (!activeViewId) return null;
+    const matched = savedViews.find((view) => view.id === activeViewId);
+    if (!matched) return null;
+    return savedViewMatches(matched, filters, layout) ? matched.id : null;
+  }, [activeViewId, savedViews, filters, layout]);
 
   function openTicketDetail(ticketId: string | null) {
     void navigate({
@@ -292,6 +366,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
       blockedOnly,
       q: view.filters.q ?? "",
     };
+    setSearchDraft(nextFilters.q);
     void navigate({
       to: "/board",
       search: filtersToSearchParams(nextFilters, initialSearch.ticket),
@@ -301,6 +376,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
   function handleClearFilters() {
     setActiveViewId(null);
+    setSearchDraft("");
     void navigate({
       to: "/board",
       search: initialSearch.ticket ? { ticket: initialSearch.ticket } : {},
@@ -342,7 +418,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     Boolean(filters.agentId) ||
     Boolean(filters.kind) ||
     filters.blockedOnly ||
-    Boolean(filters.q.trim());
+    Boolean(searchDraft.trim());
 
   return (
     <>
@@ -381,9 +457,13 @@ export function BoardView({ initialSearch }: BoardViewProps) {
       {ticketsQuery.isError ? (
         <div className="offline-banner" role="status">
           <span>
-            {ticketsQuery.error instanceof ApiError &&
-            ticketsQuery.error.status === 401
-              ? "Sign in as workspace owner to view and manage live tickets."
+            {ticketsQuery.error instanceof ApiError
+              ? ticketsQuery.error.status === 401
+                ? "Sign in as workspace owner to view and manage live tickets."
+                : ticketsQuery.error.status >= 400 &&
+                    ticketsQuery.error.status < 500
+                  ? ticketsQuery.error.message
+                  : `Unable to load tickets (${ticketsQuery.error.status}): ${ticketsQuery.error.message}`
               : "dispatch-server is unreachable — board is showing empty fallback columns."}
           </span>
           <button
@@ -511,10 +591,9 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               className="field-input"
               aria-label="Filter board text"
               placeholder="Filter cards..."
-              value={filters.q}
-              onChange={(e) =>
-                updateFilters({ ...filters, q: e.target.value })
-              }
+              maxLength={256}
+              value={searchDraft}
+              onChange={(e) => setSearchDraft(e.target.value)}
             />
           </div>
 
@@ -534,7 +613,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
           <span className="ticket-id">Views:</span>
           <button
             type="button"
-            className={`saved-view-pill${activeViewId === null ? " active" : ""}`}
+            className={`saved-view-pill${effectiveActiveViewId === null ? " active" : ""}`}
             onClick={handleClearFilters}
           >
             All Org Tickets
@@ -543,7 +622,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
           {savedViews.map((view) => (
             <span
               key={view.id}
-              className={`saved-view-pill${activeViewId === view.id ? " active" : ""}`}
+              className={`saved-view-pill${effectiveActiveViewId === view.id ? " active" : ""}`}
             >
               <button
                 type="button"

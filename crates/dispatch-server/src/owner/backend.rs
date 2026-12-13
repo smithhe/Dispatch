@@ -102,6 +102,11 @@ pub fn resolve_locked_workflow(
             verified,
             pr_merged,
         } => {
+            if target_stage.is_none() && blocker.is_some() {
+                return Err(OwnerError::BadRequest(
+                    "blocker metadata may only be supplied when targeting the blocked stage",
+                ));
+            }
             let resolved_target = match target_stage {
                 Some(stage) => *stage,
                 None => match existing.blocker() {
@@ -155,6 +160,11 @@ fn apply_stage_transition(
     pr_merged: bool,
     gates: &[ReviewGate],
 ) -> Result<TicketWorkflow, OwnerError> {
+    if target != TicketStage::Blocked && blocker.is_some() {
+        return Err(OwnerError::BadRequest(
+            "blocker metadata may only be supplied when targeting the blocked stage",
+        ));
+    }
     if existing.stage() == target {
         if target == TicketStage::Blocked && blocker.is_some() {
             return Err(OwnerError::Conflict(

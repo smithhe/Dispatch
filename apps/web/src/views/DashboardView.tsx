@@ -173,6 +173,8 @@ export function DashboardView() {
     queryKey: ["dashboard"],
     queryFn: ({ signal }) => api.getDashboard(undefined, signal),
     staleTime: 15_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 
@@ -359,6 +361,23 @@ export function DashboardView() {
               })
             )}
           </div>
+
+          {data.attention.items.length <
+          data.attention.total_attention_count ? (
+            <div className="toolbar-row">
+              <span className="view-subtitle">
+                Showing {data.attention.items.length} of{" "}
+                {data.attention.total_attention_count} attention items.
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => void navigate({ to: "/inbox" })}
+              >
+                Open Inbox
+              </button>
+            </div>
+          ) : null}
         </section>
 
         {/* Agent Pulse across 3 runtimes */}

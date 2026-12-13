@@ -576,65 +576,6 @@ impl WorkRepository {
         rows.iter().map(map_ticket_row).collect()
     }
 
-    /// Updates blocker metadata on a ticket that is already in `Blocked` stage while preserving
-    /// its recorded `blocker_prior_stage`.
-    pub async fn update_ticket_blocker(
-        &self,
-        org_id: &OrgId,
-        ticket_id: &TicketId,
-        reason: &str,
-        owner: &str,
-        next_action: &str,
-    ) -> Result<bool, DbError> {
-        let reason = reason.trim();
-        let owner = owner.trim();
-        let next_action = next_action.trim();
-        if reason.is_empty() || owner.is_empty() || next_action.is_empty() {
-            return Err(WorkflowError::IncompleteBlockerMetadata.into());
-        }
-        let mut tx = self.pool.begin().await?;
-        let row = sqlx::query(
-            r#"
-            SELECT stage
-            FROM tickets
-            WHERE org_id = $1 AND id = $2
-            FOR UPDATE
-            "#,
-        )
-        .bind(org_id.as_str())
-        .bind(ticket_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
-            return Ok(false);
-        };
-        let stage = ticket_stage_from_str(&row.try_get::<String, _>("stage")?)?;
-        if stage != TicketStage::Blocked {
-            return Err(WorkflowError::NotBlocked.into());
-        }
-        sqlx::query(
-            r#"
-            UPDATE tickets
-            SET
-                blocker_reason = $3,
-                blocker_owner = $4,
-                blocker_next_action = $5,
-                updated_at = NOW()
-            WHERE org_id = $1 AND id = $2
-            "#,
-        )
-        .bind(org_id.as_str())
-        .bind(ticket_id.as_str())
-        .bind(reason)
-        .bind(owner)
-        .bind(next_action)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_write_error)?;
-        tx.commit().await?;
-        Ok(true)
-    }
-
     pub async fn list_tickets_for_goal(
         &self,
         org_id: &OrgId,

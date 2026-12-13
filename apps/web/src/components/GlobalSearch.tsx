@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
+import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { formatRuntimeLabel, formatStageLabel } from "../lib/format";
 
@@ -77,6 +78,7 @@ export function GlobalSearch() {
           ref={inputRef}
           className="search-input"
           type="search"
+          maxLength={256}
           value={query}
           onFocus={() => setOpen(true)}
           onChange={(event) => {
@@ -103,8 +105,15 @@ export function GlobalSearch() {
           {searchQuery.isLoading ? (
             <div className="search-empty">Searching workspace...</div>
           ) : searchQuery.isError ? (
-            <div className="search-empty">
-              Search unavailable while disconnected or unauthenticated.
+            <div className="search-empty" role="alert">
+              {searchQuery.error instanceof ApiError
+                ? searchQuery.error.status === 401
+                  ? "Sign in as workspace owner to search the workspace."
+                  : searchQuery.error.status >= 400 &&
+                      searchQuery.error.status < 500
+                    ? searchQuery.error.message
+                    : `Search failed (${searchQuery.error.status}): ${searchQuery.error.message}`
+                : "Search unavailable while dispatch-server is unreachable."}
             </div>
           ) : !hasResults ? (
             <div className="search-empty">

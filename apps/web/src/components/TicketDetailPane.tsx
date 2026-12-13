@@ -14,6 +14,7 @@ import {
   type OwnerAgentSummary,
   type OwnerTicketSummary,
   type TicketStage,
+  type UpdateTicketRequest,
 } from "../types";
 
 export interface TicketDetailPaneProps {
@@ -50,11 +51,16 @@ export function TicketDetailPane({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const loadedTicketIdRef = useRef<string | null>(null);
+  const activeTicketIdRef = useRef<string | null>(ticketId);
+  const editRevisionRef = useRef(0);
+  activeTicketIdRef.current = ticketId;
 
   const detailQuery = useQuery({
     queryKey: ["ticket-detail", ticketId],
     queryFn: ({ signal }) => api.getTicketDetail(ticketId ?? "", undefined, signal),
     enabled: Boolean(ticketId),
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 
@@ -64,21 +70,29 @@ export function TicketDetailPane({
   useEffect(() => {
     if (!ticketId) {
       loadedTicketIdRef.current = null;
+      editRevisionRef.current += 1;
       setIsDirty(false);
       setSaveMessage(null);
       setSaveError(null);
       return;
     }
-    if (!ticket) return;
-    if (loadedTicketIdRef.current !== ticket.id) {
+    if (loadedTicketIdRef.current !== ticketId) {
+      if (!ticket || ticket.id !== ticketId) {
+        editRevisionRef.current += 1;
+        setIsDirty(false);
+        setSaveMessage(null);
+        setSaveError(null);
+        return;
+      }
       loadedTicketIdRef.current = ticket.id;
+      editRevisionRef.current += 1;
       setTitleDraft(ticket.title);
       setDescDraft(ticket.description);
       setAgentDraft(ticket.assigned_agent_id ?? "");
       setIsDirty(false);
       setSaveMessage(null);
       setSaveError(null);
-    } else if (!isDirty) {
+    } else if (ticket && ticket.id === ticketId && !isDirty) {
       setTitleDraft(ticket.title);
       setDescDraft(ticket.description);
       setAgentDraft(ticket.assigned_agent_id ?? "");
@@ -95,28 +109,34 @@ export function TicketDetailPane({
   }, [ticketId, modalOpen, onClose]);
 
   const patchMutation = useMutation({
-    mutationFn: () => {
-      if (!ticket) throw new Error("No ticket loaded");
-      const clearAssigned =
-        !agentDraft && Boolean(ticket.assigned_agent_id);
-      return api.updateTicket(ticket.id, {
-        title: titleDraft.trim(),
-        description: descDraft,
-        assigned_agent_id: agentDraft || undefined,
-        clear_assigned_agent: clearAssigned,
-      });
-    },
-    onSuccess: () => {
-      setIsDirty(false);
-      setSaveError(null);
-      setSaveMessage("Saved changes.");
+    mutationFn: (vars: {
+      ticketId: string;
+      body: UpdateTicketRequest;
+      editRevision: number;
+    }) => api.updateTicket(vars.ticketId, vars.body),
+    onSuccess: (_updated, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({
-        queryKey: ["ticket-detail", ticketId],
+        queryKey: ["ticket-detail", vars.ticketId],
       });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+
+      if (activeTicketIdRef.current !== vars.ticketId) {
+        return;
+      }
+      if (editRevisionRef.current === vars.editRevision) {
+        setIsDirty(false);
+        setSaveError(null);
+        setSaveMessage("Saved changes.");
+      } else {
+        setSaveError(null);
+        setSaveMessage("Saved previous changes — unsaved edits remain.");
+      }
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      if (activeTicketIdRef.current !== vars.ticketId) {
+        return;
+      }
       setSaveMessage(null);
       setSaveError(
         err instanceof ApiError ? err.message : "Failed to update ticket.",
@@ -130,11 +150,24 @@ export function TicketDetailPane({
 
   function handleSave(event: FormEvent) {
     event.preventDefault();
+    if (!ticket || ticket.id !== ticketId) {
+      return;
+    }
     if (!titleDraft.trim()) {
       setSaveError("Title must not be empty.");
       return;
     }
-    patchMutation.mutate();
+    const clearAssigned = !agentDraft && Boolean(ticket.assigned_agent_id);
+    patchMutation.mutate({
+      ticketId: ticket.id,
+      editRevision: editRevisionRef.current,
+      body: {
+        title: titleDraft.trim(),
+        description: descDraft,
+        assigned_agent_id: agentDraft || undefined,
+        clear_assigned_agent: clearAssigned,
+      },
+    });
   }
 
   return (
@@ -299,9 +332,11 @@ export function TicketDetailPane({
                     type="text"
                     value={titleDraft}
                     onChange={(e) => {
+                      editRevisionRef.current += 1;
                       setTitleDraft(e.target.value);
                       setIsDirty(true);
                       setSaveMessage(null);
+                      setSaveError(null);
                     }}
                   />
                 </div>
@@ -313,9 +348,11 @@ export function TicketDetailPane({
                     className="field-textarea"
                     value={descDraft}
                     onChange={(e) => {
+                      editRevisionRef.current += 1;
                       setDescDraft(e.target.value);
                       setIsDirty(true);
                       setSaveMessage(null);
+                      setSaveError(null);
                     }}
                   />
                 </div>
@@ -345,9 +382,11 @@ export function TicketDetailPane({
                       className="field-select"
                       value={agentDraft}
                       onChange={(e) => {
+                        editRevisionRef.current += 1;
                         setAgentDraft(e.target.value);
                         setIsDirty(true);
                         setSaveMessage(null);
+                        setSaveError(null);
                       }}
                     >
                       <option value="">Unassigned</option>
@@ -367,9 +406,15 @@ export function TicketDetailPane({
                   <button
                     type="submit"
                     className="btn btn-sm btn-primary"
-                    disabled={patchMutation.isPending}
+                    disabled={
+                      patchMutation.isPending &&
+                      patchMutation.variables?.ticketId === ticket.id
+                    }
                   >
-                    {patchMutation.isPending ? "Saving..." : "Save Changes"}
+                    {patchMutation.isPending &&
+                    patchMutation.variables?.ticketId === ticket.id
+                      ? "Saving..."
+                      : "Save Changes"}
                   </button>
                 </div>
               </form>

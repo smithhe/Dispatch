@@ -431,6 +431,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       within(attention).getByText("Verify OIDC callback origins"),
     ).toBeInTheDocument();
+    expect(
+      within(attention).getByText("Showing 1 of 2 attention items."),
+    ).toBeInTheDocument();
 
     const pulse = screen.getByRole("region", { name: "Agent Pulse" });
     expect(within(pulse).getByText("Codex")).toBeInTheDocument();
@@ -690,5 +693,138 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await waitFor(() => {
       expect(within(donePane).getByLabelText("Stage")).toBeDisabled();
     });
+  });
+
+  it("prevents TicketDetailPane in-flight PATCH races, reconciles active saved views, and surfaces 4xx messages in Board and GlobalSearch", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const { ApiError } = await import("./api/client");
+
+    // Controlled deferred promises for PATCH race testing
+    let resolveFirstSave!: (ticket: OwnerTicketSummary) => void;
+    let rejectSecondSave!: (err: unknown) => void;
+    let patchCount = 0;
+
+    vi.mocked(client.updateTicket).mockImplementation(() => {
+      patchCount += 1;
+      if (patchCount === 1) {
+        return new Promise<OwnerTicketSummary>((resolve) => {
+          resolveFirstSave = resolve;
+        });
+      }
+      return new Promise<OwnerTicketSummary>((_resolve, reject) => {
+        rejectSecondSave = reject;
+      });
+    });
+
+    const history = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+    render(<App apiClient={client} history={history} />);
+
+    // 1. Concurrent typing during an in-flight PATCH is preserved
+    const detailPane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    const titleInput = await within(detailPane).findByLabelText("Title");
+    await waitFor(() => {
+      expect(titleInput).toHaveValue("Build owner workspace API");
+    });
+
+    await user.clear(titleInput);
+    await user.type(titleInput, "Draft A1");
+    await user.click(
+      within(detailPane).getByRole("button", { name: "Save Changes" }),
+    );
+    await waitFor(() => {
+      expect(client.updateTicket).toHaveBeenCalledTimes(1);
+    });
+
+    // Type additional edits while first PATCH is still pending
+    await user.type(titleInput, " + more");
+    const firstDetail = await client.getTicketDetail("tkt_active_1");
+    resolveFirstSave({ ...firstDetail.ticket, title: "Draft A1" });
+
+    expect(
+      await within(detailPane).findByText(
+        "Saved previous changes — unsaved edits remain.",
+      ),
+    ).toBeInTheDocument();
+    expect(titleInput).toHaveValue("Draft A1 + more");
+
+    // 2. Switching tickets while a PATCH is in flight does not leak error state onto the new ticket
+    await user.click(
+      within(detailPane).getByRole("button", { name: "Save Changes" }),
+    );
+    await waitFor(() => {
+      expect(client.updateTicket).toHaveBeenCalledTimes(2);
+    });
+
+    // Close detail pane and open tkt_blocked_1 while tkt_active_1's PATCH is still pending
+    await user.click(within(detailPane).getByRole("button", { name: "Close" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Verify OIDC callback origins" }),
+    );
+    const secondPane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    const secondTitleInput = await within(secondPane).findByLabelText("Title");
+    await waitFor(() => {
+      expect(secondTitleInput).toHaveValue("Verify OIDC callback origins");
+    });
+
+    // Reject the in-flight PATCH for tkt_active_1; tkt_blocked_1 must NOT show the error
+    rejectSecondSave(new ApiError(500, "internal_error", "Stale ticket save failed"));
+    await waitFor(() => {
+      expect(
+        within(secondPane).queryByText("Stale ticket save failed"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(secondPane).getByRole("button", { name: "Save Changes" }),
+    ).toBeEnabled();
+
+    await user.click(within(secondPane).getByRole("button", { name: "Close" }));
+
+    // 3. Saved view highlight clears when external navigation resets filters
+    const savedViewBtn = await screen.findByRole("button", {
+      name: "Blocked Triage",
+    });
+    await user.click(savedViewBtn);
+    await waitFor(() => {
+      expect(savedViewBtn.closest(".saved-view-pill")).toHaveClass("active");
+    });
+
+    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+    await user.click(within(nav).getByRole("link", { name: "Board" }));
+    await waitFor(() => {
+      expect(savedViewBtn.closest(".saved-view-pill")).not.toHaveClass("active");
+    });
+
+    // 4. GlobalSearch displays 4xx ApiError validation message instead of offline copy
+    vi.mocked(client.searchWorkspace).mockRejectedValueOnce(
+      new ApiError(
+        400,
+        "invalid_request",
+        "search query must not exceed 256 bytes",
+      ),
+    );
+    const globalSearchInput = screen.getByLabelText("Global search");
+    expect(globalSearchInput).toHaveAttribute("maxlength", "256");
+    await user.type(globalSearchInput, "test");
+    expect(
+      await screen.findByText("search query must not exceed 256 bytes"),
+    ).toBeInTheDocument();
+
+    // 5. BoardView displays 4xx ApiError validation message instead of unreachable copy
+    vi.mocked(client.listTickets).mockRejectedValueOnce(
+      new ApiError(400, "invalid_request", "invalid board filter query"),
+    );
+    const boardFilterInput = screen.getByLabelText("Filter board text");
+    expect(boardFilterInput).toHaveAttribute("maxlength", "256");
+    await user.type(boardFilterInput, "bad");
+    expect(
+      await screen.findByText("invalid board filter query"),
+    ).toBeInTheDocument();
   });
 });
