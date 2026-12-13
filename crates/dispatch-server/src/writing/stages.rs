@@ -98,6 +98,12 @@ impl WritingStage {
                 reason: "stage name must be between 1 and 64 characters".to_string(),
             });
         }
+        if name == "." || name == ".." {
+            return Err(WritingError::InvalidConfig {
+                field: "stages.name",
+                reason: format!("stage name `{name}` must not be a relative path segment"),
+            });
+        }
         if !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -584,6 +590,16 @@ mod tests {
             extract_skill_markdown_body(plain_md),
             "# Plain Skill\n\nKeep code blocks intact."
         );
+    }
+
+    #[test]
+    fn stage_metadata_rejects_dot_and_dotdot_names() {
+        for bad in [".", ".."] {
+            let err = WritingStage::from_inline(bad, "Trim prose.")
+                .validate_metadata()
+                .expect_err("must reject relative path segment stage name");
+            assert!(err.to_string().contains("relative path segment"));
+        }
     }
 
     #[test]

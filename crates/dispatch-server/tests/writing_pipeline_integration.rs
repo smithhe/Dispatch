@@ -928,11 +928,17 @@ async fn acp_writing_harness_executes_stdio_protocol_rejects_permissions_and_str
     let script_path = dir.path().join("mock_acp_writer.sh");
     let log_path = dir.path().join("acp_trace.log");
 
+    // Confirm the parent test environment actually defines CARGO_MANIFEST_DIR and CARGO_PKG_NAME
+    // so the child unset assertions below are non-vacuous.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+
     let script = format!(
         r#"#!/bin/sh
 set -eu
 LOG="{log}"
-printf 'ENV_SECRET=%s\n' "${{DISPATCH_WORKER_TOKEN:-unset}}" >> "$LOG"
+printf 'CARGO_MANIFEST_DIR=%s\n' "${{CARGO_MANIFEST_DIR:-unset}}" >> "$LOG"
+printf 'CARGO_PKG_NAME=%s\n' "${{CARGO_PKG_NAME:-unset}}" >> "$LOG"
 while IFS= read -r line; do
   printf 'IN:%s\n' "$line" >> "$LOG"
   case "$line" in
@@ -1003,7 +1009,14 @@ done
     }
 
     let trace = std::fs::read_to_string(&log_path).expect("read trace log");
-    assert!(trace.contains("ENV_SECRET=unset"));
+    assert!(
+        trace.contains("CARGO_MANIFEST_DIR=unset"),
+        "expected CARGO_MANIFEST_DIR to be stripped: {trace}"
+    );
+    assert!(
+        trace.contains("CARGO_PKG_NAME=unset"),
+        "expected CARGO_PKG_NAME to be stripped: {trace}"
+    );
     assert!(trace.contains(r#""method":"initialize""#));
     assert!(trace.contains(r#""mcpServers":[]"#));
     assert!(trace.contains(r#""optionId":"deny_1""#));
@@ -1596,7 +1609,10 @@ async fn fail_open_sanitizes_invalid_fallback_tag_and_env_startup_helper_wires_p
 
     let mut broken_enabled_env = HashMap::new();
     broken_enabled_env.insert("DISPATCH_WRITING_ENABLED".into(), "true".into());
-    broken_enabled_env.insert("DISPATCH_WRITING_MAX_RETRIES".into(), "999".into());
+    broken_enabled_env.insert(
+        "DISPATCH_WRITING_MAX_RETRIES".into(),
+        "ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8".into(),
+    );
     let fail_open_wired =
         init_writing_pipeline_from_map(&broken_enabled_env).expect("fail-open pipeline on bad env");
     let res = fail_open_wired
@@ -1605,8 +1621,20 @@ async fn fail_open_sanitizes_invalid_fallback_tag_and_env_startup_helper_wires_p
             AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard),
         ))
         .await;
-    assert!(res.is_fallback());
-    assert!(res.text().ends_with("[unrefined]"));
+    match res {
+        PipelineOutcome::FallbackApplied { text, reason, .. } => {
+            assert!(text.ends_with("[unrefined]"));
+            assert!(
+                reason.contains("DISPATCH_WRITING_MAX_RETRIES"),
+                "expected preserved init error reason, got: {reason}"
+            );
+            assert!(
+                !reason.contains("ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"),
+                "expected secret in startup error to be redacted: {reason}"
+            );
+        }
+        other => panic!("expected FallbackApplied with init error, got {other:?}"),
+    }
 
     // 3. Passing `max_concurrent_stages: usize::MAX` into `from_config_fail_open` MUST clamp
     //    safely instead of panicking in `tokio::sync::Semaphore::new`.
@@ -2036,4 +2064,234 @@ done
         PipelineOutcome::Refined { text, .. } => assert_eq!(text, "Recovered ENG-910."),
         other => panic!("expected Refined after permit release, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn ask_question_persists_card_on_caller_disconnect_and_redacts_explicit_title() {
+    let backend = Arc::new(InMemoryWorkerBackend::new());
+    let org_id = OrgId::new("org_disc").unwrap();
+    let team_id = TeamId::new("team_disc").unwrap();
+    let project_id = ProjectId::new("proj_disc").unwrap();
+    let goal_id = GoalId::new("goal_disc").unwrap();
+    let ticket_id = TicketId::new("tkt_disc01").unwrap();
+    let worker_id = AgentId::new("agt_disc01").unwrap();
+    let exec_id = ExecutionId::new("exec_disc01").unwrap();
+
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Disc Org", "disc").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Eng", "ENG").unwrap())
+        .await
+        .unwrap();
+    let worker = Agent::new(
+        worker_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "Worker",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_permissions([ActionType::ReadRepo]);
+    backend.seed_agent(worker).await.unwrap();
+
+    let repo = RepoIdentifier::parse("example-org/disc-demo").unwrap();
+    let scope = PolicyScope::new(
+        [repo],
+        [TargetEnvironment::development()],
+        [ActionType::ReadRepo],
+    )
+    .unwrap();
+    let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
+    backend.seed_project_policy(project_policy.clone()).await;
+
+    let now = Utc::now();
+    backend
+        .seed_goal(GoalRecord {
+            id: goal_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            title: "Goal".to_string(),
+            description: "Desc".to_string(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope.clone()).unwrap();
+    backend.seed_goal_scope(goal_scope.clone()).await;
+    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope).unwrap();
+    backend.seed_subtask_scope(subtask_scope).await;
+    backend
+        .seed_ticket(TicketRecord {
+            id: ticket_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            goal_id: goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(worker_id.clone()),
+            linear_issue_id: None,
+            title: "Ticket".to_string(),
+            description: "Desc".to_string(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    backend
+        .seed_execution(
+            ExecutionRecord::from_persisted(
+                exec_id.clone(),
+                org_id.clone(),
+                goal_id.clone(),
+                ticket_id.clone(),
+                Vec::new(),
+                worker_id.clone(),
+                None,
+                ExecutionOutcome::Running,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            now,
+        )
+        .await;
+
+    let gh_secret = "ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8";
+    let custom_secret = "custom-title-secret-424242";
+
+    let harness = Arc::new(
+        MockWritingHarness::new(|req| {
+            Ok(StageRefineResponse {
+                refined_text: req.input_text.replace("basically ", ""),
+                model: None,
+            })
+        })
+        .with_delay(Duration::from_millis(160)),
+    );
+    let mut cfg = build_three_stage_config();
+    cfg.stages = vec![WritingStage::from_inline("unslop", "Tighten.")];
+    let pipeline = Arc::new(
+        WritingPipeline::new(cfg, harness)
+            .expect("pipeline")
+            .with_extra_secrets([custom_secret]),
+    );
+    let svc = WorkerService::new(backend.clone(), None).with_writing_pipeline(pipeline);
+    let principal = WorkerPrincipal {
+        token_id: CredentialId::new("tok_disc").unwrap(),
+        org_id: org_id.clone(),
+        agent_id: worker_id.clone(),
+        label: Some("worker".to_string()),
+        expires_at: now + ChronoDuration::hours(1),
+    };
+
+    // Start `ask_question` and drop the caller future mid-refinement (simulating an HTTP client
+    // disconnect or timeout while the writing pipeline is still running).
+    let svc_clone = svc.clone();
+    let principal_clone = principal.clone();
+    let ticket_clone = ticket_id.clone();
+    let handle = tokio::spawn(async move {
+        svc_clone
+            .ask_question(
+                &principal_clone,
+                &ticket_clone,
+                WorkerAskQuestionRequest {
+                    title: Some(format!("Rotate {gh_secret} and {custom_secret}")),
+                    question: "We basically need urgent approval on ENG-950.".to_string(),
+                    options: vec!["Approve".to_string()],
+                    execution_id: Some(exec_id),
+                },
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    handle.abort();
+    let _ = handle.await;
+
+    // Wait for the detached persistence task to complete and assert the card + question survived
+    // the caller disconnect AND that explicit title secrets were redacted.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let qs = backend
+            .list_pending_questions_for_ticket(&org_id, &ticket_id)
+            .await
+            .expect("list questions");
+        if !qs.is_empty() {
+            assert_eq!(qs.len(), 1);
+            assert_eq!(qs[0].question, "We need urgent approval on ENG-950.");
+            let cards = backend.decision_cards(&org_id).await;
+            assert_eq!(cards.len(), 1);
+            assert!(!cards[0].title().contains(gh_secret));
+            assert!(!cards[0].title().contains(custom_secret));
+            assert!(cards[0].title().contains("[REDACTED]"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached ask_question persistence did not complete after caller disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn semaphore_wait_counts_against_per_stage_timeout() {
+    let harness = Arc::new(
+        MockWritingHarness::new(|req| {
+            Ok(StageRefineResponse {
+                refined_text: req.input_text.clone(),
+                model: None,
+            })
+        })
+        .with_delay(Duration::from_millis(140)),
+    );
+
+    let mut cfg = build_three_stage_config();
+    cfg.stages = vec![WritingStage::from_inline("unslop", "Tighten.")];
+    cfg.max_concurrent_stages = 1;
+    cfg.per_stage_timeout = Duration::from_millis(200);
+    cfg.total_timeout = Duration::from_secs(2);
+    cfg.max_retries = 0;
+
+    let pipeline = Arc::new(WritingPipeline::new(cfg, harness).expect("pipeline"));
+
+    let p1 = Arc::clone(&pipeline);
+    let first = tokio::spawn(async move {
+        p1.process(WritingRequest::new(
+            "First holds permit.",
+            AudienceScope::HumanFacing(HumanChannel::OwnerNotification),
+        ))
+        .await
+    });
+
+    // Wait briefly so `first` holds the sole permit for ~140ms.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Second waits ~120ms for the permit, leaving only ~80ms of its 200ms `per_stage_timeout`
+    // budget (so the 140ms harness call must time out rather than getting a fresh 200ms).
+    let started = Instant::now();
+    let second = pipeline
+        .process(WritingRequest::new(
+            "Second under contention.",
+            AudienceScope::HumanFacing(HumanChannel::OwnerNotification),
+        ))
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        second.is_fallback(),
+        "expected per_stage_timeout to include semaphore wait time, got {second:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(245),
+        "per_stage_timeout stretched beyond 200ms budget: {elapsed:?}"
+    );
+
+    assert!(first.await.expect("join first").is_refined());
 }

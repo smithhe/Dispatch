@@ -308,7 +308,7 @@ fn max_safe_output_bytes(
 }
 
 fn contains_refusal_phrase(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let lower = text.replace('\u{2019}', "'").to_ascii_lowercase();
     REFUSAL_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
@@ -577,9 +577,17 @@ mod tests {
             Err(OutputValidationError::CodeBlockMangled)
         );
 
-        // Refusal rejected.
+        // Refusal rejected (both straight and curly apostrophes).
         assert_eq!(
             snap.validate_output("I'm sorry, I can't assist with that.", 32 * 1024, None),
+            Err(OutputValidationError::RefusalDetected)
+        );
+        assert_eq!(
+            snap.validate_output(
+                "I\u{2019}m sorry, I can\u{2019}t assist with that.",
+                32 * 1024,
+                None
+            ),
             Err(OutputValidationError::RefusalDetected)
         );
 

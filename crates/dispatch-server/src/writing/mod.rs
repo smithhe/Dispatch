@@ -33,6 +33,10 @@
 //! DISPATCH_WRITING_FALLBACK_TAG=[unrefined]
 //! DISPATCH_WRITING_ACP_BIN=agy
 //! DISPATCH_WRITING_ACP_ARGS=acp,--stdio
+//! # Optional: set to true when the local ACP CLI stores auth credentials under HOME/XDG_CONFIG_HOME.
+//! # Security trade-off: defaults to false (isolated 0700 temp HOME/XDG dirs); enabling exposes
+//! # host user-home config to the writing subprocess.
+//! # DISPATCH_WRITING_ACP_INHERIT_HOME=true
 //! ```
 //!
 //! Append `?` to a stage name (for example `owner-voice?=...`) to mark that stage as optional
@@ -67,8 +71,8 @@ pub use config::{
     DEFAULT_MAX_CONCURRENT_STAGES, DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_RETRIES,
     DEFAULT_MAX_SKILL_FILE_BYTES, DEFAULT_PER_STAGE_TIMEOUT, DEFAULT_RETRY_BACKOFF,
     DEFAULT_STAGE_NAMES, DEFAULT_TOTAL_TIMEOUT, MAX_ACP_CANCEL_GRACE, MAX_ACP_HANDSHAKE_TIMEOUT,
-    MAX_CONCURRENT_STAGES, MAX_PER_STAGE_TIMEOUT, MAX_RETRY_BACKOFF, MAX_TOTAL_TIMEOUT,
-    WritingPipelineConfig,
+    MAX_CONCURRENT_STAGES, MAX_PER_STAGE_TIMEOUT, MAX_RETRY_BACKOFF, MAX_SKILL_FILE_BYTES,
+    MAX_TOTAL_TIMEOUT, WritingPipelineConfig,
 };
 pub use harness::{
     AcpWritingHarness, MockWritingHarness, NoopWritingHarness, StageRefineRequest,

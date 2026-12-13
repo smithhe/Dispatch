@@ -34,7 +34,7 @@ use utoipa::ToSchema;
 use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 use crate::owner::{InMemoryOwnerBackend, OwnerBackend, OwnerService, PostgresOwnerBackend};
-use crate::storage::ArtifactStore;
+use crate::storage::{ArtifactStore, Redactor};
 use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
 use crate::writing::{AcpWritingHarness, WritingPipeline, WritingPipelineConfig};
 
@@ -74,8 +74,14 @@ pub fn init_writing_pipeline_from_map(
                     )
                 })
                 .unwrap_or(false);
+            let raw_err = err.to_string();
+            let redaction = Redactor::new().redact_str(&raw_err);
+            let sanitized_err = redaction
+                .redacted_str()
+                .map(str::to_string)
+                .unwrap_or_else(|_| "[redaction unavailable]".to_string());
             tracing::warn!(
-                error = %err,
+                error = %sanitized_err,
                 enabled_requested,
                 "failed to load DISPATCH_WRITING_* configuration"
             );
@@ -85,7 +91,10 @@ pub fn init_writing_pipeline_from_map(
                     fallback_cfg.fallback_tag = raw_tag.clone();
                 }
                 fallback_cfg.fallback_tag = fallback_cfg.sanitized_fallback_tag();
-                Some(Arc::new(WritingPipeline::unconfigured(fallback_cfg)))
+                Some(Arc::new(WritingPipeline::from_init_error(
+                    fallback_cfg,
+                    sanitized_err,
+                )))
             } else {
                 None
             }

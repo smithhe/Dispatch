@@ -37,8 +37,8 @@ pub const DEFAULT_FALLBACK_TAG: &str = "[unrefined]";
 pub const DEFAULT_ACP_BINARY: &str = "agy";
 /// Default CLI arguments passed to the ACP binary.
 pub const DEFAULT_ACP_ARGS: &[&str] = &["acp", "--stdio"];
-/// Default timeout for ACP `initialize` + `session/new` handshake.
-pub const DEFAULT_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default timeout for ACP `initialize` + `session/new` handshake (10 seconds for cold CLI startup).
+pub const DEFAULT_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default grace window after sending ACP `session/cancel` before process-group termination.
 pub const DEFAULT_ACP_CANCEL_GRACE: Duration = Duration::from_millis(200);
 
@@ -57,6 +57,8 @@ pub const MAX_ACP_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const MAX_ALLOWED_RETRIES: usize = 5;
 /// Hard upper ceiling on `max_input_bytes` (256 KiB).
 const MAX_ALLOWED_INPUT_BYTES: usize = 256 * 1024;
+/// Hard upper ceiling on `max_skill_file_bytes` (1 MiB).
+pub const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
 /// Hard upper ceiling on `max_concurrent_stages`.
 pub const MAX_CONCURRENT_STAGES: usize = 64;
 
@@ -341,10 +343,10 @@ impl WritingPipelineConfig {
     /// Validates all numeric bounds, timeouts, fallback tag, ACP config, root confinement, and
     /// stage metadata.
     pub fn validate(&self) -> Result<(), WritingError> {
-        if self.max_skill_file_bytes == 0 {
+        if self.max_skill_file_bytes == 0 || self.max_skill_file_bytes > MAX_SKILL_FILE_BYTES {
             return Err(WritingError::InvalidConfig {
                 field: "max_skill_file_bytes",
-                reason: "must be greater than zero".to_string(),
+                reason: format!("must be between 1 and {MAX_SKILL_FILE_BYTES} bytes"),
             });
         }
         if self.per_stage_timeout.is_zero() || self.per_stage_timeout > MAX_PER_STAGE_TIMEOUT {
@@ -636,5 +638,13 @@ mod tests {
             ..WritingPipelineConfig::default()
         };
         assert!(cfg5.validate().is_err());
+
+        let cfg6 = WritingPipelineConfig {
+            max_skill_file_bytes: MAX_SKILL_FILE_BYTES + 1,
+            ..WritingPipelineConfig::default()
+        };
+        assert!(cfg6.validate().is_err());
+
+        assert_eq!(DEFAULT_ACP_HANDSHAKE_TIMEOUT, Duration::from_secs(10));
     }
 }

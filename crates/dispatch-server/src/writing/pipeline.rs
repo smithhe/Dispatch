@@ -274,10 +274,41 @@ impl WritingPipeline {
         }
     }
 
+    /// Constructs a fail-open pipeline that preserves a sanitized initialization error reason
+    /// (rather than masking it as unconfigured or empty stages).
+    pub fn from_init_error(
+        mut config: WritingPipelineConfig,
+        init_error: impl Into<String>,
+    ) -> Self {
+        let sanitized = sanitize_with_redactor(&Redactor::new(), &init_error.into());
+        config.fallback_tag = config.sanitized_fallback_tag();
+        config.max_concurrent_stages = config.max_concurrent_stages.clamp(1, MAX_CONCURRENT_STAGES);
+        let permits = config.max_concurrent_stages;
+        Self {
+            config,
+            stages: Arc::new(Vec::new()),
+            harness: Arc::new(NoopWritingHarness::unconfigured()),
+            concurrency_limiter: Arc::new(Semaphore::new(permits)),
+            extra_secrets: Vec::new(),
+            init_error: Some(sanitized),
+        }
+    }
+
     /// Constructs an unconfigured pipeline that always fails open with the configured fallback tag
     /// on human-facing messages and returns `Exempt` on `AgentOnly` messages.
     pub fn unconfigured(config: WritingPipelineConfig) -> Self {
         Self::from_config_fail_open(config, Arc::new(NoopWritingHarness::unconfigured()))
+    }
+
+    /// Redacts secrets from auxiliary human-facing fields (such as explicit Decision Inbox card
+    /// titles) using both built-in detectors and any pipeline-wide extra secrets.
+    pub fn redact_text(&self, input: &str) -> String {
+        let redactor = self.build_redactor(&[]);
+        let redaction = redactor.redact_str(input);
+        redaction
+            .redacted_str()
+            .map(str::to_string)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&redaction.redacted_bytes).into_owned())
     }
 
     /// Registers pipeline-wide extra secrets that are always scrubbed before calling any harness.
@@ -407,6 +438,12 @@ impl WritingPipeline {
 
                 attempts += 1;
                 let attempt_timeout = self.config.per_stage_timeout.min(remaining);
+                // Capture the per-attempt deadline BEFORE waiting on the semaphore so semaphore
+                // contention cannot nearly double `per_stage_timeout`.
+                let attempt_deadline = Instant::now()
+                    .checked_add(attempt_timeout)
+                    .unwrap_or(deadline)
+                    .min(deadline);
 
                 // Gate harness execution behind a bounded `OwnedSemaphorePermit` whose lifetime is
                 // bound to the completion of the harness + teardown task so timed-out requests
@@ -434,16 +471,15 @@ impl WritingPipeline {
                     }
                 };
 
-                let remaining_after_permit = deadline.saturating_duration_since(Instant::now());
-                if remaining_after_permit.is_zero() {
+                let exec_timeout = attempt_deadline.saturating_duration_since(Instant::now());
+                if exec_timeout.is_zero() {
                     drop(permit);
                     last_error = Some(format!(
-                        "total writing pipeline timeout ({effective_total_timeout:?}) exhausted waiting for stage `{}` permit",
+                        "stage `{}` timed out waiting for concurrency permit",
                         stage.name
                     ));
                     break;
                 }
-                let exec_timeout = self.config.per_stage_timeout.min(remaining_after_permit);
                 let cancel_flag = Arc::new(AtomicBool::new(false));
 
                 let stage_req = StageRefineRequest {
