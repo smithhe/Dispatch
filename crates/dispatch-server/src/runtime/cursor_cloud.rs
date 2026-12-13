@@ -716,9 +716,9 @@ pub fn normalize_cursor_repository(raw: Option<&str>) -> Result<String, RuntimeE
                 .to_string(),
         });
     }
-    if trimmed.contains('@') {
+    if trimmed.contains('@') || trimmed.contains('\\') {
         return Err(RuntimeError::InvalidRequest {
-            reason: "cursor_cloud repository must not contain `@`".to_string(),
+            reason: "cursor_cloud repository must not contain `@` or `\\`".to_string(),
         });
     }
 
@@ -833,6 +833,8 @@ mod tests {
             "https://user:pass@github.com/example-org/sample-repo",
             "https://github.com/example-org/sample-repo/../other",
             "https://github.com/example-org/%2e%2e/other",
+            "https://github.com/example-org\\sample-repo",
+            "https://github.com/example-org/sample-repo\\..\\other",
             "http://github.com/example-org/sample-repo",
             "https://github.com/only-owner",
         ] {

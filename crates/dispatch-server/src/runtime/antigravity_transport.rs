@@ -267,6 +267,21 @@ impl PromptTurnOutcome {
             Self::Failed { reason } => ProcessProbeState::ExitedFailure { reason },
         }
     }
+
+    /// Normalizes an ACP prompt outcome observed after graceful cancellation was requested:
+    /// natural in-flight `Completed` (`end_turn`) is preserved, while `Cancelled` and
+    /// cancel-induced `Failed` outcomes normalize to `Cancelled`.
+    fn normalize_after_cancel(self, fallback_reason: impl Into<String>) -> Self {
+        match self {
+            completed @ Self::Completed { .. } => completed,
+            Self::Cancelled { reason } => Self::Cancelled {
+                reason: reason.or_else(|| Some(fallback_reason.into())),
+            },
+            Self::Failed { .. } => Self::Cancelled {
+                reason: Some(fallback_reason.into()),
+            },
+        }
+    }
 }
 
 /// Persisted OS process-group anchor written to `state_dir` (when configured) so a restarted
@@ -1696,17 +1711,14 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             .clone();
                         if let Some(raw_outcome) = maybe_outcome {
                             // If graceful cancellation was already requested before this prompt
-                            // response arrived (e.g., an ACP server replied to `session/cancel`
-                            // with a JSON-RPC error on `session/prompt` prior to exiting), classify
-                            // it as `Cancelled` so `cancel()` returns `ConfirmedStopped` rather
-                            // than `AlreadyTerminal(Failed)`.
+                            // response arrived, preserve natural in-flight `Completed` (`end_turn`)
+                            // while normalizing `Cancelled` and cancel-induced `Failed` errors to
+                            // `Cancelled` so `cancel()` returns `ConfirmedStopped` rather than
+                            // `AlreadyTerminal(Failed)`.
                             let outcome = if entry.cancel_requested.load(Ordering::SeqCst) {
-                                PromptTurnOutcome::Cancelled {
-                                    reason: Some(
-                                        "acp session cancelled during graceful shutdown"
-                                            .to_string(),
-                                    ),
-                                }
+                                raw_outcome.normalize_after_cancel(
+                                    "acp session cancelled during graceful shutdown",
+                                )
                             } else {
                                 raw_outcome
                             };
@@ -1756,14 +1768,21 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
                                 let (tombstone_label, probe_state) = if cancelled {
-                                    (
-                                        "exited_cancelled",
-                                        ProcessProbeState::ExitedCancelled {
-                                            reason: Some(format!(
-                                                "process exited after cancellation ({status})"
-                                            )),
-                                        },
-                                    )
+                                    if let Some(outcome) = prompt_outcome {
+                                        let effective = outcome.normalize_after_cancel(format!(
+                                            "process exited after cancellation ({status})"
+                                        ));
+                                        (effective.tombstone_label(), effective.into_probe_state())
+                                    } else {
+                                        (
+                                            "exited_cancelled",
+                                            ProcessProbeState::ExitedCancelled {
+                                                reason: Some(format!(
+                                                    "process exited after cancellation ({status})"
+                                                )),
+                                            },
+                                        )
+                                    }
                                 } else if let Some(outcome) = prompt_outcome {
                                     (outcome.tombstone_label(), outcome.into_probe_state())
                                 } else if status.success() {
@@ -1934,11 +1953,22 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .clone();
                                     let (tombstone_label, outcome, detail) = if already_cancelled {
-                                        (
-                                            "exited_cancelled",
-                                            TerminalOutcome::Cancelled,
-                                            Some(format!("exited with {status}")),
-                                        )
+                                        if let Some(po) = prompt_outcome {
+                                            let effective = po.normalize_after_cancel(format!(
+                                                "exited with {status}"
+                                            ));
+                                            (
+                                                effective.tombstone_label(),
+                                                effective.terminal_outcome(),
+                                                effective.detail(),
+                                            )
+                                        } else {
+                                            (
+                                                "exited_cancelled",
+                                                TerminalOutcome::Cancelled,
+                                                Some(format!("exited with {status}")),
+                                            )
+                                        }
                                     } else if let Some(po) = prompt_outcome {
                                         (po.tombstone_label(), po.terminal_outcome(), po.detail())
                                     } else if status.success() {
@@ -2059,25 +2089,8 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         entry.cancel_requested.store(true, Ordering::SeqCst);
                         drop(child);
 
-                        // Preserve natural in-flight `Completed` (`end_turn`), normalizing only
-                        // `Cancelled` and cancel-induced `Failed` responses to `Cancelled`.
-                        let normalize_cancel_outcome = |raw: PromptTurnOutcome| match raw {
-                            completed @ PromptTurnOutcome::Completed { .. } => completed,
-                            PromptTurnOutcome::Cancelled { reason } => {
-                                PromptTurnOutcome::Cancelled {
-                                    reason: reason.or_else(|| {
-                                        Some("acp session cancelled via session/cancel".to_string())
-                                    }),
-                                }
-                            }
-                            PromptTurnOutcome::Failed { .. } => PromptTurnOutcome::Cancelled {
-                                reason: Some(
-                                    "acp session cancelled via session/cancel".to_string(),
-                                ),
-                            },
-                        };
-
                         let cancel_deadline = Instant::now() + ACP_CANCEL_NOTIFY_GRACE;
+                        let mut shutdown_attempted = false;
                         loop {
                             let maybe_outcome = entry
                                 .prompt_outcome
@@ -2085,7 +2098,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
                             if let Some(raw_outcome) = maybe_outcome {
-                                let effective = normalize_cancel_outcome(raw_outcome);
+                                shutdown_attempted = true;
+                                let effective = raw_outcome.normalize_after_cancel(
+                                    "acp session cancelled via session/cancel",
+                                );
                                 let tombstone_ctx =
                                     state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
                                         state_file_lock: &state_file_lock,
@@ -2115,18 +2131,20 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 if let Ok(Some(status)) = c.try_wait()
                                     && signal_process_group(pgid, "0") == Some(false)
                                 {
-                                    let maybe_completed = entry
+                                    let maybe_outcome = entry
                                         .prompt_outcome
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
-                                        .clone()
-                                        .filter(|po| matches!(po, PromptTurnOutcome::Completed { .. }));
+                                        .clone();
                                     let (tombstone_label, outcome, detail) =
-                                        if let Some(po) = maybe_completed {
+                                        if let Some(po) = maybe_outcome {
+                                            let effective = po.normalize_after_cancel(format!(
+                                                "exited after session/cancel ({status})"
+                                            ));
                                             (
-                                                po.tombstone_label(),
-                                                po.terminal_outcome(),
-                                                po.detail(),
+                                                effective.tombstone_label(),
+                                                effective.terminal_outcome(),
+                                                effective.detail(),
                                             )
                                         } else {
                                             (
@@ -2167,33 +2185,43 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             std::thread::sleep(remaining.min(ACP_CANCEL_NOTIFY_POLL));
                         }
 
-                        // Re-check `prompt_outcome` and `try_wait()` under `entry.child` before
-                        // escalating to `SIGTERM` so a child that exited right at the grace
-                        // boundary (or was reaped concurrently by `probe_status`) reports
-                        // `AlreadyExited` instead of signalling a reaped `pgid`.
-                        if let Some(raw_outcome) = entry
-                            .prompt_outcome
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                        {
-                            let effective = normalize_cancel_outcome(raw_outcome);
-                            let tombstone_ctx =
-                                state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
-                                    state_file_lock: &state_file_lock,
-                                    state_dir: dir,
-                                    clock: &clock,
-                                });
-                            if shutdown_finished_acp_entry(&entry, &pid, &effective, tombstone_ctx)
-                            {
-                                transport_map
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&pid);
-                                return Ok(GracefulCancelResult::AlreadyExited {
-                                    outcome: Some(effective.terminal_outcome()),
-                                    detail: effective.detail(),
-                                });
+                        // Re-check `prompt_outcome` (when shutdown was not already attempted in
+                        // the grace loop) and `try_wait()` under `entry.child` before escalating
+                        // to `SIGTERM` so a child that exited right at the grace boundary reports
+                        // `AlreadyExited` instead of signalling a reaped `pgid`. Bind
+                        // `post_loop_outcome` before `if let` so `prompt_outcome`'s lock is
+                        // released prior to `shutdown_finished_acp_entry` acquiring `entry.child`.
+                        if !shutdown_attempted {
+                            let post_loop_outcome = entry
+                                .prompt_outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(raw_outcome) = post_loop_outcome {
+                                let effective = raw_outcome.normalize_after_cancel(
+                                    "acp session cancelled via session/cancel",
+                                );
+                                let tombstone_ctx =
+                                    state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                                        state_file_lock: &state_file_lock,
+                                        state_dir: dir,
+                                        clock: &clock,
+                                    });
+                                if shutdown_finished_acp_entry(
+                                    &entry,
+                                    &pid,
+                                    &effective,
+                                    tombstone_ctx,
+                                ) {
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(GracefulCancelResult::AlreadyExited {
+                                        outcome: Some(effective.terminal_outcome()),
+                                        detail: effective.detail(),
+                                    });
+                                }
                             }
                         }
 
@@ -2201,15 +2229,21 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         if let Ok(Some(status)) = c.try_wait()
                             && signal_process_group(pgid, "0") == Some(false)
                         {
-                            let maybe_completed = entry
+                            let maybe_outcome = entry
                                 .prompt_outcome
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .clone()
-                                .filter(|po| matches!(po, PromptTurnOutcome::Completed { .. }));
+                                .clone();
                             let (tombstone_label, outcome, detail) =
-                                if let Some(po) = maybe_completed {
-                                    (po.tombstone_label(), po.terminal_outcome(), po.detail())
+                                if let Some(po) = maybe_outcome {
+                                    let effective = po.normalize_after_cancel(format!(
+                                        "exited after session/cancel ({status})"
+                                    ));
+                                    (
+                                        effective.tombstone_label(),
+                                        effective.terminal_outcome(),
+                                        effective.detail(),
+                                    )
                                 } else {
                                     (
                                         "exited_cancelled",
@@ -2274,11 +2308,22 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                             .clone();
                                         let (tombstone_label, outcome, detail) =
                                             if already_cancelled {
-                                                (
-                                                    "exited_cancelled",
-                                                    TerminalOutcome::Cancelled,
-                                                    Some(format!("exited with {status}")),
-                                                )
+                                                if let Some(po) = prompt_outcome {
+                                                    let effective = po.normalize_after_cancel(
+                                                        format!("exited with {status}"),
+                                                    );
+                                                    (
+                                                        effective.tombstone_label(),
+                                                        effective.terminal_outcome(),
+                                                        effective.detail(),
+                                                    )
+                                                } else {
+                                                    (
+                                                        "exited_cancelled",
+                                                        TerminalOutcome::Cancelled,
+                                                        Some(format!("exited with {status}")),
+                                                    )
+                                                }
                                             } else if let Some(po) = prompt_outcome {
                                                 (
                                                     po.tombstone_label(),
