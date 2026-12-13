@@ -20,6 +20,9 @@ pub const DEFAULT_MAX_SKILL_FILE_BYTES: usize = 128 * 1024;
 pub const DEFAULT_PER_STAGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default total end-to-end budget across all stages and retries (30 seconds).
 pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default synchronous timeout budget for Decision Inbox escalations (15 seconds: enough headroom
+/// for multi-stage ACP refinement while staying well below standard HTTP client timeouts).
+pub const DEFAULT_DECISION_CARD_WRITING_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default brief retry count per stage on transient harness failure/timeout.
 pub const DEFAULT_MAX_RETRIES: usize = 1;
 /// Default bounded retry backoff between attempts.
@@ -55,7 +58,7 @@ const MAX_ALLOWED_RETRIES: usize = 5;
 /// Hard upper ceiling on `max_input_bytes` (256 KiB).
 const MAX_ALLOWED_INPUT_BYTES: usize = 256 * 1024;
 /// Hard upper ceiling on `max_concurrent_stages`.
-const MAX_ALLOWED_CONCURRENT_STAGES: usize = 64;
+pub const MAX_CONCURRENT_STAGES: usize = 64;
 
 /// Configuration for the local ACP stdio writing harness (`agy acp --stdio`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +143,11 @@ pub struct WritingPipelineConfig {
     pub per_stage_timeout: Duration,
     /// Hard total wall-clock budget across all stages and retries.
     pub total_timeout: Duration,
+    /// Bounded synchronous wall-clock budget for urgent Decision Inbox escalations (clamped to
+    /// `<= total_timeout`). Configurable via `DISPATCH_WRITING_DECISION_CARD_TIMEOUT_MS` /
+    /// `DISPATCH_WRITING_DECISION_CARD_TIMEOUT_SECS`.
+    #[serde(default = "default_decision_card_timeout")]
+    pub decision_card_timeout: Duration,
     /// Brief bounded retries per stage on transient harness failures or timeouts.
     pub max_retries: usize,
     /// Bounded backoff delay before retrying a failed stage attempt.
@@ -159,6 +167,10 @@ const fn default_max_concurrent_stages() -> usize {
     DEFAULT_MAX_CONCURRENT_STAGES
 }
 
+const fn default_decision_card_timeout() -> Duration {
+    DEFAULT_DECISION_CARD_WRITING_TIMEOUT
+}
+
 impl Default for WritingPipelineConfig {
     fn default() -> Self {
         Self {
@@ -168,6 +180,7 @@ impl Default for WritingPipelineConfig {
             max_skill_file_bytes: DEFAULT_MAX_SKILL_FILE_BYTES,
             per_stage_timeout: DEFAULT_PER_STAGE_TIMEOUT,
             total_timeout: DEFAULT_TOTAL_TIMEOUT,
+            decision_card_timeout: DEFAULT_DECISION_CARD_WRITING_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
@@ -210,6 +223,7 @@ impl WritingPipelineConfig {
     /// - `DISPATCH_WRITING_MAX_SKILL_FILE_BYTES`
     /// - `DISPATCH_WRITING_PER_STAGE_TIMEOUT_MS` (or `DISPATCH_WRITING_PER_STAGE_TIMEOUT_SECS`)
     /// - `DISPATCH_WRITING_TOTAL_TIMEOUT_MS` (or `DISPATCH_WRITING_TOTAL_TIMEOUT_SECS`)
+    /// - `DISPATCH_WRITING_DECISION_CARD_TIMEOUT_MS` (or `DISPATCH_WRITING_DECISION_CARD_TIMEOUT_SECS`)
     /// - `DISPATCH_WRITING_MAX_RETRIES`
     /// - `DISPATCH_WRITING_RETRY_BACKOFF_MS`
     /// - `DISPATCH_WRITING_MAX_INPUT_BYTES`
@@ -268,6 +282,13 @@ impl WritingPipelineConfig {
         )? {
             cfg.total_timeout = dur;
         }
+        if let Some(dur) = parse_duration_env(
+            env,
+            "DISPATCH_WRITING_DECISION_CARD_TIMEOUT_MS",
+            "DISPATCH_WRITING_DECISION_CARD_TIMEOUT_SECS",
+        )? {
+            cfg.decision_card_timeout = dur;
+        }
         if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_MAX_RETRIES") {
             cfg.max_retries = parse_usize("DISPATCH_WRITING_MAX_RETRIES", raw)?;
         }
@@ -290,7 +311,7 @@ impl WritingPipelineConfig {
         if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_BIN") {
             cfg.acp.binary = raw.to_string();
         }
-        if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_ARGS") {
+        if let Some(raw) = env.get("DISPATCH_WRITING_ACP_ARGS") {
             cfg.acp.args = raw
                 .split(',')
                 .map(str::trim)
@@ -338,6 +359,12 @@ impl WritingPipelineConfig {
                 reason: format!("must be between 1ms and {:?}", MAX_TOTAL_TIMEOUT),
             });
         }
+        if self.decision_card_timeout.is_zero() || self.decision_card_timeout > MAX_TOTAL_TIMEOUT {
+            return Err(WritingError::InvalidConfig {
+                field: "decision_card_timeout",
+                reason: format!("must be between 1ms and {:?}", MAX_TOTAL_TIMEOUT),
+            });
+        }
         if self.retry_backoff > MAX_RETRY_BACKOFF {
             return Err(WritingError::InvalidConfig {
                 field: "retry_backoff",
@@ -356,12 +383,10 @@ impl WritingPipelineConfig {
                 reason: format!("must be between 1 and {MAX_ALLOWED_INPUT_BYTES} bytes"),
             });
         }
-        if self.max_concurrent_stages == 0
-            || self.max_concurrent_stages > MAX_ALLOWED_CONCURRENT_STAGES
-        {
+        if self.max_concurrent_stages == 0 || self.max_concurrent_stages > MAX_CONCURRENT_STAGES {
             return Err(WritingError::InvalidConfig {
                 field: "max_concurrent_stages",
-                reason: format!("must be between 1 and {MAX_ALLOWED_CONCURRENT_STAGES}"),
+                reason: format!("must be between 1 and {MAX_CONCURRENT_STAGES}"),
             });
         }
         if !is_valid_fallback_tag(&self.fallback_tag) {
@@ -527,6 +552,11 @@ mod tests {
         env.insert("DISPATCH_WRITING_MAX_RETRIES".into(), "2".into());
         env.insert("DISPATCH_WRITING_MAX_CONCURRENT_STAGES".into(), "3".into());
         env.insert(
+            "DISPATCH_WRITING_DECISION_CARD_TIMEOUT_MS".into(),
+            "9000".into(),
+        );
+        env.insert("DISPATCH_WRITING_ACP_ARGS".into(), "".into());
+        env.insert(
             "DISPATCH_WRITING_FALLBACK_TAG".into(),
             "_[bypassed]_".into(),
         );
@@ -542,6 +572,11 @@ mod tests {
         assert!(!cfg.stages[2].required);
         assert_eq!(cfg.per_stage_timeout, Duration::from_secs(5));
         assert_eq!(cfg.total_timeout, Duration::from_secs(12));
+        assert_eq!(cfg.decision_card_timeout, Duration::from_secs(9));
+        assert!(
+            cfg.acp.args.is_empty(),
+            "explicit empty DISPATCH_WRITING_ACP_ARGS must clear default args"
+        );
         assert_eq!(cfg.max_retries, 2);
         assert_eq!(cfg.max_concurrent_stages, 3);
         assert_eq!(cfg.fallback_tag, "_[bypassed]_");

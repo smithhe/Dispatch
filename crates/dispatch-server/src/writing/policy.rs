@@ -284,40 +284,6 @@ pub fn append_fallback_tag(text: &str, tag: &str) -> (String, bool) {
     (format!("{trimmed_text}\n\n{trimmed_tag}"), true)
 }
 
-/// Fits a fail-open fallback message within `max_bytes` while keeping `tag` visible and never
-/// duplicating it if the truncated prefix already contains `tag`.
-pub fn fit_fallback_within_limit(text: &str, tag: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-
-    let trimmed_tag = tag.trim();
-    let suffix_len = trimmed_tag.len().saturating_add(2); // "\n\n" + tag
-    if trimmed_tag.is_empty() || suffix_len >= max_bytes {
-        return truncate_utf8_prefix(text, max_bytes).to_string();
-    }
-
-    let body = text
-        .trim_end()
-        .strip_suffix(trimmed_tag)
-        .map(str::trim_end)
-        .unwrap_or_else(|| text.trim_end());
-    let prefix = truncate_utf8_prefix(body, max_bytes - suffix_len).trim_end();
-    let (fitted, _) = append_fallback_tag(prefix, trimmed_tag);
-    fitted
-}
-
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn has_fallback_tag(text: &str, tag: &str) -> bool {
     if text == tag || text.ends_with(tag) {
         return true;
@@ -625,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_tag_never_double_appends_and_fits_byte_limit() {
+    fn fallback_tag_never_double_appends() {
         let (tagged, appended) = append_fallback_tag("Need a quick decision.", "[unrefined]");
         assert!(appended);
         assert_eq!(tagged, "Need a quick decision.\n\n[unrefined]");
@@ -633,18 +599,5 @@ mod tests {
         let (second, second_appended) = append_fallback_tag(&tagged, "[unrefined]");
         assert!(!second_appended);
         assert_eq!(second, tagged);
-
-        // Fitting an oversized fallback text preserves the tag once within limit.
-        let long = format!("{}\n\n[unrefined]", "a".repeat(200));
-        let fitted = fit_fallback_within_limit(&long, "[unrefined]", 64);
-        assert!(fitted.len() <= 64);
-        assert!(fitted.ends_with("[unrefined]"));
-        assert_eq!(fitted.matches("[unrefined]").count(), 1);
-
-        // If the prefix already contained `[unrefined]` on its own line, do NOT duplicate it.
-        let already_tagged_mid = format!("Line one\n[unrefined]\n{}", "b".repeat(200));
-        let fitted_mid = fit_fallback_within_limit(&already_tagged_mid, "[unrefined]", 64);
-        assert!(fitted_mid.len() <= 64);
-        assert_eq!(fitted_mid.matches("[unrefined]").count(), 1);
     }
 }

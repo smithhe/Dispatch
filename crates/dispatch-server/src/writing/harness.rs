@@ -83,6 +83,9 @@ pub struct StageRefineRequest {
     pub channel: HumanChannel,
     pub attribution: AttributionContext,
     pub timeout: Duration,
+    /// Cooperative cancellation flag set by the pipeline when the stage budget elapses so
+    /// harnesses can run clean teardown while holding their concurrency permit.
+    pub cancel_flag: Arc<AtomicBool>,
 }
 
 /// Output returned by [`WritingHarness::refine_stage`] on success.
@@ -280,7 +283,7 @@ impl WritingHarness for AcpWritingHarness {
         req: StageRefineRequest,
     ) -> Result<StageRefineResponse, WritingHarnessError> {
         let config = self.config.clone();
-        let abort_flag = Arc::new(AtomicBool::new(false));
+        let abort_flag = Arc::clone(&req.cancel_flag);
         let _drop_guard = AbortOnDrop(Arc::clone(&abort_flag));
         let worker_abort = Arc::clone(&abort_flag);
 
@@ -1151,13 +1154,15 @@ fn spawn_stdout_reader_thread(stdout: std::process::ChildStdout) -> Receiver<Std
                     Ok(chunk) => chunk,
                 };
 
-                total_bytes_read = total_bytes_read.saturating_add(available.len());
+                let nl_pos = available.iter().position(|&b| b == b'\n');
+                let consumed = nl_pos.map_or(available.len(), |pos| pos + 1);
+                total_bytes_read = total_bytes_read.saturating_add(consumed);
                 if total_bytes_read > MAX_TOTAL_STDOUT_BYTES {
                     let _ = tx.send(StdoutEvent::Overflow);
                     return;
                 }
 
-                let consumed = if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                if let Some(nl_pos) = nl_pos {
                     let segment = &available[..nl_pos];
                     if !discarding_oversized
                         && line_buf.len().saturating_add(segment.len()) <= MAX_ACP_LINE_BYTES
@@ -1180,18 +1185,14 @@ fn spawn_stdout_reader_thread(stdout: std::process::ChildStdout) -> Receiver<Std
                     }
                     line_buf.clear();
                     discarding_oversized = false;
-                    nl_pos + 1
-                } else {
-                    if !discarding_oversized {
-                        if line_buf.len().saturating_add(available.len()) <= MAX_ACP_LINE_BYTES {
-                            line_buf.extend_from_slice(available);
-                        } else {
-                            line_buf.clear();
-                            discarding_oversized = true;
-                        }
+                } else if !discarding_oversized {
+                    if line_buf.len().saturating_add(available.len()) <= MAX_ACP_LINE_BYTES {
+                        line_buf.extend_from_slice(available);
+                    } else {
+                        line_buf.clear();
+                        discarding_oversized = true;
                     }
-                    available.len()
-                };
+                }
                 reader.consume(consumed);
             }
 
@@ -1288,6 +1289,7 @@ mod tests {
             channel: HumanChannel::DecisionInboxCard,
             attribution: AttributionContext::default(),
             timeout: Duration::from_secs(5),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         };
 
         let p1 = build_stage_prompt(&req);

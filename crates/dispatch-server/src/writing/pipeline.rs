@@ -4,15 +4,16 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use zeroize::Zeroizing;
 
 use crate::storage::Redactor;
 
 use super::WritingError;
-use super::config::{DEFAULT_MAX_CONCURRENT_STAGES, WritingPipelineConfig};
+use super::config::{MAX_CONCURRENT_STAGES, WritingPipelineConfig};
 use super::harness::{NoopWritingHarness, StageRefineRequest, WritingHarness};
 use super::policy::{AttributionContext, AudienceScope, StructuralSnapshot, append_fallback_tag};
 use super::stages::{LoadedStage, resolve_stages};
@@ -207,7 +208,7 @@ impl WritingPipeline {
             &config.allowed_skill_roots,
             config.max_skill_file_bytes,
         )?;
-        let permits = config.max_concurrent_stages.max(1);
+        let permits = config.max_concurrent_stages.clamp(1, MAX_CONCURRENT_STAGES);
         Ok(Self {
             config,
             stages: Arc::new(stages),
@@ -235,9 +236,8 @@ impl WritingPipeline {
                     "writing pipeline initialization failed; entering fail-open fallback mode"
                 );
                 config.fallback_tag = config.sanitized_fallback_tag();
-                if config.max_concurrent_stages == 0 {
-                    config.max_concurrent_stages = DEFAULT_MAX_CONCURRENT_STAGES;
-                }
+                config.max_concurrent_stages =
+                    config.max_concurrent_stages.clamp(1, MAX_CONCURRENT_STAGES);
                 let permits = config.max_concurrent_stages;
                 Self {
                     config,
@@ -385,28 +385,31 @@ impl WritingPipeline {
                 attempts += 1;
                 let attempt_timeout = self.config.per_stage_timeout.min(remaining);
 
-                // Gate harness execution behind the bounded concurrency semaphore so concurrent
-                // human-facing requests cannot exhaust blocking threads or subprocesses.
-                let permit =
-                    match tokio::time::timeout(attempt_timeout, self.concurrency_limiter.acquire())
-                        .await
-                    {
-                        Ok(Ok(permit)) => permit,
-                        Ok(Err(_closed)) => {
-                            last_error = Some(format!(
-                                "writing pipeline concurrency limiter closed before stage `{}`",
-                                stage.name
-                            ));
-                            break;
-                        }
-                        Err(_) => {
-                            last_error = Some(format!(
-                                "writing pipeline concurrency limit ({}) saturated for stage `{}`",
-                                self.config.max_concurrent_stages, stage.name
-                            ));
-                            break;
-                        }
-                    };
+                // Gate harness execution behind a bounded `OwnedSemaphorePermit` whose lifetime is
+                // bound to the completion of the harness + teardown task so timed-out requests
+                // cannot release capacity early while an ACP subprocess group is still tearing down.
+                let permit = match tokio::time::timeout(
+                    attempt_timeout,
+                    Arc::clone(&self.concurrency_limiter).acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_closed)) => {
+                        last_error = Some(format!(
+                            "writing pipeline concurrency limiter closed before stage `{}`",
+                            stage.name
+                        ));
+                        break;
+                    }
+                    Err(_) => {
+                        last_error = Some(format!(
+                            "writing pipeline concurrency limit ({}) saturated for stage `{}`",
+                            self.config.max_concurrent_stages, stage.name
+                        ));
+                        break;
+                    }
+                };
 
                 let remaining_after_permit = deadline.saturating_duration_since(Instant::now());
                 if remaining_after_permit.is_zero() {
@@ -418,6 +421,7 @@ impl WritingPipeline {
                     break;
                 }
                 let exec_timeout = self.config.per_stage_timeout.min(remaining_after_permit);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
 
                 let stage_req = StageRefineRequest {
                     stage_name: stage.name.clone(),
@@ -428,14 +432,21 @@ impl WritingPipeline {
                     channel,
                     attribution: req.attribution.clone(),
                     timeout: exec_timeout,
+                    cancel_flag: Arc::clone(&cancel_flag),
                 };
 
-                let attempt_result =
-                    tokio::time::timeout(exec_timeout, self.harness.refine_stage(stage_req)).await;
-                drop(permit);
+                let harness = Arc::clone(&self.harness);
+                let (result_tx, result_rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let res = harness.refine_stage(stage_req).await;
+                    let _ = result_tx.send(res);
+                });
+
+                let attempt_result = tokio::time::timeout(exec_timeout, result_rx).await;
 
                 let (err_msg, retryable) = match attempt_result {
-                    Ok(Ok(response)) => {
+                    Ok(Ok(Ok(response))) => {
                         // Defense-in-depth redaction on stage output before structural validation.
                         let out_redaction = redactor.redact_str(&response.refined_text);
                         let safe_candidate = out_redaction
@@ -460,15 +471,25 @@ impl WritingPipeline {
                             ),
                         }
                     }
-                    Ok(Err(harness_err)) => {
+                    Ok(Ok(Err(harness_err))) => {
                         let retryable = harness_err.is_retryable();
                         let clean = sanitize_with_redactor(&redactor, &harness_err.to_string());
                         (clean, retryable)
                     }
-                    Err(_) => (
-                        format!("stage `{}` timed out after {:?}", stage.name, exec_timeout),
+                    Ok(Err(_channel_closed)) => (
+                        format!(
+                            "stage `{}` supervisor task terminated unexpectedly",
+                            stage.name
+                        ),
                         true,
                     ),
+                    Err(_) => {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        (
+                            format!("stage `{}` timed out after {:?}", stage.name, exec_timeout),
+                            true,
+                        )
+                    }
                 };
 
                 last_error = Some(err_msg);

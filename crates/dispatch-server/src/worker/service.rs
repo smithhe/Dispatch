@@ -20,15 +20,13 @@ use crate::auth::crypto::generate_public_id;
 use crate::db::{
     GoalRecord, GoalStatus, PendingQuestionRecord, PendingQuestionStatus, TicketRecord,
 };
-use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest};
+use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest, Redactor};
 use crate::writing::{
-    AttributionContext, AudienceScope, HumanChannel, WritingPipeline, WritingRequest,
-    fit_fallback_within_limit,
+    AttributionContext, AudienceScope, HumanChannel, PipelineOutcome, WritingPipeline,
+    WritingRequest, append_fallback_tag,
 };
 
-/// Tight synchronous wall-clock ceiling applied when refining urgent Decision Inbox escalations
-/// in `WorkerService::ask_question` so card persistence completes well below HTTP client timeouts.
-pub const DEFAULT_DECISION_CARD_WRITING_TIMEOUT: Duration = Duration::from_secs(5);
+pub use crate::writing::DEFAULT_DECISION_CARD_WRITING_TIMEOUT;
 
 use super::backend::{ActiveExecutionSnapshot, WorkerBackend, WorkerProgressEntry};
 use super::types::*;
@@ -41,7 +39,7 @@ pub struct WorkerService {
     backend: Arc<dyn WorkerBackend>,
     artifacts: Option<Arc<ArtifactStore>>,
     writing_pipeline: Option<Arc<WritingPipeline>>,
-    writing_timeout: Duration,
+    writing_timeout: Option<Duration>,
 }
 
 impl WorkerService {
@@ -50,7 +48,7 @@ impl WorkerService {
             backend,
             artifacts,
             writing_pipeline: None,
-            writing_timeout: DEFAULT_DECISION_CARD_WRITING_TIMEOUT,
+            writing_timeout: None,
         }
     }
 
@@ -63,10 +61,10 @@ impl WorkerService {
     }
 
     /// Overrides the bounded synchronous timeout budget used for Decision Inbox writing refinement
-    /// (clamped to the pipeline's `total_timeout`).
+    /// (defaults to `pipeline.config().decision_card_timeout`, clamped to `total_timeout`).
     pub fn with_writing_timeout(mut self, timeout: Duration) -> Self {
         if !timeout.is_zero() {
-            self.writing_timeout = timeout;
+            self.writing_timeout = Some(timeout);
         }
         self
     }
@@ -293,10 +291,14 @@ impl WorkerService {
             resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
 
         // Human-facing Decision Inbox card escalation: run through the central writing pipeline
-        // with a strict `MAX_NOTE_LEN` output ceiling (so oversized rewrites fail open rather than
-        // truncating code blocks/URLs/refs) and a tight synchronous timeout budget well below HTTP
-        // client timeouts so urgent Decision Inbox cards are reliably persisted.
+        // with a strict `MAX_NOTE_LEN` output ceiling on LLM rewrites and a configurable
+        // synchronous timeout budget (`decision_card_timeout`, default 15s, overridable via env or
+        // `with_writing_timeout`). On fail-open, preserve the full validated redacted question plus
+        // visible `fallback_tag` intact without truncating trailing code blocks or URLs.
         let final_question = if let Some(ref pipeline) = self.writing_pipeline {
+            let sync_timeout = self
+                .writing_timeout
+                .unwrap_or(pipeline.config().decision_card_timeout);
             let writing_req = WritingRequest::new(
                 question_text,
                 AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard),
@@ -306,17 +308,25 @@ impl WorkerService {
                     .with_ticket(ticket.id.clone()),
             )
             .with_max_output_bytes(MAX_NOTE_LEN)
-            .with_timeout_override(self.writing_timeout);
-            let outcome = pipeline.process(writing_req).await;
-            let is_fallback = outcome.is_fallback();
-            let text = outcome.into_text();
-            if text.len() <= MAX_NOTE_LEN {
-                text
-            } else if is_fallback {
-                let tag = pipeline.config().sanitized_fallback_tag();
-                fit_fallback_within_limit(&text, &tag, MAX_NOTE_LEN)
-            } else {
-                truncate_str(&text, MAX_NOTE_LEN)
+            .with_timeout_override(sync_timeout);
+            match pipeline.process(writing_req).await {
+                PipelineOutcome::Refined { text, .. } if text.len() <= MAX_NOTE_LEN => text,
+                PipelineOutcome::Refined { .. } => {
+                    // Defensive fail-open if an unexpected non-fallback output ever exceeded
+                    // `MAX_NOTE_LEN`: never silently truncate prose.
+                    let redaction = Redactor::new().redact_str(question_text);
+                    let safe_orig =
+                        redaction
+                            .redacted_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|_| {
+                                String::from_utf8_lossy(&redaction.redacted_bytes).into_owned()
+                            });
+                    let tag = pipeline.config().sanitized_fallback_tag();
+                    append_fallback_tag(&safe_orig, &tag).0
+                }
+                PipelineOutcome::FallbackApplied { text, .. }
+                | PipelineOutcome::Exempt { text } => text,
             }
         } else {
             question_text.to_string()

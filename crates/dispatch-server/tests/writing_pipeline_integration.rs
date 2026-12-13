@@ -1576,4 +1576,288 @@ async fn fail_open_sanitizes_invalid_fallback_tag_and_env_startup_helper_wires_p
         .await;
     assert!(res.is_fallback());
     assert!(res.text().ends_with("[unrefined]"));
+
+    // 3. Passing `max_concurrent_stages: usize::MAX` into `from_config_fail_open` MUST clamp
+    //    safely instead of panicking in `tokio::sync::Semaphore::new`.
+    let huge_permits_cfg = WritingPipelineConfig {
+        enabled: true,
+        stages: vec![WritingStage::from_inline("unslop", "Tighten.")],
+        max_concurrent_stages: usize::MAX,
+        ..WritingPipelineConfig::default()
+    };
+    let clamped_pipeline = WritingPipeline::from_config_fail_open(
+        huge_permits_cfg,
+        Arc::new(NoopWritingHarness::passthrough()),
+    );
+    let clamped_res = clamped_pipeline
+        .process(WritingRequest::new(
+            "Verify semaphore clamp.",
+            AudienceScope::HumanFacing(HumanChannel::OwnerNotification),
+        ))
+        .await;
+    assert!(clamped_res.is_fallback());
+    assert!(clamped_res.text().ends_with("[unrefined]"));
+}
+
+#[tokio::test]
+async fn timed_out_stage_holds_concurrency_permit_until_harness_returns() {
+    let harness = Arc::new(
+        MockWritingHarness::new(|req| {
+            Ok(StageRefineResponse {
+                refined_text: format!("refined: {}", req.input_text),
+                model: None,
+            })
+        })
+        .with_delay(Duration::from_millis(320)),
+    );
+
+    let mut cfg = build_three_stage_config();
+    cfg.stages = vec![WritingStage::from_inline("unslop", "Tighten.")];
+    cfg.max_concurrent_stages = 1;
+    cfg.per_stage_timeout = Duration::from_millis(80);
+    cfg.total_timeout = Duration::from_millis(180);
+    cfg.max_retries = 1;
+    cfg.retry_backoff = Duration::from_millis(10);
+
+    let pipeline = Arc::new(WritingPipeline::new(cfg, harness.clone()).expect("pipeline"));
+
+    // Attempt 1 times out at ~80ms, but its spawned harness task keeps holding the sole permit
+    // until 320ms elapses, so retry attempt 2 cannot spawn an overlapping second invocation.
+    let first = pipeline
+        .process(WritingRequest::new(
+            "Check permit lifetime.",
+            AudienceScope::HumanFacing(HumanChannel::OwnerNotification),
+        ))
+        .await;
+    assert!(first.is_fallback());
+    assert_eq!(
+        harness.call_count(),
+        1,
+        "retry must not overlap while timed-out stage still holds the permit"
+    );
+
+    // Once the timed-out harness finishes and releases its OwnedSemaphorePermit, a new request
+    // acquires capacity cleanly (`call_count` increments from 1 to 2 instead of staying saturated).
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let second = pipeline
+        .process(WritingRequest::new(
+            "After permit release.",
+            AudienceScope::HumanFacing(HumanChannel::OwnerNotification),
+        ))
+        .await;
+    assert!(second.is_fallback());
+    assert_eq!(
+        harness.call_count(),
+        2,
+        "permit should be released once the first harness task returns"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_stdout_reader_counts_consumed_bytes_not_remaining_buffer_on_ndjson_burst() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script_path = dir.path().join("mock_acp_burst.sh");
+
+    // Emit 2,000 short NDJSON `agent_thought_chunk` lines (~260 KiB total). Previously, counting
+    // `available.len()` instead of `consumed` inflated byte accounting >30x past 4 MiB and
+    // falsely triggered `StdoutEvent::Overflow`.
+    let script = r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_burst_1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      i=0
+      while [ "$i" -lt 2000 ]; do
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_burst_1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"step"}}}}\n'
+        i=$((i + 1))
+      done
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_burst_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Burst handled cleanly for ENG-818."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&script_path, script).expect("write burst script");
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod");
+
+    let acp_cfg = AcpHarnessConfig {
+        binary: script_path.display().to_string(),
+        args: vec![],
+        working_directory: None,
+        inherit_user_home: false,
+        extra_env_allowlist: vec![],
+        handshake_timeout: Duration::from_secs(3),
+        cancel_grace: Duration::from_millis(100),
+    };
+    let harness = Arc::new(AcpWritingHarness::new(acp_cfg));
+
+    let mut cfg = build_three_stage_config();
+    cfg.stages = vec![WritingStage::from_inline("unslop", "Tighten.")];
+    cfg.per_stage_timeout = Duration::from_secs(10);
+    cfg.total_timeout = Duration::from_secs(10);
+    cfg.max_retries = 0;
+
+    let pipeline = WritingPipeline::new(cfg, harness).expect("pipeline");
+    let outcome = pipeline
+        .process(WritingRequest::new(
+            "Verify burst handling for ENG-818.",
+            AudienceScope::HumanFacing(HumanChannel::LinearHumanComment),
+        ))
+        .await;
+
+    match outcome {
+        PipelineOutcome::Refined { text, .. } => {
+            assert_eq!(text, "Burst handled cleanly for ENG-818.");
+        }
+        other => panic!("expected Refined on 260 KiB NDJSON burst, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn near_max_note_len_question_preserves_trailing_code_block_on_fail_open() {
+    let backend = Arc::new(InMemoryWorkerBackend::new());
+    let org_id = OrgId::new("org_tail").unwrap();
+    let team_id = TeamId::new("team_tail").unwrap();
+    let project_id = ProjectId::new("proj_tail").unwrap();
+    let goal_id = GoalId::new("goal_tail").unwrap();
+    let ticket_id = TicketId::new("tkt_tail01").unwrap();
+    let worker_id = AgentId::new("agt_tail01").unwrap();
+    let exec_id = ExecutionId::new("exec_tail01").unwrap();
+
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Tail Org", "tail").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Eng", "ENG").unwrap())
+        .await
+        .unwrap();
+    let worker = Agent::new(
+        worker_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "Worker",
+        "engineer",
+        RuntimeKind::Codex,
+    )
+    .unwrap()
+    .with_permissions([ActionType::ReadRepo]);
+    backend.seed_agent(worker).await.unwrap();
+
+    let repo = RepoIdentifier::parse("example-org/tail-demo").unwrap();
+    let scope = PolicyScope::new(
+        [repo],
+        [TargetEnvironment::development()],
+        [ActionType::ReadRepo],
+    )
+    .unwrap();
+    let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
+    backend.seed_project_policy(project_policy.clone()).await;
+
+    let now = Utc::now();
+    backend
+        .seed_goal(GoalRecord {
+            id: goal_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            title: "Goal".to_string(),
+            description: "Desc".to_string(),
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope.clone()).unwrap();
+    backend.seed_goal_scope(goal_scope.clone()).await;
+    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope).unwrap();
+    backend.seed_subtask_scope(subtask_scope).await;
+    backend
+        .seed_ticket(TicketRecord {
+            id: ticket_id.clone(),
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            goal_id: goal_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(worker_id.clone()),
+            linear_issue_id: None,
+            title: "Ticket".to_string(),
+            description: "Desc".to_string(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    backend
+        .seed_execution(
+            ExecutionRecord::from_persisted(
+                exec_id.clone(),
+                org_id.clone(),
+                goal_id.clone(),
+                ticket_id.clone(),
+                Vec::new(),
+                worker_id.clone(),
+                None,
+                ExecutionOutcome::Running,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            now,
+        )
+        .await;
+
+    let principal = WorkerPrincipal {
+        token_id: CredentialId::new("tok_tail").unwrap(),
+        org_id: org_id.clone(),
+        agent_id: worker_id.clone(),
+        label: Some("worker".to_string()),
+        expires_at: now + ChronoDuration::hours(1),
+    };
+
+    let mut cfg = build_three_stage_config();
+    cfg.stages = vec![WritingStage::from_inline("unslop", "Tighten.")];
+    let pipeline = Arc::new(WritingPipeline::unconfigured(cfg));
+    let svc = WorkerService::new(backend.clone(), None).with_writing_pipeline(pipeline);
+
+    let trailing_block = "\n\n```rust\nlet tail_preserved = 999;\n```";
+    let pad_len = 4096 - trailing_block.len();
+    let near_max_question = format!("{}{trailing_block}", "x".repeat(pad_len));
+    assert_eq!(near_max_question.len(), 4096);
+
+    svc.ask_question(
+        &principal,
+        &ticket_id,
+        WorkerAskQuestionRequest {
+            title: Some("Near-limit escalation".to_string()),
+            question: near_max_question.clone(),
+            options: vec![],
+            execution_id: Some(exec_id),
+        },
+    )
+    .await
+    .expect("near-max question must persist intact");
+
+    let qs = backend
+        .list_pending_questions_for_ticket(&org_id, &ticket_id)
+        .await
+        .expect("list");
+    assert_eq!(
+        qs[0].question,
+        format!("{near_max_question}\n\n[unrefined]")
+    );
 }
