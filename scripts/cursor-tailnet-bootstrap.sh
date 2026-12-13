@@ -301,7 +301,7 @@ case "$TAILSCALE_USERSPACE_NETWORKING" in
     USE_USERSPACE=0
     ;;
   auto)
-    if [[ ! -c /dev/net/tun || ! -w /dev/net/tun ]]; then
+    if (( $(id -u) != 0 )) || [[ ! -c /dev/net/tun || ! -w /dev/net/tun ]]; then
       USE_USERSPACE=1
     fi
     ;;
@@ -328,7 +328,7 @@ if ! tailscale_daemon_alive "$TS_SOCKET"; then
     "--socket=${TS_SOCKET}"
   )
   if (( USE_USERSPACE == 1 )); then
-    log_info "Starting tailscaled with userspace networking fallback (no /dev/net/tun)"
+    log_info "Starting tailscaled with userspace networking mode (no root/kernel TUN)"
     TSD_ARGS+=(
       "--tun=userspace-networking"
       "--socks5-server=127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
