@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -19,7 +20,13 @@ use crate::auth::crypto::generate_public_id;
 use crate::db::{
     GoalRecord, GoalStatus, PendingQuestionRecord, PendingQuestionStatus, TicketRecord,
 };
-use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest};
+use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest, Redactor};
+use crate::writing::{
+    AttributionContext, AudienceScope, HumanChannel, PipelineOutcome, WritingPipeline,
+    WritingRequest, append_fallback_tag,
+};
+
+pub use crate::writing::DEFAULT_DECISION_CARD_WRITING_TIMEOUT;
 
 use super::backend::{ActiveExecutionSnapshot, WorkerBackend, WorkerProgressEntry};
 use super::types::*;
@@ -31,11 +38,35 @@ use super::{MAX_WORKER_ARTIFACT_BODY_BYTES, REVIEW_GATE_CONFLICT_MSG, WorkerErro
 pub struct WorkerService {
     backend: Arc<dyn WorkerBackend>,
     artifacts: Option<Arc<ArtifactStore>>,
+    writing_pipeline: Option<Arc<WritingPipeline>>,
+    writing_timeout: Option<Duration>,
 }
 
 impl WorkerService {
     pub fn new(backend: Arc<dyn WorkerBackend>, artifacts: Option<Arc<ArtifactStore>>) -> Self {
-        Self { backend, artifacts }
+        Self {
+            backend,
+            artifacts,
+            writing_pipeline: None,
+            writing_timeout: None,
+        }
+    }
+
+    /// Attaches an optional human-facing [`WritingPipeline`] used when formatting operator-facing
+    /// Decision Inbox cards (`AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard)`).
+    /// Internal worker progress notes and agent-to-agent consultations remain strictly exempt.
+    pub fn with_writing_pipeline(mut self, pipeline: Arc<WritingPipeline>) -> Self {
+        self.writing_pipeline = Some(pipeline);
+        self
+    }
+
+    /// Overrides the bounded synchronous timeout budget used for Decision Inbox writing refinement
+    /// (defaults to `pipeline.config().decision_card_timeout`, clamped to `total_timeout`).
+    pub fn with_writing_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.writing_timeout = Some(timeout);
+        }
+        self
     }
 
     pub fn backend(&self) -> &Arc<dyn WorkerBackend> {
@@ -44,6 +75,10 @@ impl WorkerService {
 
     pub fn artifacts(&self) -> Option<&Arc<ArtifactStore>> {
         self.artifacts.as_ref()
+    }
+
+    pub fn writing_pipeline(&self) -> Option<&Arc<WritingPipeline>> {
+        self.writing_pipeline.as_ref()
     }
 
     /// `GET /api/v1/worker/tasks/{ticket_id}/context`
@@ -243,11 +278,11 @@ impl WorkerService {
             options.push(clean.to_string());
         }
 
-        let title = match req.title.as_deref() {
-            Some(raw) => {
-                validate_non_empty_bounded(raw, MAX_TITLE_LEN, "title is invalid")?.to_string()
-            }
-            None => default_question_title(question_text),
+        let explicit_title = match req.title.as_deref() {
+            Some(raw) => Some(
+                validate_non_empty_bounded(raw, MAX_TITLE_LEN, "title is invalid")?.to_string(),
+            ),
+            None => None,
         };
 
         let (ticket, _agent, active_execution) =
@@ -255,60 +290,137 @@ impl WorkerService {
         let execution_id =
             resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
 
-        let now = Utc::now();
-        let card_id =
-            DecisionCardId::new(generate_public_id("crd_", 12).map_err(|_| WorkerError::Internal)?)
+        // Run prose refinement + Decision Inbox card persistence inside a detached task and await
+        // its `oneshot` result so normal callers receive `201 Created` AND an HTTP client timeout
+        // or disconnect mid-refinement still guarantees the urgent Decision Inbox card + pending
+        // question are durably persisted.
+        let backend = Arc::clone(&self.backend);
+        let writing_pipeline = self.writing_pipeline.clone();
+        let writing_timeout = self.writing_timeout;
+        let org_id = principal.org_id.clone();
+        let agent_id = principal.agent_id.clone();
+        let question_owned = question_text.to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let result = async move {
+                let final_question = if let Some(ref pipeline) = writing_pipeline {
+                    let sync_timeout =
+                        writing_timeout.unwrap_or(pipeline.config().decision_card_timeout);
+                    let writing_req = WritingRequest::new(
+                        question_owned.clone(),
+                        AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard),
+                    )
+                    .with_attribution(
+                        AttributionContext::for_agent(agent_id.clone())
+                            .with_ticket(ticket.id.clone()),
+                    )
+                    .with_max_output_bytes(MAX_NOTE_LEN)
+                    .with_timeout_override(sync_timeout);
+                    match pipeline.process(writing_req).await {
+                        PipelineOutcome::Refined { text, .. } if text.len() <= MAX_NOTE_LEN => text,
+                        PipelineOutcome::Refined { .. } => {
+                            let safe_orig = pipeline.redact_text(&question_owned);
+                            let tag = pipeline.config().sanitized_fallback_tag();
+                            append_fallback_tag(&safe_orig, &tag).0
+                        }
+                        PipelineOutcome::FallbackApplied { text, .. }
+                        | PipelineOutcome::Exempt { text } => text,
+                    }
+                } else {
+                    question_owned
+                };
+
+                // Scrub any secrets in caller-supplied explicit titles (including pipeline-wide
+                // extra secrets when a writing pipeline is configured) before persisting.
+                let safe_explicit_title = explicit_title.map(|raw| {
+                    let scrubbed = if let Some(ref pipeline) = writing_pipeline {
+                        pipeline.redact_text(&raw)
+                    } else {
+                        let redaction = Redactor::new().redact_str(&raw);
+                        redaction
+                            .redacted_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|_| {
+                                String::from_utf8_lossy(&redaction.redacted_bytes).into_owned()
+                            })
+                    };
+                    truncate_str(scrubbed.trim(), MAX_TITLE_LEN)
+                });
+
+                let title = safe_explicit_title
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| default_question_title(&final_question));
+
+                let now = Utc::now();
+                let card_id = DecisionCardId::new(
+                    generate_public_id("crd_", 12).map_err(|_| WorkerError::Internal)?,
+                )
                 .map_err(|_| WorkerError::Internal)?;
-        let question_id = generate_public_id("qst_", 12).map_err(|_| WorkerError::Internal)?;
+                let question_id =
+                    generate_public_id("qst_", 12).map_err(|_| WorkerError::Internal)?;
 
-        let card = DecisionCard::new(
-            card_id.clone(),
-            principal.org_id.clone(),
-            ticket.project_id.clone(),
-            title,
-            DecisionCardKind::ClarificationQuestion {
-                question: question_text.to_string(),
-                options: options.clone(),
-            },
-        )
-        .map_err(|_| WorkerError::BadRequest("invalid clarification decision card"))?
-        .with_context(
-            Some(ticket.goal_id.clone()),
-            Some(ticket.id.clone()),
-            Some(principal.agent_id.clone()),
-        )
-        .map_err(|_| WorkerError::Internal)?;
+                let card = DecisionCard::new(
+                    card_id.clone(),
+                    org_id.clone(),
+                    ticket.project_id.clone(),
+                    title,
+                    DecisionCardKind::ClarificationQuestion {
+                        question: final_question.clone(),
+                        options: options.clone(),
+                    },
+                )
+                .map_err(|_| WorkerError::BadRequest("invalid clarification decision card"))?
+                .with_context(
+                    Some(ticket.goal_id.clone()),
+                    Some(ticket.id.clone()),
+                    Some(agent_id.clone()),
+                )
+                .map_err(|_| WorkerError::Internal)?;
 
-        let pending_question = PendingQuestionRecord {
-            id: question_id.clone(),
-            org_id: principal.org_id.clone(),
-            project_id: ticket.project_id.clone(),
-            goal_id: Some(ticket.goal_id.clone()),
-            ticket_id: Some(ticket.id.clone()),
-            execution_id,
-            decision_card_id: Some(card_id.clone()),
-            asked_by: Some(principal.agent_id.clone()),
-            question: question_text.to_string(),
-            options,
-            status: PendingQuestionStatus::Pending,
-            answer: None,
-            answered_by: None,
-            answered_at: None,
-            created_at: now,
-            updated_at: now,
-        };
+                let pending_question = PendingQuestionRecord {
+                    id: question_id.clone(),
+                    org_id,
+                    project_id: ticket.project_id.clone(),
+                    goal_id: Some(ticket.goal_id.clone()),
+                    ticket_id: Some(ticket.id.clone()),
+                    execution_id,
+                    decision_card_id: Some(card_id.clone()),
+                    asked_by: Some(agent_id),
+                    question: final_question,
+                    options,
+                    status: PendingQuestionStatus::Pending,
+                    answer: None,
+                    answered_by: None,
+                    answered_at: None,
+                    created_at: now,
+                    updated_at: now,
+                };
 
-        self.backend
-            .create_decision_card_and_question(&card, &pending_question)
-            .await?;
+                backend
+                    .create_decision_card_and_question(&card, &pending_question)
+                    .await?;
 
-        Ok(WorkerAskQuestionResponse {
-            question_id,
-            decision_card_id: card_id,
-            ticket_id: ticket.id,
-            status: WorkerPendingQuestionStatus::Pending,
-            created_at: now,
-        })
+                Ok(WorkerAskQuestionResponse {
+                    question_id,
+                    decision_card_id: card_id,
+                    ticket_id: ticket.id,
+                    status: WorkerPendingQuestionStatus::Pending,
+                    created_at: now,
+                })
+            }
+            .await;
+
+            if let Err(ref err) = result {
+                tracing::warn!(
+                    error = %err,
+                    "detached Decision Inbox question escalation task failed"
+                );
+            }
+            let _ = tx.send(result);
+        });
+
+        rx.await.map_err(|_| WorkerError::Internal)?
     }
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/consultations`
