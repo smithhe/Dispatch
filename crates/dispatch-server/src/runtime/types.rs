@@ -99,7 +99,10 @@ pub struct McpBridgeConfig {
 /// Dispatch bridge credentials or injecting dynamic-linker / shell / proxy variables.
 const FORBIDDEN_EXTRA_ENV_KEYS: &[&str] = &[
     "DISPATCH_MCP_URL",
+    "DISPATCH_MCP_BIN",
+    "DISPATCH_SERVER_URL",
     "DISPATCH_WORKER_TOKEN",
+    "DISPATCH_WORKER_TOKEN_FILE",
     "PATH",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",

@@ -20,12 +20,12 @@ use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
 use url::{Host, Url};
 
 pub use antigravity::{
-    AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig, ForceKillResult,
-    GracefulCancelResult, MockAcpProcessTransport, MockProcessBehavior, ProcessLaunchSpec,
-    ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
+    AcpPermissionPolicy, AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig,
+    ForceKillResult, GracefulCancelResult, MockAcpProcessTransport, MockProcessBehavior,
+    ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
-pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig};
+pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig, normalize_cursor_repository};
 pub use store::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PersistedRuntimeSession,
     PostgresExecutionRuntimeStore, RuntimeStoreError,
@@ -454,6 +454,7 @@ pub(crate) fn build_session_url(
 /// - Active/in-progress states (`still_running`, `running`, `stopping`, `queued`, `cancelling`,
 ///   `pending`), contradictory fields (`completed` + `failed`, or running + terminal), and
 ///   unrecognized status/verification tokens fail closed to `StillRunning` or `Unknown`.
+#[cfg(test)]
 pub(crate) fn evaluate_stop_verification(
     confirmed_stopped: Option<bool>,
     verification: Option<&str>,

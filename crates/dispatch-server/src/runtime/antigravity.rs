@@ -15,9 +15,9 @@ use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
 use tokio::sync::Mutex;
 
 pub use super::antigravity_transport::{
-    AcpProcessTransport, ForceKillResult, GracefulCancelResult, MockAcpProcessTransport,
-    MockProcessBehavior, ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt,
-    StdAcpProcessTransport,
+    AcpPermissionPolicy, AcpProcessTransport, ForceKillResult, GracefulCancelResult,
+    MockAcpProcessTransport, MockProcessBehavior, ProcessLaunchSpec, ProcessProbeState,
+    ProcessSpawnReceipt, StdAcpProcessTransport,
 };
 use super::types::{
     CheckpointAck, RuntimeError, RuntimeLaunchReceipt, RuntimeLaunchRequest, RuntimeSessionHandle,
@@ -30,7 +30,7 @@ use super::{RuntimeAdapter, ensure_runtime_kind, validate_session_id};
 pub struct AntigravityAdapterConfig {
     /// Executable binary name or path (defaults to `"agy"`).
     pub binary: String,
-    /// Subcommand / base arguments passed to the binary (defaults to `["acp"]`).
+    /// Subcommand / base arguments passed to the binary (defaults to `["acp", "--stdio"]`).
     pub base_args: Vec<String>,
     /// Grace period between graceful cancel request and forced process kill.
     pub cancel_grace_period: Duration,
@@ -39,16 +39,20 @@ pub struct AntigravityAdapterConfig {
     /// Optional directory where [`StdAcpProcessTransport`] persists process PID/PGID and
     /// start-time identity anchors so surviving local workers can be recovered across restarts.
     pub state_dir: Option<PathBuf>,
+    /// Trusted `dispatch-mcp` binary name or path injected into ACP `session/new` `mcpServers`
+    /// entries when [`AntigravityAdapter::with_std_process`] is used (defaults to `"dispatch-mcp"`).
+    pub mcp_bin: String,
 }
 
 impl Default for AntigravityAdapterConfig {
     fn default() -> Self {
         Self {
             binary: "agy".to_string(),
-            base_args: vec!["acp".to_string()],
+            base_args: vec!["acp".to_string(), "--stdio".to_string()],
             cancel_grace_period: Duration::from_secs(5),
             cancel_poll_interval: Duration::from_millis(250),
             state_dir: None,
+            mcp_bin: "dispatch-mcp".to_string(),
         }
     }
 }
@@ -60,12 +64,24 @@ impl AntigravityAdapterConfig {
         self
     }
 
-    /// Validates binary path and grace-period settings.
+    /// Overrides the trusted `dispatch-mcp` binary name or path used for ACP stdio MCP bridging.
+    pub fn with_mcp_bin(mut self, bin: impl Into<String>) -> Self {
+        self.mcp_bin = bin.into();
+        self
+    }
+
+    /// Validates binary path, MCP binary path, and grace-period settings.
     pub fn validate(&self) -> Result<(), RuntimeError> {
         if self.binary.trim().is_empty() {
             return Err(RuntimeError::InvalidConfig {
                 field: "antigravity.binary",
                 reason: "binary path must not be empty".to_string(),
+            });
+        }
+        if self.mcp_bin.trim().is_empty() {
+            return Err(RuntimeError::InvalidConfig {
+                field: "antigravity.mcp_bin",
+                reason: "mcp binary path must not be empty".to_string(),
             });
         }
         if self.cancel_poll_interval.is_zero() {
@@ -132,10 +148,11 @@ impl AntigravityAdapter {
             .cancel_grace_period
             .saturating_add(Duration::from_secs(60));
         let transport = match config.state_dir.clone() {
-            Some(dir) => StdAcpProcessTransport::with_state_dir(dir)
-                .with_verified_cancel_ttl(verified_cancel_ttl),
-            None => StdAcpProcessTransport::new().with_verified_cancel_ttl(verified_cancel_ttl),
-        };
+            Some(dir) => StdAcpProcessTransport::with_state_dir(dir),
+            None => StdAcpProcessTransport::new(),
+        }
+        .with_verified_cancel_ttl(verified_cancel_ttl)
+        .with_mcp_bin(config.mcp_bin.clone());
         Self::new(config, Arc::new(transport))
     }
 
@@ -237,11 +254,7 @@ impl RuntimeAdapter for AntigravityAdapter {
             );
         }
 
-        let mut args = self.config.base_args.clone();
-        args.push("--ticket".to_string());
-        args.push(req.ticket_id.to_string());
-        args.push("--execution".to_string());
-        args.push(req.execution_id.to_string());
+        let args = self.config.base_args.clone();
 
         let env = req
             .mcp_bridge

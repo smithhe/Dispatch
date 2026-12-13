@@ -7,7 +7,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::types::{CheckpointAck, RuntimeClock, RuntimeError, RuntimeSessionStatus, TokioClock};
-use super::{redact_secrets, validate_session_id};
+use super::{DEFAULT_MAX_RESPONSE_BYTES, redact_secrets, validate_session_id};
 
 /// Explicit allowlist of non-secret environment variables inherited by worker processes when
 /// spawning via [`StdAcpProcessTransport`] after `Command::env_clear()`.
@@ -41,10 +41,24 @@ const SAFE_INHERITED_ENV_ALLOWLIST: &[&str] = &[
 /// process group to terminate before reporting `StillAlive`.
 const FORCE_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCE_KILL_REAP_POLL: Duration = Duration::from_millis(25);
-/// Strict upper bound on buffered bytes per stdout line (prevents OOM on newline-free output).
-const MAX_DRAIN_LINE_BYTES: usize = 16 * 1024;
+/// Strict upper bound on buffered bytes per stdout line (matches `DEFAULT_MAX_RESPONSE_BYTES` /
+/// 2 MiB so real `agy acp --stdio` `initialize`, `session/new`, and `session/prompt` payloads are
+/// never silently truncated while still bounding heap memory on newline-free output).
+const MAX_DRAIN_LINE_BYTES: usize = DEFAULT_MAX_RESPONSE_BYTES;
 /// Bounded queue depth for asynchronous non-blocking child `stdin` writes.
 const STDIN_QUEUE_CAPACITY: usize = 16;
+/// Default timeout for the ACP `initialize` + `session/new` stdio handshake during spawn.
+const DEFAULT_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded grace wait when shutting down a persistent ACP stdio process after its prompt finishes.
+const ACP_TURN_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+/// Bounded grace wait after sending ACP `session/cancel` over stdio so live `agy acp --stdio`
+/// can receive and process graceful cancellation before escalating to `SIGTERM`.
+const ACP_CANCEL_NOTIFY_GRACE: Duration = Duration::from_millis(300);
+const ACP_CANCEL_NOTIFY_POLL: Duration = Duration::from_millis(15);
+const ACP_HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ACP_INIT_RPC_ID: u64 = 1;
+const ACP_SESSION_NEW_RPC_ID: u64 = 2;
+const ACP_SESSION_PROMPT_RPC_ID: u64 = 3;
 
 /// Process launch specification passed to [`AcpProcessTransport::spawn`].
 #[derive(Clone)]
@@ -197,7 +211,78 @@ pub trait AcpProcessTransport: Send + Sync {
 }
 
 type SharedHeartbeat = Arc<StdMutex<Option<(DateTime<Utc>, Option<String>)>>>;
+type SharedPromptOutcome = Arc<StdMutex<Option<PromptTurnOutcome>>>;
+type SharedStdinTx = Arc<StdMutex<Option<SyncSender<String>>>>;
 type VerifiedCancellingMap = Arc<StdMutex<HashMap<String, (u32, u64, Instant)>>>;
+
+/// Terminal outcome reported by the ACP `session/prompt` JSON-RPC response on stdio.
+#[derive(Debug, Clone)]
+enum PromptTurnOutcome {
+    Completed { summary: Option<String> },
+    Cancelled { reason: Option<String> },
+    Failed { reason: String },
+}
+
+/// Policy governing how [`StdAcpProcessTransport`] answers agent-initiated ACP
+/// `session/request_permission` JSON-RPC requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcpPermissionPolicy {
+    /// Fail-closed default: reject permission requests (selecting `reject_once` / `reject_always`
+    /// when offered, or returning `cancelled`).
+    #[default]
+    Reject,
+    /// Permit requested tool actions once (`allow_once` / `allow_always` when offered).
+    AllowOnce,
+}
+
+impl PromptTurnOutcome {
+    fn tombstone_label(&self) -> &'static str {
+        match self {
+            Self::Completed { .. } => "exited_success",
+            Self::Cancelled { .. } => "exited_cancelled",
+            Self::Failed { .. } => "exited_failure",
+        }
+    }
+
+    fn terminal_outcome(&self) -> TerminalOutcome {
+        match self {
+            Self::Completed { .. } => TerminalOutcome::Completed,
+            Self::Cancelled { .. } => TerminalOutcome::Cancelled,
+            Self::Failed { .. } => TerminalOutcome::Failed,
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match self {
+            Self::Completed { summary } => summary.clone(),
+            Self::Cancelled { reason } => reason.clone(),
+            Self::Failed { reason } => Some(reason.clone()),
+        }
+    }
+
+    fn into_probe_state(self) -> ProcessProbeState {
+        match self {
+            Self::Completed { summary } => ProcessProbeState::ExitedSuccess { summary },
+            Self::Cancelled { reason } => ProcessProbeState::ExitedCancelled { reason },
+            Self::Failed { reason } => ProcessProbeState::ExitedFailure { reason },
+        }
+    }
+
+    /// Normalizes an ACP prompt outcome observed after graceful cancellation was requested:
+    /// natural in-flight `Completed` (`end_turn`) is preserved, while `Cancelled` and
+    /// cancel-induced `Failed` outcomes normalize to `Cancelled`.
+    fn normalize_after_cancel(self, fallback_reason: impl Into<String>) -> Self {
+        match self {
+            completed @ Self::Completed { .. } => completed,
+            Self::Cancelled { reason } => Self::Cancelled {
+                reason: reason.or_else(|| Some(fallback_reason.into())),
+            },
+            Self::Failed { .. } => Self::Cancelled {
+                reason: Some(fallback_reason.into()),
+            },
+        }
+    }
+}
 
 /// Persisted OS process-group anchor written to `state_dir` (when configured) so a restarted
 /// coordinator can safely probe, cancel, or force-kill surviving worker process groups while
@@ -225,8 +310,10 @@ const DEFAULT_VERIFIED_CANCEL_TTL: Duration = Duration::from_secs(60);
 struct ManagedEntry {
     pgid: u32,
     child: StdMutex<Child>,
-    stdin_tx: StdMutex<Option<SyncSender<String>>>,
+    stdin_tx: SharedStdinTx,
     last_heartbeat: SharedHeartbeat,
+    prompt_outcome: SharedPromptOutcome,
+    acp_session_id: StdMutex<Option<String>>,
     /// Set to `true` once `SIGTERM` has been requested on this live process so a subsequent exit
     /// during the cancel grace period (even with exit code 0) is recorded as `exited_cancelled`
     /// rather than misclassified as a natural `Completed` exit.
@@ -269,6 +356,9 @@ pub struct StdAcpProcessTransport {
     /// reaps `leader_pid` before a descendant exits.
     verified_cancelling_pgids: VerifiedCancellingMap,
     verified_cancel_ttl: Duration,
+    handshake_timeout: Duration,
+    permission_policy: AcpPermissionPolicy,
+    mcp_bin: String,
     state_dir: Option<PathBuf>,
     /// Leaf lock serializing persisted state-file tombstone updates (`mark_process_state_exited`)
     /// and deletion (`cleanup_reconciled_state`) across concurrent `spawn_blocking` tasks so
@@ -284,6 +374,9 @@ impl Default for StdAcpProcessTransport {
             children: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
+            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
+            permission_policy: AcpPermissionPolicy::default(),
+            mcp_bin: "dispatch-mcp".to_string(),
             state_dir: None,
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
@@ -296,6 +389,9 @@ impl fmt::Debug for StdAcpProcessTransport {
         f.debug_struct("StdAcpProcessTransport")
             .field("state_dir", &self.state_dir)
             .field("verified_cancel_ttl", &self.verified_cancel_ttl)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("permission_policy", &self.permission_policy)
+            .field("mcp_bin", &self.mcp_bin)
             .finish()
     }
 }
@@ -314,10 +410,37 @@ impl StdAcpProcessTransport {
             children: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
+            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
+            permission_policy: AcpPermissionPolicy::default(),
+            mcp_bin: "dispatch-mcp".to_string(),
             state_dir: Some(state_dir.into()),
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
         }
+    }
+
+    /// Overrides the timeout for the ACP `initialize` + `session/new` stdio handshake.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Overrides the [`AcpPermissionPolicy`] used when answering agent-initiated
+    /// `session/request_permission` requests.
+    pub fn with_permission_policy(mut self, policy: AcpPermissionPolicy) -> Self {
+        self.permission_policy = policy;
+        self
+    }
+
+    /// Overrides the `dispatch-mcp` binary name or path injected into ACP `session/new`
+    /// `mcpServers` entries (defaults to `"dispatch-mcp"`).
+    pub fn with_mcp_bin(mut self, bin: impl Into<String>) -> Self {
+        let bin = bin.into();
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            self.mcp_bin = trimmed.to_string();
+        }
+        self
     }
 
     /// Overrides the [`RuntimeClock`] used for recording heartbeat and persisted exit tombstone
@@ -634,13 +757,19 @@ fn force_kill_managed_entry(
     entry: &ManagedEntry,
     pid: &str,
     tombstone_ctx: Option<ForceKillTombstoneCtx<'_>>,
+    mark_cancel_requested: bool,
+    tombstone_label: &str,
 ) -> ForceKillResult {
     entry.close_stdin();
     let pgid = entry.pgid;
     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
-    // Mark cancellation requested while holding `entry.child` before signalling `SIGKILL` so a
-    // concurrent `probe_status` can never misclassify a force-killed child as a natural exit.
-    entry.cancel_requested.store(true, Ordering::SeqCst);
+    // When invoked as a cancellation escalation, mark `cancel_requested` while holding
+    // `entry.child` before signalling `SIGKILL` so a concurrent `probe_status` cannot misclassify
+    // a force-killed child as a natural exit. Post-turn natural teardown passes
+    // `mark_cancel_requested = false` so natural `Completed`/`Failed` outcomes are never clobbered.
+    if mark_cancel_requested {
+        entry.cancel_requested.store(true, Ordering::SeqCst);
+    }
 
     let _ = signal_process_group(pgid, "KILL");
     let _ = child.kill();
@@ -677,15 +806,14 @@ fn force_kill_managed_entry(
         };
 
         if leader_reaped && !group_alive {
-            // Persist the `"exited_cancelled"` tombstone while still holding `entry.child`
-            // (preserving the strict `entry.child -> state_file_lock` invariant across all
-            // live-child exit paths).
+            // Persist the exit tombstone while still holding `entry.child` (preserving the strict
+            // `entry.child -> state_file_lock` lock order across all live-child exit paths).
             if let Some(ctx) = tombstone_ctx {
                 mark_process_state_exited(
                     ctx.state_file_lock,
                     ctx.state_dir,
                     pid,
-                    "exited_cancelled",
+                    tombstone_label,
                     ctx.clock.now_utc(),
                 );
             }
@@ -711,10 +839,20 @@ fn force_kill_managed_entry(
 
 /// Continuously drains `stdout` using bounded `fill_buf()` / `consume()` reads so heap memory is
 /// strictly capped at `MAX_DRAIN_LINE_BYTES` even on gigabytes of newline-free worker output.
+///
+/// Routes ACP handshake responses (`id == 1 | 2`), asynchronous `session/prompt` turn completion
+/// (`id == 3`), agent-initiated JSON-RPC requests (`session/request_permission` / `-32601`), and
+/// `session/update` / heartbeat notifications cleanly in a single reader loop.
+#[allow(clippy::too_many_arguments)]
 fn spawn_stdout_drain_thread(
     stdout: std::process::ChildStdout,
+    handshake_tx: Sender<Value>,
+    stdin_reply_tx: SharedStdinTx,
+    permission_policy: AcpPermissionPolicy,
     last_heartbeat: SharedHeartbeat,
+    prompt_outcome: SharedPromptOutcome,
     clock: Arc<dyn RuntimeClock>,
+    secret_values: Vec<Zeroizing<String>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("dispatch-agy-stdout".to_string())
@@ -735,7 +873,16 @@ fn spawn_stdout_drain_thread(
                         && line_buf.len().saturating_add(segment.len()) <= MAX_DRAIN_LINE_BYTES
                     {
                         line_buf.extend_from_slice(segment);
-                        try_record_heartbeat(&line_buf, &last_heartbeat, &clock);
+                        process_acp_stdout_line(
+                            &line_buf,
+                            &handshake_tx,
+                            &stdin_reply_tx,
+                            permission_policy,
+                            &last_heartbeat,
+                            &prompt_outcome,
+                            &clock,
+                            &secret_values,
+                        );
                     }
                     line_buf.clear();
                     discarding_oversized = false;
@@ -757,31 +904,380 @@ fn spawn_stdout_drain_thread(
         });
 }
 
-fn try_record_heartbeat(
+fn build_acp_permission_response(id: &Value, params: &Value, policy: AcpPermissionPolicy) -> Value {
+    let preferred_kinds: &[&str] = match policy {
+        AcpPermissionPolicy::Reject => &["reject_once", "reject_always"],
+        AcpPermissionPolicy::AllowOnce => &["allow_once", "allow_always"],
+    };
+    let selected_id = params
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|opts| {
+            preferred_kinds.iter().find_map(|wanted| {
+                opts.iter().find_map(|opt| {
+                    let kind = opt.get("kind").and_then(Value::as_str)?;
+                    if kind == *wanted {
+                        opt.get("optionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+    let outcome = match selected_id {
+        Some(option_id) => json!({
+            "outcome": "selected",
+            "optionId": option_id,
+        }),
+        None => json!({ "outcome": "cancelled" }),
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "outcome": outcome },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_acp_stdout_line(
     raw_line: &[u8],
+    handshake_tx: &Sender<Value>,
+    stdin_reply_tx: &SharedStdinTx,
+    permission_policy: AcpPermissionPolicy,
     last_heartbeat: &SharedHeartbeat,
+    prompt_outcome: &SharedPromptOutcome,
     clock: &Arc<dyn RuntimeClock>,
+    secret_values: &[Zeroizing<String>],
 ) {
-    if let Ok(line) = std::str::from_utf8(raw_line)
-        && let Ok(parsed) = serde_json::from_str::<Value>(line.trim())
+    let Ok(line) = std::str::from_utf8(raw_line) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
+        return;
+    };
+
+    let secret_refs: Vec<&str> = secret_values.iter().map(|s| s.as_str()).collect();
+
+    // 1. JSON-RPC responses (no `"method"` field) for `initialize`, `session/new`, and `session/prompt`.
+    if parsed.get("method").is_none()
+        && let Some(id) = parsed.get("id").and_then(Value::as_u64)
     {
-        let is_heartbeat = matches!(
-            parsed.get("method").and_then(Value::as_str),
-            Some("session/heartbeat" | "heartbeat" | "session/progress")
-        ) || matches!(
-            parsed.get("state").and_then(Value::as_str),
-            Some("heartbeat")
-        );
-        if is_heartbeat {
-            let detail = parsed
-                .pointer("/params/detail")
-                .or_else(|| parsed.get("detail"))
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(256).collect());
-            *last_heartbeat.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((clock.now_utc(), detail));
+        match id {
+            ACP_INIT_RPC_ID | ACP_SESSION_NEW_RPC_ID => {
+                let _ = handshake_tx.send(parsed);
+                return;
+            }
+            ACP_SESSION_PROMPT_RPC_ID => {
+                let outcome = parse_acp_prompt_response(&parsed, &secret_refs);
+                let mut guard = prompt_outcome.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(outcome);
+                }
+                return;
+            }
+            _ => {}
         }
     }
+
+    let method = parsed.get("method").and_then(Value::as_str);
+
+    // 2. Agent-initiated JSON-RPC requests (both `"method"` AND non-null `"id"`): always answer
+    //    promptly so the ACP agent never deadlocks waiting on permission or tool callbacks. If the
+    //    stdin queue is full or closed, record a terminal failure (first-writer-wins) so the next
+    //    status probe tears down the wedged session cleanly instead of hanging silently.
+    if let (Some(req_method), Some(req_id)) = (method, parsed.get("id").filter(|v| !v.is_null())) {
+        let reply = if req_method == "session/request_permission" {
+            build_acp_permission_response(
+                req_id,
+                parsed.get("params").unwrap_or(&Value::Null),
+                permission_policy,
+            )
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not supported by dispatch acp client: {req_method}"),
+                }
+            })
+        };
+        let send_err = {
+            let guard = stdin_reply_tx.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(tx) => match tx.try_send(reply.to_string()) {
+                    Ok(()) => None,
+                    Err(TrySendError::Full(_)) => Some("worker stdin queue is full"),
+                    Err(TrySendError::Disconnected(_)) => Some("worker stdin writer exited"),
+                },
+                None => Some("worker stdin is closed"),
+            }
+        };
+        if let Some(reason) = send_err {
+            let safe_method: String = redact_secrets(req_method, &secret_refs)
+                .chars()
+                .take(128)
+                .collect();
+            let mut outcome_guard = prompt_outcome.lock().unwrap_or_else(|e| e.into_inner());
+            if outcome_guard.is_none() {
+                *outcome_guard = Some(PromptTurnOutcome::Failed {
+                    reason: format!("failed to deliver acp reply for `{safe_method}`: {reason}"),
+                });
+            }
+        }
+        return;
+    }
+
+    // 3. Notifications / liveness heartbeats.
+    let is_heartbeat = matches!(
+        method,
+        Some("session/update" | "session/heartbeat" | "heartbeat" | "session/progress")
+    ) || matches!(
+        parsed.get("state").and_then(Value::as_str),
+        Some("heartbeat")
+    );
+    if is_heartbeat {
+        let detail = parsed
+            .pointer("/params/update/sessionUpdate")
+            .or_else(|| parsed.pointer("/params/detail"))
+            .or_else(|| parsed.get("detail"))
+            .and_then(Value::as_str)
+            .map(|s| redact_secrets(s, &secret_refs).chars().take(256).collect());
+        *last_heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some((clock.now_utc(), detail));
+    }
+}
+
+fn parse_acp_prompt_response(parsed: &Value, secret_refs: &[&str]) -> PromptTurnOutcome {
+    if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+        let raw_msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let clean: String = redact_secrets(&raw_msg, secret_refs)
+            .chars()
+            .take(256)
+            .collect();
+        return PromptTurnOutcome::Failed {
+            reason: format!("acp session/prompt error: {clean}"),
+        };
+    }
+
+    let Some(result_obj) = parsed.get("result").and_then(Value::as_object) else {
+        return PromptTurnOutcome::Failed {
+            reason: "acp session/prompt response missing result object".to_string(),
+        };
+    };
+
+    match result_obj.get("stopReason").and_then(Value::as_str) {
+        Some("end_turn") => PromptTurnOutcome::Completed {
+            summary: Some("acp prompt finished (end_turn)".to_string()),
+        },
+        Some("cancelled") => PromptTurnOutcome::Cancelled {
+            reason: Some("acp session cancelled".to_string()),
+        },
+        Some("refusal") => PromptTurnOutcome::Failed {
+            reason: "acp session refused prompt".to_string(),
+        },
+        Some(limit @ ("max_tokens" | "max_turn_requests")) => PromptTurnOutcome::Failed {
+            reason: format!("acp session stopped due to limit ({limit})"),
+        },
+        Some(other) => {
+            let clean: String = redact_secrets(other, secret_refs)
+                .chars()
+                .take(128)
+                .collect();
+            PromptTurnOutcome::Failed {
+                reason: format!("acp session returned unexpected stopReason `{clean}`"),
+            }
+        }
+        None => PromptTurnOutcome::Failed {
+            reason: "acp session/prompt result missing stopReason".to_string(),
+        },
+    }
+}
+
+/// Builds an ACP stdio `mcpServers` entry launching `mcp_bin` (since `dispatch-server`
+/// exposes REST APIs and MCP is served over stdio via the `dispatch-mcp` binary).
+fn build_acp_mcp_servers(env: &[(String, Zeroizing<String>)], mcp_bin: &str) -> Value {
+    let mut server_url: Option<&str> = None;
+    let mut worker_token: Option<&str> = None;
+    let mut extra_pairs: Vec<(&str, &str)> = Vec::new();
+
+    for (k, v) in env {
+        if k.eq_ignore_ascii_case("DISPATCH_MCP_URL") {
+            if !v.is_empty() {
+                server_url = Some(v.as_str());
+            }
+        } else if k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN") {
+            if !v.is_empty() {
+                worker_token = Some(v.as_str());
+            }
+        } else if k.eq_ignore_ascii_case("DISPATCH_MCP_BIN")
+            || k.eq_ignore_ascii_case("DISPATCH_SERVER_URL")
+            || k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN_FILE")
+        {
+            // Never allow untrusted launch env pairs to override the MCP binary path,
+            // authoritative Dispatch server URL, or token file source.
+        } else {
+            extra_pairs.push((k.as_str(), v.as_str()));
+        }
+    }
+    let Some(endpoint_url) = server_url else {
+        return json!([]);
+    };
+    let resolved_bin = {
+        let trimmed = mcp_bin.trim();
+        if trimmed.is_empty() {
+            "dispatch-mcp"
+        } else {
+            trimmed
+        }
+    };
+    let mut env_entries: Vec<Value> = extra_pairs
+        .into_iter()
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect();
+    env_entries.push(json!({
+        "name": "DISPATCH_SERVER_URL",
+        "value": endpoint_url,
+    }));
+    if let Some(tok) = worker_token {
+        env_entries.push(json!({
+            "name": "DISPATCH_WORKER_TOKEN",
+            "value": tok,
+        }));
+    }
+    json!([
+        {
+            "name": "dispatch",
+            "command": resolved_bin,
+            "args": [],
+            "env": env_entries,
+        }
+    ])
+}
+
+fn wait_for_acp_response(
+    rx: &Receiver<Value>,
+    entry: &ManagedEntry,
+    expected_id: u64,
+    operation: &'static str,
+    deadline: Instant,
+    secret_refs: &[&str],
+) -> Result<Value, RuntimeError> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RuntimeError::Timeout {
+                runtime: RuntimeKind::Antigravity,
+                operation,
+            });
+        }
+        let wait_slice = deadline
+            .saturating_duration_since(now)
+            .min(ACP_HANDSHAKE_POLL_INTERVAL);
+        match rx.recv_timeout(wait_slice) {
+            Ok(msg) => {
+                if msg.get("id").and_then(Value::as_u64) != Some(expected_id) {
+                    continue;
+                }
+                if let Some(err_val) = msg.get("error").filter(|v| !v.is_null()) {
+                    let raw = err_val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err_val.to_string());
+                    return Err(RuntimeError::Protocol {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp `{operation}` returned error: {}",
+                            redact_secrets(&raw, secret_refs)
+                        ),
+                    });
+                }
+                if let Some(result) = msg.get("result") {
+                    return Ok(result.clone());
+                }
+                return Err(RuntimeError::Protocol {
+                    runtime: RuntimeKind::Antigravity,
+                    message: format!("acp `{operation}` response missing result field"),
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp process exited with {status} before completing `{operation}`"
+                        ),
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let exit_detail = {
+                    let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                    match child.try_wait() {
+                        Ok(Some(status)) => format!(" (exited with {status})"),
+                        _ => String::new(),
+                    }
+                };
+                return Err(RuntimeError::Transport {
+                    runtime: RuntimeKind::Antigravity,
+                    message: format!(
+                        "acp stdout closed before completing `{operation}`{exit_detail}"
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Terminates a live ACP child cleanly after its `session/prompt` turn returned a terminal
+/// response so persistent stdio ACP servers (`agy acp --stdio`) never linger as orphans once
+/// locks are released.
+fn shutdown_finished_acp_entry(
+    entry: &ManagedEntry,
+    pid: &str,
+    outcome: &PromptTurnOutcome,
+    tombstone_ctx: Option<ForceKillTombstoneCtx<'_>>,
+) -> bool {
+    entry.close_stdin();
+    let pgid = entry.pgid;
+    let _ = signal_process_group(pgid, "TERM");
+
+    let grace_deadline = Instant::now() + ACP_TURN_SHUTDOWN_GRACE;
+    loop {
+        let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+        let leader_reaped = matches!(child.try_wait(), Ok(Some(_)));
+        let group_alive = signal_process_group(pgid, "0");
+        if leader_reaped && group_alive == Some(false) {
+            if let Some(ctx) = tombstone_ctx {
+                mark_process_state_exited(
+                    ctx.state_file_lock,
+                    ctx.state_dir,
+                    pid,
+                    outcome.tombstone_label(),
+                    ctx.clock.now_utc(),
+                );
+            }
+            return true;
+        }
+        drop(child);
+        if Instant::now() >= grace_deadline {
+            break;
+        }
+        std::thread::sleep(FORCE_KILL_REAP_POLL);
+    }
+
+    // Escalate to force-kill WITHOUT setting `cancel_requested` so the natural ACP
+    // `PromptTurnOutcome` is never clobbered to `Cancelled`, and persist the natural tombstone
+    // atomically while holding `entry.child` (`entry.child -> state_file_lock` invariant).
+    let res = force_kill_managed_entry(entry, pid, tombstone_ctx, false, outcome.tombstone_label());
+    matches!(res, ForceKillResult::ConfirmedKilled { .. })
 }
 
 fn spawn_stderr_drain_thread(mut stderr: std::process::ChildStderr) {
@@ -859,19 +1355,22 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     async fn spawn(&self, spec: ProcessLaunchSpec) -> Result<ProcessSpawnReceipt, RuntimeError> {
         let children = Arc::clone(&self.children);
         let state_dir = self.state_dir.clone();
+        let state_file_lock = Arc::clone(&self.state_file_lock);
         let clock = Arc::clone(&self.clock);
+        let handshake_timeout = self.handshake_timeout;
+        let permission_policy = self.permission_policy;
+        let mcp_bin = self.mcp_bin.clone();
         let process_id = generate_unique_process_id(&spec.execution_id);
         let pid_key = process_id.clone();
 
         tokio::task::spawn_blocking(move || {
-            // Borrow raw secret slices directly from `Zeroizing<String>` entries in `spec.env`
-            // without cloning secrets into a non-zeroizing `Vec<String>`.
-            let secret_refs: Vec<&str> = spec
+            let secret_values: Vec<Zeroizing<String>> = spec
                 .env
                 .iter()
                 .filter(|(k, _)| k.contains("TOKEN") || k.contains("SECRET") || k.contains("KEY"))
-                .map(|(_, v)| v.as_str())
+                .map(|(_, v)| v.clone())
                 .collect();
+            let secret_refs: Vec<&str> = secret_values.iter().map(|v| v.as_str()).collect();
 
             let mut cmd = Command::new(&spec.binary);
             cmd.args(&spec.args)
@@ -888,7 +1387,19 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(ref cwd) = spec.working_directory {
                 cmd.current_dir(cwd);
             }
+            // Never inject Dispatch MCP credentials (`DISPATCH_MCP_URL`, `DISPATCH_WORKER_TOKEN`,
+            // `DISPATCH_SERVER_URL`, `DISPATCH_WORKER_TOKEN_FILE`, `DISPATCH_MCP_BIN`) into `agy`'s
+            // own shell environment; they are scoped strictly inside `session/new` `mcpServers`
+            // for the `dispatch-mcp` subprocess so arbitrary child commands cannot read them.
             for (key, value) in &spec.env {
+                if key.eq_ignore_ascii_case("DISPATCH_MCP_BIN")
+                    || key.eq_ignore_ascii_case("DISPATCH_MCP_URL")
+                    || key.eq_ignore_ascii_case("DISPATCH_SERVER_URL")
+                    || key.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN")
+                    || key.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN_FILE")
+                {
+                    continue;
+                }
                 cmd.env(key, value.as_str());
             }
 
@@ -905,29 +1416,216 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             let pgid = child.id();
             let start_ticks = read_process_start_ticks(pgid);
 
+            let (handshake_tx, handshake_rx) = mpsc::channel::<Value>();
             let last_heartbeat = Arc::new(StdMutex::new(None));
+            let prompt_outcome = Arc::new(StdMutex::new(None));
+            let stdin_tx: SharedStdinTx = Arc::new(StdMutex::new(
+                child.stdin.take().map(spawn_stdin_writer_thread),
+            ));
             if let Some(stdout) = child.stdout.take() {
-                spawn_stdout_drain_thread(stdout, Arc::clone(&last_heartbeat), Arc::clone(&clock));
+                spawn_stdout_drain_thread(
+                    stdout,
+                    handshake_tx,
+                    Arc::clone(&stdin_tx),
+                    permission_policy,
+                    Arc::clone(&last_heartbeat),
+                    Arc::clone(&prompt_outcome),
+                    Arc::clone(&clock),
+                    secret_values.clone(),
+                );
             }
             if let Some(stderr) = child.stderr.take() {
                 spawn_stderr_drain_thread(stderr);
             }
-            let stdin_tx = child.stdin.take().map(spawn_stdin_writer_thread);
 
             let entry = Arc::new(ManagedEntry {
                 pgid,
                 child: StdMutex::new(child),
-                stdin_tx: StdMutex::new(stdin_tx),
+                stdin_tx,
                 last_heartbeat,
+                prompt_outcome,
+                acp_session_id: StdMutex::new(None),
                 cancel_requested: AtomicBool::new(false),
             });
 
-            // Track the child BEFORE delivering the initial stdin frame so cancel/force_kill can
-            // always reach it even if the worker never reads stdin.
+            // Track the child BEFORE the ACP handshake so if termination cannot be confirmed on
+            // abort (`AmbiguousLaunch`), the live OS process group stays tracked rather than
+            // dropped untracked.
             children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pid_key.clone(), Arc::clone(&entry));
+
+            // Helper to terminate the spawned child cleanly on handshake/prompt failure, removing
+            // tracking (and any state_dir file) ONLY when termination is positively confirmed.
+            let abort_spawn = |err: RuntimeError, remove_state_file: bool| -> RuntimeError {
+                match force_kill_managed_entry(&entry, &pid_key, None, true, "exited_cancelled") {
+                    ForceKillResult::ConfirmedKilled { .. } => {
+                        children
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid_key);
+                        if remove_state_file
+                            && let Some(ref dir) = state_dir
+                        {
+                            let _guard =
+                                state_file_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            remove_process_state_file(dir, &pid_key);
+                        }
+                        err
+                    }
+                    ForceKillResult::StillAlive { detail } => RuntimeError::AmbiguousLaunch {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp launch failed ({err}) and spawned process group remains alive ({})",
+                            detail.unwrap_or_else(|| "still alive".to_string())
+                        ),
+                    },
+                    ForceKillResult::Unknown { reason } => RuntimeError::AmbiguousLaunch {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp launch failed ({err}) and could not confirm termination: {reason}"
+                        ),
+                    },
+                }
+            };
+
+            let handshake_deadline = Instant::now() + handshake_timeout;
+
+            // 1. ACP `initialize` handshake (id = 1).
+            let init_msg = json!({
+                "jsonrpc": "2.0",
+                "id": ACP_INIT_RPC_ID,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientInfo": {
+                        "name": "dispatch",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "clientCapabilities": {},
+                }
+            });
+            if let Err(send_err) = entry.try_send_stdin(init_msg.to_string()) {
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!("failed to send acp initialize: {send_err}"),
+                    },
+                    false,
+                ));
+            }
+            if let Err(err) = wait_for_acp_response(
+                &handshake_rx,
+                &entry,
+                ACP_INIT_RPC_ID,
+                "initialize",
+                handshake_deadline,
+                &secret_refs,
+            ) {
+                return Err(abort_spawn(err, false));
+            }
+
+            // 2. ACP `session/new` request (id = 2) with resolved absolute `cwd` and `mcpServers`.
+            let resolved_cwd_path = match spec.working_directory.as_deref() {
+                Some(raw) => {
+                    let p = PathBuf::from(raw);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        match std::env::current_dir() {
+                            Ok(base) => base.join(p),
+                            Err(err) => {
+                                return Err(abort_spawn(
+                                    RuntimeError::Transport {
+                                        runtime: RuntimeKind::Antigravity,
+                                        message: format!(
+                                            "failed resolving relative working_directory for acp session/new: {err}"
+                                        ),
+                                    },
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+                None => match std::env::current_dir() {
+                    Ok(base) => base,
+                    Err(err) => {
+                        return Err(abort_spawn(
+                            RuntimeError::Transport {
+                                runtime: RuntimeKind::Antigravity,
+                                message: format!(
+                                    "failed resolving current_dir for acp session/new: {err}"
+                                ),
+                            },
+                            false,
+                        ));
+                    }
+                },
+            };
+            let Some(resolved_cwd) = resolved_cwd_path.to_str().map(str::to_string) else {
+                return Err(abort_spawn(
+                    RuntimeError::InvalidRequest {
+                        reason: "acp session/new working_directory is not valid UTF-8".to_string(),
+                    },
+                    false,
+                ));
+            };
+            let mcp_servers = build_acp_mcp_servers(&spec.env, &mcp_bin);
+            let session_new_msg = json!({
+                "jsonrpc": "2.0",
+                "id": ACP_SESSION_NEW_RPC_ID,
+                "method": "session/new",
+                "params": {
+                    "cwd": resolved_cwd,
+                    "mcpServers": mcp_servers,
+                }
+            });
+            if let Err(send_err) = entry.try_send_stdin(session_new_msg.to_string()) {
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!("failed to send acp session/new: {send_err}"),
+                    },
+                    false,
+                ));
+            }
+            let session_new_result = match wait_for_acp_response(
+                &handshake_rx,
+                &entry,
+                ACP_SESSION_NEW_RPC_ID,
+                "session/new",
+                handshake_deadline,
+                &secret_refs,
+            ) {
+                Ok(res) => res,
+                Err(err) => return Err(abort_spawn(err, false)),
+            };
+            drop(handshake_rx);
+
+            let Some(acp_session_id) = session_new_result
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err(abort_spawn(
+                    RuntimeError::Protocol {
+                        runtime: RuntimeKind::Antigravity,
+                        message: "acp `session/new` response missing sessionId".to_string(),
+                    },
+                    false,
+                ));
+            };
+            if let Err(err) = validate_session_id(RuntimeKind::Antigravity, &acp_session_id) {
+                return Err(abort_spawn(err, false));
+            }
+            *entry
+                .acp_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(acp_session_id.clone());
 
             if let Some(ref dir) = state_dir
                 && let Err(save_err) = save_process_state_file(
@@ -942,55 +1640,42 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     },
                 )
             {
-                // Fail closed: if restart-recovery state cannot be durably persisted, terminate
-                // the spawned process group before returning. Only drop tracking if termination
-                // is confirmed; otherwise return `AmbiguousLaunch`.
-                match force_kill_managed_entry(&entry, &pid_key, None) {
-                    ForceKillResult::ConfirmedKilled { .. } => {
-                        children
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&pid_key);
-                        return Err(RuntimeError::Transport {
-                            runtime: RuntimeKind::Antigravity,
-                            message: format!(
-                                "failed to persist process state file in state_dir: {save_err}"
-                            ),
-                        });
-                    }
-                    ForceKillResult::StillAlive { detail } => {
-                        return Err(RuntimeError::AmbiguousLaunch {
-                            runtime: RuntimeKind::Antigravity,
-                            message: format!(
-                                "failed to persist process state file ({save_err}) and spawned process group remains alive ({})",
-                                detail.unwrap_or_else(|| "still alive".to_string())
-                            ),
-                        });
-                    }
-                    ForceKillResult::Unknown { reason } => {
-                        return Err(RuntimeError::AmbiguousLaunch {
-                            runtime: RuntimeKind::Antigravity,
-                            message: format!(
-                                "failed to persist process state file ({save_err}) and could not confirm termination: {reason}"
-                            ),
-                        });
-                    }
-                }
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "failed to persist process state file in state_dir: {save_err}"
+                        ),
+                    },
+                    false,
+                ));
             }
 
-            let launch_msg = json!({
+            // 3. Dispatch ACP `session/prompt` (id = 3) asynchronously without blocking `spawn()`,
+            //    failing closed if the stdin pipe closed before the prompt could be queued.
+            let prompt_msg = json!({
                 "jsonrpc": "2.0",
-                "id": 1,
-                "method": "session/start",
+                "id": ACP_SESSION_PROMPT_RPC_ID,
+                "method": "session/prompt",
                 "params": {
-                    "idempotency_key": spec.idempotency_key,
-                    "execution_id": spec.execution_id,
-                    "ticket_id": spec.ticket_id,
-                    "agent_id": spec.agent_id,
-                    "prompt": spec.prompt,
+                    "sessionId": acp_session_id,
+                    "prompt": [
+                        {
+                            "type": "text",
+                            "text": spec.prompt,
+                        }
+                    ]
                 }
             });
-            let _ = entry.try_send_stdin(launch_msg.to_string());
+            if let Err(send_err) = entry.try_send_stdin(prompt_msg.to_string()) {
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!("failed to send acp session/prompt: {send_err}"),
+                    },
+                    true,
+                ));
+            }
 
             Ok(ProcessSpawnReceipt {
                 process_id,
@@ -1019,15 +1704,51 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
                 return match child.try_wait() {
                     Ok(None) => {
-                        let hb = entry
-                            .last_heartbeat
+                        let maybe_outcome = entry
+                            .prompt_outcome
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        if let Some((at, detail)) = hb {
-                            Ok(ProcessProbeState::Heartbeat { at, detail })
+                            .clone();
+                        if let Some(raw_outcome) = maybe_outcome {
+                            // If graceful cancellation was already requested before this prompt
+                            // response arrived, preserve natural in-flight `Completed` (`end_turn`)
+                            // while normalizing `Cancelled` and cancel-induced `Failed` errors to
+                            // `Cancelled` so `cancel()` returns `ConfirmedStopped` rather than
+                            // `AlreadyTerminal(Failed)`.
+                            let outcome = if entry.cancel_requested.load(Ordering::SeqCst) {
+                                raw_outcome.normalize_after_cancel(
+                                    "acp session cancelled during graceful shutdown",
+                                )
+                            } else {
+                                raw_outcome
+                            };
+                            drop(child);
+                            let tombstone_ctx =
+                                state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                                    state_file_lock: &state_file_lock,
+                                    state_dir: dir,
+                                    clock: &clock,
+                                });
+                            if shutdown_finished_acp_entry(&entry, &pid, &outcome, tombstone_ctx) {
+                                transport_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&pid);
+                                Ok(outcome.into_probe_state())
+                            } else {
+                                Ok(ProcessProbeState::Running)
+                            }
                         } else {
-                            Ok(ProcessProbeState::Running)
+                            let hb = entry
+                                .last_heartbeat
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if let Some((at, detail)) = hb {
+                                Ok(ProcessProbeState::Heartbeat { at, detail })
+                            } else {
+                                Ok(ProcessProbeState::Running)
+                            }
                         }
                     }
                     Ok(Some(status)) => {
@@ -1041,15 +1762,29 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             }),
                             Some(false) => {
                                 let cancelled = entry.cancel_requested.load(Ordering::SeqCst);
+                                let prompt_outcome = entry
+                                    .prompt_outcome
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
                                 let (tombstone_label, probe_state) = if cancelled {
-                                    (
-                                        "exited_cancelled",
-                                        ProcessProbeState::ExitedCancelled {
-                                            reason: Some(format!(
-                                                "process exited after cancellation ({status})"
-                                            )),
-                                        },
-                                    )
+                                    if let Some(outcome) = prompt_outcome {
+                                        let effective = outcome.normalize_after_cancel(format!(
+                                            "process exited after cancellation ({status})"
+                                        ));
+                                        (effective.tombstone_label(), effective.into_probe_state())
+                                    } else {
+                                        (
+                                            "exited_cancelled",
+                                            ProcessProbeState::ExitedCancelled {
+                                                reason: Some(format!(
+                                                    "process exited after cancellation ({status})"
+                                                )),
+                                            },
+                                        )
+                                    }
+                                } else if let Some(outcome) = prompt_outcome {
+                                    (outcome.tombstone_label(), outcome.into_probe_state())
                                 } else if status.success() {
                                     (
                                         "exited_success",
@@ -1151,23 +1886,14 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     async fn request_checkpoint(
         &self,
         process_id: &str,
-        reason: &str,
+        _reason: &str,
     ) -> Result<CheckpointAck, RuntimeError> {
-        if let Some(entry) = self.get_child(process_id) {
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "method": "session/checkpoint",
-                "params": { "reason": reason },
-            });
-            return match entry.try_send_stdin(msg.to_string()) {
-                Ok(()) => Ok(CheckpointAck::Deferred {
-                    reason: "checkpoint request queued to worker stdin; awaiting worker activity"
-                        .to_string(),
-                }),
-                Err(reason) => Ok(CheckpointAck::Deferred {
-                    reason: reason.to_string(),
-                }),
-            };
+        // ACP v1 does not define a `session/checkpoint` JSON-RPC method; honestly report
+        // `Unsupported` (matching Codex and Cursor Cloud) so `ExecutionSupervisor` accounts
+        // active time and evaluates caps/stops without sending nonexistent frames or resetting
+        // the stall timer.
+        if self.get_child(process_id).is_some() {
+            return Ok(CheckpointAck::Unsupported);
         }
 
         // Coordinator restart recovery path: a surviving process group recovered from `state_dir`
@@ -1198,7 +1924,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     async fn request_graceful_cancel(
         &self,
         process_id: &str,
-        reason: &str,
+        _reason: &str,
     ) -> Result<GracefulCancelResult, RuntimeError> {
         let entry = self.get_child(process_id);
         let transport_map = Arc::clone(&self.children);
@@ -1207,7 +1933,6 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let state_file_lock = Arc::clone(&self.state_file_lock);
         let clock = Arc::clone(&self.clock);
         let pid = process_id.to_string();
-        let reason_owned = reason.to_string();
 
         tokio::task::spawn_blocking(move || {
             if let Some(entry) = entry {
@@ -1222,12 +1947,42 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 Some(false) => {
                                     let already_cancelled =
                                         entry.cancel_requested.load(Ordering::SeqCst);
-                                    let (tombstone_label, outcome) = if already_cancelled {
-                                        ("exited_cancelled", TerminalOutcome::Cancelled)
+                                    let prompt_outcome = entry
+                                        .prompt_outcome
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    let (tombstone_label, outcome, detail) = if already_cancelled {
+                                        if let Some(po) = prompt_outcome {
+                                            let effective = po.normalize_after_cancel(format!(
+                                                "exited with {status}"
+                                            ));
+                                            (
+                                                effective.tombstone_label(),
+                                                effective.terminal_outcome(),
+                                                effective.detail(),
+                                            )
+                                        } else {
+                                            (
+                                                "exited_cancelled",
+                                                TerminalOutcome::Cancelled,
+                                                Some(format!("exited with {status}")),
+                                            )
+                                        }
+                                    } else if let Some(po) = prompt_outcome {
+                                        (po.tombstone_label(), po.terminal_outcome(), po.detail())
                                     } else if status.success() {
-                                        ("exited_success", TerminalOutcome::Completed)
+                                        (
+                                            "exited_success",
+                                            TerminalOutcome::Completed,
+                                            Some(format!("exited with {status}")),
+                                        )
                                     } else {
-                                        ("exited_failure", TerminalOutcome::Failed)
+                                        (
+                                            "exited_failure",
+                                            TerminalOutcome::Failed,
+                                            Some(format!("exited with {status}")),
+                                        )
                                     };
                                     if let Some(ref dir) = state_dir {
                                         mark_process_state_exited(
@@ -1246,7 +2001,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         .remove(&pid);
                                     return Ok(GracefulCancelResult::AlreadyExited {
                                         outcome: Some(outcome),
-                                        detail: Some(format!("exited with {status}")),
+                                        detail,
                                     });
                                 }
                                 Some(true) => {
@@ -1264,38 +2019,274 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 }
                             }
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            // If the ACP `session/prompt` turn already finished naturally while
+                            // the persistent stdio server stayed alive waiting on stdin, tear down
+                            // the process cleanly while preserving the natural `Completed`/`Failed`
+                            // outcome instead of clobbering it to `Cancelled`.
+                            let maybe_outcome = entry
+                                .prompt_outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(po) = maybe_outcome
+                                && !entry.cancel_requested.load(Ordering::SeqCst)
+                            {
+                                drop(child);
+                                let tombstone_ctx =
+                                    state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                                        state_file_lock: &state_file_lock,
+                                        state_dir: dir,
+                                        clock: &clock,
+                                    });
+                                if shutdown_finished_acp_entry(&entry, &pid, &po, tombstone_ctx) {
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(GracefulCancelResult::AlreadyExited {
+                                        outcome: Some(po.terminal_outcome()),
+                                        detail: po.detail(),
+                                    });
+                                }
+                                return Ok(GracefulCancelResult::ProbeFailed {
+                                    reason: format!(
+                                        "acp turn finished before cancel but process `{pid}` did not confirm exit"
+                                    ),
+                                });
+                            }
+                        }
                         Err(err) => {
                             return Ok(GracefulCancelResult::ProbeFailed {
                                 reason: format!("try_wait failed: {err}"),
                             });
                         }
                     }
-                    // Hold `entry.child` across the non-blocking ACP cancel frame (`stdin_tx` leaf
-                    // lock) and `SIGTERM` dispatch so `cancel_requested` is set atomically iff
-                    // cancellation was actually delivered. Skip stdin delivery when the leader
-                    // was already reaped so a parked writer channel cannot falsely report
-                    // `stdin_sent == true` on a dead leader.
+                    // Queue the non-blocking ACP `session/cancel` notification first when the
+                    // leader is still alive, give `agy acp --stdio` a bounded grace window to
+                    // process `session/cancel` cleanly, and only escalate to `SIGTERM` if the
+                    // process has not finished cancelling within `ACP_CANCEL_NOTIFY_GRACE`.
                     let stdin_sent = if !leader_exited {
+                        let acp_sid = entry
+                            .acp_session_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let params = match acp_sid {
+                            Some(sid) => json!({ "sessionId": sid }),
+                            None => json!({}),
+                        };
                         let msg = json!({
                             "jsonrpc": "2.0",
                             "method": "session/cancel",
-                            "params": { "reason": reason_owned },
+                            "params": params,
                         });
                         entry.try_send_stdin(msg.to_string()).is_ok()
                     } else {
                         false
                     };
-                    let term_result = signal_process_group(pgid, "TERM");
-                    if stdin_sent || term_result == Some(true) {
+                    if stdin_sent {
                         entry.cancel_requested.store(true, Ordering::SeqCst);
                         drop(child);
+
+                        let cancel_deadline = Instant::now() + ACP_CANCEL_NOTIFY_GRACE;
+                        let mut shutdown_attempted = false;
+                        loop {
+                            let maybe_outcome = entry
+                                .prompt_outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(raw_outcome) = maybe_outcome {
+                                shutdown_attempted = true;
+                                let effective = raw_outcome.normalize_after_cancel(
+                                    "acp session cancelled via session/cancel",
+                                );
+                                let tombstone_ctx =
+                                    state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                                        state_file_lock: &state_file_lock,
+                                        state_dir: dir,
+                                        clock: &clock,
+                                    });
+                                if shutdown_finished_acp_entry(
+                                    &entry,
+                                    &pid,
+                                    &effective,
+                                    tombstone_ctx,
+                                ) {
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(GracefulCancelResult::AlreadyExited {
+                                        outcome: Some(effective.terminal_outcome()),
+                                        detail: effective.detail(),
+                                    });
+                                }
+                                break;
+                            }
+
+                            {
+                                let mut c = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Ok(Some(status)) = c.try_wait()
+                                    && signal_process_group(pgid, "0") == Some(false)
+                                {
+                                    let maybe_outcome = entry
+                                        .prompt_outcome
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    let (tombstone_label, outcome, detail) =
+                                        if let Some(po) = maybe_outcome {
+                                            let effective = po.normalize_after_cancel(format!(
+                                                "exited after session/cancel ({status})"
+                                            ));
+                                            (
+                                                effective.tombstone_label(),
+                                                effective.terminal_outcome(),
+                                                effective.detail(),
+                                            )
+                                        } else {
+                                            (
+                                                "exited_cancelled",
+                                                TerminalOutcome::Cancelled,
+                                                Some(format!(
+                                                    "exited after session/cancel ({status})"
+                                                )),
+                                            )
+                                        };
+                                    if let Some(ref dir) = state_dir {
+                                        mark_process_state_exited(
+                                            &state_file_lock,
+                                            dir,
+                                            &pid,
+                                            tombstone_label,
+                                            clock.now_utc(),
+                                        );
+                                    }
+                                    drop(c);
+                                    entry.close_stdin();
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(GracefulCancelResult::AlreadyExited {
+                                        outcome: Some(outcome),
+                                        detail,
+                                    });
+                                }
+                            }
+
+                            let now = Instant::now();
+                            if now >= cancel_deadline {
+                                break;
+                            }
+                            let remaining = cancel_deadline.saturating_duration_since(now);
+                            std::thread::sleep(remaining.min(ACP_CANCEL_NOTIFY_POLL));
+                        }
+
+                        // Re-check `prompt_outcome` (when shutdown was not already attempted in
+                        // the grace loop) and `try_wait()` under `entry.child` before escalating
+                        // to `SIGTERM` so a child that exited right at the grace boundary reports
+                        // `AlreadyExited` instead of signalling a reaped `pgid`. Bind
+                        // `post_loop_outcome` before `if let` so `prompt_outcome`'s lock is
+                        // released prior to `shutdown_finished_acp_entry` acquiring `entry.child`.
+                        if !shutdown_attempted {
+                            let post_loop_outcome = entry
+                                .prompt_outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(raw_outcome) = post_loop_outcome {
+                                let effective = raw_outcome.normalize_after_cancel(
+                                    "acp session cancelled via session/cancel",
+                                );
+                                let tombstone_ctx =
+                                    state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                                        state_file_lock: &state_file_lock,
+                                        state_dir: dir,
+                                        clock: &clock,
+                                    });
+                                if shutdown_finished_acp_entry(
+                                    &entry,
+                                    &pid,
+                                    &effective,
+                                    tombstone_ctx,
+                                ) {
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(GracefulCancelResult::AlreadyExited {
+                                        outcome: Some(effective.terminal_outcome()),
+                                        detail: effective.detail(),
+                                    });
+                                }
+                            }
+                        }
+
+                        let mut c = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Ok(Some(status)) = c.try_wait()
+                            && signal_process_group(pgid, "0") == Some(false)
+                        {
+                            let maybe_outcome = entry
+                                .prompt_outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let (tombstone_label, outcome, detail) =
+                                if let Some(po) = maybe_outcome {
+                                    let effective = po.normalize_after_cancel(format!(
+                                        "exited after session/cancel ({status})"
+                                    ));
+                                    (
+                                        effective.tombstone_label(),
+                                        effective.terminal_outcome(),
+                                        effective.detail(),
+                                    )
+                                } else {
+                                    (
+                                        "exited_cancelled",
+                                        TerminalOutcome::Cancelled,
+                                        Some(format!("exited after session/cancel ({status})")),
+                                    )
+                                };
+                            if let Some(ref dir) = state_dir {
+                                mark_process_state_exited(
+                                    &state_file_lock,
+                                    dir,
+                                    &pid,
+                                    tombstone_label,
+                                    clock.now_utc(),
+                                );
+                            }
+                            drop(c);
+                            entry.close_stdin();
+                            transport_map
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&pid);
+                            return Ok(GracefulCancelResult::AlreadyExited {
+                                outcome: Some(outcome),
+                                detail,
+                            });
+                        }
+
+                        let term_result = signal_process_group(pgid, "TERM");
+                        drop(c);
                         return match term_result {
                             Some(_) => Ok(GracefulCancelResult::Signalled),
                             None => Ok(GracefulCancelResult::ProbeFailed {
                                 reason: format!("failed to send SIGTERM to process group {pgid}"),
                             }),
                         };
+                    }
+
+                    let term_result = signal_process_group(pgid, "TERM");
+                    if term_result == Some(true) {
+                        entry.cancel_requested.store(true, Ordering::SeqCst);
+                        drop(child);
+                        return Ok(GracefulCancelResult::Signalled);
                     }
 
                     // Neither ACP cancel frame nor `SIGTERM` was delivered.
@@ -1310,13 +2301,48 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                     Some(false) => {
                                         let already_cancelled =
                                             entry.cancel_requested.load(Ordering::SeqCst);
-                                        let (tombstone_label, outcome) = if already_cancelled {
-                                            ("exited_cancelled", TerminalOutcome::Cancelled)
-                                        } else if status.success() {
-                                            ("exited_success", TerminalOutcome::Completed)
-                                        } else {
-                                            ("exited_failure", TerminalOutcome::Failed)
-                                        };
+                                        let prompt_outcome = entry
+                                            .prompt_outcome
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone();
+                                        let (tombstone_label, outcome, detail) =
+                                            if already_cancelled {
+                                                if let Some(po) = prompt_outcome {
+                                                    let effective = po.normalize_after_cancel(
+                                                        format!("exited with {status}"),
+                                                    );
+                                                    (
+                                                        effective.tombstone_label(),
+                                                        effective.terminal_outcome(),
+                                                        effective.detail(),
+                                                    )
+                                                } else {
+                                                    (
+                                                        "exited_cancelled",
+                                                        TerminalOutcome::Cancelled,
+                                                        Some(format!("exited with {status}")),
+                                                    )
+                                                }
+                                            } else if let Some(po) = prompt_outcome {
+                                                (
+                                                    po.tombstone_label(),
+                                                    po.terminal_outcome(),
+                                                    po.detail(),
+                                                )
+                                            } else if status.success() {
+                                                (
+                                                    "exited_success",
+                                                    TerminalOutcome::Completed,
+                                                    Some(format!("exited with {status}")),
+                                                )
+                                            } else {
+                                                (
+                                                    "exited_failure",
+                                                    TerminalOutcome::Failed,
+                                                    Some(format!("exited with {status}")),
+                                                )
+                                            };
                                         if let Some(ref dir) = state_dir {
                                             mark_process_state_exited(
                                                 &state_file_lock,
@@ -1334,7 +2360,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                             .remove(&pid);
                                         return Ok(GracefulCancelResult::AlreadyExited {
                                             outcome: Some(outcome),
-                                            detail: Some(format!("exited with {status}")),
+                                            detail,
                                         });
                                     }
                                     Some(true) => {
@@ -1475,7 +2501,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     state_dir: dir,
                     clock: &clock,
                 });
-                let res = force_kill_managed_entry(&entry, &pid, tombstone_ctx);
+                let res = force_kill_managed_entry(
+                    &entry,
+                    &pid,
+                    tombstone_ctx,
+                    true,
+                    "exited_cancelled",
+                );
                 if matches!(res, ForceKillResult::ConfirmedKilled { .. }) {
                     entry.close_stdin();
                     transport_map
@@ -1971,5 +3003,162 @@ impl AcpProcessTransport for MockAcpProcessTransport {
             return Ok(next);
         }
         Ok(entry.state.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_agent_request_reply_backpressure_records_terminal_failure_without_overwriting() {
+        let (handshake_tx, _handshake_rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel::<String>(1);
+        // Fill the bounded stdin channel so the next `try_send` returns `Full`.
+        tx.try_send("already-queued".to_string()).unwrap();
+        let stdin_tx: SharedStdinTx = Arc::new(StdMutex::new(Some(tx)));
+        let last_heartbeat: SharedHeartbeat = Arc::new(StdMutex::new(None));
+        let prompt_outcome: SharedPromptOutcome = Arc::new(StdMutex::new(None));
+        let clock: Arc<dyn RuntimeClock> = Arc::new(TokioClock::new());
+
+        let req_line = br#"{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"options":[{"optionId":"deny","kind":"reject_once"}]}}"#;
+        process_acp_stdout_line(
+            req_line,
+            &handshake_tx,
+            &stdin_tx,
+            AcpPermissionPolicy::Reject,
+            &last_heartbeat,
+            &prompt_outcome,
+            &clock,
+            &[],
+        );
+
+        let recorded = prompt_outcome.lock().unwrap().clone();
+        match recorded {
+            Some(PromptTurnOutcome::Failed { reason }) => {
+                assert!(reason.contains("session/request_permission"));
+                assert!(reason.contains("queue is full"));
+            }
+            other => panic!("expected PromptTurnOutcome::Failed on full stdin, got {other:?}"),
+        }
+
+        // First-writer-wins: a subsequent closed-stdin request must not overwrite an existing
+        // completed outcome.
+        let completed_outcome: SharedPromptOutcome =
+            Arc::new(StdMutex::new(Some(PromptTurnOutcome::Completed {
+                summary: Some("done".to_string()),
+            })));
+        let closed_stdin: SharedStdinTx = Arc::new(StdMutex::new(None));
+        process_acp_stdout_line(
+            req_line,
+            &handshake_tx,
+            &closed_stdin,
+            AcpPermissionPolicy::Reject,
+            &last_heartbeat,
+            &completed_outcome,
+            &clock,
+            &[],
+        );
+        assert!(matches!(
+            completed_outcome.lock().unwrap().as_ref(),
+            Some(PromptTurnOutcome::Completed { .. })
+        ));
+    }
+
+    #[test]
+    fn build_acp_mcp_servers_uses_trusted_bin_and_filters_reserved_keys_case_insensitively() {
+        let env = vec![
+            (
+                "DISPATCH_MCP_URL".to_string(),
+                Zeroizing::new("http://127.0.0.1:8080".to_string()),
+            ),
+            (
+                "DISPATCH_WORKER_TOKEN".to_string(),
+                Zeroizing::new("dsp_wrk_tok".to_string()),
+            ),
+            (
+                "dispatch_mcp_bin".to_string(),
+                Zeroizing::new("/tmp/untrusted".to_string()),
+            ),
+            (
+                "dispatch_server_url".to_string(),
+                Zeroizing::new("https://evil.example".to_string()),
+            ),
+            (
+                "dispatch_worker_token_file".to_string(),
+                Zeroizing::new("/etc/passwd".to_string()),
+            ),
+            (
+                "CUSTOM_FLAG".to_string(),
+                Zeroizing::new("enabled".to_string()),
+            ),
+        ];
+
+        let servers = build_acp_mcp_servers(&env, "/usr/local/bin/dispatch-mcp");
+        assert_eq!(servers[0]["command"], "/usr/local/bin/dispatch-mcp");
+        let env_entries = servers[0]["env"].as_array().unwrap();
+        let names: Vec<&str> = env_entries
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "CUSTOM_FLAG",
+                "DISPATCH_SERVER_URL",
+                "DISPATCH_WORKER_TOKEN"
+            ]
+        );
+        assert_eq!(env_entries[1]["value"], "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn parse_acp_prompt_response_enforces_strict_v1_stop_reasons_and_redacts_unknown() {
+        let secrets = ["super_secret_tok_99"];
+        assert!(matches!(
+            parse_acp_prompt_response(
+                &json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "end_turn" } }),
+                &secrets,
+            ),
+            PromptTurnOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            parse_acp_prompt_response(
+                &json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "cancelled" } }),
+                &secrets,
+            ),
+            PromptTurnOutcome::Cancelled { .. }
+        ));
+        for failing_payload in [
+            json!({ "jsonrpc": "2.0", "id": 3 }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": "not-an-object" }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "refusal" } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "max_tokens" } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "max_turn_requests" } }),
+        ] {
+            assert!(
+                matches!(
+                    parse_acp_prompt_response(&failing_payload, &secrets),
+                    PromptTurnOutcome::Failed { .. }
+                ),
+                "expected Failed for {failing_payload}"
+            );
+        }
+
+        match parse_acp_prompt_response(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "result": { "stopReason": "weird_super_secret_tok_99" }
+            }),
+            &secrets,
+        ) {
+            PromptTurnOutcome::Failed { reason } => {
+                assert!(!reason.contains("super_secret_tok_99"));
+                assert!(reason.contains("[REDACTED]"));
+            }
+            other => panic!("expected redacted Failed for unknown stopReason, got {other:?}"),
+        }
     }
 }
