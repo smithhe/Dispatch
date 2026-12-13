@@ -1010,10 +1010,37 @@ done
 }
 
 #[cfg(unix)]
+fn is_pid_terminated(pid: u32) -> bool {
+    use std::process::Command;
+
+    let probe = Command::new("/bin/sh")
+        .args(["-c", "kill -0 \"$1\" 2>/dev/null", "_", &pid.to_string()])
+        .status()
+        .expect("probe pid");
+    if !probe.success() {
+        return true;
+    }
+
+    // In minimal containers whose PID 1 does not reap orphaned descendants promptly,
+    // `kill -0` still succeeds on unreaped zombies (`Z`/`X`). Treat zombie state as terminated.
+    let ps = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    match ps {
+        Ok(out) if out.status.success() => {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let trimmed = stat.trim();
+            trimmed.is_empty() || trimmed.starts_with('Z') || trimmed.starts_with('X')
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn acp_writing_harness_timeout_sends_cancel_kills_process_group_with_zero_orphans() {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::process::Command;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let script_path = dir.path().join("mock_acp_hang.sh");
@@ -1061,7 +1088,7 @@ done
         inherit_user_home: false,
         extra_env_allowlist: vec![],
         handshake_timeout: Duration::from_secs(2),
-        cancel_grace: Duration::from_millis(120),
+        cancel_grace: Duration::from_millis(250),
     };
     let harness = Arc::new(AcpWritingHarness::new(acp_cfg));
 
@@ -1110,16 +1137,7 @@ done
         .expect("valid descendant pid");
 
     while Instant::now() < deadline {
-        let probe = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "kill -0 \"$1\" 2>/dev/null",
-                "_",
-                &descendant_pid.to_string(),
-            ])
-            .status()
-            .expect("probe descendant");
-        if !probe.success() {
+        if is_pid_terminated(descendant_pid) {
             descendant_dead = true;
             break;
         }
@@ -1866,7 +1884,6 @@ async fn near_max_note_len_question_preserves_trailing_code_block_on_fail_open()
 #[tokio::test]
 async fn dropping_process_future_cancels_acp_subprocess_and_releases_permit_after_teardown() {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::process::Command;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let script_path = dir.path().join("mock_acp_caller_drop.sh");
@@ -1922,7 +1939,7 @@ done
         inherit_user_home: false,
         extra_env_allowlist: vec![],
         handshake_timeout: Duration::from_secs(3),
-        cancel_grace: Duration::from_millis(80),
+        cancel_grace: Duration::from_millis(250),
     };
     let harness = Arc::new(AcpWritingHarness::new(acp_cfg));
 
@@ -1972,16 +1989,7 @@ done
     let tear_deadline = Instant::now() + Duration::from_secs(3);
     let mut dead = false;
     while Instant::now() < tear_deadline {
-        let probe = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "kill -0 \"$1\" 2>/dev/null",
-                "_",
-                &descendant_pid.to_string(),
-            ])
-            .status()
-            .expect("probe descendant");
-        if !probe.success() {
+        if is_pid_terminated(descendant_pid) {
             dead = true;
             break;
         }
