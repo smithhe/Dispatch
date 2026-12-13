@@ -30,7 +30,7 @@ use super::{RuntimeAdapter, ensure_runtime_kind, validate_session_id};
 pub struct AntigravityAdapterConfig {
     /// Executable binary name or path (defaults to `"agy"`).
     pub binary: String,
-    /// Subcommand / base arguments passed to the binary (defaults to `["acp"]`).
+    /// Subcommand / base arguments passed to the binary (defaults to `["acp", "--stdio"]`).
     pub base_args: Vec<String>,
     /// Grace period between graceful cancel request and forced process kill.
     pub cancel_grace_period: Duration,
@@ -45,7 +45,7 @@ impl Default for AntigravityAdapterConfig {
     fn default() -> Self {
         Self {
             binary: "agy".to_string(),
-            base_args: vec!["acp".to_string()],
+            base_args: vec!["acp".to_string(), "--stdio".to_string()],
             cancel_grace_period: Duration::from_secs(5),
             cancel_poll_interval: Duration::from_millis(250),
             state_dir: None,
@@ -237,11 +237,7 @@ impl RuntimeAdapter for AntigravityAdapter {
             );
         }
 
-        let mut args = self.config.base_args.clone();
-        args.push("--ticket".to_string());
-        args.push(req.ticket_id.to_string());
-        args.push("--execution".to_string());
-        args.push(req.execution_id.to_string());
+        let args = self.config.base_args.clone();
 
         let env = req
             .mcp_bridge

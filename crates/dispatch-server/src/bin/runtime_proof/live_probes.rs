@@ -134,7 +134,7 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
         .or_else(|| non_empty_env("AGY_BIN"))
         .unwrap_or_else(|| "agy".to_string());
     let base_args = if cli.agy_args.is_empty() {
-        vec!["acp".to_string()]
+        vec!["acp".to_string(), "--stdio".to_string()]
     } else {
         cli.agy_args.clone()
     };

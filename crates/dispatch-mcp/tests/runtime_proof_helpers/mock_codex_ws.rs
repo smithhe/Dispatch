@@ -9,23 +9,25 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Shared controllable state for the local mock Codex `app-server` WebSocket endpoint.
+/// Shared controllable state for the local mock Codex `app-server` v2 WebSocket endpoint.
 #[derive(Default)]
 pub struct MockCodexState {
     pub expected_auth: Option<String>,
+    pub initialize_count: AtomicUsize,
+    pub initialized_notif_count: AtomicUsize,
     pub launch_count: AtomicUsize,
-    pub checkpoint_count: AtomicUsize,
+    pub turn_count: AtomicUsize,
     pub cancel_count: AtomicUsize,
     pub reattach_count: AtomicUsize,
     pub force_drop_next_status: AtomicBool,
     pub cancel_returns_unknown: AtomicBool,
-    pub sessions: StdMutex<HashMap<String, String>>,
-    pub statuses: StdMutex<HashMap<String, Value>>,
+    pub threads: StdMutex<HashMap<String, Value>>,
     pub last_launch_params: StdMutex<Option<Value>>,
 }
 
-/// Spawns a local loopback RFC 6455 WebSocket server speaking the Codex JSON-RPC wire protocol
-/// (`thread/start`, `thread/status`, `thread/reattach`, `thread/checkpoint`, `thread/interrupt`).
+/// Spawns a local loopback RFC 6455 WebSocket server speaking the Codex `app-server` v2 JSON-RPC
+/// wire protocol (`initialize`, `initialized`, `thread/start`, `turn/start`, `thread/read`,
+/// `thread/resume`, `turn/interrupt`).
 pub async fn spawn_mock_codex_ws(
     state: Arc<MockCodexState>,
 ) -> (String, tokio::task::JoinHandle<()>) {
@@ -107,7 +109,8 @@ async fn handle_ws_connection(
     write_half.write_all(handshake.as_bytes()).await?;
     write_half.flush().await?;
 
-    // 2. Serve RFC 6455 JSON-RPC frames.
+    // 2. Serve RFC 6455 JSON-RPC frames enforcing the v2 `initialize` -> `initialized` handshake.
+    let mut handshaken = false;
     while let Some((opcode, payload)) = read_ws_frame(&mut reader).await? {
         match opcode {
             0x1 => {
@@ -115,13 +118,17 @@ async fn handle_ws_connection(
                 let Ok(req) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                 let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                    if method == "initialized" {
+                        state.initialized_notif_count.fetch_add(1, Ordering::SeqCst);
+                        handshaken = true;
+                    }
                     continue;
                 };
-                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                 let params = &req["params"];
 
-                let Some(resp) = dispatch_codex_rpc(&state, id, method, params) else {
+                let Some(resp) = dispatch_codex_rpc(&state, id, method, params, handshaken) else {
                     // Simulated transport drop (close without responding).
                     let _ = write_ws_frame(&mut write_half, 0x8, &[]).await;
                     let _ = write_half.shutdown().await;
@@ -148,110 +155,148 @@ fn dispatch_codex_rpc(
     id: u64,
     method: &str,
     params: &Value,
+    handshaken: bool,
 ) -> Option<Value> {
+    if method == "initialize" {
+        state.initialize_count.fetch_add(1, Ordering::SeqCst);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "userAgent": "codex-app-server-mock/0.177.3",
+                "codexHome": "/tmp/codex-mock",
+            }
+        }));
+    }
+    if !handshaken {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32002, "message": "not initialized" }
+        }));
+    }
+
     match method {
         "thread/start" => {
-            let key = params["idempotency_key"].as_str().unwrap_or("").to_string();
             *state.last_launch_params.lock().unwrap() = Some(params.clone());
-            let (session_id, deduplicated) = {
-                let mut sessions = state.sessions.lock().unwrap();
-                if let Some(existing) = sessions.get(&key) {
-                    (existing.clone(), true)
-                } else {
-                    let n = state.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
-                    let sid = format!("codex-thread-{n}");
-                    sessions.insert(key, sid.clone());
-                    state
-                        .statuses
-                        .lock()
-                        .unwrap()
-                        .insert(sid.clone(), json!({ "state": "running" }));
-                    (sid, false)
-                }
-            };
+            let n = state.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let sid = format!("codex-thread-{n}");
+            let thread_obj = json!({
+                "id": sid,
+                "status": { "type": "idle" },
+                "turns": []
+            });
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .insert(sid, thread_obj.clone());
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "thread_id": session_id,
-                    "deduplicated": deduplicated,
-                    "status": { "state": "running" }
+                    "thread": thread_obj,
                 }
             }))
         }
-        "thread/status" => {
+        "turn/start" => {
+            let tid = params["threadId"].as_str().unwrap_or("");
+            let tn = state.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let turn_id = format!("turn-{tn}");
+            let turn_obj = json!({
+                "id": turn_id,
+                "status": "inProgress",
+                "items": []
+            });
+            let mut threads = state.threads.lock().unwrap();
+            if let Some(thread) = threads.get_mut(tid) {
+                thread["status"] = json!({ "type": "active", "activeFlags": [] });
+                if let Some(arr) = thread["turns"].as_array_mut() {
+                    arr.push(turn_obj.clone());
+                }
+            }
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "turn": turn_obj,
+                }
+            }))
+        }
+        "thread/read" => {
             if state.force_drop_next_status.swap(false, Ordering::SeqCst) {
                 return None;
             }
-            let sid = params["session_id"].as_str().unwrap_or("");
-            let status = state
-                .statuses
+            let tid = params["threadId"].as_str().unwrap_or("");
+            let thread_obj = state
+                .threads
                 .lock()
                 .unwrap()
-                .get(sid)
+                .get(tid)
                 .cloned()
-                .unwrap_or_else(|| json!({ "state": "running" }));
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": status,
-            }))
-        }
-        "thread/reattach" => {
-            state.reattach_count.fetch_add(1, Ordering::SeqCst);
-            let sid = params["session_id"].as_str().unwrap_or("");
-            let status = state
-                .statuses
-                .lock()
-                .unwrap()
-                .get(sid)
-                .cloned()
-                .unwrap_or_else(|| json!({ "state": "running" }));
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": status,
-            }))
-        }
-        "thread/checkpoint" => {
-            state.checkpoint_count.fetch_add(1, Ordering::SeqCst);
-            let sid = params["session_id"].as_str().unwrap_or("");
+                .unwrap_or_else(|| {
+                    json!({
+                        "id": tid,
+                        "status": { "type": "notLoaded" },
+                        "turns": []
+                    })
+                });
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "ack": "accepted",
-                    "checkpoint_id": format!("codex-ckpt-{sid}"),
+                    "thread": thread_obj,
                 }
             }))
         }
-        "thread/interrupt" => {
+        "thread/resume" => {
+            state.reattach_count.fetch_add(1, Ordering::SeqCst);
+            let tid = params["threadId"].as_str().unwrap_or("");
+            let thread_obj = state
+                .threads
+                .lock()
+                .unwrap()
+                .get(tid)
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "id": tid,
+                        "status": { "type": "active", "activeFlags": [] },
+                        "turns": []
+                    })
+                });
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "thread": thread_obj,
+                }
+            }))
+        }
+        "turn/interrupt" => {
             state.cancel_count.fetch_add(1, Ordering::SeqCst);
-            let sid = params["session_id"].as_str().unwrap_or("");
-            if state.cancel_returns_unknown.load(Ordering::SeqCst) {
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "verification": "unknown",
-                        "detail": "mock codex host temporarily unreachable",
+            let tid = params["threadId"].as_str().unwrap_or("");
+            let turn_id = params["turnId"].as_str().unwrap_or("");
+            if !state.cancel_returns_unknown.load(Ordering::SeqCst) {
+                let mut threads = state.threads.lock().unwrap();
+                if let Some(thread) = threads.get_mut(tid) {
+                    thread["status"] = json!({ "type": "idle" });
+                    if let Some(arr) = thread["turns"].as_array_mut() {
+                        for turn in arr.iter_mut() {
+                            if turn["id"].as_str() == Some(turn_id)
+                                || turn["status"].as_str() == Some("inProgress")
+                            {
+                                turn["status"] = Value::String("interrupted".to_string());
+                            }
+                        }
                     }
-                }))
-            } else {
-                state.statuses.lock().unwrap().insert(
-                    sid.to_string(),
-                    json!({ "state": "cancelled", "reason": "interrupted" }),
-                );
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "verification": "confirmed_stopped",
-                        "confirmed_stopped": true,
-                        "detail": "codex thread interrupted",
-                    }
-                }))
+                }
             }
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }))
         }
         _ => Some(json!({
             "jsonrpc": "2.0",

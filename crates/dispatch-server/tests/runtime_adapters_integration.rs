@@ -180,21 +180,35 @@ fn anchor_time() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+fn acp_mock_script(body: &str) -> String {
+    format!(
+        "read -r _ && printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+         read -r _ && printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-mock-sess-1\"}}}}\\n'; \
+         {body}"
+    )
+}
+
+fn with_cursor_repo(mut req: RuntimeLaunchRequest) -> RuntimeLaunchRequest {
+    req.repository = Some("example-org/sample-repo".to_string());
+    req
+}
+
 // ---------------------------------------------------------------------------
-// Mock Codex WebSocket app-server
+// Mock Codex WebSocket app-server (v2 protocol)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct MockCodexState {
     expected_auth: Option<String>,
+    initialize_count: AtomicUsize,
+    initialized_notif_count: AtomicUsize,
     launch_count: AtomicUsize,
-    checkpoint_count: AtomicUsize,
+    turn_count: AtomicUsize,
     cancel_count: AtomicUsize,
     reattach_count: AtomicUsize,
     force_drop_next_status: AtomicBool,
     cancel_returns_unknown: AtomicBool,
-    sessions: StdMutex<HashMap<String, String>>, // idempotency_key -> session_id
-    statuses: StdMutex<HashMap<String, Value>>,  // session_id -> status json
+    threads: StdMutex<HashMap<String, Value>>,
     last_launch_params: StdMutex<Option<Value>>,
 }
 
@@ -225,125 +239,164 @@ async fn spawn_mock_codex_ws(state: Arc<MockCodexState>) -> String {
                     return;
                 };
 
+                let mut handshaken = false;
                 while let Some(Ok(msg)) = ws.next().await {
                     let Message::Text(text) = msg else {
                         continue;
                     };
                     let req: Value = serde_json::from_str(text.as_str()).unwrap();
-                    let id = req["id"].as_u64().unwrap();
-                    let method = req["method"].as_str().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                        if method == "initialized" {
+                            state.initialized_notif_count.fetch_add(1, Ordering::SeqCst);
+                            handshaken = true;
+                        }
+                        continue;
+                    };
                     let params = &req["params"];
+
+                    if method == "initialize" {
+                        state.initialize_count.fetch_add(1, Ordering::SeqCst);
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "userAgent": "codex-mock/0.177.3" }
+                        });
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        continue;
+                    }
+                    if !handshaken {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32002, "message": "not initialized" }
+                        });
+                        let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        continue;
+                    }
 
                     match method {
                         "thread/start" => {
-                            let key = params["idempotency_key"].as_str().unwrap().to_string();
                             *state.last_launch_params.lock().unwrap() = Some(params.clone());
-                            let (session_id, deduplicated) = {
-                                let mut sessions = state.sessions.lock().unwrap();
-                                if let Some(existing) = sessions.get(&key) {
-                                    (existing.clone(), true)
-                                } else {
-                                    let n = state.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let sid = format!("codex-thread-{n}");
-                                    sessions.insert(key, sid.clone());
-                                    state
-                                        .statuses
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sid.clone(), json!({ "state": "running" }));
-                                    (sid, false)
-                                }
-                            };
+                            let n = state.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            let sid = format!("codex-thread-{n}");
+                            let thread_obj = json!({
+                                "id": sid,
+                                "status": { "type": "idle" },
+                                "turns": []
+                            });
+                            state
+                                .threads
+                                .lock()
+                                .unwrap()
+                                .insert(sid, thread_obj.clone());
                             let resp = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "result": {
-                                    "thread_id": session_id,
-                                    "deduplicated": deduplicated,
-                                    "status": { "state": "running" }
-                                }
+                                "result": { "thread": thread_obj }
                             });
                             let _ = ws.send(Message::Text(resp.to_string().into())).await;
                         }
-                        "thread/status" => {
+                        "turn/start" => {
+                            let tid = params["threadId"].as_str().unwrap();
+                            let tn = state.turn_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            let turn_obj = json!({
+                                "id": format!("turn-{tn}"),
+                                "status": "inProgress",
+                                "items": []
+                            });
+                            {
+                                let mut threads = state.threads.lock().unwrap();
+                                if let Some(thread) = threads.get_mut(tid) {
+                                    thread["status"] =
+                                        json!({ "type": "active", "activeFlags": [] });
+                                    if let Some(arr) = thread["turns"].as_array_mut() {
+                                        arr.push(turn_obj.clone());
+                                    }
+                                }
+                            }
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": turn_obj }
+                            });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                        }
+                        "thread/read" => {
                             if state.force_drop_next_status.swap(false, Ordering::SeqCst) {
                                 let _ = ws.close(None).await;
                                 break;
                             }
-                            let sid = params["session_id"].as_str().unwrap();
-                            let status = state
-                                .statuses
+                            let tid = params["threadId"].as_str().unwrap();
+                            let thread_obj = state
+                                .threads
                                 .lock()
                                 .unwrap()
-                                .get(sid)
+                                .get(tid)
                                 .cloned()
-                                .unwrap_or_else(|| json!({ "state": "running" }));
+                                .unwrap_or_else(|| {
+                                    json!({
+                                        "id": tid,
+                                        "status": { "type": "notLoaded" },
+                                        "turns": []
+                                    })
+                                });
                             let resp = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "result": status,
+                                "result": { "thread": thread_obj }
                             });
                             let _ = ws.send(Message::Text(resp.to_string().into())).await;
                         }
-                        "thread/reattach" => {
+                        "thread/resume" => {
                             state.reattach_count.fetch_add(1, Ordering::SeqCst);
-                            let sid = params["session_id"].as_str().unwrap();
-                            let status = state
-                                .statuses
+                            let tid = params["threadId"].as_str().unwrap();
+                            let thread_obj = state
+                                .threads
                                 .lock()
                                 .unwrap()
-                                .get(sid)
+                                .get(tid)
                                 .cloned()
-                                .unwrap_or_else(|| json!({ "state": "running" }));
+                                .unwrap_or_else(|| {
+                                    json!({
+                                        "id": tid,
+                                        "status": { "type": "active", "activeFlags": [] },
+                                        "turns": []
+                                    })
+                                });
                             let resp = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "result": status,
+                                "result": { "thread": thread_obj }
                             });
                             let _ = ws.send(Message::Text(resp.to_string().into())).await;
                         }
-                        "thread/checkpoint" => {
-                            state.checkpoint_count.fetch_add(1, Ordering::SeqCst);
-                            let sid = params["session_id"].as_str().unwrap();
-                            let resp = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "ack": "accepted",
-                                    "checkpoint_id": format!("codex-ckpt-{sid}"),
-                                }
-                            });
-                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
-                        }
-                        "thread/interrupt" => {
+                        "turn/interrupt" => {
                             state.cancel_count.fetch_add(1, Ordering::SeqCst);
-                            let sid = params["session_id"].as_str().unwrap();
-                            if state.cancel_returns_unknown.load(Ordering::SeqCst) {
-                                let resp = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "verification": "unknown",
-                                        "detail": "worker host unreachable",
+                            let tid = params["threadId"].as_str().unwrap();
+                            let turn_id = params["turnId"].as_str().unwrap();
+                            if !state.cancel_returns_unknown.load(Ordering::SeqCst) {
+                                let mut threads = state.threads.lock().unwrap();
+                                if let Some(thread) = threads.get_mut(tid) {
+                                    thread["status"] = json!({ "type": "idle" });
+                                    if let Some(arr) = thread["turns"].as_array_mut() {
+                                        for turn in arr.iter_mut() {
+                                            if turn["id"].as_str() == Some(turn_id)
+                                                || turn["status"].as_str() == Some("inProgress")
+                                            {
+                                                turn["status"] =
+                                                    Value::String("interrupted".to_string());
+                                            }
+                                        }
                                     }
-                                });
-                                let _ = ws.send(Message::Text(resp.to_string().into())).await;
-                            } else {
-                                state.statuses.lock().unwrap().insert(
-                                    sid.to_string(),
-                                    json!({ "state": "cancelled", "reason": "interrupted" }),
-                                );
-                                let resp = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "verification": "confirmed_stopped",
-                                        "confirmed_stopped": true,
-                                        "detail": "codex thread interrupted",
-                                    }
-                                });
-                                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                                }
                             }
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = ws.send(Message::Text(resp.to_string().into())).await;
                         }
                         _ => {}
                     }
@@ -356,7 +409,7 @@ async fn spawn_mock_codex_ws(state: Arc<MockCodexState>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Mock Cursor Cloud HTTPS API server
+// Mock Cursor Cloud HTTPS API server (/v0/agents)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -369,7 +422,7 @@ struct MockCursorState {
     redirect_launch: AtomicBool,
     echo_secret_on_error: StdMutex<Option<String>>,
     last_launch_body: Mutex<Option<Value>>,
-    statuses: Mutex<HashMap<String, Value>>,
+    statuses: Mutex<HashMap<String, String>>,
     tasks_by_key: Mutex<HashMap<String, String>>,
 }
 
@@ -399,35 +452,43 @@ async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
             );
         }
 
-        *st.last_launch_body.lock().await = Some(body.clone());
-        let key = body["idempotency_key"].as_str().unwrap().to_string();
+        *st.last_launch_body.lock().await = Some(body);
+        let key = headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         let mut by_key = st.tasks_by_key.lock().await;
-        if let Some(existing) = by_key.get(&key) {
+        if !key.is_empty()
+            && let Some(existing) = by_key.get(&key)
+        {
             return (
                 StatusCode::OK,
                 HeaderMap::new(),
                 Json(json!({
-                    "task_id": existing,
+                    "id": existing,
                     "deduplicated": true,
-                    "status": { "state": "running" }
+                    "status": "RUNNING"
                 })),
             );
         }
 
         let n = st.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
         let tid = format!("cursor-task-{n}");
-        by_key.insert(key, tid.clone());
+        if !key.is_empty() {
+            by_key.insert(key, tid.clone());
+        }
         st.statuses
             .lock()
             .await
-            .insert(tid.clone(), json!({ "state": "running" }));
+            .insert(tid.clone(), "RUNNING".to_string());
         (
-            StatusCode::OK,
+            StatusCode::CREATED,
             HeaderMap::new(),
             Json(json!({
-                "task_id": tid,
+                "id": tid,
                 "deduplicated": false,
-                "status": { "state": "running" }
+                "status": "CREATING"
             })),
         )
     }
@@ -448,18 +509,8 @@ async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
             .await
             .get(&tid)
             .cloned()
-            .unwrap_or_else(|| json!({ "state": "running" }));
-        (StatusCode::OK, Json(status))
-    }
-
-    async fn handle_checkpoint(Path(tid): Path<String>) -> (StatusCode, Json<Value>) {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "ack": "accepted",
-                "checkpoint_id": format!("cursor-ckpt-{tid}")
-            })),
-        )
+            .unwrap_or_else(|| "RUNNING".to_string());
+        (StatusCode::OK, Json(json!({ "id": tid, "status": status })))
     }
 
     async fn handle_stop(
@@ -476,22 +527,14 @@ async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
         st.statuses
             .lock()
             .await
-            .insert(tid, json!({ "state": "cancelled", "reason": "stopped" }));
-        (
-            StatusCode::OK,
-            Json(json!({
-                "verification": "confirmed_stopped",
-                "confirmed_stopped": true,
-                "detail": "cloud task stopped",
-            })),
-        )
+            .insert(tid.clone(), "STOPPED".to_string());
+        (StatusCode::OK, Json(json!({ "id": tid })))
     }
 
     let app = Router::new()
-        .route("/v1/agents/tasks", post(handle_launch))
-        .route("/v1/agents/tasks/{tid}", get(handle_status))
-        .route("/v1/agents/tasks/{tid}/checkpoint", post(handle_checkpoint))
-        .route("/v1/agents/tasks/{tid}/stop", post(handle_stop))
+        .route("/v0/agents", post(handle_launch))
+        .route("/v0/agents/{tid}", get(handle_status))
+        .route("/v0/agents/{tid}/stop", post(handle_stop))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -537,14 +580,17 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
         RuntimeSecret::new(worker_secret),
     ));
 
-    // Launch and verify wire MCP env injection.
+    // Launch and verify v2 handshake + MCP config injection via `ThreadStartParams.config`.
     let receipt = adapter.launch(req.clone()).await.expect("codex launch");
     assert!(!receipt.deduplicated);
+    assert_eq!(state.initialize_count.load(Ordering::SeqCst), 1);
+    assert_eq!(state.initialized_notif_count.load(Ordering::SeqCst), 1);
     assert_eq!(state.launch_count.load(Ordering::SeqCst), 1);
+    assert_eq!(state.turn_count.load(Ordering::SeqCst), 1);
     let wire_params = state.last_launch_params.lock().unwrap().clone().unwrap();
     assert_eq!(
-        wire_params["mcp_bridge"]["env"]["DISPATCH_WORKER_TOKEN"],
-        worker_secret
+        wire_params["config"]["mcp_servers"]["dispatch"]["http_headers"]["Authorization"],
+        format!("Bearer {worker_secret}")
     );
 
     // Duplicate delivery with same idempotency_key must deduplicate without extra RPC launch.
@@ -553,7 +599,7 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
     assert_eq!(dup.handle.session_id, receipt.handle.session_id);
     assert_eq!(state.launch_count.load(Ordering::SeqCst), 1);
 
-    // Normal status polling.
+    // Normal status polling via `thread/read`.
     let st = adapter.poll_status(&receipt.handle).await.unwrap();
     assert_eq!(st, RuntimeSessionStatus::Running);
 
@@ -562,17 +608,18 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
     let dropped = adapter.poll_status(&receipt.handle).await.unwrap();
     assert!(matches!(dropped, RuntimeSessionStatus::Disconnected { .. }));
 
-    // Reattach opens fresh WS connection and recovers live session status.
+    // Reattach opens fresh WS connection (repeating v2 handshake) and calls `thread/resume`.
     let recovered = adapter.reattach(&receipt.handle).await.unwrap();
     assert_eq!(recovered, RuntimeSessionStatus::Running);
     assert_eq!(state.reattach_count.load(Ordering::SeqCst), 1);
+    assert!(state.initialize_count.load(Ordering::SeqCst) >= 2);
 
-    // Checkpoint request.
+    // Checkpoint request honestly reports Unsupported on codex app-server v2.
     let ckpt = adapter
         .request_checkpoint(&receipt.handle, "45m checkpoint")
         .await
         .unwrap();
-    assert!(matches!(ckpt, CheckpointAck::Accepted { .. }));
+    assert_eq!(ckpt, CheckpointAck::Unsupported);
 
     // Unconfirmed cancel reports Unknown honestly.
     state.cancel_returns_unknown.store(true, Ordering::SeqCst);
@@ -613,34 +660,32 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
     let adapter = CursorCloudAdapter::new(cfg).unwrap();
 
     let domain = TestDomain::new();
-    let req = RuntimeLaunchRequest::new(
-        ExecutionId::new("exec-cursor-1").unwrap(),
-        domain.org_id.clone(),
-        domain.goal_id.clone(),
-        TicketId::new("ticket-c1").unwrap(),
-        domain.agent_cursor.clone(),
-        None,
-        RuntimeKind::CursorCloud,
-        "Run cloud refactor",
-    )
-    .with_mcp_bridge(McpBridgeConfig::new(
-        "https://mcp.example.internal/v1",
-        RuntimeSecret::new(worker_tok),
-    ));
+    let req = with_cursor_repo(
+        RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-cursor-1").unwrap(),
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
+            TicketId::new("ticket-c1").unwrap(),
+            domain.agent_cursor.clone(),
+            None,
+            RuntimeKind::CursorCloud,
+            "Run cloud refactor",
+        )
+        .with_mcp_bridge(McpBridgeConfig::new(
+            "https://mcp.example.internal/v1",
+            RuntimeSecret::new(worker_tok),
+        )),
+    );
 
     let receipt = adapter.launch(req.clone()).await.unwrap();
     assert!(!receipt.deduplicated);
 
-    // Verify private MCP config transmitted on wire.
+    // Verify real Cursor Cloud `/v0/agents` request payload.
     let body = state.last_launch_body.lock().await.clone().unwrap();
-    assert_eq!(
-        body["mcp_servers"]["dispatch"]["url"],
-        "https://mcp.example.internal/v1"
-    );
-    assert_eq!(
-        body["mcp_servers"]["dispatch"]["headers"]["Authorization"],
-        format!("Bearer {worker_tok}")
-    );
+    assert_eq!(body["prompt"]["text"], "Run cloud refactor");
+    assert_eq!(body["source"]["repository"], "example-org/sample-repo");
+    assert_eq!(body["source"]["ref"], "main");
+    assert_eq!(body["target"]["autoCreatePr"], Value::Bool(false));
 
     // Idempotent duplicate delivery.
     let dup = adapter.launch(req).await.unwrap();
@@ -649,7 +694,7 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
 
     // Redirects must never be followed (returns 302 HTTP error rather than following).
     state.redirect_launch.store(true, Ordering::SeqCst);
-    let redirect_req = RuntimeLaunchRequest::new(
+    let redirect_req = with_cursor_repo(RuntimeLaunchRequest::new(
         ExecutionId::new("exec-cursor-redirect").unwrap(),
         domain.org_id.clone(),
         domain.goal_id.clone(),
@@ -658,7 +703,7 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
         None,
         RuntimeKind::CursorCloud,
         "Should reject redirect",
-    );
+    ));
     let redirect_err = adapter.launch(redirect_req).await.unwrap_err();
     assert!(matches!(
         redirect_err,
@@ -1225,7 +1270,7 @@ async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold
             &sub_cursor,
             &domain.agent_cursor,
             &domain.roster,
-            RuntimeLaunchRequest::new(
+            with_cursor_repo(RuntimeLaunchRequest::new(
                 exec_cursor.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
@@ -1234,7 +1279,7 @@ async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold
                 None,
                 RuntimeKind::CursorCloud,
                 "cursor job",
-            ),
+            )),
         )
         .await
         .unwrap();
@@ -1473,20 +1518,22 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
     ))
     .unwrap();
 
-    let req = RuntimeLaunchRequest::new(
-        ExecutionId::new("exec-redact-1").unwrap(),
-        domain.org_id,
-        domain.goal_id,
-        TicketId::new("ticket-redact").unwrap(),
-        domain.agent_cursor,
-        None,
-        RuntimeKind::CursorCloud,
-        "Trigger redacted error",
-    )
-    .with_mcp_bridge(McpBridgeConfig::new(
-        "https://mcp.example.internal/v1",
-        RuntimeSecret::new(worker_tok),
-    ));
+    let req = with_cursor_repo(
+        RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-redact-1").unwrap(),
+            domain.org_id,
+            domain.goal_id,
+            TicketId::new("ticket-redact").unwrap(),
+            domain.agent_cursor,
+            None,
+            RuntimeKind::CursorCloud,
+            "Trigger redacted error",
+        )
+        .with_mcp_bridge(McpBridgeConfig::new(
+            "https://mcp.example.internal/v1",
+            RuntimeSecret::new(worker_tok),
+        )),
+    );
 
     let err = adapter.launch(req).await.unwrap_err();
     let err_str = err.to_string();
@@ -1597,7 +1644,7 @@ async fn supervisor_halts_at_soft_checkpoint_when_goal_active_cap_becomes_exhaus
 async fn antigravity_std_process_transport_launches_probes_and_force_kills_real_child() {
     let adapter = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), "sleep 30".to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), acp_mock_script("sleep 30")],
         cancel_grace_period: Duration::from_millis(50),
         cancel_poll_interval: Duration::from_millis(25),
         state_dir: None,
@@ -1640,19 +1687,22 @@ async fn antigravity_std_process_transport_launches_probes_and_force_kills_real_
 async fn cursor_cloud_enforces_bounded_response_body_limit() {
     let oversized_router = Router::new()
         .route(
-            "/v1/agents/tasks",
+            "/v0/agents",
             post(|| async {
                 let huge = "x".repeat(8192);
-                (StatusCode::OK, Json(json!({ "task_id": huge })))
+                (
+                    StatusCode::CREATED,
+                    Json(json!({ "id": huge, "status": "RUNNING" })),
+                )
             }),
         )
         .route(
-            "/v1/agents/tasks/{tid}",
+            "/v0/agents/{tid}",
             get(|| async {
                 let huge = "y".repeat(8192);
                 (
                     StatusCode::OK,
-                    Json(json!({ "state": "running", "detail": huge })),
+                    Json(json!({ "id": "cursor-task-1", "status": "RUNNING", "summary": huge })),
                 )
             }),
         );
@@ -1670,7 +1720,7 @@ async fn cursor_cloud_enforces_bounded_response_body_limit() {
     let adapter = CursorCloudAdapter::new(cfg).unwrap();
 
     let domain = TestDomain::new();
-    let req = RuntimeLaunchRequest::new(
+    let req = with_cursor_repo(RuntimeLaunchRequest::new(
         ExecutionId::new("exec-oversize-1").unwrap(),
         domain.org_id.clone(),
         domain.goal_id.clone(),
@@ -1679,7 +1729,7 @@ async fn cursor_cloud_enforces_bounded_response_body_limit() {
         None,
         RuntimeKind::CursorCloud,
         "Expect ambiguous launch on oversized 2xx launch body",
-    );
+    ));
     // Oversized HTTP 2xx launch body must be treated conservatively as AmbiguousLaunch.
     let launch_err = adapter.launch(req).await.unwrap_err();
     assert!(matches!(
@@ -1829,18 +1879,18 @@ async fn std_process_transport_clears_env_drains_large_output_and_kills_process_
     // verify `env_clear()` did NOT inherit arbitrary parent env vars.
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let env_dump_path = tmp.path().to_string_lossy().to_string();
-    let script = format!(
+    let script = acp_mock_script(&format!(
         "env > \"{env_dump_path}\"; \
          head -c 131072 /dev/zero | tr '\\0' 'A'; \
          head -c 131072 /dev/zero | tr '\\0' 'B' >&2; \
-         printf '\\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/heartbeat\",\"params\":{{\"detail\":\"alive\"}}}}\\n'; \
+         printf '\\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"update\":{{\"sessionUpdate\":\"agent_thought_chunk\"}}}}}}\\n'; \
          sleep 60 & \
          wait"
-    );
+    ));
 
     let adapter = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), script, "--".to_string()],
+        base_args: vec!["-c".to_string(), script],
         cancel_grace_period: Duration::from_millis(60),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -1941,19 +1991,28 @@ async fn rejects_session_id_path_traversal_extra_env_overrides_and_contradictory
     assert!(bad_key_req.validate().is_err());
 
     // 2) Path-traversal / query-injection session_id rejected before outbound HTTP calls.
-    let bad_stop_router = Router::new().route(
-        "/v1/agents/tasks/{tid}/stop",
-        post(|| async {
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "confirmed_stopped": false,
-                    "status": "stopped",
-                    "detail": "contradictory payload"
-                })),
-            )
-        }),
-    );
+    let bad_stop_router = Router::new()
+        .route(
+            "/v0/agents/{tid}/stop",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "id": "cursor-task-contradict" })),
+                )
+            }),
+        )
+        .route(
+            "/v0/agents/{tid}",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "cursor-task-contradict",
+                        "status": "RUNNING"
+                    })),
+                )
+            }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -2009,10 +2068,13 @@ async fn codex_ws_adapter_skips_string_id_server_requests_without_desync() {
         )
         .await
         .unwrap();
-        if let Some(Ok(Message::Text(text))) = ws.next().await {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
             let req: Value = serde_json::from_str(text.as_str()).unwrap();
-            let id = req["id"].as_u64().unwrap();
-            // First emit a valid JSON-RPC 2.0 server-initiated message with a STRING id!
+            let method = req["method"].as_str().unwrap_or("");
+            let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            // Emit a valid JSON-RPC 2.0 server-initiated message with a STRING id before every response!
             let srv_msg = json!({
                 "jsonrpc": "2.0",
                 "id": "server-ping-abc",
@@ -2022,18 +2084,35 @@ async fn codex_ws_adapter_skips_string_id_server_requests_without_desync() {
             ws.send(Message::Text(srv_msg.to_string().into()))
                 .await
                 .unwrap();
-            // Then emit the real response matching `id`.
+            let result = match method {
+                "initialize" => json!({ "userAgent": "codex-mock/0.177.3" }),
+                "thread/start" => json!({
+                    "thread": {
+                        "id": "codex-thread-strid",
+                        "status": { "type": "idle" },
+                        "turns": []
+                    }
+                }),
+                "turn/start" => json!({
+                    "turn": {
+                        "id": "turn-strid-1",
+                        "status": "inProgress",
+                        "items": []
+                    }
+                }),
+                _ => json!({}),
+            };
             let resp = json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "thread_id": "codex-thread-strid",
-                    "status": { "state": "running" }
-                }
+                "result": result
             });
             ws.send(Message::Text(resp.to_string().into()))
                 .await
                 .unwrap();
+            if method == "turn/start" {
+                break;
+            }
         }
     });
 
@@ -2494,12 +2573,14 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
     // (a) 256 KiB newline-free stdout followed by a valid JSON-RPC heartbeat line must drain
     //     without unbounded allocation or pipe deadlock, and (b) wedged child ignoring stdin
     //     must still be cancelled cleanly via SIGTERM without blocking on stdin writes.
-    let script = "head -c 262144 /dev/zero | tr '\\0' 'Z'; \
-                  printf '\\n{\"jsonrpc\":\"2.0\",\"method\":\"session/heartbeat\",\"params\":{\"detail\":\"bounded-ok\"}}\\n'; \
-                  sleep 60";
+    let script = acp_mock_script(
+        "head -c 262144 /dev/zero | tr '\\0' 'Z'; \
+         printf '\\n{\"jsonrpc\":\"2.0\",\"method\":\"session/heartbeat\",\"params\":{\"detail\":\"bounded-ok\"}}\\n'; \
+         sleep 60",
+    );
     let adapter = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), script.to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), script],
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -2544,7 +2625,7 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
     let adapter_before = AntigravityAdapter::new(
         AntigravityAdapterConfig {
             binary: "/bin/sh".to_string(),
-            base_args: vec!["-c".to_string(), "sleep 60".to_string(), "--".to_string()],
+            base_args: vec!["-c".to_string(), acp_mock_script("sleep 60")],
             cancel_grace_period: Duration::from_millis(80),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
@@ -2572,7 +2653,7 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
     let adapter_after = AntigravityAdapter::new(
         AntigravityAdapterConfig {
             binary: "/bin/sh".to_string(),
-            base_args: vec!["-c".to_string(), "sleep 60".to_string(), "--".to_string()],
+            base_args: vec!["-c".to_string(), acp_mock_script("sleep 60")],
             cancel_grace_period: Duration::from_millis(80),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
@@ -2610,8 +2691,28 @@ async fn codex_ws_post_send_malformed_frame_is_ambiguous_while_rpc_error_rolls_b
         )
         .await
         .unwrap();
-        if let Some(Ok(Message::Text(_))) = ws.next().await {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(text.as_str()).unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            if method == "initialize" {
+                let _ = ws
+                    .send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "userAgent": "codex-mock/0.177.3" }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                continue;
+            }
             let _ = ws.send(Message::Text("not-valid-json{{{".into())).await;
+            break;
         }
     });
 
@@ -2673,9 +2774,26 @@ async fn codex_ws_post_send_malformed_frame_is_ambiguous_while_rpc_error_rolls_b
         )
         .await
         .unwrap();
-        if let Some(Ok(Message::Text(text))) = ws.next().await {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
             let req: Value = serde_json::from_str(text.as_str()).unwrap();
-            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            if method == "initialize" {
+                let _ = ws
+                    .send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "userAgent": "codex-mock/0.177.3" }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                continue;
+            }
             // Unrelated notification whose `error` field is a string (would break strict RpcResponse parsing).
             let _ = ws
                 .send(Message::Text(
@@ -2695,6 +2813,7 @@ async fn codex_ws_post_send_malformed_frame_is_ambiguous_while_rpc_error_rolls_b
                     .into(),
                 ))
                 .await;
+            break;
         }
     });
 
@@ -3198,48 +3317,80 @@ async fn stop_verification_handles_whitespace_detail_and_unknown_tokens_and_agy_
     //    or unknown status token + whitespace-only `detail` must fail closed to `Unknown` AND
     //    `ExecutionSupervisor::stop_ticket` must cleanly enter `UnknownHold` without `EmptyReason`!
     let mode = Arc::new(AtomicUsize::new(0));
-    let mode_clone = Arc::clone(&mode);
+    let mode_stop = Arc::clone(&mode);
+    let mode_status = Arc::clone(&mode);
     let router = Router::new()
         .route(
-            "/v1/agents/tasks",
+            "/v0/agents",
             post(|| async {
                 (
-                    StatusCode::OK,
+                    StatusCode::CREATED,
                     Json(json!({
-                        "task_id": "cursor-ws-detail-task",
-                        "state": "running"
+                        "id": "cursor-ws-detail-task",
+                        "status": "RUNNING"
                     })),
                 )
             }),
         )
         .route(
-            "/v1/agents/tasks/{tid}/stop",
+            "/v0/agents/{tid}/stop",
             post(move || {
-                let m = mode_clone.load(Ordering::SeqCst);
+                let m = mode_stop.load(Ordering::SeqCst);
                 async move {
                     match m {
                         0 => (
                             StatusCode::OK,
                             Json(json!({
-                                "confirmed_stopped": true,
-                                "status": "cancelling",
-                                "detail": "   \t  "
+                                "id": "cursor-ws-detail-task",
+                                "status": "STOPPING",
+                                "reason": "   \t  "
                             })),
                         ),
                         1 => (
                             StatusCode::OK,
                             Json(json!({
-                                "confirmed_stopped": true,
-                                "status": "unrecognized_vendor_state",
-                                "detail": "   "
+                                "id": "cursor-ws-detail-task",
+                                "status": "UNRECOGNIZED_VENDOR_STATE",
+                                "reason": "   "
                             })),
                         ),
                         _ => (
                             StatusCode::OK,
                             Json(json!({
-                                "confirmed_stopped": false,
-                                "status": "running",
-                                "detail": "   "
+                                "id": "cursor-ws-detail-task",
+                                "status": "RUNNING",
+                                "reason": "   "
+                            })),
+                        ),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v0/agents/{tid}",
+            get(move || {
+                let m = mode_status.load(Ordering::SeqCst);
+                async move {
+                    match m {
+                        0 => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "cursor-ws-detail-task",
+                                "status": "RUNNING"
+                            })),
+                        ),
+                        1 => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "cursor-ws-detail-task",
+                                "status": "UNRECOGNIZED_VENDOR_STATE"
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "cursor-ws-detail-task",
+                                "status": "RUNNING"
                             })),
                         ),
                     }
@@ -3295,7 +3446,7 @@ async fn stop_verification_handles_whitespace_detail_and_unknown_tokens_and_agy_
     .unwrap();
     let sub = domain.subtask("ticket-ws-detail");
     let exec_id = ExecutionId::new("exec-ws-detail-sup").unwrap();
-    let req = RuntimeLaunchRequest::new(
+    let req = with_cursor_repo(RuntimeLaunchRequest::new(
         exec_id.clone(),
         domain.org_id.clone(),
         domain.goal_id.clone(),
@@ -3304,7 +3455,7 @@ async fn stop_verification_handles_whitespace_detail_and_unknown_tokens_and_agy_
         None,
         RuntimeKind::CursorCloud,
         "Whitespace detail stop test",
-    );
+    ));
     supervisor
         .launch_execution(&sub, &domain.agent_cursor, &domain.roster, req)
         .await
@@ -3596,7 +3747,7 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
     let state_dir = tempfile::tempdir().unwrap();
     let cfg = AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), "sleep 60".to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), acp_mock_script("sleep 60")],
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -3650,7 +3801,7 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
     let bad_dir_adapter = AntigravityAdapter::with_std_process(
         AntigravityAdapterConfig {
             binary: "/bin/sh".to_string(),
-            base_args: vec!["-c".to_string(), "sleep 60".to_string(), "--".to_string()],
+            base_args: vec!["-c".to_string(), acp_mock_script("sleep 60")],
             cancel_grace_period: Duration::from_millis(80),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
@@ -3754,9 +3905,12 @@ async fn codex_ws_skips_colliding_numeric_server_request_id_and_rejects_empty_re
         )
         .await
         .unwrap();
-        if let Some(Ok(Message::Text(text))) = ws.next().await {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
             let req: Value = serde_json::from_str(text.as_str()).unwrap();
-            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
             let colliding_srv_req = json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -3766,17 +3920,35 @@ async fn codex_ws_skips_colliding_numeric_server_request_id_and_rejects_empty_re
             ws.send(Message::Text(colliding_srv_req.to_string().into()))
                 .await
                 .unwrap();
+            let result = match method {
+                "initialize" => json!({ "userAgent": "codex-mock/0.177.3" }),
+                "thread/start" => json!({
+                    "thread": {
+                        "id": "codex-thread-colliding-id",
+                        "status": { "type": "idle" },
+                        "turns": []
+                    }
+                }),
+                "turn/start" => json!({
+                    "turn": {
+                        "id": "turn-collide-1",
+                        "status": "inProgress",
+                        "items": []
+                    }
+                }),
+                _ => json!({}),
+            };
             let real_resp = json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "thread_id": "codex-thread-colliding-id",
-                    "status": { "state": "running" }
-                }
+                "result": result
             });
             ws.send(Message::Text(real_resp.to_string().into()))
                 .await
                 .unwrap();
+            if method == "turn/start" {
+                break;
+            }
         }
     });
 
@@ -3807,9 +3979,26 @@ async fn codex_ws_skips_colliding_numeric_server_request_id_and_rejects_empty_re
         )
         .await
         .unwrap();
-        if let Some(Ok(Message::Text(text))) = ws.next().await {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
             let req: Value = serde_json::from_str(text.as_str()).unwrap();
-            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            if method == "initialize" {
+                let _ = ws
+                    .send(Message::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "userAgent": "codex-mock/0.177.3" }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                continue;
+            }
             let malformed_resp = json!({
                 "jsonrpc": "2.0",
                 "id": id
@@ -3817,6 +4006,7 @@ async fn codex_ws_skips_colliding_numeric_server_request_id_and_rejects_empty_re
             ws.send(Message::Text(malformed_resp.to_string().into()))
                 .await
                 .unwrap();
+            break;
         }
     });
 
@@ -4215,12 +4405,14 @@ async fn antigravity_post_restart_cancel_escalates_to_force_kill_when_leader_exi
     // Leader traps SIGTERM by exiting immediately, while its background grandchild ignores SIGTERM!
     // After restart, SIGTERM kills leader first while grandchild stays alive in `-pgid`, so
     // `cancel()` MUST escalate cleanly to `force_kill()` and confirm the entire group stopped.
-    let script = "sh -c 'trap \"\" TERM; sleep 60' & \
-                  trap 'exit 0' TERM; \
-                  while :; do sleep 1; done";
+    let script = acp_mock_script(
+        "sh -c 'trap \"\" TERM; sleep 60' & \
+         trap 'exit 0' TERM; \
+         while :; do sleep 1; done",
+    );
     let cfg = AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), script.to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), script],
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -4606,7 +4798,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
         AntigravityAdapter::with_std_process(
             AntigravityAdapterConfig {
                 binary: "/bin/sh".to_string(),
-                base_args: vec!["-c".to_string(), "sleep 30".to_string(), "--".to_string()],
+                base_args: vec!["-c".to_string(), acp_mock_script("sleep 30")],
                 cancel_grace_period: Duration::from_millis(60),
                 cancel_poll_interval: Duration::from_millis(20),
                 state_dir: None,
@@ -4726,7 +4918,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
     let fast_adapter = Arc::new(
         AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
             binary: "/bin/sh".to_string(),
-            base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+            base_args: vec!["-c".to_string(), acp_mock_script("exit 0")],
             cancel_grace_period: Duration::from_millis(60),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
@@ -5065,7 +5257,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
     let state_dir = tempfile::tempdir().unwrap();
     let fast_cfg = AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), acp_mock_script("exit 0")],
         cancel_grace_period: Duration::from_millis(60),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -5195,7 +5387,7 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
     let state_dir = tempfile::tempdir().unwrap();
     let fast_cfg = AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), acp_mock_script("exit 0")],
         cancel_grace_period: Duration::from_millis(60),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -5414,7 +5606,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
     //    `Cancelled`), and tombstone is deleted once DB commits!
     let fast_cfg = AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), "exit 0".to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), acp_mock_script("exit 0")],
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -5506,8 +5698,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
         binary: "/bin/sh".to_string(),
         base_args: vec![
             "-c".to_string(),
-            "trap 'exit 0' TERM; while true; do sleep 0.05; done".to_string(),
-            "--".to_string(),
+            acp_mock_script("trap 'exit 0' TERM; while true; do sleep 0.05; done"),
         ],
         cancel_grace_period: Duration::from_millis(500),
         cancel_poll_interval: Duration::from_millis(20),
@@ -5641,7 +5832,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
     );
     let fail_cfg = AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), "exit 1".to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), acp_mock_script("exit 1")],
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
@@ -5707,7 +5898,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
     let fk_spawn = fail_transport
         .spawn(ProcessLaunchSpec {
             binary: "/bin/sh".to_string(),
-            args: vec!["-c".to_string(), "sleep 10".to_string(), "--".to_string()],
+            args: vec!["-c".to_string(), acp_mock_script("sleep 10")],
             env: Default::default(),
             working_directory: None,
             execution_id: ExecutionId::new("exec-r9-direct-fk").unwrap(),
@@ -6349,26 +6540,26 @@ async fn product_review_rehydration_restores_antigravity_agent_occupancy_and_rem
     //    in `UnknownHold` or clobbering to `Cancelled`!
     let cursor_router = Router::new()
         .route(
-            "/v1/agents/tasks",
+            "/v0/agents",
             post(|| async {
                 (
-                    StatusCode::OK,
+                    StatusCode::CREATED,
                     Json(json!({
-                        "task_id": "cursor-natural-done-1",
-                        "state": "running"
+                        "id": "cursor-natural-done-1",
+                        "status": "RUNNING"
                     })),
                 )
             }),
         )
         .route(
-            "/v1/agents/tasks/{tid}/stop",
+            "/v0/agents/{tid}/stop",
             post(|| async {
                 (
                     StatusCode::OK,
                     Json(json!({
-                        "confirmed_stopped": true,
-                        "status": "completed",
-                        "detail": "task finished right before stop arrived"
+                        "id": "cursor-natural-done-1",
+                        "status": "FINISHED",
+                        "summary": "task finished right before stop arrived"
                     })),
                 )
             }),
@@ -6401,7 +6592,7 @@ async fn product_review_rehydration_restores_antigravity_agent_occupancy_and_rem
             &sub_cur,
             &domain.agent_cursor,
             &domain.roster,
-            RuntimeLaunchRequest::new(
+            with_cursor_repo(RuntimeLaunchRequest::new(
                 exec_cur.clone(),
                 domain.org_id.clone(),
                 domain.goal_id.clone(),
@@ -6410,7 +6601,7 @@ async fn product_review_rehydration_restores_antigravity_agent_occupancy_and_rem
                 None,
                 RuntimeKind::CursorCloud,
                 "Remote natural completion right before stop",
-            ),
+            )),
         )
         .await
         .unwrap();
@@ -6788,4 +6979,136 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
         .execute(&admin_pool)
         .await;
     admin_pool.close().await;
+}
+
+#[tokio::test]
+async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_cursor_repo_required() {
+    let domain = TestDomain::new();
+
+    // 1) AntigravityAdapter::launch passes ONLY `config.base_args` (no `--ticket`/`--execution`).
+    let mock_transport = Arc::new(MockAcpProcessTransport::new());
+    let default_agy = AntigravityAdapter::new(
+        AntigravityAdapterConfig::default(),
+        Arc::clone(&mock_transport) as _,
+    )
+    .unwrap();
+    default_agy
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-acp-args").unwrap(),
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
+            TicketId::new("ticket-acp-args").unwrap(),
+            domain.agent_antigravity.clone(),
+            None,
+            RuntimeKind::Antigravity,
+            "Verify exact ACP CLI args",
+        ))
+        .await
+        .unwrap();
+    let specs = mock_transport.launched_specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(
+        specs[0].args,
+        vec!["acp".to_string(), "--stdio".to_string()]
+    );
+
+    // 2) Real StdAcpProcessTransport exchanges `initialize` -> `session/new` -> `session/prompt`,
+    //    records incoming `session/update` notifications as heartbeats, transitions to `Succeeded`
+    //    when `session/prompt` returns `stopReason: "end_turn"`, and shuts down the persistent
+    //    stdio server cleanly (zero orphans).
+    let log_file = tempfile::NamedTempFile::new().unwrap();
+    let log_path = log_file.path().to_string_lossy().to_string();
+    let acp_turn_script = format!(
+        "read -r l1; printf '%s\\n' \"$l1\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+         read -r l2; printf '%s\\n' \"$l2\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-live-sess-42\"}}}}\\n'; \
+         read -r l3; printf '%s\\n' \"$l3\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-live-sess-42\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\"}}}}}}\\n'; \
+         sleep 0.15; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n'; \
+         sleep 30"
+    );
+    let std_agy = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), acp_turn_script],
+        cancel_grace_period: Duration::from_millis(100),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    })
+    .unwrap();
+    let receipt = std_agy
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-acp-turn").unwrap(),
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
+            TicketId::new("ticket-acp-turn").unwrap(),
+            domain.agent_antigravity.clone(),
+            None,
+            RuntimeKind::Antigravity,
+            "Complete ACP prompt turn",
+        ))
+        .await
+        .unwrap();
+
+    // Observe `session/update` heartbeat before `session/prompt` finishes.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mid = std_agy.poll_status(&receipt.handle).await.unwrap();
+    assert!(matches!(
+        mid,
+        RuntimeSessionStatus::Heartbeat { .. } | RuntimeSessionStatus::Running
+    ));
+
+    // Wait for `session/prompt` `stopReason: "end_turn"` -> transitions to Succeeded and releases slot!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let done = std_agy.poll_status(&receipt.handle).await.unwrap();
+    assert!(
+        matches!(done, RuntimeSessionStatus::Succeeded { .. }),
+        "expected Succeeded after ACP end_turn, got {done:?}"
+    );
+    assert!(
+        std_agy
+            .active_execution_for_agent(&domain.agent_antigravity)
+            .await
+            .is_none()
+    );
+
+    let frames: Vec<Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["method"], "initialize");
+    assert_eq!(frames[0]["params"]["protocolVersion"], 1);
+    assert_eq!(frames[1]["method"], "session/new");
+    assert!(frames[1]["params"]["cwd"].is_string());
+    assert_eq!(frames[1]["params"]["mcpServers"], json!([]));
+    assert_eq!(frames[2]["method"], "session/prompt");
+    assert_eq!(frames[2]["params"]["sessionId"], "acp-live-sess-42");
+    assert_eq!(frames[2]["params"]["prompt"][0]["type"], "text");
+
+    // 3) CursorCloudAdapter rejects launch requests without `repository` cleanly.
+    let cursor_adapter = CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
+        "http://127.0.0.1:1",
+        RuntimeSecret::new("cur_repo_required_key"),
+    ))
+    .unwrap();
+    let missing_repo_err = cursor_adapter
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-cursor-no-repo").unwrap(),
+            domain.org_id,
+            domain.goal_id,
+            TicketId::new("ticket-cursor-no-repo").unwrap(),
+            domain.agent_cursor,
+            None,
+            RuntimeKind::CursorCloud,
+            "Missing repository must fail validation",
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        missing_repo_err,
+        RuntimeError::InvalidRequest { .. }
+    ));
 }

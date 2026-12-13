@@ -47,14 +47,14 @@ use unified_store::UnifiedTestStore;
 pub struct MockCursorState {
     pub expected_api_key: String,
     pub launch_count: AtomicUsize,
-    pub checkpoint_count: AtomicUsize,
     pub stop_count: AtomicUsize,
     pub fail_stop_with_503: AtomicBool,
     pub fail_status_with_503: AtomicBool,
     pub echo_secret_on_error: StdMutex<Option<String>>,
     pub last_launch_body: Mutex<Option<Value>>,
-    pub statuses: Mutex<HashMap<String, Value>>,
-    pub tasks_by_key: Mutex<HashMap<String, String>>,
+    pub last_idempotency_key: Mutex<Option<String>>,
+    pub statuses: Mutex<HashMap<String, String>>,
+    pub agents_by_key: Mutex<HashMap<String, String>>,
 }
 
 pub async fn spawn_mock_cursor_http(
@@ -78,33 +78,43 @@ pub async fn spawn_mock_cursor_http(
             );
         }
 
-        *st.last_launch_body.lock().await = Some(body.clone());
-        let key = body["idempotency_key"].as_str().unwrap_or("").to_string();
-        let mut by_key = st.tasks_by_key.lock().await;
-        if let Some(existing) = by_key.get(&key) {
+        let key = headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        *st.last_launch_body.lock().await = Some(body);
+        *st.last_idempotency_key.lock().await = Some(key.clone());
+
+        let mut by_key = st.agents_by_key.lock().await;
+        if !key.is_empty()
+            && let Some(existing) = by_key.get(&key)
+        {
             return (
                 StatusCode::OK,
                 Json(json!({
-                    "task_id": existing,
+                    "id": existing,
                     "deduplicated": true,
-                    "status": { "state": "running" }
+                    "status": "RUNNING"
                 })),
             );
         }
 
         let n = st.launch_count.fetch_add(1, Ordering::SeqCst) + 1;
-        let tid = format!("cursor-task-{n}");
-        by_key.insert(key, tid.clone());
+        let tid = format!("bc-cursor-agent-{n}");
+        if !key.is_empty() {
+            by_key.insert(key, tid.clone());
+        }
         st.statuses
             .lock()
             .await
-            .insert(tid.clone(), json!({ "state": "running" }));
+            .insert(tid.clone(), "RUNNING".to_string());
         (
-            StatusCode::OK,
+            StatusCode::CREATED,
             Json(json!({
-                "task_id": tid,
+                "id": tid,
                 "deduplicated": false,
-                "status": { "state": "running" }
+                "status": "CREATING"
             })),
         )
     }
@@ -125,22 +135,8 @@ pub async fn spawn_mock_cursor_http(
             .await
             .get(&tid)
             .cloned()
-            .unwrap_or_else(|| json!({ "state": "running" }));
-        (StatusCode::OK, Json(status))
-    }
-
-    async fn handle_checkpoint(
-        State(st): State<Arc<MockCursorState>>,
-        Path(tid): Path<String>,
-    ) -> (StatusCode, Json<Value>) {
-        st.checkpoint_count.fetch_add(1, Ordering::SeqCst);
-        (
-            StatusCode::OK,
-            Json(json!({
-                "ack": "accepted",
-                "checkpoint_id": format!("cursor-ckpt-{tid}")
-            })),
-        )
+            .unwrap_or_else(|| "RUNNING".to_string());
+        (StatusCode::OK, Json(json!({ "id": tid, "status": status })))
     }
 
     async fn handle_stop(
@@ -157,22 +153,15 @@ pub async fn spawn_mock_cursor_http(
         st.statuses
             .lock()
             .await
-            .insert(tid, json!({ "state": "cancelled", "reason": "stopped" }));
-        (
-            StatusCode::OK,
-            Json(json!({
-                "verification": "confirmed_stopped",
-                "confirmed_stopped": true,
-                "detail": "cloud task stopped",
-            })),
-        )
+            .insert(tid.clone(), "STOPPED".to_string());
+        // Return only `{ "id": tid }` so the adapter always exercises follow-up `GET /v0/agents/{id}`.
+        (StatusCode::OK, Json(json!({ "id": tid })))
     }
 
     let app = Router::new()
-        .route("/v1/agents/tasks", post(handle_launch))
-        .route("/v1/agents/tasks/{tid}", get(handle_status))
-        .route("/v1/agents/tasks/{tid}/checkpoint", post(handle_checkpoint))
-        .route("/v1/agents/tasks/{tid}/stop", post(handle_stop))
+        .route("/v0/agents", post(handle_launch))
+        .route("/v0/agents/{tid}", get(handle_status))
+        .route("/v0/agents/{tid}/stop", post(handle_stop))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -426,7 +415,7 @@ impl CrossCrateHarness {
             AntigravityAdapter::new(
                 AntigravityAdapterConfig {
                     binary: "agy".to_string(),
-                    base_args: vec!["acp".to_string()],
+                    base_args: vec!["acp".to_string(), "--stdio".to_string()],
                     cancel_grace_period: Duration::from_millis(50),
                     cancel_poll_interval: Duration::from_millis(10),
                     state_dir: None,
@@ -510,7 +499,7 @@ impl CrossCrateHarness {
         runtime: RuntimeKind,
         prompt: impl Into<String>,
     ) -> dispatch_server::runtime::RuntimeLaunchRequest {
-        dispatch_server::runtime::RuntimeLaunchRequest::new(
+        let mut req = dispatch_server::runtime::RuntimeLaunchRequest::new(
             execution_id,
             self.org_id.clone(),
             self.goal_id.clone(),
@@ -519,7 +508,11 @@ impl CrossCrateHarness {
             None,
             runtime,
             prompt,
-        )
+        );
+        if runtime == RuntimeKind::CursorCloud {
+            req.repository = Some("example-org/sample-repo".to_string());
+        }
+        req
     }
 }
 

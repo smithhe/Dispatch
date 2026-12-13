@@ -236,6 +236,9 @@ fi
 
 DISPATCH_MCP_BIN="${DISPATCH_MCP_BIN:-dispatch-mcp}"
 MCP_BIN_PATH="$(command -v "$DISPATCH_MCP_BIN" 2>/dev/null || true)"
+if [[ -z "$MCP_BIN_PATH" && "$DISPATCH_MCP_BIN" == "dispatch-mcp" && -n "${HOME:-}" && -x "${HOME}/.local/bin/dispatch-mcp" ]]; then
+  MCP_BIN_PATH="${HOME}/.local/bin/dispatch-mcp"
+fi
 [[ -n "$MCP_BIN_PATH" && -x "$MCP_BIN_PATH" ]] || die "DISPATCH_MCP_BIN is not executable: ${DISPATCH_MCP_BIN}"
 
 TAILSCALE_USERSPACE_NETWORKING="${TAILSCALE_USERSPACE_NETWORKING:-auto}"

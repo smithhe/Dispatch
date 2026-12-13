@@ -454,6 +454,7 @@ pub(crate) fn build_session_url(
 /// - Active/in-progress states (`still_running`, `running`, `stopping`, `queued`, `cancelling`,
 ///   `pending`), contradictory fields (`completed` + `failed`, or running + terminal), and
 ///   unrecognized status/verification tokens fail closed to `StillRunning` or `Unknown`.
+#[cfg(test)]
 pub(crate) fn evaluate_stop_verification(
     confirmed_stopped: Option<bool>,
     verification: Option<&str>,

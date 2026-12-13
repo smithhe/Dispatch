@@ -1,20 +1,24 @@
-//! Cursor Cloud outbound HTTPS agent runtime adapter.
+//! Cursor Cloud outbound HTTPS agent runtime adapter (`/v0/agents`).
 //!
-//! Uses pure-Rust `rustls` via `reqwest`, enforces `https://` for all non-loopback endpoints
-//! (permitting loopback HTTP solely for local mock testing), disables HTTP redirects
-//! (`Policy::none()`), enforces bounded response reading, and redacts API keys and worker
-//! bearer tokens across `Debug` and error paths.
+//! Speaks the real `api.cursor.com` Cloud Agents API (`/v0/agents`, `/v0/agents/{id}`,
+//! `/v0/agents/{id}/stop`) over pure-Rust `rustls` via `reqwest`:
+//! - Enforces `https://` for all non-loopback endpoints (loopback HTTP allowed for local tests).
+//! - Disables HTTP redirects (`Policy::none()`) and enforces bounded response reading.
+//! - Marks `Authorization: Bearer <api_key>` sensitive and redacts secrets across `Debug` and
+//!   all error paths.
+//! - Fails closed to `Unknown` on stop unless a terminal Cursor status is positively verified,
+//!   and never auto-deletes agents on stop so run logs remain auditable.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind};
+use chrono::Utc;
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -24,9 +28,9 @@ use super::types::{
 };
 use super::{
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RUNTIME_USER_AGENT, RuntimeAdapter,
-    build_secure_http_client, build_session_url, ensure_runtime_kind, evaluate_stop_verification,
-    read_bounded_http_body, read_redacted_error_snippet, redact_secrets,
-    validate_http_endpoint_url, validate_max_response_bytes, validate_session_id,
+    build_secure_http_client, build_session_url, ensure_runtime_kind, read_bounded_http_body,
+    read_redacted_error_snippet, redact_secrets, validate_http_endpoint_url,
+    validate_max_response_bytes, validate_session_id,
 };
 
 /// Default Cursor Cloud API base URL.
@@ -46,7 +50,7 @@ pub struct CursorCloudAdapterConfig {
     pub max_response_bytes: usize,
     /// User-Agent header sent on outbound requests.
     pub user_agent: String,
-    /// Optional private tailnet / network hint passed alongside MCP bridge configuration.
+    /// Optional private tailnet / network hint retained for operator diagnostics.
     pub private_network_hint: Option<String>,
 }
 
@@ -85,7 +89,7 @@ impl fmt::Debug for CursorCloudAdapterConfig {
     }
 }
 
-/// Cursor Cloud Agent runtime adapter communicating over outbound HTTPS.
+/// Cursor Cloud Agent runtime adapter communicating over outbound HTTPS (`/v0/agents`).
 pub struct CursorCloudAdapter {
     config: CursorCloudAdapterConfig,
     base_url: Url,
@@ -124,9 +128,8 @@ impl CursorCloudAdapter {
                     message: "cursor cloud base URL cannot hold path segments".to_string(),
                 })?;
             segments.pop_if_empty();
-            segments.push("v1");
+            segments.push("v0");
             segments.push("agents");
-            segments.push("tasks");
         }
         Ok(url)
     }
@@ -144,24 +147,25 @@ impl CursorCloudAdapter {
         &self,
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder, RuntimeError> {
-        let value =
+        let mut value =
             HeaderValue::from_str(&self.config.api_key.bearer_header_value()).map_err(|_| {
                 RuntimeError::InvalidConfig {
                     field: "cursor_cloud.api_key",
                     reason: "invalid authorization header value".to_string(),
                 }
             })?;
+        value.set_sensitive(true);
         Ok(builder.header(AUTHORIZATION, value))
     }
 
-    async fn fetch_task_status(
+    async fn fetch_agent_status(
         &self,
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         let secrets = self.collect_secrets(&[]);
         let url = build_session_url(
             &self.base_url,
-            &["v1", "agents", "tasks"],
+            &["v0", "agents"],
             &handle.session_id,
             &[],
             RuntimeKind::CursorCloud,
@@ -200,12 +204,12 @@ impl CursorCloudAdapter {
             &secrets,
         )
         .await?;
-        let wire: CursorTaskStatusWire =
+        let wire: CursorAgentResponse =
             serde_json::from_slice(&bytes).map_err(|err| RuntimeError::Protocol {
                 runtime: RuntimeKind::CursorCloud,
-                message: format!("invalid cursor cloud status payload: {err}"),
+                message: format!("invalid cursor cloud agent status payload: {err}"),
             })?;
-        let status = parse_cursor_status(wire);
+        let status = parse_cursor_agent_status(&wire, &secrets);
         if status.is_terminal() {
             self.idempotency
                 .lock()
@@ -228,6 +232,22 @@ impl RuntimeAdapter for CursorCloudAdapter {
     ) -> Result<RuntimeLaunchReceipt, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::CursorCloud, req.runtime_kind)?;
         req.validate()?;
+
+        let repository = req
+            .repository
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| RuntimeError::InvalidRequest {
+                reason: "cursor_cloud launch requires a non-empty repository".to_string(),
+            })?
+            .to_string();
+        let git_ref = req
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or("main");
 
         {
             let guard = self.idempotency.lock().await;
@@ -254,41 +274,26 @@ impl RuntimeAdapter for CursorCloudAdapter {
         let extra_secrets = req.secret_slices();
         let secrets = self.collect_secrets(&extra_secrets);
 
-        // Private MCP / tailnet configuration is transmitted strictly over TLS/loopback in the
-        // outbound JSON payload and never logged or echoed in errors.
-        let mcp_servers = req.mcp_bridge.as_ref().map(|bridge| {
-            json!({
-                "dispatch": {
-                    "url": bridge.endpoint_url,
-                    "headers": {
-                        "Authorization": bridge.worker_token.bearer_header_value().as_str(),
-                    },
-                    "network": self.config.private_network_hint,
-                    "env": bridge.extra_env,
-                }
-            })
-        });
-
         let url = self.launch_url()?;
-        let body = json!({
-            "idempotency_key": req.idempotency_key,
-            "execution_id": req.execution_id,
-            "org_id": req.org_id,
-            "goal_id": req.goal_id,
-            "ticket_id": req.ticket_id,
-            "agent_id": req.agent_id,
-            "prompt": req.prompt,
-            "repository": req.repository,
-            "branch": req.branch,
-            "mcp_servers": mcp_servers,
-            "metadata": req.metadata,
-        });
+        let mut body_map = Map::new();
+        body_map.insert("prompt".to_string(), json!({ "text": req.prompt }));
+        body_map.insert(
+            "source".to_string(),
+            json!({
+                "repository": repository,
+                "ref": git_ref,
+            }),
+        );
+        body_map.insert("target".to_string(), json!({ "autoCreatePr": false }));
+        if let Some(model) = req.metadata.get("model").filter(|m| !m.trim().is_empty()) {
+            body_map.insert("model".to_string(), Value::String(model.clone()));
+        }
 
         let builder = self.apply_auth(
             self.client
                 .post(url)
                 .header("Idempotency-Key", &req.idempotency_key)
-                .json(&body),
+                .json(&Value::Object(body_map)),
         )?;
 
         let mut response = match builder.send().await {
@@ -324,8 +329,8 @@ impl RuntimeAdapter for CursorCloudAdapter {
             });
         }
 
-        // After HTTP 2xx acceptance, any body read, size, parse, or task_id error leaves remote
-        // launch state ambiguous so the supervisor conservatively enters UnknownHold.
+        // After HTTP 2xx acceptance, any body read, size, parse, or id error leaves remote launch
+        // state ambiguous so the supervisor conservatively enters UnknownHold.
         let bytes = read_bounded_http_body(
             &mut response,
             self.config.max_response_bytes,
@@ -338,29 +343,37 @@ impl RuntimeAdapter for CursorCloudAdapter {
             message: format!("failed reading accepted cursor cloud launch response: {err}"),
         })?;
 
-        let parsed: CursorLaunchResponse =
+        let parsed: CursorAgentResponse =
             serde_json::from_slice(&bytes).map_err(|err| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::CursorCloud,
                 message: format!("invalid cursor cloud launch response after HTTP 2xx: {err}"),
             })?;
 
-        let task_id = parsed
-            .task_id
-            .or(parsed.id)
-            .filter(|id| !id.trim().is_empty())
+        let agent_id = parsed
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
             .ok_or_else(|| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::CursorCloud,
-                message: "cursor cloud launch response missing task_id after HTTP 2xx".to_string(),
+                message: "cursor cloud launch response missing id after HTTP 2xx".to_string(),
             })?;
-        validate_session_id(RuntimeKind::CursorCloud, &task_id).map_err(|err| {
+        validate_session_id(RuntimeKind::CursorCloud, &agent_id).map_err(|err| {
             RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::CursorCloud,
-                message: format!("cursor cloud launch returned invalid task_id: {err}"),
+                message: format!("cursor cloud launch returned invalid id: {err}"),
             }
         })?;
 
+        let initial_status = if parsed.status.is_some() {
+            parse_cursor_agent_status(&parsed, &secrets)
+        } else {
+            RuntimeSessionStatus::Running
+        };
+
         let handle = RuntimeSessionHandle {
-            session_id: task_id,
+            session_id: agent_id,
             execution_id: req.execution_id,
             ticket_id: req.ticket_id,
             agent_id: req.agent_id,
@@ -369,11 +382,6 @@ impl RuntimeAdapter for CursorCloudAdapter {
             idempotency_key: req.idempotency_key.clone(),
             profile: req.profile,
         };
-
-        let initial_status = parsed
-            .status
-            .map(parse_cursor_status)
-            .unwrap_or(RuntimeSessionStatus::Running);
 
         if !initial_status.is_terminal() {
             self.idempotency
@@ -395,95 +403,37 @@ impl RuntimeAdapter for CursorCloudAdapter {
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::CursorCloud, handle.runtime_kind)?;
-        self.fetch_task_status(handle).await
+        self.fetch_agent_status(handle).await
     }
 
     async fn request_checkpoint(
         &self,
         handle: &RuntimeSessionHandle,
-        reason: &str,
+        _reason: &str,
     ) -> Result<CheckpointAck, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::CursorCloud, handle.runtime_kind)?;
-        let secrets = self.collect_secrets(&[]);
-        let url = build_session_url(
-            &self.base_url,
-            &["v1", "agents", "tasks"],
-            &handle.session_id,
-            &["checkpoint"],
-            RuntimeKind::CursorCloud,
-        )?;
-        let builder = self.apply_auth(self.client.post(url).json(&json!({
-            "execution_id": handle.execution_id,
-            "reason": reason,
-        })))?;
-
-        let mut response = builder
-            .send()
-            .await
-            .map_err(|err| RuntimeError::Transport {
-                runtime: RuntimeKind::CursorCloud,
-                message: redact_secrets(&err.to_string(), &secrets),
-            })?;
-
-        if response.status().as_u16() == 404 || response.status().as_u16() == 501 {
-            return Ok(CheckpointAck::Unsupported);
-        }
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let snippet = read_redacted_error_snippet(&mut response, &secrets).await;
-            return Err(RuntimeError::HttpStatus {
-                runtime: RuntimeKind::CursorCloud,
-                status,
-                message: snippet,
-            });
-        }
-
-        let bytes = read_bounded_http_body(
-            &mut response,
-            self.config.max_response_bytes,
-            RuntimeKind::CursorCloud,
-            &secrets,
-        )
-        .await?;
-        let parsed: CursorCheckpointResponse =
-            serde_json::from_slice(&bytes).map_err(|err| RuntimeError::Protocol {
-                runtime: RuntimeKind::CursorCloud,
-                message: format!("invalid cursor cloud checkpoint response: {err}"),
-            })?;
-
-        Ok(match parsed.ack.as_str() {
-            "accepted" => CheckpointAck::Accepted {
-                checkpoint_id: parsed
-                    .checkpoint_id
-                    .unwrap_or_else(|| format!("ckpt-{}", handle.session_id)),
-            },
-            "deferred" => CheckpointAck::Deferred {
-                reason: parsed
-                    .reason
-                    .unwrap_or_else(|| "cursor cloud deferred checkpoint".to_string()),
-            },
-            _ => CheckpointAck::Unsupported,
-        })
+        validate_session_id(RuntimeKind::CursorCloud, &handle.session_id)?;
+        // Cursor Cloud `/v0/agents` does not expose a checkpoint endpoint; honestly report
+        // `Unsupported` so `ExecutionSupervisor` accounts active time and evaluates caps/stops
+        // without resetting the stall timer.
+        Ok(CheckpointAck::Unsupported)
     }
 
     async fn cancel(
         &self,
         handle: &RuntimeSessionHandle,
-        reason: &str,
+        _reason: &str,
     ) -> Result<RuntimeStopVerification, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::CursorCloud, handle.runtime_kind)?;
         let secrets = self.collect_secrets(&[]);
         let url = build_session_url(
             &self.base_url,
-            &["v1", "agents", "tasks"],
+            &["v0", "agents"],
             &handle.session_id,
             &["stop"],
             RuntimeKind::CursorCloud,
         )?;
-        let builder = self.apply_auth(self.client.post(url).json(&json!({
-            "execution_id": handle.execution_id,
-            "reason": reason,
-        })))?;
+        let builder = self.apply_auth(self.client.post(url))?;
 
         let mut response = match builder.send().await {
             Ok(resp) => resp,
@@ -518,26 +468,48 @@ impl RuntimeAdapter for CursorCloudAdapter {
             }
         };
 
-        let Ok(parsed) = serde_json::from_slice::<CursorStopResponse>(&bytes) else {
-            return Ok(RuntimeStopVerification::Unknown {
-                reason: "malformed cursor cloud stop response".to_string(),
-            });
-        };
-
-        let verification = evaluate_stop_verification(
-            parsed.confirmed_stopped,
-            parsed.verification.as_deref(),
-            parsed.status.as_deref(),
-            parsed.detail,
-            "cursor cloud stop state unconfirmed",
-        );
-        if verification.is_confirmed_stopped() {
-            self.idempotency
-                .lock()
-                .await
-                .remove(&handle.idempotency_key);
+        // If the stop response already includes a verified terminal status, map it directly.
+        if !bytes.is_empty()
+            && let Ok(parsed) = serde_json::from_slice::<CursorAgentResponse>(&bytes)
+            && parsed.status.is_some()
+            && let Some(ver) =
+                status_to_stop_verification(&parse_cursor_agent_status(&parsed, &secrets))
+        {
+            if ver.is_confirmed_stopped() {
+                self.idempotency
+                    .lock()
+                    .await
+                    .remove(&handle.idempotency_key);
+            }
+            return Ok(ver);
         }
-        Ok(verification)
+
+        // Otherwise follow up with `GET /v0/agents/{id}` to positively verify termination before
+        // releasing any locks. Never auto-delete the agent so run logs stay auditable.
+        match self.fetch_agent_status(handle).await {
+            Ok(status) => {
+                if let Some(ver) = status_to_stop_verification(&status) {
+                    if ver.is_confirmed_stopped() {
+                        self.idempotency
+                            .lock()
+                            .await
+                            .remove(&handle.idempotency_key);
+                    }
+                    Ok(ver)
+                } else {
+                    Ok(RuntimeStopVerification::Unknown {
+                        reason: format!(
+                            "cursor cloud agent status after stop was not terminal: {status:?}"
+                        ),
+                    })
+                }
+            }
+            Err(err) => Ok(RuntimeStopVerification::Unknown {
+                reason: format!(
+                    "failed verifying cursor cloud stop via GET /v0/agents/{{id}}: {err}"
+                ),
+            }),
+        }
     }
 
     async fn reattach(
@@ -545,7 +517,7 @@ impl RuntimeAdapter for CursorCloudAdapter {
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::CursorCloud, handle.runtime_kind)?;
-        self.fetch_task_status(handle).await
+        self.fetch_agent_status(handle).await
     }
 
     async fn release_reconciled_slot(
@@ -569,75 +541,89 @@ impl RuntimeAdapter for CursorCloudAdapter {
 }
 
 #[derive(Deserialize)]
-struct CursorLaunchResponse {
-    task_id: Option<String>,
+struct CursorAgentResponse {
     id: Option<String>,
+    status: Option<String>,
     #[serde(default)]
     deduplicated: bool,
-    status: Option<CursorTaskStatusWire>,
-}
-
-#[derive(Deserialize)]
-struct CursorTaskStatusWire {
-    state: String,
-    at: Option<DateTime<Utc>>,
-    detail: Option<String>,
-    checkpoint_id: Option<String>,
     summary: Option<String>,
     reason: Option<String>,
+    error: Option<Value>,
 }
 
-#[derive(Deserialize)]
-struct CursorCheckpointResponse {
-    ack: String,
-    checkpoint_id: Option<String>,
-    reason: Option<String>,
+fn extract_cursor_error(err: &Option<Value>, fallback: &str, secrets: &[&str]) -> String {
+    let raw = match err {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(Value::Object(map)) => map
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback.to_string()),
+        _ => fallback.to_string(),
+    };
+    redact_secrets(&raw, secrets)
 }
 
-#[derive(Deserialize)]
-struct CursorStopResponse {
-    verification: Option<String>,
-    confirmed_stopped: Option<bool>,
-    status: Option<String>,
-    detail: Option<String>,
-}
-
-fn parse_cursor_status(wire: CursorTaskStatusWire) -> RuntimeSessionStatus {
-    match wire.state.as_str() {
-        "running" | "queued" => RuntimeSessionStatus::Running,
-        "heartbeat" => RuntimeSessionStatus::Heartbeat {
-            at: wire.at.unwrap_or_else(Utc::now),
-            detail: wire.detail,
+fn parse_cursor_agent_status(wire: &CursorAgentResponse, secrets: &[&str]) -> RuntimeSessionStatus {
+    let Some(raw_status) = wire.status.as_deref() else {
+        return RuntimeSessionStatus::Unknown {
+            reason: "cursor cloud agent payload missing status".to_string(),
+        };
+    };
+    let normalized = raw_status.trim().to_ascii_uppercase();
+    match normalized.as_str() {
+        "CREATING" | "RUNNING" | "WAITING_FOR_BACKGROUND_WORK" => RuntimeSessionStatus::Running,
+        "FINISHED" => RuntimeSessionStatus::Succeeded {
+            summary: wire.summary.as_deref().map(|s| redact_secrets(s, secrets)),
         },
-        "checkpoint_reached" => RuntimeSessionStatus::CheckpointReached {
-            checkpoint_id: wire
-                .checkpoint_id
-                .unwrap_or_else(|| "checkpoint".to_string()),
-            detail: wire.detail,
-        },
-        "succeeded" | "completed" => RuntimeSessionStatus::Succeeded {
-            summary: wire.summary.or(wire.detail),
-        },
-        "failed" => RuntimeSessionStatus::Failed {
+        "ERROR" => RuntimeSessionStatus::Failed {
             reason: wire
                 .reason
-                .or(wire.detail)
-                .unwrap_or_else(|| "cursor cloud task failed".to_string()),
+                .as_deref()
+                .map(|s| redact_secrets(s, secrets))
+                .unwrap_or_else(|| {
+                    extract_cursor_error(&wire.error, "cursor cloud agent errored", secrets)
+                }),
         },
-        "cancelled" | "stopped" => RuntimeSessionStatus::Cancelled {
-            reason: wire.reason.or(wire.detail),
-        },
-        "disconnected" => RuntimeSessionStatus::Disconnected {
+        "CANCELLED" | "STOPPED" | "EXPIRED" => RuntimeSessionStatus::Cancelled {
             reason: wire
                 .reason
-                .or(wire.detail)
-                .unwrap_or_else(|| "cursor cloud task disconnected".to_string()),
+                .as_deref()
+                .map(|s| redact_secrets(s, secrets))
+                .or_else(|| {
+                    Some(format!(
+                        "cursor cloud agent {}",
+                        normalized.to_ascii_lowercase()
+                    ))
+                }),
         },
         other => RuntimeSessionStatus::Unknown {
-            reason: wire
-                .reason
-                .or(wire.detail)
-                .unwrap_or_else(|| format!("unrecognized cursor cloud state `{other}`")),
+            reason: format!(
+                "unrecognized cursor cloud agent status `{}`",
+                redact_secrets(other, secrets)
+            ),
         },
+    }
+}
+
+fn status_to_stop_verification(status: &RuntimeSessionStatus) -> Option<RuntimeStopVerification> {
+    match status {
+        RuntimeSessionStatus::Cancelled { reason } => {
+            Some(RuntimeStopVerification::ConfirmedStopped {
+                detail: reason.clone(),
+            })
+        }
+        RuntimeSessionStatus::Succeeded { summary } => {
+            Some(RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Completed,
+                detail: summary.clone(),
+            })
+        }
+        RuntimeSessionStatus::Failed { reason } => Some(RuntimeStopVerification::AlreadyTerminal {
+            outcome: TerminalOutcome::Failed,
+            detail: Some(reason.clone()),
+        }),
+        _ => None,
     }
 }

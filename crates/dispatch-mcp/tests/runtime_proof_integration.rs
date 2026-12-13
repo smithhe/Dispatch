@@ -118,7 +118,7 @@ async fn proof2_cursor_cloud_bridge_and_real_dispatch_mcp_subprocess_e2e() {
     assert!(!receipt.deduplicated);
     assert_eq!(harness.cursor_state.launch_count.load(Ordering::SeqCst), 1);
 
-    // Extract injected MCP bridge URL and bearer token from the mock Cursor Cloud wire payload.
+    // Verify real Cursor Cloud `/v0/agents` wire contract & Idempotency-Key header.
     let wire_body = harness
         .cursor_state
         .last_launch_body
@@ -126,26 +126,30 @@ async fn proof2_cursor_cloud_bridge_and_real_dispatch_mcp_subprocess_e2e() {
         .await
         .clone()
         .expect("captured Cursor Cloud launch payload");
-    let injected_url = wire_body["mcp_servers"]["dispatch"]["url"]
-        .as_str()
-        .expect("mcp_servers.dispatch.url")
-        .to_string();
-    let injected_token = wire_body["mcp_servers"]["dispatch"]["headers"]["Authorization"]
-        .as_str()
-        .expect("Authorization header")
-        .strip_prefix("Bearer ")
-        .expect("Bearer prefix")
-        .to_string();
-    assert_eq!(injected_url, harness.server_url);
-    assert_eq!(injected_token, harness.token_cursor);
     assert_eq!(
-        wire_body["mcp_servers"]["dispatch"]["network"],
-        "tailnet-private"
+        wire_body["prompt"]["text"],
+        "Verify Cursor Cloud MCP bridge end-to-end"
+    );
+    assert_eq!(wire_body["source"]["repository"], "example-org/sample-repo");
+    assert_eq!(wire_body["source"]["ref"], "main");
+    assert_eq!(wire_body["target"]["autoCreatePr"], Value::Bool(false));
+    assert!(
+        harness
+            .cursor_state
+            .last_idempotency_key
+            .lock()
+            .await
+            .as_deref()
+            .is_some_and(|k| !k.is_empty())
     );
 
-    // 3. Spawn the REAL compiled `dispatch-mcp` stdio binary with tracing active on stderr.
-    let mut mcp =
-        McpSubprocessClient::spawn(&injected_url, &injected_token, "debug,dispatch_mcp=trace");
+    // 3. Spawn the REAL compiled `dispatch-mcp` stdio binary with tracing active on stderr
+    //    using the exact Dispatch server URL & Cursor worker bearer token.
+    let mut mcp = McpSubprocessClient::spawn(
+        &harness.server_url,
+        &harness.token_cursor,
+        "debug,dispatch_mcp=trace",
+    );
 
     let init = mcp.initialize().await;
     assert_eq!(init["result"]["serverInfo"]["name"], "dispatch-mcp");
@@ -466,11 +470,15 @@ async fn proof4_three_runtime_isolation_idempotency_reattach_and_antigravity_pro
         assert!(!harness.supervisor.is_session_disconnected(exec_id).await);
     }
 
-    // 4. Real child-process smoke for Antigravity (`StdAcpProcessTransport`).
+    // 4. Real child-process smoke for Antigravity (`StdAcpProcessTransport`) speaking real ACP
+    //    JSON-RPC 2.0 (`initialize` -> `session/new` -> `session/prompt` -> `session/cancel`).
     let state_dir = tempfile::tempdir().expect("temp state dir");
+    let acp_smoke_script = "read -r _ && printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'; \
+         read -r _ && printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-smoke-sess-1\"}}\\n'; \
+         sleep 30";
     let std_adapter = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
         binary: "/bin/sh".to_string(),
-        base_args: vec!["-c".to_string(), "sleep 30".to_string(), "--".to_string()],
+        base_args: vec!["-c".to_string(), acp_smoke_script.to_string()],
         cancel_grace_period: Duration::from_millis(150),
         cancel_poll_interval: Duration::from_millis(25),
         state_dir: Some(state_dir.path().to_path_buf()),

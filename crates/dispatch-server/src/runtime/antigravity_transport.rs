@@ -7,7 +7,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,14 @@ const FORCE_KILL_REAP_POLL: Duration = Duration::from_millis(25);
 const MAX_DRAIN_LINE_BYTES: usize = 16 * 1024;
 /// Bounded queue depth for asynchronous non-blocking child `stdin` writes.
 const STDIN_QUEUE_CAPACITY: usize = 16;
+/// Default timeout for the ACP `initialize` + `session/new` stdio handshake during spawn.
+const DEFAULT_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded grace wait when shutting down a persistent ACP stdio process after its prompt finishes.
+const ACP_TURN_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+const ACP_HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ACP_INIT_RPC_ID: u64 = 1;
+const ACP_SESSION_NEW_RPC_ID: u64 = 2;
+const ACP_SESSION_PROMPT_RPC_ID: u64 = 3;
 
 /// Process launch specification passed to [`AcpProcessTransport::spawn`].
 #[derive(Clone)]
@@ -197,7 +205,34 @@ pub trait AcpProcessTransport: Send + Sync {
 }
 
 type SharedHeartbeat = Arc<StdMutex<Option<(DateTime<Utc>, Option<String>)>>>;
+type SharedPromptOutcome = Arc<StdMutex<Option<PromptTurnOutcome>>>;
 type VerifiedCancellingMap = Arc<StdMutex<HashMap<String, (u32, u64, Instant)>>>;
+
+/// Terminal outcome reported by the ACP `session/prompt` JSON-RPC response on stdio.
+#[derive(Debug, Clone)]
+enum PromptTurnOutcome {
+    Completed { summary: Option<String> },
+    Cancelled { reason: Option<String> },
+    Failed { reason: String },
+}
+
+impl PromptTurnOutcome {
+    fn tombstone_label(&self) -> &'static str {
+        match self {
+            Self::Completed { .. } => "exited_success",
+            Self::Cancelled { .. } => "exited_cancelled",
+            Self::Failed { .. } => "exited_failure",
+        }
+    }
+
+    fn into_probe_state(self) -> ProcessProbeState {
+        match self {
+            Self::Completed { summary } => ProcessProbeState::ExitedSuccess { summary },
+            Self::Cancelled { reason } => ProcessProbeState::ExitedCancelled { reason },
+            Self::Failed { reason } => ProcessProbeState::ExitedFailure { reason },
+        }
+    }
+}
 
 /// Persisted OS process-group anchor written to `state_dir` (when configured) so a restarted
 /// coordinator can safely probe, cancel, or force-kill surviving worker process groups while
@@ -227,6 +262,8 @@ struct ManagedEntry {
     child: StdMutex<Child>,
     stdin_tx: StdMutex<Option<SyncSender<String>>>,
     last_heartbeat: SharedHeartbeat,
+    prompt_outcome: SharedPromptOutcome,
+    acp_session_id: StdMutex<Option<String>>,
     /// Set to `true` once `SIGTERM` has been requested on this live process so a subsequent exit
     /// during the cancel grace period (even with exit code 0) is recorded as `exited_cancelled`
     /// rather than misclassified as a natural `Completed` exit.
@@ -269,6 +306,7 @@ pub struct StdAcpProcessTransport {
     /// reaps `leader_pid` before a descendant exits.
     verified_cancelling_pgids: VerifiedCancellingMap,
     verified_cancel_ttl: Duration,
+    handshake_timeout: Duration,
     state_dir: Option<PathBuf>,
     /// Leaf lock serializing persisted state-file tombstone updates (`mark_process_state_exited`)
     /// and deletion (`cleanup_reconciled_state`) across concurrent `spawn_blocking` tasks so
@@ -284,6 +322,7 @@ impl Default for StdAcpProcessTransport {
             children: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
+            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
             state_dir: None,
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
@@ -296,6 +335,7 @@ impl fmt::Debug for StdAcpProcessTransport {
         f.debug_struct("StdAcpProcessTransport")
             .field("state_dir", &self.state_dir)
             .field("verified_cancel_ttl", &self.verified_cancel_ttl)
+            .field("handshake_timeout", &self.handshake_timeout)
             .finish()
     }
 }
@@ -314,10 +354,17 @@ impl StdAcpProcessTransport {
             children: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
+            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
             state_dir: Some(state_dir.into()),
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
         }
+    }
+
+    /// Overrides the timeout for the ACP `initialize` + `session/new` stdio handshake.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout.max(Duration::from_millis(50));
+        self
     }
 
     /// Overrides the [`RuntimeClock`] used for recording heartbeat and persisted exit tombstone
@@ -711,10 +758,16 @@ fn force_kill_managed_entry(
 
 /// Continuously drains `stdout` using bounded `fill_buf()` / `consume()` reads so heap memory is
 /// strictly capped at `MAX_DRAIN_LINE_BYTES` even on gigabytes of newline-free worker output.
+///
+/// Routes ACP handshake responses (`id == 1 | 2`), asynchronous `session/prompt` turn completion
+/// (`id == 3`), and `session/update` / heartbeat notifications cleanly in a single reader loop.
 fn spawn_stdout_drain_thread(
     stdout: std::process::ChildStdout,
+    handshake_tx: Sender<Value>,
     last_heartbeat: SharedHeartbeat,
+    prompt_outcome: SharedPromptOutcome,
     clock: Arc<dyn RuntimeClock>,
+    secret_values: Vec<Zeroizing<String>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("dispatch-agy-stdout".to_string())
@@ -735,7 +788,14 @@ fn spawn_stdout_drain_thread(
                         && line_buf.len().saturating_add(segment.len()) <= MAX_DRAIN_LINE_BYTES
                     {
                         line_buf.extend_from_slice(segment);
-                        try_record_heartbeat(&line_buf, &last_heartbeat, &clock);
+                        process_acp_stdout_line(
+                            &line_buf,
+                            &handshake_tx,
+                            &last_heartbeat,
+                            &prompt_outcome,
+                            &clock,
+                            &secret_values,
+                        );
                     }
                     line_buf.clear();
                     discarding_oversized = false;
@@ -757,31 +817,254 @@ fn spawn_stdout_drain_thread(
         });
 }
 
-fn try_record_heartbeat(
+fn process_acp_stdout_line(
     raw_line: &[u8],
+    handshake_tx: &Sender<Value>,
     last_heartbeat: &SharedHeartbeat,
+    prompt_outcome: &SharedPromptOutcome,
     clock: &Arc<dyn RuntimeClock>,
+    secret_values: &[Zeroizing<String>],
 ) {
-    if let Ok(line) = std::str::from_utf8(raw_line)
-        && let Ok(parsed) = serde_json::from_str::<Value>(line.trim())
+    let Ok(line) = std::str::from_utf8(raw_line) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
+        return;
+    };
+
+    let secret_refs: Vec<&str> = secret_values.iter().map(|s| s.as_str()).collect();
+
+    // JSON-RPC responses (no `"method"` field) for `initialize`, `session/new`, and `session/prompt`.
+    if parsed.get("method").is_none()
+        && let Some(id) = parsed.get("id").and_then(Value::as_u64)
     {
-        let is_heartbeat = matches!(
-            parsed.get("method").and_then(Value::as_str),
-            Some("session/heartbeat" | "heartbeat" | "session/progress")
-        ) || matches!(
-            parsed.get("state").and_then(Value::as_str),
-            Some("heartbeat")
-        );
-        if is_heartbeat {
-            let detail = parsed
-                .pointer("/params/detail")
-                .or_else(|| parsed.get("detail"))
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(256).collect());
-            *last_heartbeat.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((clock.now_utc(), detail));
+        match id {
+            ACP_INIT_RPC_ID | ACP_SESSION_NEW_RPC_ID => {
+                let _ = handshake_tx.send(parsed);
+                return;
+            }
+            ACP_SESSION_PROMPT_RPC_ID => {
+                let outcome = parse_acp_prompt_response(&parsed, &secret_refs);
+                let mut guard = prompt_outcome.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(outcome);
+                }
+                return;
+            }
+            _ => {}
         }
     }
+
+    let method = parsed.get("method").and_then(Value::as_str);
+    let is_heartbeat = matches!(
+        method,
+        Some("session/update" | "session/heartbeat" | "heartbeat" | "session/progress")
+    ) || matches!(
+        parsed.get("state").and_then(Value::as_str),
+        Some("heartbeat")
+    );
+    if is_heartbeat {
+        let detail = parsed
+            .pointer("/params/update/sessionUpdate")
+            .or_else(|| parsed.pointer("/params/detail"))
+            .or_else(|| parsed.get("detail"))
+            .and_then(Value::as_str)
+            .map(|s| redact_secrets(s, &secret_refs).chars().take(256).collect());
+        *last_heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some((clock.now_utc(), detail));
+    }
+}
+
+fn parse_acp_prompt_response(parsed: &Value, secret_refs: &[&str]) -> PromptTurnOutcome {
+    if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+        let raw_msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        let clean: String = redact_secrets(&raw_msg, secret_refs)
+            .chars()
+            .take(256)
+            .collect();
+        return PromptTurnOutcome::Failed {
+            reason: format!("acp session/prompt error: {clean}"),
+        };
+    }
+
+    match parsed.pointer("/result/stopReason").and_then(Value::as_str) {
+        Some("cancelled") => PromptTurnOutcome::Cancelled {
+            reason: Some("acp session cancelled".to_string()),
+        },
+        Some("refusal") => PromptTurnOutcome::Failed {
+            reason: "acp session refused prompt".to_string(),
+        },
+        Some(stop_reason) => PromptTurnOutcome::Completed {
+            summary: Some(format!("acp prompt finished ({stop_reason})")),
+        },
+        None => PromptTurnOutcome::Completed {
+            summary: Some("acp prompt completed".to_string()),
+        },
+    }
+}
+
+fn build_acp_mcp_servers(env: &[(String, Zeroizing<String>)]) -> Value {
+    let mut url: Option<&str> = None;
+    let mut token: Option<&str> = None;
+    for (k, v) in env {
+        match k.as_str() {
+            "DISPATCH_MCP_URL" if !v.is_empty() => url = Some(v.as_str()),
+            "DISPATCH_WORKER_TOKEN" if !v.is_empty() => token = Some(v.as_str()),
+            _ => {}
+        }
+    }
+    let Some(endpoint_url) = url else {
+        return json!([]);
+    };
+    let mut headers = Vec::new();
+    if let Some(tok) = token {
+        headers.push(json!({
+            "name": "Authorization",
+            "value": format!("Bearer {tok}"),
+        }));
+    }
+    json!([
+        {
+            "type": "http",
+            "name": "dispatch",
+            "url": endpoint_url,
+            "headers": headers,
+        }
+    ])
+}
+
+fn wait_for_acp_response(
+    rx: &Receiver<Value>,
+    entry: &ManagedEntry,
+    expected_id: u64,
+    operation: &'static str,
+    deadline: Instant,
+    secret_refs: &[&str],
+) -> Result<Value, RuntimeError> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RuntimeError::Timeout {
+                runtime: RuntimeKind::Antigravity,
+                operation,
+            });
+        }
+        let wait_slice = deadline
+            .saturating_duration_since(now)
+            .min(ACP_HANDSHAKE_POLL_INTERVAL);
+        match rx.recv_timeout(wait_slice) {
+            Ok(msg) => {
+                if msg.get("id").and_then(Value::as_u64) != Some(expected_id) {
+                    continue;
+                }
+                if let Some(err_val) = msg.get("error").filter(|v| !v.is_null()) {
+                    let raw = err_val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err_val.to_string());
+                    return Err(RuntimeError::Protocol {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp `{operation}` returned error: {}",
+                            redact_secrets(&raw, secret_refs)
+                        ),
+                    });
+                }
+                if let Some(result) = msg.get("result") {
+                    return Ok(result.clone());
+                }
+                return Err(RuntimeError::Protocol {
+                    runtime: RuntimeKind::Antigravity,
+                    message: format!("acp `{operation}` response missing result field"),
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp process exited with {status} before completing `{operation}`"
+                        ),
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let exit_detail = {
+                    let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+                    match child.try_wait() {
+                        Ok(Some(status)) => format!(" (exited with {status})"),
+                        _ => String::new(),
+                    }
+                };
+                return Err(RuntimeError::Transport {
+                    runtime: RuntimeKind::Antigravity,
+                    message: format!(
+                        "acp stdout closed before completing `{operation}`{exit_detail}"
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Terminates a live ACP child cleanly after its `session/prompt` turn returned a terminal
+/// response so persistent stdio ACP servers (`agy acp --stdio`) never linger as orphans once
+/// locks are released.
+fn shutdown_finished_acp_entry(
+    entry: &ManagedEntry,
+    pid: &str,
+    outcome: &PromptTurnOutcome,
+    tombstone_ctx: Option<ForceKillTombstoneCtx<'_>>,
+) -> bool {
+    entry.close_stdin();
+    let pgid = entry.pgid;
+    let _ = signal_process_group(pgid, "TERM");
+
+    let grace_deadline = Instant::now() + ACP_TURN_SHUTDOWN_GRACE;
+    loop {
+        let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
+        let leader_reaped = matches!(child.try_wait(), Ok(Some(_)));
+        let group_alive = signal_process_group(pgid, "0");
+        if leader_reaped && group_alive == Some(false) {
+            if let Some(ctx) = tombstone_ctx {
+                mark_process_state_exited(
+                    ctx.state_file_lock,
+                    ctx.state_dir,
+                    pid,
+                    outcome.tombstone_label(),
+                    ctx.clock.now_utc(),
+                );
+            }
+            return true;
+        }
+        drop(child);
+        if Instant::now() >= grace_deadline {
+            break;
+        }
+        std::thread::sleep(FORCE_KILL_REAP_POLL);
+    }
+
+    // Escalate to force-kill (without writing an `"exited_cancelled"` tombstone so we preserve the
+    // natural ACP `PromptTurnOutcome` tombstone instead).
+    let res = force_kill_managed_entry(entry, pid, None);
+    if matches!(res, ForceKillResult::ConfirmedKilled { .. }) {
+        if let Some(ctx) = tombstone_ctx {
+            mark_process_state_exited(
+                ctx.state_file_lock,
+                ctx.state_dir,
+                pid,
+                outcome.tombstone_label(),
+                ctx.clock.now_utc(),
+            );
+        }
+        return true;
+    }
+    false
 }
 
 fn spawn_stderr_drain_thread(mut stderr: std::process::ChildStderr) {
@@ -860,18 +1143,18 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let children = Arc::clone(&self.children);
         let state_dir = self.state_dir.clone();
         let clock = Arc::clone(&self.clock);
+        let handshake_timeout = self.handshake_timeout;
         let process_id = generate_unique_process_id(&spec.execution_id);
         let pid_key = process_id.clone();
 
         tokio::task::spawn_blocking(move || {
-            // Borrow raw secret slices directly from `Zeroizing<String>` entries in `spec.env`
-            // without cloning secrets into a non-zeroizing `Vec<String>`.
-            let secret_refs: Vec<&str> = spec
+            let secret_values: Vec<Zeroizing<String>> = spec
                 .env
                 .iter()
                 .filter(|(k, _)| k.contains("TOKEN") || k.contains("SECRET") || k.contains("KEY"))
-                .map(|(_, v)| v.as_str())
+                .map(|(_, v)| v.clone())
                 .collect();
+            let secret_refs: Vec<&str> = secret_values.iter().map(|v| v.as_str()).collect();
 
             let mut cmd = Command::new(&spec.binary);
             cmd.args(&spec.args)
@@ -905,9 +1188,18 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             let pgid = child.id();
             let start_ticks = read_process_start_ticks(pgid);
 
+            let (handshake_tx, handshake_rx) = mpsc::channel::<Value>();
             let last_heartbeat = Arc::new(StdMutex::new(None));
+            let prompt_outcome = Arc::new(StdMutex::new(None));
             if let Some(stdout) = child.stdout.take() {
-                spawn_stdout_drain_thread(stdout, Arc::clone(&last_heartbeat), Arc::clone(&clock));
+                spawn_stdout_drain_thread(
+                    stdout,
+                    handshake_tx,
+                    Arc::clone(&last_heartbeat),
+                    Arc::clone(&prompt_outcome),
+                    Arc::clone(&clock),
+                    secret_values.clone(),
+                );
             }
             if let Some(stderr) = child.stderr.take() {
                 spawn_stderr_drain_thread(stderr);
@@ -919,11 +1211,127 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 child: StdMutex::new(child),
                 stdin_tx: StdMutex::new(stdin_tx),
                 last_heartbeat,
+                prompt_outcome,
+                acp_session_id: StdMutex::new(None),
                 cancel_requested: AtomicBool::new(false),
             });
 
-            // Track the child BEFORE delivering the initial stdin frame so cancel/force_kill can
-            // always reach it even if the worker never reads stdin.
+            // Helper to terminate the spawned child cleanly if the ACP handshake fails before
+            // `session/prompt` is dispatched; fails closed with `AmbiguousLaunch` if force-kill
+            // cannot confirm termination.
+            let abort_spawn = |err: RuntimeError| -> RuntimeError {
+                match force_kill_managed_entry(&entry, &pid_key, None) {
+                    ForceKillResult::ConfirmedKilled { .. } => err,
+                    ForceKillResult::StillAlive { detail } => RuntimeError::AmbiguousLaunch {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp handshake failed ({err}) and spawned process group remains alive ({})",
+                            detail.unwrap_or_else(|| "still alive".to_string())
+                        ),
+                    },
+                    ForceKillResult::Unknown { reason } => RuntimeError::AmbiguousLaunch {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "acp handshake failed ({err}) and could not confirm termination: {reason}"
+                        ),
+                    },
+                }
+            };
+
+            let handshake_deadline = Instant::now() + handshake_timeout;
+
+            // 1. ACP `initialize` handshake (id = 1).
+            let init_msg = json!({
+                "jsonrpc": "2.0",
+                "id": ACP_INIT_RPC_ID,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientInfo": {
+                        "name": "dispatch",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "clientCapabilities": {},
+                }
+            });
+            if let Err(send_err) = entry.try_send_stdin(init_msg.to_string()) {
+                return Err(abort_spawn(RuntimeError::Transport {
+                    runtime: RuntimeKind::Antigravity,
+                    message: format!("failed to send acp initialize: {send_err}"),
+                }));
+            }
+            if let Err(err) = wait_for_acp_response(
+                &handshake_rx,
+                &entry,
+                ACP_INIT_RPC_ID,
+                "initialize",
+                handshake_deadline,
+                &secret_refs,
+            ) {
+                return Err(abort_spawn(err));
+            }
+
+            // 2. ACP `session/new` request (id = 2) with resolved `cwd` and `mcpServers`.
+            let resolved_cwd = spec
+                .working_directory
+                .clone()
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|p| p.to_str().map(str::to_string))
+                })
+                .unwrap_or_else(|| ".".to_string());
+            let mcp_servers = build_acp_mcp_servers(&spec.env);
+            let session_new_msg = json!({
+                "jsonrpc": "2.0",
+                "id": ACP_SESSION_NEW_RPC_ID,
+                "method": "session/new",
+                "params": {
+                    "cwd": resolved_cwd,
+                    "mcpServers": mcp_servers,
+                }
+            });
+            if let Err(send_err) = entry.try_send_stdin(session_new_msg.to_string()) {
+                return Err(abort_spawn(RuntimeError::Transport {
+                    runtime: RuntimeKind::Antigravity,
+                    message: format!("failed to send acp session/new: {send_err}"),
+                }));
+            }
+            let session_new_result = match wait_for_acp_response(
+                &handshake_rx,
+                &entry,
+                ACP_SESSION_NEW_RPC_ID,
+                "session/new",
+                handshake_deadline,
+                &secret_refs,
+            ) {
+                Ok(res) => res,
+                Err(err) => return Err(abort_spawn(err)),
+            };
+            drop(handshake_rx);
+
+            let Some(acp_session_id) = session_new_result
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Err(abort_spawn(RuntimeError::Protocol {
+                    runtime: RuntimeKind::Antigravity,
+                    message: "acp `session/new` response missing sessionId".to_string(),
+                }));
+            };
+            if let Err(err) = validate_session_id(RuntimeKind::Antigravity, &acp_session_id) {
+                return Err(abort_spawn(err));
+            }
+            *entry
+                .acp_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(acp_session_id.clone());
+
+            // Track the child BEFORE persisting state_dir and dispatching `session/prompt` so
+            // cancel/force_kill can always reach it.
             children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -978,19 +1386,22 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 }
             }
 
-            let launch_msg = json!({
+            // 3. Dispatch ACP `session/prompt` (id = 3) asynchronously without blocking `spawn()`.
+            let prompt_msg = json!({
                 "jsonrpc": "2.0",
-                "id": 1,
-                "method": "session/start",
+                "id": ACP_SESSION_PROMPT_RPC_ID,
+                "method": "session/prompt",
                 "params": {
-                    "idempotency_key": spec.idempotency_key,
-                    "execution_id": spec.execution_id,
-                    "ticket_id": spec.ticket_id,
-                    "agent_id": spec.agent_id,
-                    "prompt": spec.prompt,
+                    "sessionId": acp_session_id,
+                    "prompt": [
+                        {
+                            "type": "text",
+                            "text": spec.prompt,
+                        }
+                    ]
                 }
             });
-            let _ = entry.try_send_stdin(launch_msg.to_string());
+            let _ = entry.try_send_stdin(prompt_msg.to_string());
 
             Ok(ProcessSpawnReceipt {
                 process_id,
@@ -1019,15 +1430,39 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
                 return match child.try_wait() {
                     Ok(None) => {
-                        let hb = entry
-                            .last_heartbeat
+                        let maybe_outcome = entry
+                            .prompt_outcome
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        if let Some((at, detail)) = hb {
-                            Ok(ProcessProbeState::Heartbeat { at, detail })
+                            .clone();
+                        if let Some(outcome) = maybe_outcome {
+                            drop(child);
+                            let tombstone_ctx =
+                                state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                                    state_file_lock: &state_file_lock,
+                                    state_dir: dir,
+                                    clock: &clock,
+                                });
+                            if shutdown_finished_acp_entry(&entry, &pid, &outcome, tombstone_ctx) {
+                                transport_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&pid);
+                                Ok(outcome.into_probe_state())
+                            } else {
+                                Ok(ProcessProbeState::Running)
+                            }
                         } else {
-                            Ok(ProcessProbeState::Running)
+                            let hb = entry
+                                .last_heartbeat
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if let Some((at, detail)) = hb {
+                                Ok(ProcessProbeState::Heartbeat { at, detail })
+                            } else {
+                                Ok(ProcessProbeState::Running)
+                            }
                         }
                     }
                     Ok(Some(status)) => {
@@ -1041,6 +1476,11 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             }),
                             Some(false) => {
                                 let cancelled = entry.cancel_requested.load(Ordering::SeqCst);
+                                let prompt_outcome = entry
+                                    .prompt_outcome
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
                                 let (tombstone_label, probe_state) = if cancelled {
                                     (
                                         "exited_cancelled",
@@ -1050,6 +1490,8 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                             )),
                                         },
                                     )
+                                } else if let Some(outcome) = prompt_outcome {
+                                    (outcome.tombstone_label(), outcome.into_probe_state())
                                 } else if status.success() {
                                     (
                                         "exited_success",
@@ -1198,7 +1640,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     async fn request_graceful_cancel(
         &self,
         process_id: &str,
-        reason: &str,
+        _reason: &str,
     ) -> Result<GracefulCancelResult, RuntimeError> {
         let entry = self.get_child(process_id);
         let transport_map = Arc::clone(&self.children);
@@ -1207,7 +1649,6 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let state_file_lock = Arc::clone(&self.state_file_lock);
         let clock = Arc::clone(&self.clock);
         let pid = process_id.to_string();
-        let reason_owned = reason.to_string();
 
         tokio::task::spawn_blocking(move || {
             if let Some(entry) = entry {
@@ -1277,10 +1718,19 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     // was already reaped so a parked writer channel cannot falsely report
                     // `stdin_sent == true` on a dead leader.
                     let stdin_sent = if !leader_exited {
+                        let acp_sid = entry
+                            .acp_session_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let params = match acp_sid {
+                            Some(sid) => json!({ "sessionId": sid }),
+                            None => json!({}),
+                        };
                         let msg = json!({
                             "jsonrpc": "2.0",
                             "method": "session/cancel",
-                            "params": { "reason": reason_owned },
+                            "params": params,
                         });
                         entry.try_send_stdin(msg.to_string()).is_ok()
                     } else {
