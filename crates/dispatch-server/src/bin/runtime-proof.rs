@@ -266,11 +266,20 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 fn redact_all_secrets(input: &str, secrets: &[Zeroizing<String>]) -> String {
     let mut out = input.to_string();
-    // Replace exact JSON-escaped secret variants BEFORE raw secret strings and generic
-    // Bearer/prefix scrubbing so secrets containing leading `"`, trailing `\`, or embedded `"`
-    // never leave dangling backslashes or split Bearer tokens inside serialized JSON.
+    // Replace Rust Debug-escaped and JSON-escaped secret variants BEFORE raw secret strings and
+    // generic Bearer/prefix scrubbing so secrets containing `"`, `\`, or control chars are scrubbed
+    // even when formatted inside `{:?}` diagnostics or embedded JSON error payloads.
     for secret in secrets {
         if !secret.is_empty() {
+            let debug_quoted = Zeroizing::new(format!("{:?}", secret.as_str()));
+            if let Some(debug_escaped) = debug_quoted
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                && !debug_escaped.is_empty()
+                && debug_escaped != secret.as_str()
+            {
+                out = out.replace(debug_escaped, "[REDACTED]");
+            }
             if let Ok(json_quoted) = serde_json::to_string(secret.as_str()).map(Zeroizing::new)
                 && let Some(escaped) = json_quoted
                     .strip_prefix('"')
@@ -285,6 +294,39 @@ fn redact_all_secrets(input: &str, secrets: &[Zeroizing<String>]) -> String {
     }
     // Always run generic Bearer/prefix scrubbing at the end (covers empty `secrets` as well).
     redact_secret_occurrences(&out, "")
+}
+
+/// Recursively redacts every string leaf (and object key) in a serialized JSON tree BEFORE final
+/// JSON encoding so redaction can never corrupt JSON string quoting or escaping.
+fn redact_json_value(value: &mut Value, secrets: &[Zeroizing<String>]) {
+    match value {
+        Value::String(s) => {
+            *s = redact_all_secrets(s, secrets);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let original = std::mem::take(map);
+            for (k, mut v) in original {
+                let redacted_key = redact_all_secrets(&k, secrets);
+                redact_json_value(&mut v, secrets);
+                map.insert(redacted_key, v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn render_redacted_report(
+    report: &ProofReport,
+    secrets: &[Zeroizing<String>],
+) -> anyhow::Result<String> {
+    let mut value = serde_json::to_value(report)?;
+    redact_json_value(&mut value, secrets);
+    Ok(serde_json::to_string_pretty(&value)?)
 }
 
 fn read_secret_file(path: &Path, label: &str) -> anyhow::Result<Zeroizing<String>> {
@@ -469,8 +511,7 @@ async fn main() -> anyhow::Result<()> {
         ProofMode::CursorProof2 => live_probes::run_cursor_proof2(&cli).await,
     };
 
-    let rendered = serde_json::to_string_pretty(&report)?;
-    let redacted = redact_all_secrets(&rendered, &secrets);
+    let redacted = render_redacted_report(&report, &secrets)?;
     println!("{redacted}");
 
     if !report.passed {
@@ -651,6 +692,55 @@ mod tests {
         assert_eq!(reparsed["leading"], "[REDACTED]");
         assert_eq!(reparsed["slash"], "[REDACTED]");
         assert_eq!(reparsed["bearer"], "Authorization: Bearer [REDACTED]");
+    }
+
+    #[test]
+    fn render_redacted_report_preserves_valid_json_for_debug_secrets_and_quoted_bearers() {
+        let quote_slash_secret = "tok\"sec_frag_q\\sec_frag_s";
+        let secrets = vec![Zeroizing::new(quote_slash_secret.to_string())];
+        let debug_error = format!(
+            "remote status failed: {:?}",
+            format!("rejected secret {quote_slash_secret}")
+        );
+        // Untracked Bearer token containing an embedded double quote (not in `secrets`).
+        let untracked_bearer_error =
+            "upstream echoed Authorization: Bearer untracked_foo\"bar_tail in body".to_string();
+
+        let report = finalize_report(
+            ProofMode::CursorProof2,
+            Instant::now(),
+            vec![
+                step_err("debug_formatted_secret", Instant::now(), debug_error),
+                step_err(
+                    "untracked_quoted_bearer",
+                    Instant::now(),
+                    untracked_bearer_error,
+                ),
+            ],
+            None,
+        );
+
+        let rendered = render_redacted_report(&report, &secrets).expect("render redacted report");
+        let parsed: Value = serde_json::from_str(&rendered)
+            .expect("rendered report must ALWAYS remain syntactically valid JSON");
+        assert_eq!(parsed["passed"], false);
+
+        for leaked in ["sec_frag_q", "sec_frag_s", "untracked_foo"] {
+            assert!(
+                !rendered.contains(leaked),
+                "secret fragment `{leaked}` leaked in rendered report: {rendered}"
+            );
+        }
+        assert!(
+            parsed["steps"][0]["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("[REDACTED]"))
+        );
+        assert!(
+            parsed["steps"][1]["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("Bearer [REDACTED]"))
+        );
     }
 
     #[test]

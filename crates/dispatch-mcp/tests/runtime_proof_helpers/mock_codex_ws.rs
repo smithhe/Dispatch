@@ -26,13 +26,15 @@ pub struct MockCodexState {
 
 /// Spawns a local loopback RFC 6455 WebSocket server speaking the Codex JSON-RPC wire protocol
 /// (`thread/start`, `thread/status`, `thread/reattach`, `thread/checkpoint`, `thread/interrupt`).
-pub async fn spawn_mock_codex_ws(state: Arc<MockCodexState>) -> String {
+pub async fn spawn_mock_codex_ws(
+    state: Arc<MockCodexState>,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback ws listener");
     let addr = listener.local_addr().expect("local ws addr");
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let state = Arc::clone(&state);
             tokio::spawn(async move {
@@ -41,7 +43,7 @@ pub async fn spawn_mock_codex_ws(state: Arc<MockCodexState>) -> String {
         }
     });
 
-    format!("ws://{addr}")
+    (format!("ws://{addr}"), handle)
 }
 
 async fn handle_ws_connection(

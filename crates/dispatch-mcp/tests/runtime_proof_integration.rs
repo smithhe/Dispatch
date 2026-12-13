@@ -12,9 +12,9 @@ use dispatch_core::{
     GoalUsage, PullRequestRef, RepoIdentifier, RuntimeKind, TerminalOutcome, TicketId,
 };
 use dispatch_server::runtime::{
-    AntigravityAdapter, AntigravityAdapterConfig, ExecutionRuntimeStore, McpBridgeConfig,
-    ProcessProbeState, RuntimeAdapter, RuntimeSecret, RuntimeSessionStatus,
-    RuntimeStopVerification, SupervisorError, SupervisorEvent,
+    AntigravityAdapter, AntigravityAdapterConfig, ExecutionRuntimeStore, ForceKillResult,
+    McpBridgeConfig, MockProcessBehavior, ProcessProbeState, RuntimeAdapter, RuntimeSecret,
+    RuntimeSessionStatus, RuntimeStopVerification, SupervisorError, SupervisorEvent,
 };
 use dispatch_server::worker::WorkerBackend;
 use runtime_proof_helpers::{CrossCrateHarness, McpSubprocessClient};
@@ -483,14 +483,14 @@ async fn proof4_three_runtime_isolation_idempotency_reattach_and_antigravity_pro
         "Smoke real OS child process lifecycle",
     );
     let real_receipt = std_adapter.launch(real_req).await.expect("spawn child");
+    let poll_res = std_adapter.poll_status(&real_receipt.handle).await;
+    // Always terminate the real OS child process even if `poll_status` fails.
+    let stop_res = std_adapter.cancel(&real_receipt.handle, "smoke stop").await;
     assert_eq!(
-        std_adapter.poll_status(&real_receipt.handle).await.unwrap(),
+        poll_res.expect("poll spawned child"),
         RuntimeSessionStatus::Running
     );
-    let stop_ver = std_adapter
-        .cancel(&real_receipt.handle, "smoke stop")
-        .await
-        .expect("cancel child");
+    let stop_ver = stop_res.expect("cancel child");
     assert!(stop_ver.is_confirmed_stopped());
     assert!(
         std_adapter
@@ -750,6 +750,7 @@ async fn proof4_three_runtime_guardrails_and_goal_caps() {
 #[tokio::test]
 async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_directives() {
     let harness = CrossCrateHarness::new(&[
+        ("ticket_confirmed_stop_agy", RuntimeKind::Antigravity),
         ("ticket_stop_codex", RuntimeKind::Codex),
         ("ticket_stop_cursor", RuntimeKind::CursorCloud),
         ("ticket_stop_agy", RuntimeKind::Antigravity),
@@ -757,10 +758,72 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
     .await;
     let http = reqwest::Client::new();
 
+    // 1. Confirmed Stop Ticket on Antigravity: releases locks immediately & worker POST /progress
+    //    immediately observes `should_stop: true` (`stop_scope: "ticket"`).
+    let confirmed_agy_ticket = TicketId::new("ticket_confirmed_stop_agy").unwrap();
+    let exec_confirmed_agy = ExecutionId::new("exec_confirmed_stop_agy").unwrap();
+    let req_confirmed = harness.launch_req(
+        exec_confirmed_agy.clone(),
+        confirmed_agy_ticket.clone(),
+        RuntimeKind::Antigravity,
+        "Confirmed stop ticket run",
+    );
+    harness
+        .supervisor
+        .launch_execution(
+            &harness.subtask("ticket_confirmed_stop_agy"),
+            &harness.agent_antigravity,
+            &harness.roster,
+            req_confirmed,
+        )
+        .await
+        .unwrap();
+
+    let stop_agy = harness
+        .supervisor
+        .stop_ticket(
+            &harness.org_id,
+            &confirmed_agy_ticket,
+            "stop antigravity ticket",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_agy.confirmed_cancelled, vec![exec_confirmed_agy]);
+    assert!(stop_agy.entered_unknown_hold.is_empty());
+    assert!(
+        !harness
+            .supervisor
+            .is_ticket_locked(&confirmed_agy_ticket)
+            .await
+    );
+    assert!(
+        !harness
+            .supervisor
+            .is_agent_locked(&harness.agent_antigravity)
+            .await
+    );
+
+    let agy_confirmed_prog = post_worker_progress(
+        &http,
+        &harness.server_url,
+        &harness.token_antigravity,
+        "ticket_confirmed_stop_agy",
+        "Checking stop directive",
+        5,
+        Some("stop-agy-confirmed-hb"),
+    )
+    .await;
+    assert_eq!(agy_confirmed_prog["directives"]["should_stop"], true);
+    assert_eq!(agy_confirmed_prog["directives"]["stop_scope"], "ticket");
+
+    // 2. Launch active runs across ALL 3 runtimes (Codex, CursorCloud, Antigravity), inject
+    //    unconfirmed stop/probe failures on all 3, and verify Stop Goal places ALL 3 in
+    //    `UnknownHold` retaining every ticket & agent lock until `reconcile_unknown_holds()`.
     let exec_codex = ExecutionId::new("exec_stop_codex").unwrap();
     let exec_cursor = ExecutionId::new("exec_stop_cursor").unwrap();
     let exec_agy = ExecutionId::new("exec_stop_agy").unwrap();
 
+    let mut agy_session_id = String::new();
     for (ticket_str, exec_id, runtime) in [
         ("ticket_stop_codex", &exec_codex, RuntimeKind::Codex),
         ("ticket_stop_cursor", &exec_cursor, RuntimeKind::CursorCloud),
@@ -774,45 +837,22 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
             runtime,
             format!("Active run for {runtime:?}"),
         );
-        harness
+        let receipt = harness
             .supervisor
             .launch_execution(&sub, &agent, &harness.roster, req)
             .await
             .unwrap();
+        if runtime == RuntimeKind::Antigravity {
+            agy_session_id = receipt.handle.session_id;
+        }
     }
+    assert!(!agy_session_id.is_empty());
 
-    // 1. Confirmed Stop Ticket on Antigravity: releases locks immediately & worker POST /progress
-    //    immediately observes `should_stop: true` (`stop_scope: "ticket"`).
-    let agy_ticket = TicketId::new("ticket_stop_agy").unwrap();
-    let stop_agy = harness
-        .supervisor
-        .stop_ticket(&harness.org_id, &agy_ticket, "stop antigravity ticket")
-        .await
-        .unwrap();
-    assert_eq!(stop_agy.confirmed_cancelled, vec![exec_agy]);
-    assert!(stop_agy.entered_unknown_hold.is_empty());
-    assert!(!harness.supervisor.is_ticket_locked(&agy_ticket).await);
-    assert!(
-        !harness
-            .supervisor
-            .is_agent_locked(&harness.agent_antigravity)
-            .await
-    );
-
-    let agy_prog = post_worker_progress(
-        &http,
-        &harness.server_url,
-        &harness.token_antigravity,
-        "ticket_stop_agy",
-        "Checking stop directive",
-        5,
-        Some("stop-agy-hb"),
-    )
-    .await;
-    assert_eq!(agy_prog["directives"]["should_stop"], true);
-    assert_eq!(agy_prog["directives"]["stop_scope"], "ticket");
-
-    // 2. Partition CursorCloud (503 on stop & status) while Codex confirms cleanly, then Stop Goal.
+    // Partition all 3 runtimes so cancellation cannot be honestly confirmed:
+    harness
+        .codex_state
+        .cancel_returns_unknown
+        .store(true, Ordering::SeqCst);
     harness
         .cursor_state
         .fail_stop_with_503
@@ -821,80 +861,116 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
         .cursor_state
         .fail_status_with_503
         .store(true, Ordering::SeqCst);
+    harness.agy_transport.set_process_behavior(
+        &agy_session_id,
+        MockProcessBehavior {
+            state: ProcessProbeState::Running,
+            exits_gracefully_on_cancel: false,
+            force_kill_result: ForceKillResult::Unknown {
+                reason: "mock process probe lost during force kill".to_string(),
+            },
+            fail_probe_with: Some("mock host process probe unavailable".to_string()),
+            reattach_state: None,
+        },
+    );
 
     let stop_goal = harness
         .supervisor
         .stop_goal(&harness.org_id, &harness.goal_id, "operator stop goal")
         .await
         .unwrap();
-    assert_eq!(stop_goal.confirmed_cancelled, vec![exec_codex]);
-    assert_eq!(stop_goal.entered_unknown_hold, vec![exec_cursor.clone()]);
+    assert!(stop_goal.confirmed_cancelled.is_empty());
+    assert_eq!(stop_goal.entered_unknown_hold.len(), 3);
+    for exec_id in [&exec_codex, &exec_cursor, &exec_agy] {
+        assert!(
+            stop_goal.entered_unknown_hold.contains(exec_id),
+            "expected {exec_id} in entered_unknown_hold: {:?}",
+            stop_goal.entered_unknown_hold
+        );
+        assert_eq!(
+            harness
+                .supervisor
+                .execution_record(exec_id)
+                .await
+                .unwrap()
+                .outcome(),
+            ExecutionOutcome::UnknownHold
+        );
+    }
 
     let codex_ticket = TicketId::new("ticket_stop_codex").unwrap();
     let cursor_ticket = TicketId::new("ticket_stop_cursor").unwrap();
-    assert!(!harness.supervisor.is_ticket_locked(&codex_ticket).await);
-    assert!(
-        !harness
-            .supervisor
-            .is_agent_locked(&harness.agent_codex)
-            .await
-    );
-    assert!(harness.supervisor.is_ticket_locked(&cursor_ticket).await);
-    assert!(
-        harness
-            .supervisor
-            .is_agent_locked(&harness.agent_cursor)
-            .await
-    );
-    assert_eq!(
-        harness
-            .supervisor
-            .execution_record(&exec_cursor)
-            .await
-            .unwrap()
-            .outcome(),
-        ExecutionOutcome::UnknownHold
-    );
+    let agy_ticket = TicketId::new("ticket_stop_agy").unwrap();
+    for (ticket_id, runtime) in [
+        (&codex_ticket, RuntimeKind::Codex),
+        (&cursor_ticket, RuntimeKind::CursorCloud),
+        (&agy_ticket, RuntimeKind::Antigravity),
+    ] {
+        assert!(harness.supervisor.is_ticket_locked(ticket_id).await);
+        assert!(
+            harness
+                .supervisor
+                .is_agent_locked(harness.agent_for(runtime))
+                .await
+        );
+    }
 
-    // Both Codex and CursorCloud workers IMMEDIATELY observe Stop Goal / UnknownHold on POST /progress.
-    let codex_prog = post_worker_progress(
-        &http,
-        &harness.server_url,
-        &harness.token_codex,
-        "ticket_stop_codex",
-        "Checking goal stop",
-        5,
-        Some("stop-codex-hb"),
-    )
-    .await;
-    assert_eq!(codex_prog["directives"]["should_stop"], true);
-    assert_eq!(codex_prog["directives"]["stop_scope"], "goal");
+    // All 3 workers IMMEDIATELY observe Stop Goal / UnknownHold on POST /progress.
+    for (ticket_str, runtime, hb_key) in [
+        ("ticket_stop_codex", RuntimeKind::Codex, "hold-codex-hb"),
+        (
+            "ticket_stop_cursor",
+            RuntimeKind::CursorCloud,
+            "hold-cursor-hb",
+        ),
+        ("ticket_stop_agy", RuntimeKind::Antigravity, "hold-agy-hb"),
+    ] {
+        let prog = post_worker_progress(
+            &http,
+            &harness.server_url,
+            harness.token_for(runtime),
+            ticket_str,
+            "Checking hold directive",
+            5,
+            Some(hb_key),
+        )
+        .await;
+        assert_eq!(prog["directives"]["should_stop"], true);
+        assert_eq!(prog["directives"]["stop_scope"], "goal");
+        assert!(
+            prog["directives"]["hold_reason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty()),
+            "expected non-empty hold_reason for {runtime:?}: {prog}"
+        );
+    }
 
-    let cursor_prog = post_worker_progress(
-        &http,
-        &harness.server_url,
-        &harness.token_cursor,
-        "ticket_stop_cursor",
-        "Checking hold directive",
-        5,
-        Some("stop-cursor-hb"),
-    )
-    .await;
-    assert_eq!(cursor_prog["directives"]["should_stop"], true);
-    assert_eq!(cursor_prog["directives"]["stop_scope"], "goal");
-    assert!(
-        cursor_prog["directives"]["hold_reason"]
-            .as_str()
-            .is_some_and(|r| !r.is_empty())
-    );
-
-    // 3. While still partitioned, reconcile_unknown_holds() retains locks.
+    // 3. While all 3 runtimes remain unconfirmable, reconcile_unknown_holds() retains all locks.
     let rec1 = harness.supervisor.reconcile_unknown_holds().await.unwrap();
     assert!(rec1.reconciled.is_empty());
-    assert_eq!(rec1.still_held, vec![exec_cursor.clone()]);
-    assert!(harness.supervisor.is_ticket_locked(&cursor_ticket).await);
+    assert_eq!(rec1.still_held.len(), 3);
+    for exec_id in [&exec_codex, &exec_cursor, &exec_agy] {
+        assert!(rec1.still_held.contains(exec_id));
+    }
+    for (ticket_id, runtime) in [
+        (&codex_ticket, RuntimeKind::Codex),
+        (&cursor_ticket, RuntimeKind::CursorCloud),
+        (&agy_ticket, RuntimeKind::Antigravity),
+    ] {
+        assert!(harness.supervisor.is_ticket_locked(ticket_id).await);
+        assert!(
+            harness
+                .supervisor
+                .is_agent_locked(harness.agent_for(runtime))
+                .await
+        );
+    }
 
-    // 4. Heal partition -> reconcile_unknown_holds() confirms cancellation and releases locks.
+    // 4. Heal all 3 runtimes -> reconcile_unknown_holds() confirms cancellation & releases locks.
+    harness
+        .codex_state
+        .cancel_returns_unknown
+        .store(false, Ordering::SeqCst);
     harness
         .cursor_state
         .fail_status_with_503
@@ -903,26 +979,133 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
         .cursor_state
         .fail_stop_with_503
         .store(false, Ordering::SeqCst);
+    harness
+        .agy_transport
+        .set_process_behavior(&agy_session_id, MockProcessBehavior::default());
 
     let rec2 = harness.supervisor.reconcile_unknown_holds().await.unwrap();
-    assert_eq!(
-        rec2.reconciled,
-        vec![(exec_cursor.clone(), TerminalOutcome::Cancelled)]
-    );
     assert!(rec2.still_held.is_empty());
-    assert!(!harness.supervisor.is_ticket_locked(&cursor_ticket).await);
-    assert!(
-        !harness
+    assert_eq!(rec2.reconciled.len(), 3);
+    for exec_id in [&exec_codex, &exec_cursor, &exec_agy] {
+        assert!(
+            rec2.reconciled
+                .contains(&(exec_id.clone(), TerminalOutcome::Cancelled)),
+            "expected {exec_id} reconciled as Cancelled: {:?}",
+            rec2.reconciled
+        );
+        assert_eq!(
+            harness
+                .runtime_store
+                .get_execution(exec_id)
+                .unwrap()
+                .outcome(),
+            ExecutionOutcome::Cancelled
+        );
+    }
+    for (ticket_id, runtime) in [
+        (&codex_ticket, RuntimeKind::Codex),
+        (&cursor_ticket, RuntimeKind::CursorCloud),
+        (&agy_ticket, RuntimeKind::Antigravity),
+    ] {
+        assert!(!harness.supervisor.is_ticket_locked(ticket_id).await);
+        assert!(
+            !harness
+                .supervisor
+                .is_agent_locked(harness.agent_for(runtime))
+                .await
+        );
+    }
+
+    // 5. Confirmed Stop Goal across all 3 healthy runtimes releases all locks immediately.
+    let clean_harness = CrossCrateHarness::new(&[
+        ("ticket_clean_goal_codex", RuntimeKind::Codex),
+        ("ticket_clean_goal_cursor", RuntimeKind::CursorCloud),
+        ("ticket_clean_goal_agy", RuntimeKind::Antigravity),
+    ])
+    .await;
+    let clean_exec_codex = ExecutionId::new("exec_clean_goal_codex").unwrap();
+    let clean_exec_cursor = ExecutionId::new("exec_clean_goal_cursor").unwrap();
+    let clean_exec_agy = ExecutionId::new("exec_clean_goal_agy").unwrap();
+    for (ticket_str, exec_id, runtime) in [
+        (
+            "ticket_clean_goal_codex",
+            &clean_exec_codex,
+            RuntimeKind::Codex,
+        ),
+        (
+            "ticket_clean_goal_cursor",
+            &clean_exec_cursor,
+            RuntimeKind::CursorCloud,
+        ),
+        (
+            "ticket_clean_goal_agy",
+            &clean_exec_agy,
+            RuntimeKind::Antigravity,
+        ),
+    ] {
+        let sub = clean_harness.subtask(ticket_str);
+        let agent = clean_harness.agent_for(runtime).clone();
+        let req = clean_harness.launch_req(
+            exec_id.clone(),
+            sub.ticket_id().clone(),
+            runtime,
+            format!("Healthy run for {runtime:?}"),
+        );
+        clean_harness
             .supervisor
-            .is_agent_locked(&harness.agent_cursor)
+            .launch_execution(&sub, &agent, &clean_harness.roster, req)
             .await
-    );
-    assert_eq!(
-        harness
-            .runtime_store
-            .get_execution(&exec_cursor)
-            .unwrap()
-            .outcome(),
-        ExecutionOutcome::Cancelled
-    );
+            .unwrap();
+    }
+
+    let clean_stop = clean_harness
+        .supervisor
+        .stop_goal(
+            &clean_harness.org_id,
+            &clean_harness.goal_id,
+            "operator clean stop goal",
+        )
+        .await
+        .unwrap();
+    assert!(clean_stop.entered_unknown_hold.is_empty());
+    assert_eq!(clean_stop.confirmed_cancelled.len(), 3);
+    for (ticket_str, exec_id, runtime) in [
+        (
+            "ticket_clean_goal_codex",
+            &clean_exec_codex,
+            RuntimeKind::Codex,
+        ),
+        (
+            "ticket_clean_goal_cursor",
+            &clean_exec_cursor,
+            RuntimeKind::CursorCloud,
+        ),
+        (
+            "ticket_clean_goal_agy",
+            &clean_exec_agy,
+            RuntimeKind::Antigravity,
+        ),
+    ] {
+        assert!(clean_stop.confirmed_cancelled.contains(exec_id));
+        let tid = TicketId::new(ticket_str).unwrap();
+        assert!(!clean_harness.supervisor.is_ticket_locked(&tid).await);
+        assert!(
+            !clean_harness
+                .supervisor
+                .is_agent_locked(clean_harness.agent_for(runtime))
+                .await
+        );
+        let prog = post_worker_progress(
+            &http,
+            &clean_harness.server_url,
+            clean_harness.token_for(runtime),
+            ticket_str,
+            "Checking clean stop goal directive",
+            5,
+            Some(&format!("clean-goal-{ticket_str}")),
+        )
+        .await;
+        assert_eq!(prog["directives"]["should_stop"], true);
+        assert_eq!(prog["directives"]["stop_scope"], "goal");
+    }
 }

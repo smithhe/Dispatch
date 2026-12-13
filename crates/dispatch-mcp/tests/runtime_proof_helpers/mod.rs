@@ -57,7 +57,9 @@ pub struct MockCursorState {
     pub tasks_by_key: Mutex<HashMap<String, String>>,
 }
 
-pub async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
+pub async fn spawn_mock_cursor_http(
+    state: Arc<MockCursorState>,
+) -> (String, tokio::task::JoinHandle<()>) {
     async fn handle_launch(
         State(st): State<Arc<MockCursorState>>,
         headers: HeaderMap,
@@ -175,10 +177,10 @@ pub async fn spawn_mock_cursor_http(state: Arc<MockCursorState>) -> String {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), handle)
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +208,9 @@ pub struct CrossCrateHarness {
     pub cursor_state: Arc<MockCursorState>,
     pub cursor_api_key: String,
     pub agy_transport: Arc<MockAcpProcessTransport>,
-    _server_task: tokio::task::JoinHandle<()>,
+    server_task: tokio::task::JoinHandle<()>,
+    codex_task: tokio::task::JoinHandle<()>,
+    cursor_task: tokio::task::JoinHandle<()>,
 }
 
 impl CrossCrateHarness {
@@ -397,7 +401,7 @@ impl CrossCrateHarness {
             expected_auth: Some(format!("Bearer {codex_auth}")),
             ..MockCodexState::default()
         });
-        let codex_ws_url = spawn_mock_codex_ws(Arc::clone(&codex_state)).await;
+        let (codex_ws_url, codex_task) = spawn_mock_codex_ws(Arc::clone(&codex_state)).await;
         let codex_adapter = Arc::new(
             CodexAdapter::new(
                 CodexAdapterConfig::new(codex_ws_url)
@@ -411,7 +415,7 @@ impl CrossCrateHarness {
             expected_api_key: cursor_api_key.clone(),
             ..MockCursorState::default()
         });
-        let cursor_url = spawn_mock_cursor_http(Arc::clone(&cursor_state)).await;
+        let (cursor_url, cursor_task) = spawn_mock_cursor_http(Arc::clone(&cursor_state)).await;
         let mut cursor_cfg =
             CursorCloudAdapterConfig::new(cursor_url, RuntimeSecret::new(&cursor_api_key));
         cursor_cfg.private_network_hint = Some("tailnet-private".to_string());
@@ -472,7 +476,9 @@ impl CrossCrateHarness {
             cursor_state,
             cursor_api_key,
             agy_transport,
-            _server_task: server_task,
+            server_task,
+            codex_task,
+            cursor_task,
         }
     }
 
@@ -514,5 +520,13 @@ impl CrossCrateHarness {
             runtime,
             prompt,
         )
+    }
+}
+
+impl Drop for CrossCrateHarness {
+    fn drop(&mut self) {
+        self.server_task.abort();
+        self.codex_task.abort();
+        self.cursor_task.abort();
     }
 }

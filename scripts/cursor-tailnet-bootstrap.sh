@@ -168,7 +168,11 @@ cleanup_secrets() {
     MCP_PID=""
   fi
 }
-trap cleanup_secrets EXIT INT TERM
+trap cleanup_secrets EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 
 # Resolve Tailscale authkey (env or file, never both) and immediately scrub from environment.
 HAS_TS_ENV=0
@@ -290,8 +294,11 @@ else
 fi
 
 if ! tailscale_daemon_alive "$TS_SOCKET"; then
-  if [[ -e "$TS_SOCKET" ]]; then
+  if [[ -e "$TS_SOCKET" || -L "$TS_SOCKET" ]]; then
     rm -f "$TS_SOCKET"
+  fi
+  if [[ -e "$TS_MODE_FILE" || -L "$TS_MODE_FILE" ]]; then
+    rm -f "$TS_MODE_FILE"
   fi
   TSD_ARGS=(
     "--state=${TS_STATE_DIR}/tailscaled.state"
@@ -323,7 +330,21 @@ if ! tailscale_daemon_alive "$TS_SOCKET"; then
     fi
     sleep 0.5
   done
-  (( ready == 1 )) || die "tailscaled did not become ready within ${TAILSCALE_UP_TIMEOUT_SECS}s (check ${TS_LOG})"
+  if (( ready == 0 )); then
+    kill "$TSD_PID" 2>/dev/null || true
+    for (( i = 0; i < 10; i++ )); do
+      if ! kill -0 "$TSD_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    if kill -0 "$TSD_PID" 2>/dev/null; then
+      kill -KILL "$TSD_PID" 2>/dev/null || true
+    fi
+    wait "$TSD_PID" 2>/dev/null || true
+    rm -f "$TS_SOCKET" "$TS_MODE_FILE"
+    die "tailscaled did not become ready within ${TAILSCALE_UP_TIMEOUT_SECS}s (check ${TS_LOG})"
+  fi
   printf '%s\n' "$REQUESTED_MODE_SPEC" > "$TS_MODE_FILE"
   chmod 600 "$TS_MODE_FILE"
 else
@@ -369,21 +390,37 @@ PROXY_ENV_FILE="${DISPATCH_PROXY_ENV_FILE:-${TS_STATE_DIR}/proxy.env}"
 LOOPBACK_NO_PROXY="127.0.0.1,localhost,::1"
 
 if (( USE_USERSPACE == 1 )); then
-  COMBINED_NO_PROXY="${LOOPBACK_NO_PROXY}${NO_PROXY:+,${NO_PROXY}}"
-  mkdir -p "$(dirname "$PROXY_ENV_FILE")"
+  EXISTING_NO_PROXY="${NO_PROXY:-${no_proxy:-}}"
+  COMBINED_NO_PROXY="${LOOPBACK_NO_PROXY}${EXISTING_NO_PROXY:+,${EXISTING_NO_PROXY}}"
+  PROXY_ENV_DIR="$(dirname "$PROXY_ENV_FILE")"
+  if [[ -L "$PROXY_ENV_DIR" ]]; then
+    die "DISPATCH_PROXY_ENV_FILE parent directory must not be a symlink: ${PROXY_ENV_DIR}"
+  fi
+  mkdir -p "$PROXY_ENV_DIR"
+  if [[ -L "$PROXY_ENV_FILE" ]] || { [[ -e "$PROXY_ENV_FILE" ]] && [[ ! -f "$PROXY_ENV_FILE" || ! -O "$PROXY_ENV_FILE" ]]; }; then
+    die "DISPATCH_PROXY_ENV_FILE must be an owned, non-symlink regular file: ${PROXY_ENV_FILE}"
+  fi
+  HTTP_PROXY_URL="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
+  ALL_PROXY_URL="socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
   {
-    printf 'export HTTP_PROXY=%q\n' "http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-    printf 'export HTTPS_PROXY=%q\n' "http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-    printf 'export ALL_PROXY=%q\n' "socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
+    printf 'export HTTP_PROXY=%q\n' "$HTTP_PROXY_URL"
+    printf 'export http_proxy=%q\n' "$HTTP_PROXY_URL"
+    printf 'export HTTPS_PROXY=%q\n' "$HTTP_PROXY_URL"
+    printf 'export https_proxy=%q\n' "$HTTP_PROXY_URL"
+    printf 'export ALL_PROXY=%q\n' "$ALL_PROXY_URL"
+    printf 'export all_proxy=%q\n' "$ALL_PROXY_URL"
     printf 'export NO_PROXY=%q\n' "$COMBINED_NO_PROXY"
     printf 'export no_proxy=%q\n' "$COMBINED_NO_PROXY"
   } > "$PROXY_ENV_FILE"
   chmod 600 "$PROXY_ENV_FILE"
   log_info "Persisted userspace Tailscale proxy settings to ${PROXY_ENV_FILE} (source before invoking dispatch-mcp)"
   if ! is_loopback_url "$SERVER_URL"; then
-    export HTTP_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-    export HTTPS_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-    export ALL_PROXY="socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
+    export HTTP_PROXY="$HTTP_PROXY_URL"
+    export http_proxy="$HTTP_PROXY_URL"
+    export HTTPS_PROXY="$HTTP_PROXY_URL"
+    export https_proxy="$HTTP_PROXY_URL"
+    export ALL_PROXY="$ALL_PROXY_URL"
+    export all_proxy="$ALL_PROXY_URL"
     export NO_PROXY="${COMBINED_NO_PROXY}"
     export no_proxy="${COMBINED_NO_PROXY}"
   fi
@@ -440,9 +477,12 @@ coproc MCP_PROC {
   export DISPATCH_WORKER_TOKEN_FILE="$MCP_TOKEN_FILE_PATH"
   exec "$MCP_BIN_PATH" 2>"$MCP_STDERR_FILE"
 }
-MCP_PID="$MCP_PROC_PID"
-MCP_OUT_FD="${MCP_PROC[0]}"
-MCP_IN_FD="${MCP_PROC[1]}"
+MCP_PID="${MCP_PROC_PID:-}"
+MCP_OUT_FD="${MCP_PROC[0]:-}"
+MCP_IN_FD="${MCP_PROC[1]:-}"
+if [[ -z "$MCP_PID" || -z "$MCP_OUT_FD" || -z "$MCP_IN_FD" ]]; then
+  die "failed to start dispatch-mcp coprocess"
+fi
 
 printf '%s\n' "$MCP_INIT_PAYLOAD" >&"$MCP_IN_FD"
 if ! IFS= read -r -t "$DISPATCH_HTTP_TIMEOUT_SECS" -u "$MCP_OUT_FD" FIRST_LINE; then

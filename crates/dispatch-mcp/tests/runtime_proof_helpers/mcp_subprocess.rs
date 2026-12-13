@@ -243,6 +243,23 @@ impl McpSubprocessClient {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let status = wait_result.unwrap_or_else(|msg| panic!("{msg}; stderr={stderr}"));
+
+        // Drain any remaining bytes from stdout to EOF after process exit to guarantee zero
+        // trailing non-protocol / log pollution on stdout during shutdown.
+        let stdout = Arc::clone(&self.stdout);
+        let trailing = tokio::task::spawn_blocking(move || -> String {
+            let mut reader = stdout.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest);
+            String::from_utf8_lossy(&rest).into_owned()
+        })
+        .await
+        .expect("stdout drain task panicked");
+        assert!(
+            trailing.is_empty(),
+            "dispatch-mcp wrote unexpected trailing stdout bytes on shutdown: {trailing:?}; stderr={stderr}"
+        );
+
         (status, stderr)
     }
 }

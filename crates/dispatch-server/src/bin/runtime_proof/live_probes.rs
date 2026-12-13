@@ -24,6 +24,61 @@ use super::{
     non_empty_env, redact_all_secrets, step_err, step_ok, validate_http_url, validate_ws_url,
 };
 
+/// Explicit allowlist of non-secret environment variables forwarded when probing `agy --version`
+/// after `Command::env_clear()`.
+const SAFE_VERSION_PROBE_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
+const MAX_VERSION_STDOUT_BYTES: u64 = 8 * 1024;
+
+/// Formats a [`RuntimeSessionStatus`] without Rust `{:?}` escaping so embedded remote strings
+/// stay raw for reliable secret redaction.
+fn describe_session_status(status: &RuntimeSessionStatus) -> String {
+    match status {
+        RuntimeSessionStatus::Running => "running".to_string(),
+        RuntimeSessionStatus::Heartbeat { at, detail } => match detail {
+            Some(d) => format!("heartbeat at {at}: {d}"),
+            None => format!("heartbeat at {at}"),
+        },
+        RuntimeSessionStatus::CheckpointReached {
+            checkpoint_id,
+            detail,
+        } => match detail {
+            Some(d) => format!("checkpoint_reached ({checkpoint_id}): {d}"),
+            None => format!("checkpoint_reached ({checkpoint_id})"),
+        },
+        RuntimeSessionStatus::Succeeded { summary } => match summary {
+            Some(s) => format!("succeeded: {s}"),
+            None => "succeeded".to_string(),
+        },
+        RuntimeSessionStatus::Failed { reason } => format!("failed: {reason}"),
+        RuntimeSessionStatus::Cancelled { reason } => match reason {
+            Some(r) => format!("cancelled: {r}"),
+            None => "cancelled".to_string(),
+        },
+        RuntimeSessionStatus::Disconnected { reason } => format!("disconnected: {reason}"),
+        RuntimeSessionStatus::Unknown { reason } => format!("unknown: {reason}"),
+    }
+}
+
+/// Formats a [`RuntimeStopVerification`] without Rust `{:?}` escaping so embedded remote strings
+/// stay raw for reliable secret redaction.
+fn describe_stop_verification(ver: &RuntimeStopVerification) -> String {
+    match ver {
+        RuntimeStopVerification::ConfirmedStopped { detail } => match detail {
+            Some(d) => format!("confirmed_stopped: {d}"),
+            None => "confirmed_stopped".to_string(),
+        },
+        RuntimeStopVerification::AlreadyTerminal { outcome, detail } => match detail {
+            Some(d) => format!("already_terminal ({outcome:?}): {d}"),
+            None => format!("already_terminal ({outcome:?})"),
+        },
+        RuntimeStopVerification::StillRunning { detail } => match detail {
+            Some(d) => format!("still_running: {d}"),
+            None => "still_running".to_string(),
+        },
+        RuntimeStopVerification::Unknown { reason } => format!("unknown: {reason}"),
+    }
+}
+
 /// Returns `true` only for healthy active/completed session states; explicitly rejects `Failed`,
 /// `Disconnected`, `Unknown`, and `Cancelled` so crashed runs or 5xx/transport errors never
 /// produce false-positive `step_ok` results.
@@ -84,25 +139,38 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
         cli.agy_args.clone()
     };
 
-    // 1. Verify binary availability with bounded `--version` probe (kill on timeout).
+    // 1. Verify binary availability with bounded `--version` probe (clean env + kill on timeout).
     let t = Instant::now();
     let bin_for_ver = agy_bin.clone();
     let version_timeout = cli.timeout.min(Duration::from_secs(10));
     let ver_res = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let mut child = Command::new(&bin_for_ver)
+        let mut cmd = Command::new(&bin_for_ver);
+        cmd.env_clear();
+        for key in SAFE_VERSION_PROBE_ENV_ALLOWLIST {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut child = cmd
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("failed to execute `{bin_for_ver} --version`"))?;
+        let stdout_thread = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let mut raw = Vec::new();
+                let _ = stdout.take(MAX_VERSION_STDOUT_BYTES).read_to_end(&mut raw);
+                String::from_utf8_lossy(&raw).into_owned()
+            })
+        });
         let deadline = Instant::now() + version_timeout;
         loop {
             if let Some(status) = child.try_wait()? {
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
-                }
+                let out = stdout_thread
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 if !status.success() {
                     bail!("`{bin_for_ver} --version` exited with {status}");
                 }
@@ -111,6 +179,9 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_thread {
+                    let _ = h.join();
+                }
                 bail!("`{bin_for_ver} --version` timed out after {version_timeout:?}");
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -204,9 +275,12 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
                 steps.push(step_err(
                     "agy_controlled_launch",
                     t,
-                    format!(
-                        "launch returned unhealthy initial status: {:?}",
-                        r.initial_status
+                    redact_all_secrets(
+                        &format!(
+                            "launch returned unhealthy initial status: {}",
+                            describe_session_status(&r.initial_status)
+                        ),
+                        &secrets,
                     ),
                 ));
             }
@@ -231,7 +305,13 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
         Ok(unhealthy) => steps.push(step_err(
             "agy_probe_status",
             t,
-            format!("poll_status returned unhealthy status: {unhealthy:?}"),
+            redact_all_secrets(
+                &format!(
+                    "poll_status returned unhealthy status: {}",
+                    describe_session_status(&unhealthy)
+                ),
+                &secrets,
+            ),
         )),
         Err(err) => steps.push(step_err("agy_probe_status", t, err.to_string())),
     }
@@ -273,7 +353,13 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
             steps.push(step_err(
                 "agy_verified_stop_zero_orphans",
                 t,
-                format!("stop was not cleanly confirmed: {other:?}"),
+                redact_all_secrets(
+                    &format!(
+                        "stop was not cleanly confirmed: {}",
+                        describe_stop_verification(&other)
+                    ),
+                    &secrets,
+                ),
             ));
         }
         Err(err) => steps.push(step_err(
@@ -402,9 +488,12 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
                 steps.push(step_err(
                     "codex_launch",
                     t,
-                    format!(
-                        "launch returned unhealthy initial status: {:?}",
-                        r.initial_status
+                    redact_all_secrets(
+                        &format!(
+                            "launch returned unhealthy initial status: {}",
+                            describe_session_status(&r.initial_status)
+                        ),
+                        &secrets,
                     ),
                 ));
             }
@@ -433,7 +522,13 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
         Ok(unhealthy) => steps.push(step_err(
             "codex_poll_status",
             t,
-            format!("poll_status returned unhealthy status: {unhealthy:?}"),
+            redact_all_secrets(
+                &format!(
+                    "poll_status returned unhealthy status: {}",
+                    describe_session_status(&unhealthy)
+                ),
+                &secrets,
+            ),
         )),
         Err(err) => steps.push(step_err(
             "codex_poll_status",
@@ -453,7 +548,13 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
         Ok(unhealthy) => steps.push(step_err(
             "codex_reconnect_reattach",
             t,
-            format!("reattach returned non-healthy status: {unhealthy:?}"),
+            redact_all_secrets(
+                &format!(
+                    "reattach returned non-healthy status: {}",
+                    describe_session_status(&unhealthy)
+                ),
+                &secrets,
+            ),
         )),
         Err(err) => steps.push(step_err(
             "codex_reconnect_reattach",
@@ -475,7 +576,13 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
         Ok(other) => steps.push(step_err(
             "codex_verified_cancel",
             t,
-            format!("cancel was not cleanly confirmed: {other:?}"),
+            redact_all_secrets(
+                &format!(
+                    "cancel was not cleanly confirmed: {}",
+                    describe_stop_verification(&other)
+                ),
+                &secrets,
+            ),
         )),
         Err(err) => steps.push(step_err(
             "codex_verified_cancel",
@@ -770,9 +877,12 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
                 steps.push(step_err(
                     "cursor_launch_with_mcp_bridge",
                     t,
-                    format!(
-                        "launch returned unhealthy initial status: {:?}",
-                        r.initial_status
+                    redact_all_secrets(
+                        &format!(
+                            "launch returned unhealthy initial status: {}",
+                            describe_session_status(&r.initial_status)
+                        ),
+                        &secrets,
                     ),
                 ));
             }
@@ -807,7 +917,13 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         Ok(unhealthy) => steps.push(step_err(
             "cursor_poll_task_lifecycle",
             t,
-            format!("poll_status returned unhealthy status: {unhealthy:?}"),
+            redact_all_secrets(
+                &format!(
+                    "poll_status returned unhealthy status: {}",
+                    describe_session_status(&unhealthy)
+                ),
+                &secrets,
+            ),
         )),
         Err(err) => steps.push(step_err(
             "cursor_poll_task_lifecycle",
@@ -830,7 +946,13 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         Ok(other) => steps.push(step_err(
             "cursor_verified_stop",
             t,
-            format!("stop was not cleanly confirmed: {other:?}"),
+            redact_all_secrets(
+                &format!(
+                    "stop was not cleanly confirmed: {}",
+                    describe_stop_verification(&other)
+                ),
+                &secrets,
+            ),
         )),
         Err(err) => steps.push(step_err(
             "cursor_verified_stop",
