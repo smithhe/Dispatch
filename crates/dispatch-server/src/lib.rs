@@ -12,6 +12,7 @@ pub mod owner;
 pub mod runtime;
 pub mod storage;
 pub mod worker;
+pub mod writing;
 
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 use crate::owner::{InMemoryOwnerBackend, OwnerBackend, OwnerService, PostgresOwnerBackend};
 use crate::storage::ArtifactStore;
 use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
+use crate::writing::WritingPipeline;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -117,10 +119,16 @@ impl AppState {
         }
     }
 
-    /// Replaces the worker persistence backend while keeping the configured artifact store.
+    /// Replaces the worker persistence backend while keeping the configured artifact store and
+    /// writing pipeline.
     pub fn with_worker_backend(mut self, backend: Arc<dyn WorkerBackend>) -> Self {
         let artifacts = self.worker.artifacts().cloned();
-        self.worker = WorkerService::new(backend, artifacts);
+        let writing = self.worker.writing_pipeline().cloned();
+        let mut worker = WorkerService::new(backend, artifacts);
+        if let Some(pipeline) = writing {
+            worker = worker.with_writing_pipeline(pipeline);
+        }
+        self.worker = worker;
         self
     }
 
@@ -130,10 +138,23 @@ impl AppState {
         self
     }
 
-    /// Replaces the artifact store used by worker artifact uploads.
+    /// Replaces the artifact store used by worker artifact uploads while keeping any configured
+    /// writing pipeline.
     pub fn with_artifact_store(mut self, artifacts: Arc<ArtifactStore>) -> Self {
         let backend = Arc::clone(self.worker.backend());
-        self.worker = WorkerService::new(backend, Some(artifacts));
+        let writing = self.worker.writing_pipeline().cloned();
+        let mut worker = WorkerService::new(backend, Some(artifacts));
+        if let Some(pipeline) = writing {
+            worker = worker.with_writing_pipeline(pipeline);
+        }
+        self.worker = worker;
+        self
+    }
+
+    /// Attaches an optional central human-facing [`WritingPipeline`] for Decision Inbox cards
+    /// created by worker question escalations.
+    pub fn with_writing_pipeline(mut self, pipeline: Arc<WritingPipeline>) -> Self {
+        self.worker = self.worker.with_writing_pipeline(pipeline);
         self
     }
 }

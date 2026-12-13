@@ -20,6 +20,9 @@ use crate::db::{
     GoalRecord, GoalStatus, PendingQuestionRecord, PendingQuestionStatus, TicketRecord,
 };
 use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest};
+use crate::writing::{
+    AttributionContext, AudienceScope, HumanChannel, WritingPipeline, WritingRequest,
+};
 
 use super::backend::{ActiveExecutionSnapshot, WorkerBackend, WorkerProgressEntry};
 use super::types::*;
@@ -31,11 +34,24 @@ use super::{MAX_WORKER_ARTIFACT_BODY_BYTES, REVIEW_GATE_CONFLICT_MSG, WorkerErro
 pub struct WorkerService {
     backend: Arc<dyn WorkerBackend>,
     artifacts: Option<Arc<ArtifactStore>>,
+    writing_pipeline: Option<Arc<WritingPipeline>>,
 }
 
 impl WorkerService {
     pub fn new(backend: Arc<dyn WorkerBackend>, artifacts: Option<Arc<ArtifactStore>>) -> Self {
-        Self { backend, artifacts }
+        Self {
+            backend,
+            artifacts,
+            writing_pipeline: None,
+        }
+    }
+
+    /// Attaches an optional human-facing [`WritingPipeline`] used when formatting operator-facing
+    /// Decision Inbox cards (`AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard)`).
+    /// Internal worker progress notes and agent-to-agent consultations remain strictly exempt.
+    pub fn with_writing_pipeline(mut self, pipeline: Arc<WritingPipeline>) -> Self {
+        self.writing_pipeline = Some(pipeline);
+        self
     }
 
     pub fn backend(&self) -> &Arc<dyn WorkerBackend> {
@@ -44,6 +60,10 @@ impl WorkerService {
 
     pub fn artifacts(&self) -> Option<&Arc<ArtifactStore>> {
         self.artifacts.as_ref()
+    }
+
+    pub fn writing_pipeline(&self) -> Option<&Arc<WritingPipeline>> {
+        self.writing_pipeline.as_ref()
     }
 
     /// `GET /api/v1/worker/tasks/{ticket_id}/context`
@@ -243,17 +263,51 @@ impl WorkerService {
             options.push(clean.to_string());
         }
 
-        let title = match req.title.as_deref() {
-            Some(raw) => {
-                validate_non_empty_bounded(raw, MAX_TITLE_LEN, "title is invalid")?.to_string()
-            }
-            None => default_question_title(question_text),
+        let explicit_title = match req.title.as_deref() {
+            Some(raw) => Some(
+                validate_non_empty_bounded(raw, MAX_TITLE_LEN, "title is invalid")?.to_string(),
+            ),
+            None => None,
         };
 
         let (ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
         let execution_id =
             resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
+
+        // Human-facing Decision Inbox card escalation: run through the central writing pipeline
+        // when configured, preserving authentic `principal.agent_id` attribution outside the prose.
+        let final_question = if let Some(ref pipeline) = self.writing_pipeline {
+            let writing_req = WritingRequest::new(
+                question_text,
+                AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard),
+            )
+            .with_attribution(
+                AttributionContext::for_agent(principal.agent_id.clone())
+                    .with_ticket(ticket.id.clone()),
+            );
+            let outcome = pipeline.process(writing_req).await;
+            let is_fallback = outcome.is_fallback();
+            let text = outcome.into_text();
+            if text.len() <= MAX_NOTE_LEN {
+                text
+            } else if is_fallback {
+                let tag = pipeline.config().fallback_tag.trim();
+                let suffix = format!("\n\n{tag}");
+                if !tag.is_empty() && suffix.len() < MAX_NOTE_LEN {
+                    let prefix = truncate_str(&text, MAX_NOTE_LEN - suffix.len());
+                    format!("{}{suffix}", prefix.trim_end())
+                } else {
+                    truncate_str(&text, MAX_NOTE_LEN)
+                }
+            } else {
+                truncate_str(&text, MAX_NOTE_LEN)
+            }
+        } else {
+            question_text.to_string()
+        };
+
+        let title = explicit_title.unwrap_or_else(|| default_question_title(&final_question));
 
         let now = Utc::now();
         let card_id =
@@ -267,7 +321,7 @@ impl WorkerService {
             ticket.project_id.clone(),
             title,
             DecisionCardKind::ClarificationQuestion {
-                question: question_text.to_string(),
+                question: final_question.clone(),
                 options: options.clone(),
             },
         )
@@ -288,7 +342,7 @@ impl WorkerService {
             execution_id,
             decision_card_id: Some(card_id.clone()),
             asked_by: Some(principal.agent_id.clone()),
-            question: question_text.to_string(),
+            question: final_question,
             options,
             status: PendingQuestionStatus::Pending,
             answer: None,

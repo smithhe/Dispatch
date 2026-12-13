@@ -15,6 +15,10 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::writing::{
+    AttributionContext, AudienceScope, HumanChannel, WritingPipeline, WritingRequest,
+};
+
 use super::LinearIdentityError;
 use super::config::{
     LinearIdentitiesConfig, MAX_HTTP_ERROR_BODY_BYTES, read_bounded_strict,
@@ -580,6 +584,7 @@ pub struct AgentIdentityGraphqlService {
     token_store: Arc<dyn LinearAgentTokenStore>,
     oauth_client: Arc<LinearOAuthClient>,
     graphql_client: Arc<dyn LinearAgentGraphqlClient>,
+    writing_pipeline: Option<Arc<WritingPipeline>>,
 }
 
 impl AgentIdentityGraphqlService {
@@ -594,7 +599,20 @@ impl AgentIdentityGraphqlService {
             token_store,
             oauth_client,
             graphql_client,
+            writing_pipeline: None,
         }
+    }
+
+    /// Attaches an optional human-facing [`WritingPipeline`] applied to human-involved Linear
+    /// comments while strictly preserving the agent's native `actor=app` OAuth attribution and
+    /// bypassing `AudienceScope::AgentOnly` comments verbatim.
+    pub fn with_writing_pipeline(mut self, pipeline: Arc<WritingPipeline>) -> Self {
+        self.writing_pipeline = Some(pipeline);
+        self
+    }
+
+    pub fn writing_pipeline(&self) -> Option<&Arc<WritingPipeline>> {
+        self.writing_pipeline.as_ref()
     }
 
     /// Assigns (or clears) `delegateId` on `linear_issue_id` using `acting_agent_id`'s own
@@ -661,8 +679,13 @@ impl AgentIdentityGraphqlService {
         }
     }
 
-    /// Posts a Linear comment using `agent_id`'s own `actor=app` OAuth bearer token so Linear
-    /// natively attributes the comment to that addressable agent identity.
+    /// Posts a human-facing Linear comment using `agent_id`'s own `actor=app` OAuth bearer token
+    /// so Linear natively attributes the comment to that addressable agent identity.
+    ///
+    /// When a [`WritingPipeline`] is configured on this service, prose is routed through
+    /// [`AudienceScope::HumanFacing`] ([`HumanChannel::LinearHumanComment`]) before posting. Callers
+    /// posting internal/agent-only comments should use
+    /// [`Self::post_attributed_comment_with_audience`] with [`AudienceScope::AgentOnly`].
     pub async fn post_attributed_comment(
         &self,
         org_id: &OrgId,
@@ -670,10 +693,44 @@ impl AgentIdentityGraphqlService {
         linear_issue_id: &str,
         body: &str,
     ) -> Result<AttributedCommentResult, LinearIdentityError> {
+        self.post_attributed_comment_with_audience(
+            org_id,
+            agent_id,
+            linear_issue_id,
+            body,
+            AudienceScope::HumanFacing(HumanChannel::LinearHumanComment),
+        )
+        .await
+    }
+
+    /// Posts a Linear comment using `agent_id`'s own `actor=app` OAuth bearer token with explicit
+    /// [`AudienceScope`] routing for the optional central [`WritingPipeline`].
+    pub async fn post_attributed_comment_with_audience(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        linear_issue_id: &str,
+        body: &str,
+        audience: AudienceScope,
+    ) -> Result<AttributedCommentResult, LinearIdentityError> {
+        let trimmed_issue = validate_non_empty_arg("linear_issue_id", linear_issue_id)?;
+        let trimmed_body = validate_non_empty_arg("body", body)?;
+
         let identity = self
             .registry
             .require_enabled_by_agent(org_id, agent_id)
             .await?;
+
+        let final_body = if let Some(ref pipeline) = self.writing_pipeline {
+            let writing_req = WritingRequest::new(trimmed_body, audience).with_attribution(
+                AttributionContext::for_agent(identity.agent_id.clone())
+                    .with_linear_actor(identity.linear_actor_id.clone()),
+            );
+            pipeline.process(writing_req).await.into_text()
+        } else {
+            trimmed_body.to_string()
+        };
+
         let token = self
             .oauth_client
             .get_valid_access_token_detached(
@@ -686,7 +743,7 @@ impl AgentIdentityGraphqlService {
 
         let raw = match self
             .graphql_client
-            .post_attributed_comment_raw(&token.access_token, linear_issue_id, body)
+            .post_attributed_comment_raw(&token.access_token, trimmed_issue, &final_body)
             .await
         {
             Err(LinearIdentityError::AuthRejected { status: 401, .. }) => {
@@ -700,7 +757,11 @@ impl AgentIdentityGraphqlService {
                     )
                     .await?;
                 self.graphql_client
-                    .post_attributed_comment_raw(&refreshed.access_token, linear_issue_id, body)
+                    .post_attributed_comment_raw(
+                        &refreshed.access_token,
+                        trimmed_issue,
+                        &final_body,
+                    )
                     .await?
             }
             other => other?,
