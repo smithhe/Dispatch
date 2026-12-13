@@ -15,7 +15,7 @@
 # Optional environment variables:
 #   DISPATCH_MCP_BIN             Path or name of the static dispatch-mcp binary (default: dispatch-mcp)
 #   DISPATCH_TAILSCALE_HOSTNAME  Optional hostname registered on the tailnet
-#   TAILSCALE_STATE_DIR          Runtime state dir for tailscaled (default: ${XDG_RUNTIME_DIR:-/tmp/dispatch-tailscale-$(id -u)}/dispatch-tailscale-state)
+#   TAILSCALE_STATE_DIR          Runtime state dir for tailscaled (default: ${XDG_RUNTIME_DIR:-/tmp}/dispatch-tailscale-state-$(id -u))
 #   DISPATCH_PROXY_ENV_FILE      Path to write userspace proxy env exports (default: ${TAILSCALE_STATE_DIR}/proxy.env)
 #   TAILSCALE_USERSPACE_NETWORKING  "auto" (default), "1" (force userspace), or "0" (require TUN)
 #   TAILSCALE_SOCKS5_PORT        Local SOCKS5 port in userspace mode (default: 1055)
@@ -130,11 +130,27 @@ CURL_CFG_TMP_FILE=""
 TOKEN_TMP_FILE=""
 MCP_PID=""
 
-cleanup_secrets() {
-  if [[ -n "$MCP_PID" ]] && kill -0 "$MCP_PID" 2>/dev/null; then
-    kill "$MCP_PID" 2>/dev/null || true
-    wait "$MCP_PID" 2>/dev/null || true
+stop_mcp_process() {
+  local pid="$1"
+  local i
+  [[ -n "$pid" ]] || return 0
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" 2>/dev/null || true
+    return 0
   fi
+  kill "$pid" 2>/dev/null || true
+  for (( i = 0; i < 10; i++ )); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup_secrets() {
   if [[ -n "$AUTHKEY_TMP_FILE" && -f "$AUTHKEY_TMP_FILE" ]]; then
     rm -f "$AUTHKEY_TMP_FILE"
   fi
@@ -146,6 +162,10 @@ cleanup_secrets() {
   fi
   if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
     rm -rf "$TMP_WORK_DIR"
+  fi
+  if [[ -n "$MCP_PID" ]]; then
+    stop_mcp_process "$MCP_PID"
+    MCP_PID=""
   fi
 }
 trap cleanup_secrets EXIT INT TERM
@@ -229,10 +249,12 @@ validate_positive_int "DISPATCH_HTTP_TIMEOUT_SECS" "$DISPATCH_HTTP_TIMEOUT_SECS"
 # 2. Join approved tailnet (kernel TUN or automatic userspace fallback)
 # ---------------------------------------------------------------------------
 
-# Persistent runtime state directory OUTSIDE TMP_WORK_DIR, scoped by UID when falling back to /tmp,
-# and checked against symlink/ownership spoofing before use.
-DEFAULT_TS_BASE="${XDG_RUNTIME_DIR:-/tmp/dispatch-tailscale-$(id -u)}"
-TS_STATE_DIR="${TAILSCALE_STATE_DIR:-${DEFAULT_TS_BASE}/dispatch-tailscale-state}"
+# Persistent runtime state directory OUTSIDE TMP_WORK_DIR, placed as a single UID-scoped leaf
+# directly under $XDG_RUNTIME_DIR (or sticky /tmp) and checked against symlink/ownership spoofing.
+TS_STATE_DIR="${TAILSCALE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/dispatch-tailscale-state-$(id -u)}"
+if [[ -L "$TS_STATE_DIR" ]]; then
+  die "TAILSCALE_STATE_DIR must not be a symlink: ${TS_STATE_DIR}"
+fi
 mkdir -p "$TS_STATE_DIR"
 if [[ ! -d "$TS_STATE_DIR" || -L "$TS_STATE_DIR" || ! -O "$TS_STATE_DIR" ]]; then
   die "TAILSCALE_STATE_DIR must be an owned, non-symlink directory: ${TS_STATE_DIR}"
@@ -290,7 +312,8 @@ if ! tailscale_daemon_alive "$TS_SOCKET"; then
   TSD_PID=$!
 
   ready=0
-  for (( i = 0; i < TAILSCALE_UP_TIMEOUT_SECS * 2; i++ )); do
+  deadline=$((SECONDS + TAILSCALE_UP_TIMEOUT_SECS))
+  while (( SECONDS < deadline )); do
     if ! kill -0 "$TSD_PID" 2>/dev/null; then
       die "tailscaled exited prematurely while starting (check ${TS_LOG})"
     fi
@@ -304,13 +327,14 @@ if ! tailscale_daemon_alive "$TS_SOCKET"; then
   printf '%s\n' "$REQUESTED_MODE_SPEC" > "$TS_MODE_FILE"
   chmod 600 "$TS_MODE_FILE"
 else
-  if [[ -f "$TS_MODE_FILE" && ! -L "$TS_MODE_FILE" ]]; then
-    EXISTING_MODE_SPEC="$(trim_whitespace "$(<"$TS_MODE_FILE")")"
-    if [[ -n "$EXISTING_MODE_SPEC" && "$EXISTING_MODE_SPEC" != "$REQUESTED_MODE_SPEC" ]]; then
-      die "running tailscaled at ${TS_SOCKET} uses mode '${EXISTING_MODE_SPEC}', which conflicts with requested '${REQUESTED_MODE_SPEC}'"
-    fi
+  if [[ ! -f "$TS_MODE_FILE" || -L "$TS_MODE_FILE" || ! -O "$TS_MODE_FILE" ]]; then
+    die "running tailscaled at ${TS_SOCKET} is missing a valid owned daemon.mode file (${TS_MODE_FILE}); stop the unmanaged daemon or specify a dedicated TAILSCALE_STATE_DIR"
   fi
-  log_info "Reusing running tailscaled daemon at ${TS_SOCKET}"
+  EXISTING_MODE_SPEC="$(trim_whitespace "$(<"$TS_MODE_FILE")")"
+  if [[ -z "$EXISTING_MODE_SPEC" || "$EXISTING_MODE_SPEC" != "$REQUESTED_MODE_SPEC" ]]; then
+    die "running tailscaled at ${TS_SOCKET} uses mode '${EXISTING_MODE_SPEC:-unknown}', which conflicts with requested '${REQUESTED_MODE_SPEC}'"
+  fi
+  log_info "Reusing running tailscaled daemon at ${TS_SOCKET} (${EXISTING_MODE_SPEC})"
 fi
 
 TS_UP_ARGS=(
@@ -430,12 +454,13 @@ if ! IFS= read -r -t "$DISPATCH_HTTP_TIMEOUT_SECS" -u "$MCP_OUT_FD" SECOND_LINE;
   die "dispatch-mcp did not respond to dispatch_status within ${DISPATCH_HTTP_TIMEOUT_SECS}s"
 fi
 
-# Close stdin to trigger clean EOF shutdown, then wait up to DISPATCH_HTTP_TIMEOUT_SECS.
+# Close stdin to trigger clean EOF shutdown, then wait up to DISPATCH_HTTP_TIMEOUT_SECS
+# before closing stdout so late shutdown writes cannot trigger SIGPIPE.
 exec {MCP_IN_FD}>&-
-exec {MCP_OUT_FD}<&-
 
 MCP_EXITED=0
-for (( i = 0; i < DISPATCH_HTTP_TIMEOUT_SECS * 10; i++ )); do
+mcp_deadline=$((SECONDS + DISPATCH_HTTP_TIMEOUT_SECS))
+while (( SECONDS < mcp_deadline )); do
   if ! kill -0 "$MCP_PID" 2>/dev/null; then
     MCP_EXITED=1
     break
@@ -443,16 +468,18 @@ for (( i = 0; i < DISPATCH_HTTP_TIMEOUT_SECS * 10; i++ )); do
   sleep 0.1
 done
 if (( MCP_EXITED == 0 )); then
-  kill "$MCP_PID" 2>/dev/null || true
-  wait "$MCP_PID" 2>/dev/null || true
+  stop_mcp_process "$MCP_PID"
   MCP_PID=""
+  exec {MCP_OUT_FD}<&-
   die "dispatch-mcp did not exit cleanly on EOF within ${DISPATCH_HTTP_TIMEOUT_SECS}s"
 fi
 if ! wait "$MCP_PID"; then
   MCP_PID=""
+  exec {MCP_OUT_FD}<&-
   die "dispatch-mcp exited with non-zero status on EOF shutdown"
 fi
 MCP_PID=""
+exec {MCP_OUT_FD}<&-
 
 if [[ "$FIRST_LINE" != *'"jsonrpc":"2.0"'* \
    || "$FIRST_LINE" != *'"id":1'* \
