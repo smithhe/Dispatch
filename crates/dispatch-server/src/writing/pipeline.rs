@@ -21,6 +21,29 @@ use super::stages::{LoadedStage, resolve_stages};
 /// Minimum remaining budget required after backoff to justify starting a retry attempt.
 const MIN_RETRY_ATTEMPT_BUDGET: Duration = Duration::from_millis(10);
 
+struct CancelFlagOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelFlagOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelFlagOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Input request submitted to [`WritingPipeline::process`].
 #[derive(Clone)]
 pub struct WritingRequest {
@@ -443,7 +466,14 @@ impl WritingPipeline {
                     let _ = result_tx.send(res);
                 });
 
+                // Trip `cancel_flag` if the caller drops `WritingPipeline::process(...)` or the
+                // timeout fires, while `_permit` remains held until the harness teardown finishes.
+                let mut cancel_guard = CancelFlagOnDrop::new(Arc::clone(&cancel_flag));
                 let attempt_result = tokio::time::timeout(exec_timeout, result_rx).await;
+                if attempt_result.is_ok() {
+                    cancel_guard.disarm();
+                }
+                drop(cancel_guard);
 
                 let (err_msg, retryable) = match attempt_result {
                     Ok(Ok(Ok(response))) => {
@@ -483,13 +513,10 @@ impl WritingPipeline {
                         ),
                         true,
                     ),
-                    Err(_) => {
-                        cancel_flag.store(true, Ordering::SeqCst);
-                        (
-                            format!("stage `{}` timed out after {:?}", stage.name, exec_timeout),
-                            true,
-                        )
-                    }
+                    Err(_) => (
+                        format!("stage `{}` timed out after {:?}", stage.name, exec_timeout),
+                        true,
+                    ),
                 };
 
                 last_error = Some(err_msg);

@@ -1661,9 +1661,9 @@ async fn acp_stdout_reader_counts_consumed_bytes_not_remaining_buffer_on_ndjson_
     let dir = tempfile::tempdir().expect("tempdir");
     let script_path = dir.path().join("mock_acp_burst.sh");
 
-    // Emit 2,000 short NDJSON `agent_thought_chunk` lines (~260 KiB total). Previously, counting
-    // `available.len()` instead of `consumed` inflated byte accounting >30x past 4 MiB and
-    // falsely triggered `StdoutEvent::Overflow`.
+    // Emit 4,500 short NDJSON `agent_thought_chunk` lines (~585 KiB total, exceeding the 4,096
+    // queued-event ceiling). Verifies BOTH that consumed bytes are counted accurately AND that
+    // ignored `agent_thought_chunk` frames do not consume the relevant-event quota.
     let script = r#"#!/bin/sh
 set -eu
 while IFS= read -r line; do
@@ -1676,7 +1676,7 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/prompt"'*)
       i=0
-      while [ "$i" -lt 2000 ]; do
+      while [ "$i" -lt 4500 ]; do
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_burst_1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"step"}}}}\n'
         i=$((i + 1))
       done
@@ -1860,4 +1860,159 @@ async fn near_max_note_len_question_preserves_trailing_code_block_on_fail_open()
         qs[0].question,
         format!("{near_max_question}\n\n[unrefined]")
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_process_future_cancels_acp_subprocess_and_releases_permit_after_teardown() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script_path = dir.path().join("mock_acp_caller_drop.sh");
+    let ready_file = dir.path().join("prompt_received.flag");
+    let pid_file = dir.path().join("descendant.pid");
+    let cancel_log = dir.path().join("cancel.log");
+
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+READY="{ready}"
+PID_FILE="{pid_file}"
+CANCEL_LOG="{cancel_log}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_drop_sess_1"}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      if [ ! -f "$READY" ]; then
+        sleep 60 &
+        echo "$!" > "$PID_FILE"
+        touch "$READY"
+        while IFS= read -r next_line; do
+          printf '%s\n' "$next_line" >> "$CANCEL_LOG"
+        done
+        sleep 60
+      else
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp_drop_sess_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Recovered ENG-910."}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}\n'
+        exit 0
+      fi
+      ;;
+  esac
+done
+"#,
+        ready = ready_file.display(),
+        pid_file = pid_file.display(),
+        cancel_log = cancel_log.display(),
+    );
+    std::fs::write(&script_path, script).expect("write caller-drop script");
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod");
+
+    let acp_cfg = AcpHarnessConfig {
+        binary: script_path.display().to_string(),
+        args: vec![],
+        working_directory: None,
+        inherit_user_home: false,
+        extra_env_allowlist: vec![],
+        handshake_timeout: Duration::from_secs(3),
+        cancel_grace: Duration::from_millis(80),
+    };
+    let harness = Arc::new(AcpWritingHarness::new(acp_cfg));
+
+    let mut cfg = build_three_stage_config();
+    cfg.stages = vec![WritingStage::from_inline("unslop", "Tighten.")];
+    cfg.max_concurrent_stages = 1;
+    cfg.per_stage_timeout = Duration::from_secs(10);
+    cfg.total_timeout = Duration::from_secs(10);
+    cfg.max_retries = 0;
+
+    let pipeline = Arc::new(WritingPipeline::new(cfg, harness).expect("pipeline"));
+
+    // Start processing in a task and cancel/drop the future as soon as `session/prompt` arrives
+    // (long before the 10s exec_timeout).
+    let p_clone = Arc::clone(&pipeline);
+    let handle = tokio::spawn(async move {
+        p_clone
+            .process(WritingRequest::new(
+                "Caller will disconnect on ENG-910.",
+                AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard),
+            ))
+            .await
+    });
+
+    let wait_ready = Instant::now() + Duration::from_secs(3);
+    while !ready_file.exists() {
+        assert!(
+            Instant::now() < wait_ready,
+            "mock ACP script never received session/prompt"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Abort the caller task, dropping `WritingPipeline::process(...)`.
+    let drop_started = Instant::now();
+    handle.abort();
+    let _ = handle.await;
+
+    // Verify the descendant process is torn down promptly (well before 10s exec_timeout) and
+    // `session/cancel` was delivered.
+    let descendant_pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("read descendant pid")
+        .trim()
+        .parse()
+        .expect("parse pid");
+
+    let tear_deadline = Instant::now() + Duration::from_secs(3);
+    let mut dead = false;
+    while Instant::now() < tear_deadline {
+        let probe = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "kill -0 \"$1\" 2>/dev/null",
+                "_",
+                &descendant_pid.to_string(),
+            ])
+            .status()
+            .expect("probe descendant");
+        if !probe.success() {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        dead,
+        "caller drop failed to trigger immediate ACP teardown for descendant {descendant_pid}"
+    );
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(3),
+        "caller-drop teardown waited too long: {:?}",
+        drop_started.elapsed()
+    );
+
+    let cancel_contents = std::fs::read_to_string(&cancel_log).unwrap_or_default();
+    assert!(
+        cancel_contents.contains(r#""method":"session/cancel""#)
+            && cancel_contents.contains(r#""sessionId":"acp_drop_sess_1""#),
+        "expected session/cancel after caller drop, got: {cancel_contents:?}"
+    );
+
+    // Once teardown finishes, the sole concurrency permit must be released so the next request succeeds.
+    let next = pipeline
+        .process(WritingRequest::new(
+            "Next request for ENG-910.",
+            AudienceScope::HumanFacing(HumanChannel::DecisionInboxCard),
+        ))
+        .await;
+    match next {
+        PipelineOutcome::Refined { text, .. } => assert_eq!(text, "Recovered ENG-910."),
+        other => panic!("expected Refined after permit release, got {other:?}"),
+    }
 }

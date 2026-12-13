@@ -1170,15 +1170,14 @@ fn spawn_stdout_reader_thread(stdout: std::process::ChildStdout) -> Receiver<Std
                         line_buf.extend_from_slice(segment);
                         if let Ok(line) = std::str::from_utf8(&line_buf)
                             && let Ok(parsed) = serde_json::from_str::<Value>(line.trim())
+                            && is_relevant_acp_frame(&parsed)
                         {
                             total_events_seen += 1;
                             if total_events_seen > MAX_STDOUT_EVENTS {
                                 let _ = tx.send(StdoutEvent::Overflow);
                                 return;
                             }
-                            if is_relevant_acp_frame(&parsed)
-                                && tx.send(StdoutEvent::Message(parsed)).is_err()
-                            {
+                            if tx.send(StdoutEvent::Message(parsed)).is_err() {
                                 return;
                             }
                         }
