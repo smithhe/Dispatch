@@ -28,7 +28,7 @@ use super::{
 };
 
 struct StdioMcpDriver {
-    child: Option<Child>,
+    child: Arc<StdMutex<Option<Child>>>,
     stdin: Arc<StdMutex<Option<ChildStdin>>>,
     stdout: Arc<StdMutex<BufReader<ChildStdout>>>,
     stderr_buf: Arc<StdMutex<String>>,
@@ -71,7 +71,7 @@ impl StdioMcpDriver {
         });
 
         Ok(Self {
-            child: Some(child),
+            child: Arc::new(StdMutex::new(Some(child))),
             stdin: Arc::new(StdMutex::new(Some(stdin))),
             stdout: Arc::new(StdMutex::new(BufReader::new(stdout))),
             stderr_buf,
@@ -79,6 +79,13 @@ impl StdioMcpDriver {
             next_id: 1,
             timeout,
         })
+    }
+
+    fn kill_and_reap_sync(child_slot: &StdMutex<Option<Child>>) {
+        if let Some(mut child) = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     async fn write_frame(&self, frame: &Value) -> anyhow::Result<()> {
@@ -99,7 +106,7 @@ impl StdioMcpDriver {
 
     async fn read_frame(&self) -> anyhow::Result<Value> {
         let stdout = Arc::clone(&self.stdout);
-        let line = tokio::time::timeout(
+        let wait_res = tokio::time::timeout(
             self.timeout,
             tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
                 let mut reader = stdout.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,9 +118,17 @@ impl StdioMcpDriver {
                 Ok(buf)
             }),
         )
-        .await
-        .context("timed out waiting for dispatch-mcp stdout JSON-RPC frame")?
-        .context("stdout reader panicked")??;
+        .await;
+
+        let line = match wait_res {
+            Ok(joined) => joined.context("stdout reader panicked")??,
+            Err(_) => {
+                // Immediately kill & reap the child so the blocking stdout/stderr readers unwind.
+                let _ = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+                Self::kill_and_reap_sync(&self.child);
+                bail!("timed out waiting for dispatch-mcp stdout JSON-RPC frame");
+            }
+        };
 
         let parsed: Value = serde_json::from_str(&line)
             .with_context(|| "dispatch-mcp stdout contained non-JSON-RPC output".to_string())?;
@@ -134,6 +149,12 @@ impl StdioMcpDriver {
         }))
         .await?;
         let resp = self.read_frame().await?;
+        if resp.get("id").and_then(Value::as_u64) != Some(id) {
+            bail!(
+                "MCP `{method}` returned mismatched JSON-RPC id (expected {id}, got {:?})",
+                resp.get("id")
+            );
+        }
         if let Some(err) = resp.get("error") {
             bail!("MCP `{method}` returned JSON-RPC error: {err}");
         }
@@ -156,19 +177,56 @@ impl StdioMcpDriver {
         serde_json::from_str(text).context("MCP tool content text was not valid JSON")
     }
 
-    async fn shutdown(mut self) -> anyhow::Result<(std::process::ExitStatus, String)> {
+    /// Force-kills and reaps the subprocess immediately on fatal step errors so Drop never blocks.
+    async fn abort_and_reap(mut self) {
         let _ = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let mut child = self.child.take().context("child already reaped")?;
-        let status = tokio::time::timeout(
-            self.timeout,
-            tokio::task::spawn_blocking(move || child.wait()),
-        )
-        .await
-        .context("timed out waiting for dispatch-mcp EOF exit")?
-        .context("wait task panicked")??;
+        let child_slot = Arc::clone(&self.child);
+        let _ = tokio::task::spawn_blocking(move || Self::kill_and_reap_sync(&child_slot)).await;
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
+    }
+
+    /// Closes stdin (EOF) and polls `try_wait` against `self.timeout`, explicitly killing and
+    /// reaping a hung child on timeout so `stderr_thread.join()` never deadlocks.
+    async fn shutdown(mut self) -> anyhow::Result<(std::process::ExitStatus, String)> {
+        let _ = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let child_slot = Arc::clone(&self.child);
+        let deadline = Instant::now() + self.timeout;
+
+        let wait_res =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<std::process::ExitStatus> {
+                let mut child = child_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .context("child already reaped")?;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => return Ok(status),
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                bail!("timed out waiting for dispatch-mcp EOF exit (child killed)");
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(err) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(err.into());
+                        }
+                    }
+                }
+            })
+            .await
+            .context("wait task panicked")?;
+
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        let status = wait_res?;
         let stderr = self
             .stderr_buf
             .lock()
@@ -181,10 +239,7 @@ impl StdioMcpDriver {
 impl Drop for StdioMcpDriver {
     fn drop(&mut self) {
         let _ = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        Self::kill_and_reap_sync(&self.child);
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
@@ -404,9 +459,31 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
             }
         };
 
+    // Fail-fast helper: abort remaining MCP steps and reap the child on any framing/I/O error so
+    // one stalled request never triggers a cascading multi-timeout hang.
+    macro_rules! record_or_abort {
+        ($step_name:expr, $started:expr, $res:expr) => {
+            match $res {
+                Ok(detail) => steps.push(step_ok($step_name, $started, Some(detail))),
+                Err(err) => {
+                    steps.push(step_err(
+                        $step_name,
+                        $started,
+                        redact_all_secrets(&err.to_string(), &secrets),
+                    ));
+                    driver.abort_and_reap().await;
+                    return (
+                        finalize_report(ProofMode::LocalMcp, total_started, steps, None),
+                        secrets,
+                    );
+                }
+            }
+        };
+    }
+
     // 2. Initialize + tools/list
     let t = Instant::now();
-    match async {
+    let res = async {
         let init = driver
             .request(
                 "initialize",
@@ -432,19 +509,12 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
             "tool_count": tools.len(),
         }))
     }
-    .await
-    {
-        Ok(detail) => steps.push(step_ok("mcp_initialize_and_tools_list", t, Some(detail))),
-        Err(err) => steps.push(step_err(
-            "mcp_initialize_and_tools_list",
-            t,
-            redact_all_secrets(&err.to_string(), &secrets),
-        )),
-    }
+    .await;
+    record_or_abort!("mcp_initialize_and_tools_list", t, res);
 
     // 3. dispatch_status + dispatch_get_task_context
     let t = Instant::now();
-    match async {
+    let res = async {
         let st = driver.call_tool("dispatch_status", json!({})).await?;
         let ctx = driver
             .call_tool(
@@ -461,19 +531,12 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
             "active_execution_id": ctx["active_execution_id"],
         }))
     }
-    .await
-    {
-        Ok(detail) => steps.push(step_ok("mcp_status_and_task_context", t, Some(detail))),
-        Err(err) => steps.push(step_err(
-            "mcp_status_and_task_context",
-            t,
-            redact_all_secrets(&err.to_string(), &secrets),
-        )),
-    }
+    .await;
+    record_or_abort!("mcp_status_and_task_context", t, res);
 
     // 4. dispatch_report_progress + idempotency replay
     let t = Instant::now();
-    match async {
+    let res = async {
         let args = json!({
             "ticket_id": ticket_id.as_str(),
             "note": "Initial proof progress",
@@ -492,21 +555,14 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
         }
         Ok::<_, anyhow::Error>(json!({ "active_secs": p2["goal_usage"]["active_secs"] }))
     }
-    .await
-    {
-        Ok(detail) => steps.push(step_ok("mcp_progress_idempotency", t, Some(detail))),
-        Err(err) => steps.push(step_err(
-            "mcp_progress_idempotency",
-            t,
-            redact_all_secrets(&err.to_string(), &secrets),
-        )),
-    }
+    .await;
+    record_or_abort!("mcp_progress_idempotency", t, res);
 
     // 5. dispatch_upload_artifact (verifies server-side redaction) + dispatch_report_pr
     let t = Instant::now();
     let synthetic_artifact_secret = Zeroizing::new("synthetic_local_mcp_secret_888777".to_string());
     secrets.push(synthetic_artifact_secret.clone());
-    match async {
+    let res = async {
         let art = driver
             .call_tool(
                 "dispatch_upload_artifact",
@@ -551,19 +607,12 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
             "review_gate_status": pr["gate_status"],
         }))
     }
-    .await
-    {
-        Ok(detail) => steps.push(step_ok("mcp_artifact_redaction_and_report_pr", t, Some(detail))),
-        Err(err) => steps.push(step_err(
-            "mcp_artifact_redaction_and_report_pr",
-            t,
-            redact_all_secrets(&err.to_string(), &secrets),
-        )),
-    }
+    .await;
+    record_or_abort!("mcp_artifact_redaction_and_report_pr", t, res);
 
     // 6. Live Stop Ticket directive check
     let t = Instant::now();
-    match async {
+    let res = async {
         backend
             .set_ticket_stop(
                 org_id,
@@ -592,15 +641,8 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
             "stop_scope": stopped["directives"]["stop_scope"],
         }))
     }
-    .await
-    {
-        Ok(detail) => steps.push(step_ok("mcp_stop_ticket_directive", t, Some(detail))),
-        Err(err) => steps.push(step_err(
-            "mcp_stop_ticket_directive",
-            t,
-            redact_all_secrets(&err.to_string(), &secrets),
-        )),
-    }
+    .await;
+    record_or_abort!("mcp_stop_ticket_directive", t, res);
 
     // 7. Clean EOF shutdown + stderr leak check
     let t = Instant::now();

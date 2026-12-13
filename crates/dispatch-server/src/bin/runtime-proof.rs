@@ -265,10 +265,19 @@ fn non_empty_env(key: &str) -> Option<String> {
 }
 
 fn redact_all_secrets(input: &str, secrets: &[Zeroizing<String>]) -> String {
-    let mut out = input.to_string();
+    // Always run generic Bearer/prefix scrubbing even when `secrets` is empty.
+    let mut out = redact_secret_occurrences(input, "");
     for secret in secrets {
         if !secret.is_empty() {
             out = redact_secret_occurrences(&out, secret.as_str());
+            // Also scrub JSON-escaped representation when redacting serialized JSON output
+            // (e.g., secrets containing `"` or `\`).
+            if let Ok(json_quoted) = serde_json::to_string(secret.as_str()) {
+                let escaped = json_quoted.trim_matches('"');
+                if !escaped.is_empty() && escaped != secret.as_str() {
+                    out = redact_secret_occurrences(&out, escaped);
+                }
+            }
         }
     }
     out
@@ -589,6 +598,7 @@ mod tests {
             Zeroizing::new("cur_synthetic_api_key_abc".to_string()),
             Zeroizing::new("dsp_wrk_synthetic_secret_12345".to_string()),
             Zeroizing::new("codex_synthetic_auth_xyz".to_string()),
+            Zeroizing::new("escaped\"secret\\value".to_string()),
         ];
         let raw = "failed with cur_synthetic_api_key_abc and dsp_wrk_synthetic_secret_12345 and codex_synthetic_auth_xyz";
         let scrubbed = redact_all_secrets(raw, &secrets);
@@ -596,6 +606,67 @@ mod tests {
         assert!(!scrubbed.contains("dsp_wrk_synthetic_secret_12345"));
         assert!(!scrubbed.contains("codex_synthetic_auth_xyz"));
         assert!(scrubbed.contains("[REDACTED]"));
+
+        // Generic Bearer/prefix scrubbing runs even when `secrets` is empty.
+        let empty_scrubbed = redact_all_secrets("Authorization: Bearer raw_bearer_secret_999", &[]);
+        assert!(!empty_scrubbed.contains("raw_bearer_secret_999"));
+        assert!(empty_scrubbed.contains("[REDACTED]"));
+
+        // JSON-escaped secret variants (quotes/backslashes) are also scrubbed from JSON output.
+        let json_payload = serde_json::to_string(&json!({ "err": "escaped\"secret\\value" }))
+            .expect("serialize json");
+        let json_scrubbed = redact_all_secrets(&json_payload, &secrets);
+        assert!(!json_scrubbed.contains("escaped"));
+        assert!(json_scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn live_probe_status_and_stop_validators_reject_failures_and_disconnects() {
+        use dispatch_core::TerminalOutcome;
+        use dispatch_server::runtime::{RuntimeSessionStatus, RuntimeStopVerification};
+
+        assert!(live_probes::is_healthy_session_status(
+            &RuntimeSessionStatus::Running
+        ));
+        assert!(live_probes::is_healthy_session_status(
+            &RuntimeSessionStatus::Succeeded { summary: None }
+        ));
+        assert!(!live_probes::is_healthy_session_status(
+            &RuntimeSessionStatus::Failed {
+                reason: "crash".to_string(),
+            }
+        ));
+        assert!(!live_probes::is_healthy_session_status(
+            &RuntimeSessionStatus::Disconnected {
+                reason: "503".to_string(),
+            }
+        ));
+        assert!(!live_probes::is_healthy_session_status(
+            &RuntimeSessionStatus::Unknown {
+                reason: "unknown".to_string(),
+            }
+        ));
+
+        assert!(live_probes::is_acceptable_stop(
+            &RuntimeStopVerification::ConfirmedStopped { detail: None }
+        ));
+        assert!(live_probes::is_acceptable_stop(
+            &RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Completed,
+                detail: None,
+            }
+        ));
+        assert!(!live_probes::is_acceptable_stop(
+            &RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Failed,
+                detail: Some("crashed".to_string()),
+            }
+        ));
+        assert!(!live_probes::is_acceptable_stop(
+            &RuntimeStopVerification::Unknown {
+                reason: "timeout".to_string(),
+            }
+        ));
     }
 
     #[test]

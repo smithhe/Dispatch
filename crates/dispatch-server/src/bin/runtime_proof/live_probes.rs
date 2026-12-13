@@ -7,20 +7,48 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use dispatch_core::{AgentId, ExecutionId, GoalId, OrgId, RepoIdentifier, RuntimeKind, TicketId};
+use dispatch_core::{
+    AgentId, ExecutionId, GoalId, OrgId, RepoIdentifier, RuntimeKind, TerminalOutcome, TicketId,
+};
 use dispatch_server::auth::crypto::generate_public_id;
 use dispatch_server::runtime::{
     AntigravityAdapter, AntigravityAdapterConfig, CodexAdapter, CodexAdapterConfig,
     CursorCloudAdapter, CursorCloudAdapterConfig, McpBridgeConfig, RuntimeAdapter,
-    RuntimeLaunchRequest, RuntimeSecret, RuntimeSessionStatus,
+    RuntimeLaunchRequest, RuntimeSecret, RuntimeSessionStatus, RuntimeStopVerification,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::{
     CliArgs, DEFAULT_CURSOR_API_URL, ProofMode, ProofReport, finalize_report, load_secret,
     non_empty_env, redact_all_secrets, step_err, step_ok, validate_http_url, validate_ws_url,
 };
+
+/// Returns `true` only for healthy active/completed session states; explicitly rejects `Failed`,
+/// `Disconnected`, `Unknown`, and `Cancelled` so crashed runs or 5xx/transport errors never
+/// produce false-positive `step_ok` results.
+pub(super) fn is_healthy_session_status(status: &RuntimeSessionStatus) -> bool {
+    matches!(
+        status,
+        RuntimeSessionStatus::Running
+            | RuntimeSessionStatus::Heartbeat { .. }
+            | RuntimeSessionStatus::CheckpointReached { .. }
+            | RuntimeSessionStatus::Succeeded { .. }
+    )
+}
+
+/// Returns `true` when a stop verification confirms cancellation or natural completion, explicitly
+/// rejecting `AlreadyTerminal { outcome: Failed }`, `StillRunning`, and `Unknown`.
+pub(super) fn is_acceptable_stop(ver: &RuntimeStopVerification) -> bool {
+    matches!(
+        ver,
+        RuntimeStopVerification::ConfirmedStopped { .. }
+            | RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Completed | TerminalOutcome::Cancelled,
+                ..
+            }
+    )
+}
 
 struct TempDirGuard {
     path: PathBuf,
@@ -163,14 +191,25 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
     let t = Instant::now();
     let receipt = match adapter.launch(req).await {
         Ok(r) => {
-            steps.push(step_ok(
-                "agy_controlled_launch",
-                t,
-                Some(json!({
-                    "session_id": r.handle.session_id,
-                    "initial_status": r.initial_status,
-                })),
-            ));
+            if is_healthy_session_status(&r.initial_status) {
+                steps.push(step_ok(
+                    "agy_controlled_launch",
+                    t,
+                    Some(json!({
+                        "session_id": r.handle.session_id,
+                        "initial_status": r.initial_status,
+                    })),
+                ));
+            } else {
+                steps.push(step_err(
+                    "agy_controlled_launch",
+                    t,
+                    format!(
+                        "launch returned unhealthy initial status: {:?}",
+                        r.initial_status
+                    ),
+                ));
+            }
             r
         }
         Err(err) => {
@@ -184,10 +223,15 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
 
     let t = Instant::now();
     match adapter.poll_status(&receipt.handle).await {
-        Ok(status) => steps.push(step_ok(
+        Ok(status) if is_healthy_session_status(&status) => steps.push(step_ok(
             "agy_probe_status",
             t,
             Some(json!({ "status": status })),
+        )),
+        Ok(unhealthy) => steps.push(step_err(
+            "agy_probe_status",
+            t,
+            format!("poll_status returned unhealthy status: {unhealthy:?}"),
         )),
         Err(err) => steps.push(step_err("agy_probe_status", t, err.to_string())),
     }
@@ -198,7 +242,7 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
         .cancel(&receipt.handle, "runtime-proof agy-live cleanup")
         .await
     {
-        Ok(ver) if ver.is_confirmed_stopped() => {
+        Ok(ver) if is_acceptable_stop(&ver) => {
             adapter
                 .release_reconciled_slot(&exec_id, &agent_id, None)
                 .await;
@@ -220,11 +264,18 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
                 ));
             }
         }
-        Ok(other) => steps.push(step_err(
-            "agy_verified_stop_zero_orphans",
-            t,
-            format!("stop was not confirmed: {other:?}"),
-        )),
+        Ok(other) => {
+            if other.is_confirmed_stopped() {
+                adapter
+                    .release_reconciled_slot(&exec_id, &agent_id, None)
+                    .await;
+            }
+            steps.push(step_err(
+                "agy_verified_stop_zero_orphans",
+                t,
+                format!("stop was not cleanly confirmed: {other:?}"),
+            ));
+        }
         Err(err) => steps.push(step_err(
             "agy_verified_stop_zero_orphans",
             t,
@@ -337,15 +388,26 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
     let t = Instant::now();
     let receipt = match adapter.launch(req).await {
         Ok(r) => {
-            steps.push(step_ok(
-                "codex_launch",
-                t,
-                Some(json!({
-                    "session_id": r.handle.session_id,
-                    "deduplicated": r.deduplicated,
-                    "initial_status": r.initial_status,
-                })),
-            ));
+            if is_healthy_session_status(&r.initial_status) {
+                steps.push(step_ok(
+                    "codex_launch",
+                    t,
+                    Some(json!({
+                        "session_id": r.handle.session_id,
+                        "deduplicated": r.deduplicated,
+                        "initial_status": r.initial_status,
+                    })),
+                ));
+            } else {
+                steps.push(step_err(
+                    "codex_launch",
+                    t,
+                    format!(
+                        "launch returned unhealthy initial status: {:?}",
+                        r.initial_status
+                    ),
+                ));
+            }
             r
         }
         Err(err) => {
@@ -363,10 +425,15 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
 
     let t = Instant::now();
     match adapter.poll_status(&receipt.handle).await {
-        Ok(status) => steps.push(step_ok(
+        Ok(status) if is_healthy_session_status(&status) => steps.push(step_ok(
             "codex_poll_status",
             t,
             Some(json!({ "status": status })),
+        )),
+        Ok(unhealthy) => steps.push(step_err(
+            "codex_poll_status",
+            t,
+            format!("poll_status returned unhealthy status: {unhealthy:?}"),
         )),
         Err(err) => steps.push(step_err(
             "codex_poll_status",
@@ -378,24 +445,16 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
     let t = Instant::now();
     adapter.drop_connection().await;
     match adapter.reattach(&receipt.handle).await {
-        Ok(status) => {
-            if !matches!(
-                status,
-                RuntimeSessionStatus::Disconnected { .. } | RuntimeSessionStatus::Unknown { .. }
-            ) {
-                steps.push(step_ok(
-                    "codex_reconnect_reattach",
-                    t,
-                    Some(json!({ "status": status })),
-                ));
-            } else {
-                steps.push(step_err(
-                    "codex_reconnect_reattach",
-                    t,
-                    format!("reattach returned non-recovered status: {status:?}"),
-                ));
-            }
-        }
+        Ok(status) if is_healthy_session_status(&status) => steps.push(step_ok(
+            "codex_reconnect_reattach",
+            t,
+            Some(json!({ "status": status })),
+        )),
+        Ok(unhealthy) => steps.push(step_err(
+            "codex_reconnect_reattach",
+            t,
+            format!("reattach returned non-healthy status: {unhealthy:?}"),
+        )),
         Err(err) => steps.push(step_err(
             "codex_reconnect_reattach",
             t,
@@ -408,7 +467,7 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
         .cancel(&receipt.handle, "runtime-proof codex-live verification")
         .await
     {
-        Ok(ver) if ver.is_confirmed_stopped() => steps.push(step_ok(
+        Ok(ver) if is_acceptable_stop(&ver) => steps.push(step_ok(
             "codex_verified_cancel",
             t,
             Some(json!({ "verification": ver })),
@@ -416,7 +475,7 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
         Ok(other) => steps.push(step_err(
             "codex_verified_cancel",
             t,
-            format!("cancel was not confirmed: {other:?}"),
+            format!("cancel was not cleanly confirmed: {other:?}"),
         )),
         Err(err) => steps.push(step_err(
             "codex_verified_cancel",
@@ -429,6 +488,65 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
         finalize_report(ProofMode::CodexLive, total_started, steps, None),
         secrets,
     )
+}
+
+async fn verify_dispatch_tailnet_preflight(
+    dispatch_url: &str,
+    worker_token: &str,
+    timeout: Duration,
+    secrets: &[Zeroizing<String>],
+) -> anyhow::Result<Value> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .user_agent(concat!(
+            "dispatch-runtime-proof/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .context("failed to build preflight HTTP client")?;
+
+    let health_resp = client
+        .get(format!("{dispatch_url}/healthz"))
+        .send()
+        .await
+        .map_err(|err| anyhow::anyhow!(redact_all_secrets(&err.to_string(), secrets)))?;
+    if !health_resp.status().is_success() {
+        bail!("/healthz returned HTTP {}", health_resp.status().as_u16());
+    }
+    let health_json: Value = health_resp
+        .json()
+        .await
+        .context("invalid /healthz JSON payload")?;
+    if health_json.get("status").and_then(Value::as_str) != Some("ok") {
+        bail!("/healthz did not report status=ok");
+    }
+
+    let me_resp = client
+        .get(format!("{dispatch_url}/api/v1/worker/me"))
+        .bearer_auth(worker_token)
+        .send()
+        .await
+        .map_err(|err| anyhow::anyhow!(redact_all_secrets(&err.to_string(), secrets)))?;
+    if !me_resp.status().is_success() {
+        bail!(
+            "/api/v1/worker/me rejected worker token with HTTP {}",
+            me_resp.status().as_u16()
+        );
+    }
+    let me_json: Value = me_resp
+        .json()
+        .await
+        .context("invalid /api/v1/worker/me JSON payload")?;
+    let agent_id = me_json
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .context("/api/v1/worker/me missing agent_id")?;
+    Ok(json!({
+        "dispatch_url": dispatch_url,
+        "health_status": "ok",
+        "authenticated_agent_id": agent_id,
+    }))
 }
 
 pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<String>>) {
@@ -565,6 +683,30 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         }
     };
 
+    // 1. Fail fast if DISPATCH_TAILNET_URL is unreachable or DISPATCH_WORKER_TOKEN is invalid.
+    let t = Instant::now();
+    match verify_dispatch_tailnet_preflight(
+        &dispatch_url,
+        worker_token.as_str(),
+        cli.timeout,
+        &secrets,
+    )
+    .await
+    {
+        Ok(detail) => steps.push(step_ok("dispatch_tailnet_preflight", t, Some(detail))),
+        Err(err) => {
+            steps.push(step_err(
+                "dispatch_tailnet_preflight",
+                t,
+                redact_all_secrets(&err.to_string(), &secrets),
+            ));
+            return (
+                finalize_report(ProofMode::CursorProof2, total_started, steps, None),
+                secrets,
+            );
+        }
+    }
+
     let mut cfg =
         CursorCloudAdapterConfig::new(&cursor_api_url, RuntimeSecret::new(api_key.as_str()));
     cfg.request_timeout = cli.timeout;
@@ -609,19 +751,31 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
     req.repository = Some(repository.clone());
     req.branch = cli.branch.clone();
 
+    // 2. Launch Cursor Cloud task with MCP bridge config.
     let t = Instant::now();
     let receipt = match adapter.launch(req).await {
         Ok(r) => {
-            steps.push(step_ok(
-                "cursor_launch_with_mcp_bridge",
-                t,
-                Some(json!({
-                    "task_id": r.handle.session_id,
-                    "repository": repository,
-                    "dispatch_url": dispatch_url,
-                    "initial_status": r.initial_status,
-                })),
-            ));
+            if is_healthy_session_status(&r.initial_status) {
+                steps.push(step_ok(
+                    "cursor_launch_with_mcp_bridge",
+                    t,
+                    Some(json!({
+                        "task_id": r.handle.session_id,
+                        "repository": repository,
+                        "dispatch_url": dispatch_url,
+                        "initial_status": r.initial_status,
+                    })),
+                ));
+            } else {
+                steps.push(step_err(
+                    "cursor_launch_with_mcp_bridge",
+                    t,
+                    format!(
+                        "launch returned unhealthy initial status: {:?}",
+                        r.initial_status
+                    ),
+                ));
+            }
             r
         }
         Err(err) => {
@@ -637,26 +791,66 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         }
     };
 
+    // 3. Observe task activity within a bounded deadline for heartbeat/checkpoint/completion
+    //    evidence rather than cancelling immediately after a blind single poll.
     let t = Instant::now();
-    match adapter.poll_status(&receipt.handle).await {
-        Ok(status) => steps.push(step_ok(
-            "cursor_poll_status",
-            t,
-            Some(json!({ "status": status })),
-        )),
-        Err(err) => steps.push(step_err(
-            "cursor_poll_status",
-            t,
-            redact_all_secrets(&err.to_string(), &secrets),
-        )),
+    let observe_deadline = Instant::now() + cli.timeout;
+    let mut polls: u32 = 0;
+    loop {
+        polls += 1;
+        match adapter.poll_status(&receipt.handle).await {
+            Ok(
+                ref observed @ (RuntimeSessionStatus::Heartbeat { .. }
+                | RuntimeSessionStatus::CheckpointReached { .. }
+                | RuntimeSessionStatus::Succeeded { .. }),
+            ) => {
+                steps.push(step_ok(
+                    "cursor_observe_bridge_activity",
+                    t,
+                    Some(json!({ "polls": polls, "observed_status": observed })),
+                ));
+                break;
+            }
+            Ok(RuntimeSessionStatus::Running) => {
+                if Instant::now() >= observe_deadline {
+                    steps.push(step_err(
+                        "cursor_observe_bridge_activity",
+                        t,
+                        format!(
+                            "task remained Running after {polls} poll(s) ({:?}) with no observed heartbeat or completion",
+                            cli.timeout
+                        ),
+                    ));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(unhealthy) => {
+                steps.push(step_err(
+                    "cursor_observe_bridge_activity",
+                    t,
+                    format!("poll_status returned unhealthy status: {unhealthy:?}"),
+                ));
+                break;
+            }
+            Err(err) => {
+                steps.push(step_err(
+                    "cursor_observe_bridge_activity",
+                    t,
+                    redact_all_secrets(&err.to_string(), &secrets),
+                ));
+                break;
+            }
+        }
     }
 
+    // 4. Always cancel the remote task and verify acceptable stop confirmation.
     let t = Instant::now();
     match adapter
         .cancel(&receipt.handle, "runtime-proof cursor-proof2 verification")
         .await
     {
-        Ok(ver) if ver.is_confirmed_stopped() => steps.push(step_ok(
+        Ok(ver) if is_acceptable_stop(&ver) => steps.push(step_ok(
             "cursor_verified_stop",
             t,
             Some(json!({ "verification": ver })),
@@ -664,7 +858,7 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         Ok(other) => steps.push(step_err(
             "cursor_verified_stop",
             t,
-            format!("stop was not confirmed: {other:?}"),
+            format!("stop was not cleanly confirmed: {other:?}"),
         )),
         Err(err) => steps.push(step_err(
             "cursor_verified_stop",

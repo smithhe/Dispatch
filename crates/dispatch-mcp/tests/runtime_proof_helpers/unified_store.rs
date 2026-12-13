@@ -14,7 +14,7 @@ use dispatch_server::runtime::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, ManualClock, PersistedRuntimeSession,
     RuntimeClock, RuntimeStoreError,
 };
-use dispatch_server::worker::InMemoryWorkerBackend;
+use dispatch_server::worker::{InMemoryWorkerBackend, WorkerBackend};
 
 /// Synchronizes durable runtime execution records and stop controls between
 /// [`dispatch_server::runtime::ExecutionSupervisor`] and [`dispatch_server::worker::WorkerService`]
@@ -78,7 +78,9 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
                     .get_execution_started_at(record.org_id(), record.execution_id())
                     .await?
                     .unwrap_or_else(|| self.clock.now_utc());
-                self.worker.seed_execution(record.clone(), started_at).await;
+                self.worker
+                    .update_execution_record(record.clone(), started_at)
+                    .await;
             }
             Ok(updated)
         })
@@ -131,9 +133,19 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            self.runtime
+            let updated = self
+                .runtime
                 .record_goal_usage_delta(org_id, goal_id, delta)
-                .await
+                .await?;
+            if let Ok(Some(mut goal)) = self.worker.get_goal(org_id, goal_id).await {
+                goal.usage.active_secs = goal.usage.active_secs.saturating_add(delta.active_secs);
+                goal.usage.attempts = goal.usage.attempts.saturating_add(delta.attempts);
+                goal.usage.review_rounds =
+                    goal.usage.review_rounds.saturating_add(delta.review_rounds);
+                goal.updated_at = self.clock.now_utc();
+                self.worker.seed_goal(goal).await;
+            }
+            Ok(updated)
         })
     }
 

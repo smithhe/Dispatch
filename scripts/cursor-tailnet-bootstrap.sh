@@ -3,8 +3,9 @@
 #
 # Joins an approved Tailscale tailnet using an ephemeral scoped authkey (with automatic
 # userspace-networking fallback when /dev/net/tun is unavailable), verifies HTTPS connectivity
-# to Dispatch (/healthz and authenticated /api/v1/worker/me without logging credentials), and
-# validates that the local static `dispatch-mcp` stdio binary responds cleanly to MCP `initialize`.
+# to Dispatch (/healthz and authenticated /api/v1/worker/me without logging credentials or
+# exposing secrets in process argv), and validates that the local static `dispatch-mcp` stdio
+# binary completes MCP `initialize` and `dispatch_status` against Dispatch.
 #
 # Required environment variables:
 #   TAILSCALE_AUTHKEY            (or TAILSCALE_AUTHKEY_FILE) Ephemeral scoped Tailscale authkey
@@ -14,12 +15,13 @@
 # Optional environment variables:
 #   DISPATCH_MCP_BIN             Path or name of the static dispatch-mcp binary (default: dispatch-mcp)
 #   DISPATCH_TAILSCALE_HOSTNAME  Optional hostname registered on the tailnet
-#   TAILSCALE_STATE_DIR          Persistent/ephemeral state directory for tailscaled
+#   TAILSCALE_STATE_DIR          Runtime state dir for tailscaled (default: ${XDG_RUNTIME_DIR:-/tmp}/dispatch-tailscale-state)
+#   DISPATCH_PROXY_ENV_FILE      Path to write userspace proxy env exports (default: ${TAILSCALE_STATE_DIR}/proxy.env)
 #   TAILSCALE_USERSPACE_NETWORKING  "auto" (default), "1" (force userspace), or "0" (require TUN)
 #   TAILSCALE_SOCKS5_PORT        Local SOCKS5 port in userspace mode (default: 1055)
 #   TAILSCALE_HTTP_PROXY_PORT    Local HTTP proxy port in userspace mode (default: 1056)
 #   TAILSCALE_UP_TIMEOUT_SECS    Timeout waiting for tailscale up/status (default: 30)
-#   DISPATCH_HTTP_TIMEOUT_SECS   Per-request curl timeout in seconds (default: 15)
+#   DISPATCH_HTTP_TIMEOUT_SECS   Per-request curl and MCP probe timeout in seconds (default: 15)
 
 set -euo pipefail
 umask 077
@@ -47,6 +49,11 @@ validate_positive_int() {
   [[ "$val" =~ ^[1-9][0-9]*$ ]] || die "${key} must be a positive integer"
 }
 
+is_loopback_url() {
+  local raw="$1"
+  [[ "$raw" =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$ ]]
+}
+
 validate_server_url() {
   local raw="$1"
   [[ -n "$raw" ]] || die "DISPATCH_SERVER_URL must not be empty"
@@ -62,11 +69,45 @@ validate_server_url() {
   die "DISPATCH_SERVER_URL must use https:// (http:// is permitted for loopback hosts only)"
 }
 
+validate_worker_token() {
+  local token="$1"
+  local saved_lc_all="${LC_ALL-}"
+  local had_lc_all=0
+  if [[ "${LC_ALL+x}" == "x" ]]; then
+    had_lc_all=1
+  fi
+  LC_ALL=C
+  [[ -n "$token" ]] || die "worker bearer token must not be empty"
+  if [[ ! "$token" =~ ^[!-~]+$ ]] || [[ "$token" == *\"* ]] || [[ "$token" == *\\* ]]; then
+    if (( had_lc_all == 1 )); then
+      LC_ALL="$saved_lc_all"
+    else
+      unset LC_ALL
+    fi
+    die "worker bearer token must contain only printable ASCII graphic characters without quotes, backslashes, whitespace, or control chars"
+  fi
+  if (( had_lc_all == 1 )); then
+    LC_ALL="$saved_lc_all"
+  else
+    unset LC_ALL
+  fi
+}
+
 trim_whitespace() {
   local value="$1"
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
   printf '%s' "$value"
+}
+
+tailscale_daemon_alive() {
+  local sock="$1"
+  local status_json
+  [[ -S "$sock" ]] || return 1
+  # `tailscale status --json` exits non-zero when NeedsLogin/Stopped, yet still emits valid JSON
+  # containing BackendState whenever a live tailscaled daemon answers on the socket.
+  status_json="$(tailscale --socket="$sock" status --json 2>/dev/null || true)"
+  [[ "$status_json" == *'"BackendState"'* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -77,9 +118,11 @@ require_cmd curl
 require_cmd tailscale
 require_cmd tailscaled
 
+# Ephemeral directory strictly for short-lived secret files & scratch output; cleaned on exit.
 TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dispatch-cursor-bootstrap.XXXXXX")"
 AUTHKEY_TMP_FILE=""
 CURL_CFG_TMP_FILE=""
+TOKEN_TMP_FILE=""
 
 cleanup_secrets() {
   if [[ -n "$AUTHKEY_TMP_FILE" && -f "$AUTHKEY_TMP_FILE" ]]; then
@@ -88,13 +131,16 @@ cleanup_secrets() {
   if [[ -n "$CURL_CFG_TMP_FILE" && -f "$CURL_CFG_TMP_FILE" ]]; then
     rm -f "$CURL_CFG_TMP_FILE"
   fi
+  if [[ -n "$TOKEN_TMP_FILE" && -f "$TOKEN_TMP_FILE" ]]; then
+    rm -f "$TOKEN_TMP_FILE"
+  fi
   if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
     rm -rf "$TMP_WORK_DIR"
   fi
 }
 trap cleanup_secrets EXIT INT TERM
 
-# Resolve Tailscale authkey (env or file, never both).
+# Resolve Tailscale authkey (env or file, never both) and immediately scrub from environment.
 HAS_TS_ENV=0
 HAS_TS_FILE=0
 [[ -n "${TAILSCALE_AUTHKEY:-}" ]] && HAS_TS_ENV=1
@@ -109,10 +155,11 @@ fi
 AUTHKEY_TMP_FILE="${TMP_WORK_DIR}/ts-authkey"
 if (( HAS_TS_FILE == 1 )); then
   [[ -r "${TAILSCALE_AUTHKEY_FILE}" ]] || die "TAILSCALE_AUTHKEY_FILE is not readable"
-  TS_KEY_VALUE="$(trim_whitespace "$(cat "${TAILSCALE_AUTHKEY_FILE}")")"
+  TS_KEY_VALUE="$(trim_whitespace "$(<"${TAILSCALE_AUTHKEY_FILE}")")"
 else
   TS_KEY_VALUE="$(trim_whitespace "${TAILSCALE_AUTHKEY}")"
 fi
+unset TAILSCALE_AUTHKEY
 [[ -n "$TS_KEY_VALUE" ]] || die "Tailscale authkey must not be empty"
 printf '%s\n' "$TS_KEY_VALUE" > "$AUTHKEY_TMP_FILE"
 chmod 600 "$AUTHKEY_TMP_FILE"
@@ -123,7 +170,8 @@ RAW_SERVER_URL="$(trim_whitespace "${DISPATCH_SERVER_URL:-}")"
 validate_server_url "$RAW_SERVER_URL"
 SERVER_URL="${RAW_SERVER_URL%/}"
 
-# Resolve Dispatch worker bearer token (env or file, never both).
+# Resolve Dispatch worker bearer token (env or file, never both) and scrub env var before
+# spawning any child process (including tailscaled and dispatch-mcp).
 HAS_TOK_ENV=0
 HAS_TOK_FILE=0
 [[ -n "${DISPATCH_WORKER_TOKEN:-}" ]] && HAS_TOK_ENV=1
@@ -137,13 +185,19 @@ fi
 
 if (( HAS_TOK_FILE == 1 )); then
   [[ -r "${DISPATCH_WORKER_TOKEN_FILE}" ]] || die "DISPATCH_WORKER_TOKEN_FILE is not readable"
-  WORKER_TOKEN_VALUE="$(trim_whitespace "$(cat "${DISPATCH_WORKER_TOKEN_FILE}")")"
+  WORKER_TOKEN_VALUE="$(trim_whitespace "$(<"${DISPATCH_WORKER_TOKEN_FILE}")")"
+  MCP_TOKEN_FILE_PATH="${DISPATCH_WORKER_TOKEN_FILE}"
 else
   WORKER_TOKEN_VALUE="$(trim_whitespace "${DISPATCH_WORKER_TOKEN}")"
+  TOKEN_TMP_FILE="${TMP_WORK_DIR}/worker-token"
+  MCP_TOKEN_FILE_PATH="$TOKEN_TMP_FILE"
 fi
-[[ -n "$WORKER_TOKEN_VALUE" ]] || die "worker bearer token must not be empty"
-if [[ "$WORKER_TOKEN_VALUE" =~ [[:space:]] ]]; then
-  die "worker bearer token must not contain whitespace"
+unset DISPATCH_WORKER_TOKEN
+validate_worker_token "$WORKER_TOKEN_VALUE"
+
+if [[ -n "$TOKEN_TMP_FILE" ]]; then
+  printf '%s\n' "$WORKER_TOKEN_VALUE" > "$TOKEN_TMP_FILE"
+  chmod 600 "$TOKEN_TMP_FILE"
 fi
 
 DISPATCH_MCP_BIN="${DISPATCH_MCP_BIN:-dispatch-mcp}"
@@ -165,8 +219,11 @@ validate_positive_int "DISPATCH_HTTP_TIMEOUT_SECS" "$DISPATCH_HTTP_TIMEOUT_SECS"
 # 2. Join approved tailnet (kernel TUN or automatic userspace fallback)
 # ---------------------------------------------------------------------------
 
-TS_STATE_DIR="${TAILSCALE_STATE_DIR:-${TMP_WORK_DIR}/tailscale-state}"
+# Persistent runtime state directory OUTSIDE TMP_WORK_DIR so background tailscaled keeps its
+# socket, state, and log intact after this bootstrap script exits.
+TS_STATE_DIR="${TAILSCALE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/dispatch-tailscale-state}"
 mkdir -p "$TS_STATE_DIR"
+chmod 700 "$TS_STATE_DIR"
 TS_SOCKET="${TS_STATE_DIR}/tailscaled.sock"
 TS_LOG="${TS_STATE_DIR}/tailscaled.log"
 
@@ -189,7 +246,10 @@ case "$TAILSCALE_USERSPACE_NETWORKING" in
     ;;
 esac
 
-if ! tailscale --socket="$TS_SOCKET" status >/dev/null 2>&1; then
+if ! tailscale_daemon_alive "$TS_SOCKET"; then
+  if [[ -e "$TS_SOCKET" ]]; then
+    rm -f "$TS_SOCKET"
+  fi
   TSD_ARGS=(
     "--state=${TS_STATE_DIR}/tailscaled.state"
     "--socket=${TS_SOCKET}"
@@ -206,16 +266,22 @@ if ! tailscale --socket="$TS_SOCKET" status >/dev/null 2>&1; then
   fi
 
   nohup tailscaled "${TSD_ARGS[@]}" >"$TS_LOG" 2>&1 </dev/null &
+  TSD_PID=$!
 
   ready=0
   for (( i = 0; i < TAILSCALE_UP_TIMEOUT_SECS * 2; i++ )); do
-    if [[ -S "$TS_SOCKET" ]]; then
+    if ! kill -0 "$TSD_PID" 2>/dev/null; then
+      die "tailscaled exited prematurely while starting (check ${TS_LOG})"
+    fi
+    if tailscale_daemon_alive "$TS_SOCKET"; then
       ready=1
       break
     fi
     sleep 0.5
   done
-  (( ready == 1 )) || die "tailscaled socket did not become ready within ${TAILSCALE_UP_TIMEOUT_SECS}s"
+  (( ready == 1 )) || die "tailscaled did not become ready within ${TAILSCALE_UP_TIMEOUT_SECS}s (check ${TS_LOG})"
+else
+  log_info "Reusing running tailscaled daemon at ${TS_SOCKET}"
 fi
 
 TS_UP_ARGS=(
@@ -242,25 +308,44 @@ fi
 log_info "Tailnet connection established"
 
 # ---------------------------------------------------------------------------
-# 3. Verify Dispatch HTTPS /healthz and authenticated /api/v1/worker/me
+# 3. Configure userspace proxy env (persisted for downstream processes) &
+#    verify Dispatch HTTPS /healthz and authenticated /api/v1/worker/me
 # ---------------------------------------------------------------------------
+
+PROXY_ENV_FILE="${DISPATCH_PROXY_ENV_FILE:-${TS_STATE_DIR}/proxy.env}"
+LOOPBACK_NO_PROXY="127.0.0.1,localhost,::1"
+
+if (( USE_USERSPACE == 1 )); then
+  COMBINED_NO_PROXY="${LOOPBACK_NO_PROXY}${NO_PROXY:+,${NO_PROXY}}"
+  cat > "$PROXY_ENV_FILE" <<EOF
+export HTTP_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
+export HTTPS_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
+export ALL_PROXY="socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
+export NO_PROXY="${COMBINED_NO_PROXY}"
+export no_proxy="${COMBINED_NO_PROXY}"
+EOF
+  chmod 644 "$PROXY_ENV_FILE"
+  log_info "Persisted userspace Tailscale proxy settings to ${PROXY_ENV_FILE} (source before invoking dispatch-mcp)"
+  if ! is_loopback_url "$SERVER_URL"; then
+    export HTTP_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
+    export HTTPS_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
+    export ALL_PROXY="socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
+    export NO_PROXY="${COMBINED_NO_PROXY}"
+    export no_proxy="${COMBINED_NO_PROXY}"
+  fi
+fi
 
 CURL_COMMON_ARGS=(
   "--fail"
   "--silent"
   "--show-error"
   "--max-time" "$DISPATCH_HTTP_TIMEOUT_SECS"
+  "--noproxy" "$LOOPBACK_NO_PROXY"
 )
 if [[ "$SERVER_URL" == https://* ]]; then
   CURL_COMMON_ARGS+=("--proto" "=https" "--tlsv1.2")
 else
   CURL_COMMON_ARGS+=("--proto" "=http,https")
-fi
-
-if (( USE_USERSPACE == 1 )); then
-  export HTTPS_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-  export HTTP_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-  export ALL_PROXY="socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
 fi
 
 log_info "Verifying Dispatch liveness at ${SERVER_URL}/healthz"
@@ -286,38 +371,47 @@ log_info "Worker bearer authentication verified"
 
 # ---------------------------------------------------------------------------
 # 4. Verify local static `dispatch-mcp` responds cleanly to MCP `initialize`
+#    and live `dispatch_status` (bounded timeout, zero token in argv)
 # ---------------------------------------------------------------------------
 
-log_info "Verifying local dispatch-mcp stdio initialize handshake (${MCP_BIN_PATH})"
+log_info "Verifying local dispatch-mcp stdio initialize + dispatch_status (${MCP_BIN_PATH})"
 MCP_INIT_PAYLOAD='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"cursor-tailnet-bootstrap","version":"1.0.0"}}}'
 MCP_NOTIF_PAYLOAD='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+MCP_STATUS_PAYLOAD='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_status","arguments":{}}}'
 
 MCP_STDERR_FILE="${TMP_WORK_DIR}/dispatch-mcp.stderr"
-if (( HAS_TOK_FILE == 1 )); then
-  MCP_STDOUT="$(
-    printf '%s\n%s\n' "$MCP_INIT_PAYLOAD" "$MCP_NOTIF_PAYLOAD" \
-      | env -u DISPATCH_WORKER_TOKEN \
-        DISPATCH_SERVER_URL="$SERVER_URL" \
-        DISPATCH_WORKER_TOKEN_FILE="$DISPATCH_WORKER_TOKEN_FILE" \
-        "$MCP_BIN_PATH" 2>"$MCP_STDERR_FILE"
-  )"
-else
-  MCP_STDOUT="$(
-    printf '%s\n%s\n' "$MCP_INIT_PAYLOAD" "$MCP_NOTIF_PAYLOAD" \
-      | env -u DISPATCH_WORKER_TOKEN_FILE \
-        DISPATCH_SERVER_URL="$SERVER_URL" \
-        DISPATCH_WORKER_TOKEN="$WORKER_TOKEN_VALUE" \
-        "$MCP_BIN_PATH" 2>"$MCP_STDERR_FILE"
-  )"
+MCP_CMD=("$MCP_BIN_PATH")
+if command -v timeout >/dev/null 2>&1; then
+  MCP_CMD=("timeout" "${DISPATCH_HTTP_TIMEOUT_SECS}" "$MCP_BIN_PATH")
 fi
 
-FIRST_LINE="$(printf '%s\n' "$MCP_STDOUT" | head -n 1)"
+MCP_STDOUT="$(
+  printf '%s\n%s\n%s\n' "$MCP_INIT_PAYLOAD" "$MCP_NOTIF_PAYLOAD" "$MCP_STATUS_PAYLOAD" \
+    | (
+        unset DISPATCH_WORKER_TOKEN TAILSCALE_AUTHKEY
+        export DISPATCH_SERVER_URL="$SERVER_URL"
+        export DISPATCH_WORKER_TOKEN_FILE="$MCP_TOKEN_FILE_PATH"
+        exec "${MCP_CMD[@]}"
+      ) 2>"$MCP_STDERR_FILE"
+)"
+
+FIRST_LINE="$(printf '%s\n' "$MCP_STDOUT" | sed -n '1p')"
+SECOND_LINE="$(printf '%s\n' "$MCP_STDOUT" | sed -n '2p')"
 if [[ "$FIRST_LINE" != *'"jsonrpc":"2.0"'* || "$FIRST_LINE" != *'"dispatch-mcp"'* ]]; then
   die "dispatch-mcp initialize failed to return a clean JSON-RPC response on stdout"
 fi
-if [[ "$MCP_STDOUT" == *"$WORKER_TOKEN_VALUE"* ]] || grep -Fq "$WORKER_TOKEN_VALUE" "$MCP_STDERR_FILE" 2>/dev/null; then
+if [[ "$SECOND_LINE" != *'"jsonrpc":"2.0"'* || "$SECOND_LINE" != *'"id":2'* || "$SECOND_LINE" != *'"dispatch-server"'* ]]; then
+  die "dispatch-mcp dispatch_status failed to verify live Dispatch server reachability"
+fi
+
+# In-process Bash leak check avoids exposing WORKER_TOKEN_VALUE in external command argv.
+MCP_STDERR_CONTENT=""
+if [[ -f "$MCP_STDERR_FILE" ]]; then
+  MCP_STDERR_CONTENT="$(<"$MCP_STDERR_FILE")"
+fi
+if [[ "$MCP_STDOUT" == *"$WORKER_TOKEN_VALUE"* || "$MCP_STDERR_CONTENT" == *"$WORKER_TOKEN_VALUE"* ]]; then
   die "dispatch-mcp output unexpectedly contained worker token material"
 fi
-unset WORKER_TOKEN_VALUE
+unset WORKER_TOKEN_VALUE MCP_STDERR_CONTENT
 
-log_info "Bootstrap complete: tailnet active, Dispatch API verified, and dispatch-mcp stdio healthy"
+log_info "Bootstrap complete: tailnet active (${TS_STATE_DIR}), Dispatch API verified, and dispatch-mcp stdio healthy"

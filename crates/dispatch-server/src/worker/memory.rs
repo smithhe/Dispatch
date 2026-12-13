@@ -153,6 +153,29 @@ impl InMemoryWorkerBackend {
         );
     }
 
+    /// Updates an existing execution snapshot in place while preserving `started_at` and
+    /// `reported_elapsed_secs`, or inserts a new snapshot when absent.
+    pub async fn update_execution_record(
+        &self,
+        record: ExecutionRecord,
+        fallback_started_at: DateTime<Utc>,
+    ) {
+        let key = (record.org_id().clone(), record.execution_id().clone());
+        let mut guard = self.inner.write().await;
+        if let Some(existing) = guard.executions.get_mut(&key) {
+            existing.record = record;
+        } else {
+            guard.executions.insert(
+                key,
+                ActiveExecutionSnapshot {
+                    record,
+                    started_at: fallback_started_at,
+                    reported_elapsed_secs: 0,
+                },
+            );
+        }
+    }
+
     pub async fn set_goal_stop(
         &self,
         org_id: OrgId,
