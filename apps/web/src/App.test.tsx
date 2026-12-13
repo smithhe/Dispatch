@@ -827,4 +827,147 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       await screen.findByText("invalid board filter query"),
     ).toBeInTheDocument();
   });
+
+  it("handles Round-3 safeguards: per-ticket save lock, optimistic detail cache update, non-blocking poll errors, and Board searchDraft preservation", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // 1. Dashboard preserves loaded content and shows non-blocking banner on refresh failure
+    const dashHistory = createMemoryHistory({ initialEntries: ["/dashboard"] });
+    const dashRender = render(<App apiClient={client} history={dashHistory} />);
+    expect(
+      await screen.findByRole("region", { name: "Attention Required" }),
+    ).toBeInTheDocument();
+
+    vi.mocked(client.getDashboard).mockRejectedValueOnce(
+      new Error("network blip"),
+    );
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(
+      await screen.findByText(
+        "Background refresh failed — showing last loaded workspace metrics.",
+      ),
+    ).toBeInTheDocument();
+    // Existing dashboard content stays mounted
+    expect(
+      screen.getByRole("region", { name: "Attention Required" }),
+    ).toBeInTheDocument();
+    dashRender.unmount();
+
+    // 2. TicketDetailPane: per-ticket pending lock across ticket switches + setQueryData prevents snap-back when refetch fails
+    let resolveTicketA!: (ticket: OwnerTicketSummary) => void;
+    const baseDetailA = await client.getTicketDetail("tkt_active_1");
+    const baseDetailB = await client.getTicketDetail("tkt_blocked_1");
+
+    vi.mocked(client.updateTicket).mockImplementation((ticketId, body) => {
+      if (ticketId === "tkt_active_1") {
+        return new Promise<OwnerTicketSummary>((resolve) => {
+          resolveTicketA = resolve;
+        });
+      }
+      return Promise.resolve({
+        ...baseDetailB.ticket,
+        title: body.title ?? baseDetailB.ticket.title,
+      });
+    });
+
+    const boardHistory = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+    render(<App apiClient={client} history={boardHistory} />);
+
+    const paneA = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    const titleA = await within(paneA).findByLabelText("Title");
+    await waitFor(() => {
+      expect(titleA).toHaveValue("Build owner workspace API");
+    });
+
+    // Save ticket A (stays in flight)
+    await user.clear(titleA);
+    await user.type(titleA, "Build owner workspace API v3");
+    await user.click(
+      within(paneA).getByRole("button", { name: "Save Changes" }),
+    );
+    expect(
+      within(paneA).getByRole("button", { name: "Saving..." }),
+    ).toBeDisabled();
+
+    // Switch to ticket B, save B (resolves immediately), then switch back to A while A is still pending
+    await user.click(within(paneA).getByRole("button", { name: "Close" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Verify OIDC callback origins" }),
+    );
+    const paneB = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    const titleB = await within(paneB).findByLabelText("Title");
+    await waitFor(() => {
+      expect(titleB).toHaveValue("Verify OIDC callback origins");
+    });
+    await user.clear(titleB);
+    await user.type(titleB, "Verify OIDC callback origins v2");
+
+    // Make the post-save refetch for B fail to verify setQueryData prevents snap-back AND editor stays mounted
+    vi.mocked(client.getTicketDetail).mockRejectedValueOnce(
+      new Error("transient poll error"),
+    );
+    await user.click(
+      within(paneB).getByRole("button", { name: "Save Changes" }),
+    );
+    expect(
+      await within(paneB).findByText(
+        "Background refresh failed — showing last loaded ticket details.",
+      ),
+    ).toBeInTheDocument();
+    // Title stays updated via setQueryData and editor remains mounted!
+    expect(within(paneB).getByLabelText("Title")).toHaveValue(
+      "Verify OIDC callback origins v2",
+    );
+
+    // Switch back to ticket A while A's first save is STILL pending: Save button must still be disabled!
+    await user.click(within(paneB).getByRole("button", { name: "Close" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Build owner workspace API" }),
+    );
+    const paneAAgain = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    expect(
+      await within(paneAAgain).findByRole("button", { name: "Saving..." }),
+    ).toBeDisabled();
+
+    // Finish A's save
+    resolveTicketA({
+      ...baseDetailA.ticket,
+      title: "Build owner workspace API v3",
+    });
+    await waitFor(() => {
+      expect(
+        within(paneAAgain).getByRole("button", { name: "Save Changes" }),
+      ).toBeEnabled();
+    });
+    await user.click(within(paneAAgain).getByRole("button", { name: "Close" }));
+
+    // 3. BoardView preserves typed searchDraft when interacting with another filter within debounce window
+    const filterInput = screen.getByLabelText("Filter board text");
+    await user.type(filterInput, "OIDC");
+    await user.selectOptions(
+      screen.getByLabelText("Filter by ticket kind"),
+      "code",
+    );
+    expect(filterInput).toHaveValue("OIDC");
+
+    // Saving a view while searchDraft is present keeps the newly created saved view active
+    await user.click(screen.getByRole("button", { name: "+ Save View" }));
+    await user.type(screen.getByLabelText("Saved view name"), "OIDC Code");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const createdPillBtn = await screen.findByRole("button", {
+      name: "OIDC Code",
+    });
+    await waitFor(() => {
+      expect(createdPillBtn.closest(".saved-view-pill")).toHaveClass("active");
+    });
+  });
 });

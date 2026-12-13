@@ -178,7 +178,7 @@ export function DashboardView() {
     retry: false,
   });
 
-  if (dashboardQuery.isLoading) {
+  if (dashboardQuery.isLoading && !dashboardQuery.data) {
     return (
       <section className="placeholder-card">
         <h1>Dashboard</h1>
@@ -187,7 +187,7 @@ export function DashboardView() {
     );
   }
 
-  if (dashboardQuery.isError || !dashboardQuery.data) {
+  if (!dashboardQuery.data) {
     const isUnauth =
       dashboardQuery.error instanceof ApiError &&
       dashboardQuery.error.status === 401;
@@ -258,6 +258,25 @@ export function DashboardView() {
           </button>
         </div>
       </div>
+
+      {/* Non-blocking background refresh error banner */}
+      {dashboardQuery.isError ? (
+        <div className="offline-banner" role="status">
+          <span>
+            {dashboardQuery.error instanceof ApiError &&
+            dashboardQuery.error.status === 401
+              ? "Owner session expired — sign in to resume live dashboard updates."
+              : "Background refresh failed — showing last loaded workspace metrics."}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void dashboardQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       {/* Stage Counts Strip */}
       <section className="stage-bar" aria-label="Organization stage counts">

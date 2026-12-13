@@ -12,6 +12,7 @@ import {
 import {
   BOARD_COLUMNS,
   type OwnerAgentSummary,
+  type OwnerTicketDetailResponse,
   type OwnerTicketSummary,
   type TicketStage,
   type UpdateTicketRequest,
@@ -50,6 +51,9 @@ export function TicketDetailPane({
   const [isDirty, setIsDirty] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [pendingSavesByTicket, setPendingSavesByTicket] = useState<
+    Record<string, number>
+  >({});
   const loadedTicketIdRef = useRef<string | null>(null);
   const activeTicketIdRef = useRef<string | null>(ticketId);
   const editRevisionRef = useRef(0);
@@ -114,7 +118,17 @@ export function TicketDetailPane({
       body: UpdateTicketRequest;
       editRevision: number;
     }) => api.updateTicket(vars.ticketId, vars.body),
-    onSuccess: (_updated, vars) => {
+    onMutate: (vars) => {
+      setPendingSavesByTicket((prev) => ({
+        ...prev,
+        [vars.ticketId]: (prev[vars.ticketId] ?? 0) + 1,
+      }));
+    },
+    onSuccess: (updated, vars) => {
+      queryClient.setQueryData<OwnerTicketDetailResponse>(
+        ["ticket-detail", vars.ticketId],
+        (prev) => (prev ? { ...prev, ticket: updated } : prev),
+      );
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({
         queryKey: ["ticket-detail", vars.ticketId],
@@ -142,15 +156,30 @@ export function TicketDetailPane({
         err instanceof ApiError ? err.message : "Failed to update ticket.",
       );
     },
+    onSettled: (_data, _err, vars) => {
+      setPendingSavesByTicket((prev) => {
+        const nextCount = (prev[vars.ticketId] ?? 1) - 1;
+        if (nextCount <= 0) {
+          const next = { ...prev };
+          delete next[vars.ticketId];
+          return next;
+        }
+        return { ...prev, [vars.ticketId]: nextCount };
+      });
+    },
   });
 
   if (!ticketId) {
     return null;
   }
 
+  const isSavingActiveTicket = Boolean(
+    ticket && (pendingSavesByTicket[ticket.id] ?? 0) > 0,
+  );
+
   function handleSave(event: FormEvent) {
     event.preventDefault();
-    if (!ticket || ticket.id !== ticketId) {
+    if (!ticket || ticket.id !== ticketId || isSavingActiveTicket) {
       return;
     }
     if (!titleDraft.trim()) {
@@ -218,14 +247,37 @@ export function TicketDetailPane({
         </div>
 
         <div className="detail-body">
-          {detailQuery.isLoading ? (
+          {detailQuery.isLoading && !detail ? (
             <div className="ai-note">Loading ticket details...</div>
-          ) : detailQuery.isError || !detail || !ticket ? (
-            <div className="form-error" role="alert">
-              Unable to load ticket details.
+          ) : !detail || !ticket ? (
+            <div className="offline-banner" role="alert">
+              <span>Unable to load ticket details.</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void detailQuery.refetch()}
+              >
+                Retry
+              </button>
             </div>
           ) : (
             <>
+              {detailQuery.isError ? (
+                <div className="offline-banner" role="status">
+                  <span>
+                    Background refresh failed — showing last loaded ticket
+                    details.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void detailQuery.refetch()}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : null}
+
               {stageError ? (
                 <div className="form-error" role="alert">
                   {stageError}
@@ -406,15 +458,9 @@ export function TicketDetailPane({
                   <button
                     type="submit"
                     className="btn btn-sm btn-primary"
-                    disabled={
-                      patchMutation.isPending &&
-                      patchMutation.variables?.ticketId === ticket.id
-                    }
+                    disabled={isSavingActiveTicket}
                   >
-                    {patchMutation.isPending &&
-                    patchMutation.variables?.ticketId === ticket.id
-                      ? "Saving..."
-                      : "Save Changes"}
+                    {isSavingActiveTicket ? "Saving..." : "Save Changes"}
                   </button>
                 </div>
               </form>

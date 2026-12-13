@@ -139,14 +139,13 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
   useEffect(() => {
     setSearchDraft(filters.q);
-  }, [filters.q, initialSearch]);
+  }, [filters.q]);
 
   useEffect(() => {
     if (searchDraft === filters.q) {
       return;
     }
     const timer = window.setTimeout(() => {
-      setActiveViewId(null);
       void navigate({
         to: "/board",
         search: filtersToSearchParams(
@@ -163,7 +162,10 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     setActiveViewId(null);
     void navigate({
       to: "/board",
-      search: filtersToSearchParams(next, initialSearch.ticket),
+      search: filtersToSearchParams(
+        { ...next, q: searchDraft },
+        initialSearch.ticket,
+      ),
       replace: true,
     });
   }
@@ -387,6 +389,16 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     event.preventDefault();
     const trimmed = newViewName.trim();
     if (!trimmed) return;
+    if (searchDraft !== filters.q) {
+      void navigate({
+        to: "/board",
+        search: filtersToSearchParams(
+          { ...filters, q: searchDraft },
+          initialSearch.ticket,
+        ),
+        replace: true,
+      });
+    }
     createViewMutation.mutate(trimmed);
   }
 
@@ -593,7 +605,10 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               placeholder="Filter cards..."
               maxLength={256}
               value={searchDraft}
-              onChange={(e) => setSearchDraft(e.target.value)}
+              onChange={(e) => {
+                setActiveViewId(null);
+                setSearchDraft(e.target.value);
+              }}
             />
           </div>
 
