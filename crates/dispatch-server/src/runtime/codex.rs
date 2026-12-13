@@ -14,7 +14,7 @@
 //!   turns are omitted) and verifies cancellation via `turn/interrupt` + bounded `thread/read`
 //!   polling (checking already-terminal state on reject and failing closed to `Unknown`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -166,6 +166,62 @@ impl CodexProgressWatermark {
     }
 }
 
+/// Maximum number of per-session secret entries retained in memory for standalone callers that do
+/// not invoke [`RuntimeAdapter::release_reconciled_slot`].
+const MAX_RETAINED_SESSION_SECRETS: usize = 1024;
+
+#[derive(Default)]
+struct SessionSecretCache {
+    by_session: HashMap<String, Vec<Zeroizing<String>>>,
+    by_execution: HashMap<ExecutionId, String>,
+    order: VecDeque<String>,
+}
+
+impl SessionSecretCache {
+    fn insert(
+        &mut self,
+        execution_id: ExecutionId,
+        session_id: String,
+        secrets: Vec<Zeroizing<String>>,
+    ) {
+        if secrets.is_empty() {
+            return;
+        }
+        if !self.by_session.contains_key(&session_id) {
+            while self.by_session.len() >= MAX_RETAINED_SESSION_SECRETS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.by_session.remove(&oldest);
+                self.by_execution.retain(|_, sid| sid != &oldest);
+            }
+            self.order.push_back(session_id.clone());
+        }
+        self.by_execution.insert(execution_id, session_id.clone());
+        self.by_session.insert(session_id, secrets);
+    }
+
+    fn get(&self, session_id: &str) -> Vec<Zeroizing<String>> {
+        self.by_session.get(session_id).cloned().unwrap_or_default()
+    }
+
+    fn remove_by_execution(&mut self, execution_id: &ExecutionId) -> Option<String> {
+        let sid = self.by_execution.remove(execution_id)?;
+        let still_referenced = self.by_execution.values().any(|other| other == &sid);
+        if !still_referenced {
+            self.remove(&sid);
+        }
+        Some(sid)
+    }
+
+    fn remove(&mut self, session_id: &str) {
+        if self.by_session.remove(session_id).is_some() {
+            self.order.retain(|id| id != session_id);
+        }
+        self.by_execution.retain(|_, sid| sid != session_id);
+    }
+}
+
 /// Codex `app-server` runtime adapter communicating over JSON-RPC WebSocket frames.
 pub struct CodexAdapter {
     config: CodexAdapterConfig,
@@ -174,9 +230,11 @@ pub struct CodexAdapter {
     active_turns: Mutex<HashMap<String, String>>,
     progress_watermarks: Mutex<HashMap<String, CodexProgressWatermark>>,
     notified_threads: Mutex<HashSet<String>>,
-    /// Per-thread launch secrets (e.g., `mcp_bridge.worker_token`) retained until terminal cleanup
-    /// so subsequent `poll_status`, `cancel`, and `reattach` calls redact them from server errors.
-    session_secrets: Mutex<HashMap<String, Vec<Zeroizing<String>>>>,
+    /// Per-thread launch secrets (e.g., `mcp_bridge.worker_token`) indexed by session and
+    /// execution ID, retained until `release_reconciled_slot` (with a bounded cap for standalone
+    /// callers) so repeat or concurrent `poll_status`, `cancel`, and `reattach` calls keep
+    /// redacting server errors.
+    session_secrets: Mutex<SessionSecretCache>,
     next_rpc_id: AtomicU64,
 }
 
@@ -213,18 +271,13 @@ impl CodexAdapter {
             active_turns: Mutex::new(HashMap::new()),
             progress_watermarks: Mutex::new(HashMap::new()),
             notified_threads: Mutex::new(HashSet::new()),
-            session_secrets: Mutex::new(HashMap::new()),
+            session_secrets: Mutex::new(SessionSecretCache::default()),
             next_rpc_id: AtomicU64::new(1),
         })
     }
 
     async fn session_extra_secrets(&self, session_id: &str) -> Vec<Zeroizing<String>> {
-        self.session_secrets
-            .lock()
-            .await
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default()
+        self.session_secrets.lock().await.get(session_id)
     }
 
     fn collect_secrets<'a>(&'a self, extra: &'a [&'a str]) -> Vec<&'a str> {
@@ -518,9 +571,11 @@ impl CodexAdapter {
         }
     }
 
-    async fn read_thread_wire(&self, thread_id: &str) -> Result<CodexThreadWire, RuntimeError> {
-        let owned_extra = self.session_extra_secrets(thread_id).await;
-        let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
+    async fn read_thread_wire(
+        &self,
+        thread_id: &str,
+        extra_secrets: &[&str],
+    ) -> Result<CodexThreadWire, RuntimeError> {
         let val = self
             .rpc_call(
                 "thread/read",
@@ -529,11 +584,11 @@ impl CodexAdapter {
                     "includeTurns": true,
                 }),
                 false,
-                &extra_refs,
+                extra_secrets,
             )
             .await
             .map_err(RpcCallError::into_runtime_error)?;
-        let secrets = self.collect_secrets(&extra_refs);
+        let secrets = self.collect_secrets(extra_secrets);
         parse_thread_envelope(val, &secrets)
     }
 
@@ -551,7 +606,6 @@ impl CodexAdapter {
             .lock()
             .await
             .remove(&handle.session_id);
-        self.session_secrets.lock().await.remove(&handle.session_id);
     }
 
     async fn update_turn_cache_and_map_status(
@@ -559,10 +613,9 @@ impl CodexAdapter {
         handle: &RuntimeSessionHandle,
         thread: &CodexThreadWire,
         detect_heartbeat: bool,
+        extra_secrets: &[&str],
     ) -> RuntimeSessionStatus {
-        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
-        let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
-        let secrets = self.collect_secrets(&extra_refs);
+        let secrets = self.collect_secrets(extra_secrets);
         if let Some(in_progress) = latest_in_progress_turn_id(&thread.turns) {
             self.active_turns
                 .lock()
@@ -726,10 +779,14 @@ impl RuntimeAdapter for CodexAdapter {
             Err(err) => return Err(err.into_runtime_error()),
         };
 
+        let secrets = self.collect_secrets(&extra_secrets);
         let parsed_thread: CodexThreadEnvelope =
             serde_json::from_value(thread_result).map_err(|err| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Codex,
-                message: format!("invalid thread/start response after acceptance: {err}"),
+                message: redact_secrets(
+                    &format!("invalid thread/start response after acceptance: {err}"),
+                    &secrets,
+                ),
             })?;
 
         let thread_id = parsed_thread.thread.id.trim().to_string();
@@ -775,7 +832,10 @@ impl RuntimeAdapter for CodexAdapter {
         let parsed_turn: CodexTurnEnvelope =
             serde_json::from_value(turn_result).map_err(|err| RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Codex,
-                message: format!("invalid turn/start response after acceptance: {err}"),
+                message: redact_secrets(
+                    &format!("invalid turn/start response after acceptance: {err}"),
+                    &secrets,
+                ),
             })?;
         let turn_id = parsed_turn.turn.id.trim().to_string();
         if turn_id.is_empty() {
@@ -790,12 +850,11 @@ impl RuntimeAdapter for CodexAdapter {
             .filter(|s| !s.is_empty())
             .map(|s| Zeroizing::new((*s).to_string()))
             .collect();
-        let secrets = self.collect_secrets(&extra_secrets);
         let initial_status = map_codex_turn_status(&parsed_turn.turn, &secrets);
 
         let handle = RuntimeSessionHandle {
             session_id: thread_id.clone(),
-            execution_id: req.execution_id,
+            execution_id: req.execution_id.clone(),
             ticket_id: req.ticket_id,
             agent_id: req.agent_id,
             host_id: req.host_id,
@@ -804,13 +863,15 @@ impl RuntimeAdapter for CodexAdapter {
             profile: req.profile,
         };
 
+        if !owned_session_secrets.is_empty() {
+            self.session_secrets.lock().await.insert(
+                req.execution_id,
+                thread_id.clone(),
+                owned_session_secrets,
+            );
+        }
+
         if !initial_status.is_terminal() {
-            if !owned_session_secrets.is_empty() {
-                self.session_secrets
-                    .lock()
-                    .await
-                    .insert(thread_id.clone(), owned_session_secrets);
-            }
             self.active_turns
                 .lock()
                 .await
@@ -843,10 +904,12 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
+        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
+        let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
 
-        match self.read_thread_wire(&handle.session_id).await {
+        match self.read_thread_wire(&handle.session_id, &extra_refs).await {
             Ok(thread) => Ok(self
-                .update_turn_cache_and_map_status(handle, &thread, true)
+                .update_turn_cache_and_map_status(handle, &thread, true, &extra_refs)
                 .await),
             Err(RuntimeError::Transport { message, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
@@ -896,7 +959,7 @@ impl RuntimeAdapter for CodexAdapter {
         let turn_id = match cached_turn_id {
             Some(id) => id,
             None => {
-                let thread = match self.read_thread_wire(&handle.session_id).await {
+                let thread = match self.read_thread_wire(&handle.session_id, &extra_refs).await {
                     Ok(t) => t,
                     Err(err) => {
                         return Ok(RuntimeStopVerification::Unknown {
@@ -939,7 +1002,7 @@ impl RuntimeAdapter for CodexAdapter {
         {
             Ok(_) => {}
             Err(RpcCallError::ServerRejected(err)) => {
-                if let Ok(thread) = self.read_thread_wire(&handle.session_id).await
+                if let Ok(thread) = self.read_thread_wire(&handle.session_id, &extra_refs).await
                     && let Some(ver) = verify_thread_already_stopped(&thread, &secrets)
                 {
                     self.clear_thread_caches(handle).await;
@@ -961,7 +1024,8 @@ impl RuntimeAdapter for CodexAdapter {
         //    is terminal.
         let deadline = Instant::now() + self.config.cancel_grace_period;
         loop {
-            let verified_thread = match self.read_thread_wire(&handle.session_id).await {
+            let verified_thread = match self.read_thread_wire(&handle.session_id, &extra_refs).await
+            {
                 Ok(t) => t,
                 Err(err) => {
                     return Ok(RuntimeStopVerification::Unknown {
@@ -1022,7 +1086,7 @@ impl RuntimeAdapter for CodexAdapter {
                 let status_type = thread.status.as_ref().map(|s| s.kind.as_str());
                 if thread.turns.is_empty() && !matches!(status_type, Some("active" | "systemError"))
                 {
-                    match self.read_thread_wire(&handle.session_id).await {
+                    match self.read_thread_wire(&handle.session_id, &extra_refs).await {
                         Ok(full_thread) => thread = full_thread,
                         Err(RuntimeError::Transport { message, .. }) => {
                             return Ok(RuntimeSessionStatus::Disconnected { reason: message });
@@ -1036,7 +1100,7 @@ impl RuntimeAdapter for CodexAdapter {
                     }
                 }
                 Ok(self
-                    .update_turn_cache_and_map_status(handle, &thread, false)
+                    .update_turn_cache_and_map_status(handle, &thread, false, &extra_refs)
                     .await)
             }
             Err(RuntimeError::Transport { message, .. }) => {
@@ -1057,14 +1121,22 @@ impl RuntimeAdapter for CodexAdapter {
         _agent_id: &AgentId,
         _host_id: Option<&HostId>,
     ) {
-        let mut removed_sessions = Vec::new();
+        let mut removed_sessions = HashSet::new();
         self.idempotency.lock().await.retain(|_, handle| {
             let keep = &handle.execution_id != execution_id;
             if !keep {
-                removed_sessions.push(handle.session_id.clone());
+                removed_sessions.insert(handle.session_id.clone());
             }
             keep
         });
+        if let Some(sid) = self
+            .session_secrets
+            .lock()
+            .await
+            .remove_by_execution(execution_id)
+        {
+            removed_sessions.insert(sid);
+        }
         if !removed_sessions.is_empty() {
             let mut turns = self.active_turns.lock().await;
             let mut watermarks = self.progress_watermarks.lock().await;

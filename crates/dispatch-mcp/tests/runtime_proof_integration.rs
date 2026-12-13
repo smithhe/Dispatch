@@ -499,6 +499,7 @@ async fn proof4_three_runtime_isolation_idempotency_reattach_and_antigravity_pro
         cancel_grace_period: Duration::from_millis(150),
         cancel_poll_interval: Duration::from_millis(25),
         state_dir: Some(state_dir.path().to_path_buf()),
+        ..AntigravityAdapterConfig::default()
     })
     .expect("std antigravity adapter");
     let real_req = harness.launch_req(

@@ -764,6 +764,7 @@ async fn antigravity_adapter_enforces_one_run_per_agent_grace_period_force_kill_
             cancel_grace_period: Duration::from_millis(60),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
+            ..AntigravityAdapterConfig::default()
         },
         Arc::clone(&transport) as _,
     )
@@ -1664,6 +1665,7 @@ async fn antigravity_std_process_transport_launches_probes_and_force_kills_real_
         cancel_grace_period: Duration::from_millis(50),
         cancel_poll_interval: Duration::from_millis(25),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     })
     .unwrap();
 
@@ -1910,6 +1912,7 @@ async fn std_process_transport_clears_env_drains_large_output_and_kills_process_
         cancel_grace_period: Duration::from_millis(60),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     })
     .unwrap();
 
@@ -2600,6 +2603,7 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     })
     .unwrap();
 
@@ -2645,6 +2649,7 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
             cancel_grace_period: Duration::from_millis(80),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
+            ..AntigravityAdapterConfig::default()
         },
         transport_before_restart,
     )
@@ -2673,6 +2678,7 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
             cancel_grace_period: Duration::from_millis(80),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
+            ..AntigravityAdapterConfig::default()
         },
         transport_after_restart,
     )
@@ -3767,6 +3773,7 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     }
     .with_state_dir(state_dir.path());
 
@@ -3821,6 +3828,7 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
             cancel_grace_period: Duration::from_millis(80),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
+            ..AntigravityAdapterConfig::default()
         }
         .with_state_dir(blocking_file.path()),
     )
@@ -4432,6 +4440,7 @@ async fn antigravity_post_restart_cancel_escalates_to_force_kill_when_leader_exi
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     }
     .with_state_dir(state_dir.path());
 
@@ -4818,6 +4827,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
                 cancel_grace_period: Duration::from_millis(60),
                 cancel_poll_interval: Duration::from_millis(20),
                 state_dir: None,
+                ..AntigravityAdapterConfig::default()
             }
             .with_state_dir(state_dir.path()),
         )
@@ -4938,6 +4948,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
             cancel_grace_period: Duration::from_millis(60),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
+            ..AntigravityAdapterConfig::default()
         })
         .unwrap(),
     );
@@ -5277,6 +5288,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
         cancel_grace_period: Duration::from_millis(60),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     }
     .with_state_dir(state_dir.path());
 
@@ -5407,6 +5419,7 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
         cancel_grace_period: Duration::from_millis(60),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     }
     .with_state_dir(state_dir.path());
 
@@ -5626,6 +5639,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     }
     .with_state_dir(state_dir.path());
     let fast_transport = Arc::new(
@@ -5719,6 +5733,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
         cancel_grace_period: Duration::from_millis(500),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     }
     .with_state_dir(state_dir.path());
     let trap_transport = Arc::new(
@@ -5852,6 +5867,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
         cancel_grace_period: Duration::from_millis(80),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     }
     .with_state_dir(state_dir.path());
     let fail_transport = Arc::new(
@@ -7051,6 +7067,7 @@ async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_curs
         cancel_grace_period: Duration::from_millis(100),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     })
     .unwrap();
     let receipt = std_agy
@@ -7161,6 +7178,7 @@ async fn council_round6_acp_stdio_mcp_permissions_natural_outcome_codex_async_st
         cancel_grace_period: Duration::from_millis(120),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     })
     .unwrap();
     let agy_req = RuntimeLaunchRequest::new(
@@ -7548,17 +7566,26 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
         log = frames_log.display(),
         marker = eof_marker.display(),
     );
-    let agy_eof_transport =
-        Arc::new(StdAcpProcessTransport::new().with_mcp_bin("/trusted/dispatch-mcp"));
-    let agy_eof = AntigravityAdapter::new(
+    assert!(matches!(
+        AntigravityAdapter::with_std_process(
+            AntigravityAdapterConfig::default().with_mcp_bin("   ")
+        ),
+        Err(RuntimeError::InvalidConfig {
+            field: "antigravity.mcp_bin",
+            ..
+        })
+    ));
+
+    let agy_eof = AntigravityAdapter::with_std_process(
         AntigravityAdapterConfig {
             binary: "/bin/sh".to_string(),
             base_args: vec!["-c".to_string(), eof_script],
             cancel_grace_period: Duration::from_millis(300),
             cancel_poll_interval: Duration::from_millis(20),
             state_dir: None,
-        },
-        agy_eof_transport,
+            ..AntigravityAdapterConfig::default()
+        }
+        .with_mcp_bin("/trusted/dispatch-mcp"),
     )
     .unwrap();
     let mut eof_req = RuntimeLaunchRequest::new(
@@ -7622,6 +7649,7 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
         cancel_grace_period: Duration::from_millis(500),
         cancel_poll_interval: Duration::from_millis(20),
         state_dir: None,
+        ..AntigravityAdapterConfig::default()
     })
     .unwrap();
     let cancel_receipt = agy_cancel
@@ -7719,11 +7747,18 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
                     }
                     let resp = match method {
                         "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-                        "thread/start" => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": { "thread": { "id": "codex-r7-thread", "status": { "type": "idle" }, "turns": [] } }
-                        }),
+                        "thread/start" => match mode.load(Ordering::SeqCst) {
+                            2 => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": format!("bad-thread-payload-{bridge_secret}") }
+                            }),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "codex-r7-thread", "status": { "type": "idle" }, "turns": [] } }
+                            }),
+                        },
                         "turn/start" => json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -7798,7 +7833,8 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
     let idle_poll = codex_r7.poll_status(&c_receipt.handle).await.unwrap();
     assert_eq!(idle_poll, RuntimeSessionStatus::Running);
 
-    // Subsequent `cancel()` error echoing `mcp_bridge.worker_token` MUST be redacted!
+    // Subsequent `cancel()` error echoing `mcp_bridge.worker_token` MUST be redacted, AND repeat
+    // `poll_status()` / `cancel()` calls before `release_reconciled_slot()` MUST stay redacted!
     codex_mode.store(1, Ordering::SeqCst);
     let cancel_redacted = codex_r7.cancel(&c_receipt.handle, "stop").await.unwrap();
     match cancel_redacted {
@@ -7811,6 +7847,61 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
         }
         other => panic!("expected redacted AlreadyTerminal(Failed), got {other:?}"),
     }
+
+    let repeat_poll_redacted = codex_r7.poll_status(&c_receipt.handle).await.unwrap();
+    match repeat_poll_redacted {
+        RuntimeSessionStatus::Failed { reason } => {
+            assert!(!reason.contains(bridge_secret));
+            assert!(reason.contains("[REDACTED]"));
+        }
+        other => panic!("expected redacted Failed on repeat poll_status, got {other:?}"),
+    }
+
+    let repeat_cancel_redacted = codex_r7
+        .cancel(&c_receipt.handle, "repeat stop")
+        .await
+        .unwrap();
+    match repeat_cancel_redacted {
+        RuntimeStopVerification::AlreadyTerminal {
+            outcome: TerminalOutcome::Failed,
+            detail: Some(detail),
+        } => {
+            assert!(!detail.contains(bridge_secret));
+            assert!(detail.contains("[REDACTED]"));
+        }
+        other => {
+            panic!("expected redacted AlreadyTerminal(Failed) on repeat cancel, got {other:?}")
+        }
+    }
+
+    codex_r7
+        .release_reconciled_slot(
+            &c_receipt.handle.execution_id,
+            &c_receipt.handle.agent_id,
+            None,
+        )
+        .await;
+
+    // Malformed `thread/start` payload echoing `mcp_bridge.worker_token` in serde error MUST be redacted!
+    codex_mode.store(2, Ordering::SeqCst);
+    let mut bad_launch_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-r8-codex-bad").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-r8-codex-bad").unwrap(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "Malformed thread/start redaction check",
+    );
+    bad_launch_req.mcp_bridge = Some(McpBridgeConfig::new(
+        "http://127.0.0.1:9002",
+        RuntimeSecret::new(bridge_secret),
+    ));
+    let bad_launch_err = codex_r7.launch(bad_launch_req).await.unwrap_err();
+    let bad_launch_msg = bad_launch_err.to_string();
+    assert!(!bad_launch_msg.contains(bridge_secret));
+    assert!(bad_launch_msg.contains("[REDACTED]"));
 
     // 4) Cursor Cloud: HTTP 409 on `POST /v0/agents/{id}/stop` while agent is `STOPPING` enters
     //    the bounded `cancel_grace_period` polling loop and confirms `ConfirmedStopped` once

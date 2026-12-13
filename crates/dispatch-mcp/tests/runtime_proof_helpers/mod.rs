@@ -419,6 +419,7 @@ impl CrossCrateHarness {
                     cancel_grace_period: Duration::from_millis(50),
                     cancel_poll_interval: Duration::from_millis(10),
                     state_dir: None,
+                    ..AntigravityAdapterConfig::default()
                 },
                 Arc::clone(&agy_transport) as _,
             )

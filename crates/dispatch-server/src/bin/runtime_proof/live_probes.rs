@@ -256,6 +256,7 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
         cancel_grace_period: Duration::from_secs(2),
         cancel_poll_interval: Duration::from_millis(100),
         state_dir: Some(state_guard.path.clone()),
+        ..AntigravityAdapterConfig::default()
     }) {
         Ok(a) => a,
         Err(err) => {
