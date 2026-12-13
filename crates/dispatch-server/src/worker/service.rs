@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -22,7 +23,12 @@ use crate::db::{
 use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest};
 use crate::writing::{
     AttributionContext, AudienceScope, HumanChannel, WritingPipeline, WritingRequest,
+    fit_fallback_within_limit,
 };
+
+/// Tight synchronous wall-clock ceiling applied when refining urgent Decision Inbox escalations
+/// in `WorkerService::ask_question` so card persistence completes well below HTTP client timeouts.
+pub const DEFAULT_DECISION_CARD_WRITING_TIMEOUT: Duration = Duration::from_secs(5);
 
 use super::backend::{ActiveExecutionSnapshot, WorkerBackend, WorkerProgressEntry};
 use super::types::*;
@@ -35,6 +41,7 @@ pub struct WorkerService {
     backend: Arc<dyn WorkerBackend>,
     artifacts: Option<Arc<ArtifactStore>>,
     writing_pipeline: Option<Arc<WritingPipeline>>,
+    writing_timeout: Duration,
 }
 
 impl WorkerService {
@@ -43,6 +50,7 @@ impl WorkerService {
             backend,
             artifacts,
             writing_pipeline: None,
+            writing_timeout: DEFAULT_DECISION_CARD_WRITING_TIMEOUT,
         }
     }
 
@@ -51,6 +59,15 @@ impl WorkerService {
     /// Internal worker progress notes and agent-to-agent consultations remain strictly exempt.
     pub fn with_writing_pipeline(mut self, pipeline: Arc<WritingPipeline>) -> Self {
         self.writing_pipeline = Some(pipeline);
+        self
+    }
+
+    /// Overrides the bounded synchronous timeout budget used for Decision Inbox writing refinement
+    /// (clamped to the pipeline's `total_timeout`).
+    pub fn with_writing_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.writing_timeout = timeout;
+        }
         self
     }
 
@@ -276,7 +293,9 @@ impl WorkerService {
             resolve_execution_id(req.execution_id.as_ref(), active_execution.as_ref())?;
 
         // Human-facing Decision Inbox card escalation: run through the central writing pipeline
-        // when configured, preserving authentic `principal.agent_id` attribution outside the prose.
+        // with a strict `MAX_NOTE_LEN` output ceiling (so oversized rewrites fail open rather than
+        // truncating code blocks/URLs/refs) and a tight synchronous timeout budget well below HTTP
+        // client timeouts so urgent Decision Inbox cards are reliably persisted.
         let final_question = if let Some(ref pipeline) = self.writing_pipeline {
             let writing_req = WritingRequest::new(
                 question_text,
@@ -285,21 +304,17 @@ impl WorkerService {
             .with_attribution(
                 AttributionContext::for_agent(principal.agent_id.clone())
                     .with_ticket(ticket.id.clone()),
-            );
+            )
+            .with_max_output_bytes(MAX_NOTE_LEN)
+            .with_timeout_override(self.writing_timeout);
             let outcome = pipeline.process(writing_req).await;
             let is_fallback = outcome.is_fallback();
             let text = outcome.into_text();
             if text.len() <= MAX_NOTE_LEN {
                 text
             } else if is_fallback {
-                let tag = pipeline.config().fallback_tag.trim();
-                let suffix = format!("\n\n{tag}");
-                if !tag.is_empty() && suffix.len() < MAX_NOTE_LEN {
-                    let prefix = truncate_str(&text, MAX_NOTE_LEN - suffix.len());
-                    format!("{}{suffix}", prefix.trim_end())
-                } else {
-                    truncate_str(&text, MAX_NOTE_LEN)
-                }
+                let tag = pipeline.config().sanitized_fallback_tag();
+                fit_fallback_within_limit(&text, &tag, MAX_NOTE_LEN)
             } else {
                 truncate_str(&text, MAX_NOTE_LEN)
             }

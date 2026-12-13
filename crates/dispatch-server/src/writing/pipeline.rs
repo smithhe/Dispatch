@@ -1,16 +1,18 @@
 //! Central sequential human-facing writing pipeline with pre-harness secret redaction,
-//! structural invariant verification, bounded retries, and fail-open fallback tagging.
+//! structural invariant verification, bounded concurrency and retries, and fail-open fallback
+//! tagging.
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::storage::Redactor;
 
 use super::WritingError;
-use super::config::WritingPipelineConfig;
+use super::config::{DEFAULT_MAX_CONCURRENT_STAGES, WritingPipelineConfig};
 use super::harness::{NoopWritingHarness, StageRefineRequest, WritingHarness};
 use super::policy::{AttributionContext, AudienceScope, StructuralSnapshot, append_fallback_tag};
 use super::stages::{LoadedStage, resolve_stages};
@@ -25,6 +27,13 @@ pub struct WritingRequest {
     pub audience: AudienceScope,
     pub attribution: AttributionContext,
     pub extra_secrets: Vec<Zeroizing<String>>,
+    /// Optional hard output byte ceiling enforced during [`StructuralSnapshot::validate_output`]
+    /// (for example `MAX_NOTE_LEN` on Decision Inbox questions) so oversized rewrites trigger
+    /// fail-open fallback rather than post-validation truncation.
+    pub max_output_bytes: Option<usize>,
+    /// Optional tighter end-to-end wall-clock budget for latency-sensitive synchronous callers
+    /// (clamped to `<= config.total_timeout`).
+    pub timeout_override: Option<Duration>,
 }
 
 impl fmt::Debug for WritingRequest {
@@ -34,6 +43,8 @@ impl fmt::Debug for WritingRequest {
             .field("audience", &self.audience)
             .field("attribution", &self.attribution)
             .field("extra_secrets_count", &self.extra_secrets.len())
+            .field("max_output_bytes", &self.max_output_bytes)
+            .field("timeout_override", &self.timeout_override)
             .finish()
     }
 }
@@ -45,6 +56,8 @@ impl WritingRequest {
             audience,
             attribution: AttributionContext::default(),
             extra_secrets: Vec::new(),
+            max_output_bytes: None,
+            timeout_override: None,
         }
     }
 
@@ -62,6 +75,19 @@ impl WritingRequest {
             .into_iter()
             .map(|s| Zeroizing::new(s.into()))
             .collect();
+        self
+    }
+
+    /// Sets a strict maximum output byte ceiling enforced before accepting any stage rewrite.
+    pub const fn with_max_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_output_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Sets an optional tighter total timeout budget for this request (clamped to the pipeline's
+    /// configured `total_timeout`).
+    pub const fn with_timeout_override(mut self, timeout: Duration) -> Self {
+        self.timeout_override = Some(timeout);
         self
     }
 }
@@ -98,8 +124,8 @@ pub enum PipelineOutcome {
         redaction_count: usize,
         trace: Vec<StageExecutionRecord>,
     },
-    /// Pipeline was disabled, unconfigured, timed out, or a required stage failed after retry;
-    /// returned the last valid redacted text with a visible `fallback_tag`.
+    /// Pipeline was disabled, unconfigured, timed out, saturated, or a required stage failed
+    /// after retry; returned the last valid redacted text with a visible `fallback_tag`.
     FallbackApplied {
         text: String,
         failed_stage: Option<String>,
@@ -147,6 +173,7 @@ pub struct WritingPipeline {
     config: WritingPipelineConfig,
     stages: Arc<Vec<LoadedStage>>,
     harness: Arc<dyn WritingHarness>,
+    concurrency_limiter: Arc<Semaphore>,
     extra_secrets: Vec<Zeroizing<String>>,
     init_error: Option<String>,
 }
@@ -160,6 +187,7 @@ impl fmt::Debug for WritingPipeline {
             .field("per_stage_timeout", &self.config.per_stage_timeout)
             .field("total_timeout", &self.config.total_timeout)
             .field("max_retries", &self.config.max_retries)
+            .field("max_concurrent_stages", &self.config.max_concurrent_stages)
             .field("fallback_tag", &self.config.fallback_tag)
             .field("init_error", &self.init_error)
             .finish()
@@ -179,20 +207,23 @@ impl WritingPipeline {
             &config.allowed_skill_roots,
             config.max_skill_file_bytes,
         )?;
+        let permits = config.max_concurrent_stages.max(1);
         Ok(Self {
             config,
             stages: Arc::new(stages),
             harness,
+            concurrency_limiter: Arc::new(Semaphore::new(permits)),
             extra_secrets: Vec::new(),
             init_error: None,
         })
     }
 
     /// Constructs a [`WritingPipeline`] that never fails construction: if `config` validation or
-    /// skill-file loading fails, the pipeline records the error and fails open with `fallback_tag`
-    /// on every human-facing request while still keeping `AgentOnly` strictly exempt.
+    /// skill-file loading fails, sanitizes `fallback_tag` to a valid non-empty value, records the
+    /// error, and fails open on every human-facing request while keeping `AgentOnly` strictly
+    /// exempt.
     pub fn from_config_fail_open(
-        config: WritingPipelineConfig,
+        mut config: WritingPipelineConfig,
         harness: Arc<dyn WritingHarness>,
     ) -> Self {
         match Self::new(config.clone(), Arc::clone(&harness)) {
@@ -203,10 +234,16 @@ impl WritingPipeline {
                     error = %sanitized,
                     "writing pipeline initialization failed; entering fail-open fallback mode"
                 );
+                config.fallback_tag = config.sanitized_fallback_tag();
+                if config.max_concurrent_stages == 0 {
+                    config.max_concurrent_stages = DEFAULT_MAX_CONCURRENT_STAGES;
+                }
+                let permits = config.max_concurrent_stages;
                 Self {
                     config,
                     stages: Arc::new(Vec::new()),
                     harness,
+                    concurrency_limiter: Arc::new(Semaphore::new(permits)),
                     extra_secrets: Vec::new(),
                     init_error: Some(sanitized),
                 }
@@ -242,7 +279,8 @@ impl WritingPipeline {
     }
 
     /// Processes a writing request according to strict audience routing, secret redaction,
-    /// ordered stage chaining, structural validation, brief retries, and fail-open fallback.
+    /// ordered stage chaining, structural validation, bounded concurrency & retries, and
+    /// fail-open fallback.
     pub async fn process(&self, req: WritingRequest) -> PipelineOutcome {
         // 1. Strict audience boundary: internal/agent-only messages NEVER touch the harness.
         let Some(channel) = req.audience.human_channel() else {
@@ -306,7 +344,20 @@ impl WritingPipeline {
 
         // 4. Capture structural invariants (fenced code blocks, URLs, ticket/PR/IDs, mentions).
         let snapshot = StructuralSnapshot::capture(&safe_original);
-        let deadline = Instant::now() + self.config.total_timeout;
+        let effective_total_timeout = match req.timeout_override {
+            Some(limit) if !limit.is_zero() => self.config.total_timeout.min(limit),
+            _ => self.config.total_timeout,
+        };
+        let Some(deadline) = Instant::now().checked_add(effective_total_timeout) else {
+            return self.fail_open(
+                &safe_original,
+                None,
+                "writing pipeline deadline overflowed monotonic clock".to_string(),
+                Vec::new(),
+                redaction_count,
+                Vec::new(),
+            );
+        };
         let total_stages = self.stages.len();
 
         let mut current_text = safe_original;
@@ -325,14 +376,49 @@ impl WritingPipeline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     last_error = Some(format!(
-                        "total writing pipeline timeout ({:?}) exhausted before stage `{}`",
-                        self.config.total_timeout, stage.name
+                        "total writing pipeline timeout ({effective_total_timeout:?}) exhausted before stage `{}`",
+                        stage.name
                     ));
                     break;
                 }
 
                 attempts += 1;
                 let attempt_timeout = self.config.per_stage_timeout.min(remaining);
+
+                // Gate harness execution behind the bounded concurrency semaphore so concurrent
+                // human-facing requests cannot exhaust blocking threads or subprocesses.
+                let permit =
+                    match tokio::time::timeout(attempt_timeout, self.concurrency_limiter.acquire())
+                        .await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_closed)) => {
+                            last_error = Some(format!(
+                                "writing pipeline concurrency limiter closed before stage `{}`",
+                                stage.name
+                            ));
+                            break;
+                        }
+                        Err(_) => {
+                            last_error = Some(format!(
+                                "writing pipeline concurrency limit ({}) saturated for stage `{}`",
+                                self.config.max_concurrent_stages, stage.name
+                            ));
+                            break;
+                        }
+                    };
+
+                let remaining_after_permit = deadline.saturating_duration_since(Instant::now());
+                if remaining_after_permit.is_zero() {
+                    drop(permit);
+                    last_error = Some(format!(
+                        "total writing pipeline timeout ({effective_total_timeout:?}) exhausted waiting for stage `{}` permit",
+                        stage.name
+                    ));
+                    break;
+                }
+                let exec_timeout = self.config.per_stage_timeout.min(remaining_after_permit);
+
                 let stage_req = StageRefineRequest {
                     stage_name: stage.name.clone(),
                     stage_index,
@@ -341,12 +427,12 @@ impl WritingPipeline {
                     input_text: current_text.clone(),
                     channel,
                     attribution: req.attribution.clone(),
-                    timeout: attempt_timeout,
+                    timeout: exec_timeout,
                 };
 
                 let attempt_result =
-                    tokio::time::timeout(attempt_timeout, self.harness.refine_stage(stage_req))
-                        .await;
+                    tokio::time::timeout(exec_timeout, self.harness.refine_stage(stage_req)).await;
+                drop(permit);
 
                 let (err_msg, retryable) = match attempt_result {
                     Ok(Ok(response)) => {
@@ -359,8 +445,11 @@ impl WritingPipeline {
                                 String::from_utf8_lossy(&out_redaction.redacted_bytes).into_owned()
                             });
 
-                        match snapshot.validate_output(&safe_candidate, self.config.max_input_bytes)
-                        {
+                        match snapshot.validate_output(
+                            &safe_candidate,
+                            self.config.max_input_bytes,
+                            req.max_output_bytes,
+                        ) {
                             Ok(valid) => {
                                 stage_output = Some(valid);
                                 break;
@@ -377,10 +466,7 @@ impl WritingPipeline {
                         (clean, retryable)
                     }
                     Err(_) => (
-                        format!(
-                            "stage `{}` timed out after {:?}",
-                            stage.name, attempt_timeout
-                        ),
+                        format!("stage `{}` timed out after {:?}", stage.name, exec_timeout),
                         true,
                     ),
                 };
@@ -392,7 +478,11 @@ impl WritingPipeline {
                 }
 
                 let remaining_after = deadline.saturating_duration_since(Instant::now());
-                if remaining_after <= self.config.retry_backoff + MIN_RETRY_ATTEMPT_BUDGET {
+                let min_needed = self
+                    .config
+                    .retry_backoff
+                    .saturating_add(MIN_RETRY_ATTEMPT_BUDGET);
+                if remaining_after <= min_needed {
                     break;
                 }
                 if !self.config.retry_backoff.is_zero() {
@@ -499,7 +589,8 @@ impl WritingPipeline {
         redaction_count: usize,
         trace: Vec<StageExecutionRecord>,
     ) -> PipelineOutcome {
-        let (tagged, tag_appended) = append_fallback_tag(safe_text, &self.config.fallback_tag);
+        let safe_tag = self.config.sanitized_fallback_tag();
+        let (tagged, tag_appended) = append_fallback_tag(safe_text, &safe_tag);
         PipelineOutcome::FallbackApplied {
             text: tagged,
             failed_stage,

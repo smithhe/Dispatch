@@ -1,7 +1,7 @@
 //! Audience routing policy, attribution context, structural preservation guards, and fallback
 //! tagging for the central writing pipeline.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use dispatch_core::{AgentId, TicketId};
@@ -142,20 +142,18 @@ static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static ISSUE_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b").expect("valid issue key regex"));
+    LazyLock::new(|| Regex::new(r"[A-Z][A-Z0-9]{1,9}-\d+").expect("valid issue key regex"));
 
 static DISPATCH_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:tkt|crd|qst|cns|exec|goal|agt|org|prj|art)_[A-Za-z0-9_-]{4,}\b")
+    Regex::new(r"(?:tkt|crd|qst|cns|exec|goal|agt|org|prj|art)_[A-Za-z0-9_-]{4,}")
         .expect("valid dispatch id regex")
 });
 
-static HASH_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s(\[])(#[1-9]\d{0,7})\b").expect("valid PR/issue hash regex")
-});
+static HASH_REF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#[1-9]\d{0,7}").expect("valid PR/issue hash regex"));
 
 static MENTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s(\[,:])(@[A-Za-z0-9][A-Za-z0-9._-]{0,63})\b")
-        .expect("valid mention handle regex")
+    Regex::new(r"@[A-Za-z0-9][A-Za-z0-9._-]{0,63}").expect("valid mention handle regex")
 });
 
 const REFUSAL_PATTERNS: &[&str] = &[
@@ -183,38 +181,7 @@ impl StructuralSnapshot {
             *fenced_code_blocks.entry(block).or_insert(0) += 1;
         }
 
-        let mut urls = Vec::new();
-        for m in URL_RE.find_iter(&prose_only) {
-            let cleaned = trim_trailing_url_punctuation(m.as_str());
-            if !cleaned.is_empty() && !urls.iter().any(|u| u == cleaned) {
-                urls.push(cleaned.to_string());
-            }
-        }
-
-        // Remove URL substrings before scanning for issue keys / hash refs so URL fragments
-        // (`#section`, `/ABC-123`) are checked via exact URL preservation rather than duplicated.
-        let mut prose_without_urls = prose_only.clone();
-        for url in &urls {
-            prose_without_urls = prose_without_urls.replace(url, " ");
-        }
-
-        let mut references = Vec::new();
-        for m in ISSUE_KEY_RE.find_iter(&prose_without_urls) {
-            push_unique(&mut references, m.as_str());
-        }
-        for m in DISPATCH_ID_RE.find_iter(&prose_without_urls) {
-            push_unique(&mut references, m.as_str());
-        }
-        for cap in HASH_REF_RE.captures_iter(&prose_without_urls) {
-            if let Some(token) = cap.get(1) {
-                push_unique(&mut references, token.as_str());
-            }
-        }
-        for cap in MENTION_RE.captures_iter(&prose_without_urls) {
-            if let Some(token) = cap.get(1) {
-                push_unique(&mut references, token.as_str());
-            }
-        }
+        let (urls, references) = extract_urls_and_references(&prose_only);
 
         Self {
             input_bytes: input.len(),
@@ -225,11 +192,13 @@ impl StructuralSnapshot {
         }
     }
 
-    /// Validates a stage's refined output against the captured invariants.
+    /// Validates a stage's refined output against the captured invariants and optional caller
+    /// byte ceiling (`max_output_bytes_override`).
     pub fn validate_output(
         &self,
         raw_output: &str,
         max_input_bytes: usize,
+        max_output_bytes_override: Option<usize>,
     ) -> Result<String, OutputValidationError> {
         let trimmed = raw_output.trim();
         if trimmed.is_empty() {
@@ -243,7 +212,8 @@ impl StructuralSnapshot {
             return Err(OutputValidationError::CorruptedControlChars);
         }
 
-        let max_bytes = max_safe_output_bytes(self.input_bytes, max_input_bytes);
+        let max_bytes =
+            max_safe_output_bytes(self.input_bytes, max_input_bytes, max_output_bytes_override);
         if trimmed.len() > max_bytes {
             return Err(OutputValidationError::ExcessiveBloat {
                 actual_bytes: trimmed.len(),
@@ -255,8 +225,8 @@ impl StructuralSnapshot {
             return Err(OutputValidationError::RefusalDetected);
         }
 
+        let (out_blocks, out_prose) = extract_fenced_code_blocks(trimmed);
         if !self.fenced_code_blocks.is_empty() {
-            let (out_blocks, _) = extract_fenced_code_blocks(trimmed);
             let mut out_counts: BTreeMap<String, usize> = BTreeMap::new();
             for block in out_blocks {
                 *out_counts.entry(block).or_insert(0) += 1;
@@ -269,17 +239,22 @@ impl StructuralSnapshot {
             }
         }
 
-        for url in &self.urls {
-            if !trimmed.contains(url.as_str()) {
-                return Err(OutputValidationError::UrlMissing { url: url.clone() });
+        if !self.urls.is_empty() || !self.references.is_empty() {
+            let (out_urls, out_refs) = extract_urls_and_references(&out_prose);
+            let out_url_set: BTreeSet<&str> = out_urls.iter().map(String::as_str).collect();
+            for url in &self.urls {
+                if !out_url_set.contains(url.as_str()) {
+                    return Err(OutputValidationError::UrlMissing { url: url.clone() });
+                }
             }
-        }
 
-        for reference in &self.references {
-            if !contains_reference_token(trimmed, reference) {
-                return Err(OutputValidationError::ReferenceMissing {
-                    reference: reference.clone(),
-                });
+            let out_ref_set: BTreeSet<&str> = out_refs.iter().map(String::as_str).collect();
+            for reference in &self.references {
+                if !out_ref_set.contains(reference.as_str()) {
+                    return Err(OutputValidationError::ReferenceMissing {
+                        reference: reference.clone(),
+                    });
+                }
             }
         }
 
@@ -309,6 +284,40 @@ pub fn append_fallback_tag(text: &str, tag: &str) -> (String, bool) {
     (format!("{trimmed_text}\n\n{trimmed_tag}"), true)
 }
 
+/// Fits a fail-open fallback message within `max_bytes` while keeping `tag` visible and never
+/// duplicating it if the truncated prefix already contains `tag`.
+pub fn fit_fallback_within_limit(text: &str, tag: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+
+    let trimmed_tag = tag.trim();
+    let suffix_len = trimmed_tag.len().saturating_add(2); // "\n\n" + tag
+    if trimmed_tag.is_empty() || suffix_len >= max_bytes {
+        return truncate_utf8_prefix(text, max_bytes).to_string();
+    }
+
+    let body = text
+        .trim_end()
+        .strip_suffix(trimmed_tag)
+        .map(str::trim_end)
+        .unwrap_or_else(|| text.trim_end());
+    let prefix = truncate_utf8_prefix(body, max_bytes - suffix_len).trim_end();
+    let (fitted, _) = append_fallback_tag(prefix, trimmed_tag);
+    fitted
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn has_fallback_tag(text: &str, tag: &str) -> bool {
     if text == tag || text.ends_with(tag) {
         return true;
@@ -316,12 +325,20 @@ fn has_fallback_tag(text: &str, tag: &str) -> bool {
     text.lines().any(|line| line.trim() == tag)
 }
 
-fn max_safe_output_bytes(input_bytes: usize, max_input_bytes: usize) -> usize {
+fn max_safe_output_bytes(
+    input_bytes: usize,
+    max_input_bytes: usize,
+    max_output_bytes_override: Option<usize>,
+) -> usize {
     let scaled = input_bytes
         .saturating_mul(3)
         .max(input_bytes.saturating_add(2048));
     let absolute_cap = max_input_bytes.saturating_mul(2).max(4096);
-    scaled.min(absolute_cap)
+    let default_cap = scaled.min(absolute_cap);
+    match max_output_bytes_override {
+        Some(limit) if limit > 0 => default_cap.min(limit),
+        _ => default_cap,
+    }
 }
 
 fn contains_refusal_phrase(text: &str) -> bool {
@@ -332,6 +349,91 @@ fn contains_refusal_phrase(text: &str) -> bool {
 fn push_unique(vec: &mut Vec<String>, item: &str) {
     if !vec.iter().any(|existing| existing == item) {
         vec.push(item.to_string());
+    }
+}
+
+/// Shared exact-token extractor for URLs and references used identically during capture and
+/// validation so substring/suffix mutations (`example.com.evil.test`, `/pull/889`, `ENG-42-old`,
+/// `@ops-lead`) can never pass as the original token.
+fn extract_urls_and_references(prose_only: &str) -> (Vec<String>, Vec<String>) {
+    let mut urls = Vec::new();
+    let mut prose_without_urls = String::with_capacity(prose_only.len());
+    let mut last_idx = 0usize;
+
+    for m in URL_RE.find_iter(prose_only) {
+        let raw = m.as_str();
+        let cleaned = trim_trailing_url_punctuation(raw);
+        let clean_end = m.start() + cleaned.len();
+        prose_without_urls.push_str(&prose_only[last_idx..m.start()]);
+        prose_without_urls.push(' ');
+        if !cleaned.is_empty() {
+            push_unique(&mut urls, cleaned);
+        }
+        last_idx = clean_end;
+    }
+    prose_without_urls.push_str(&prose_only[last_idx..]);
+
+    let mut references = Vec::new();
+    for m in ISSUE_KEY_RE.find_iter(&prose_without_urls) {
+        if has_strict_token_boundaries(&prose_without_urls, m.start(), m.end(), false) {
+            push_unique(&mut references, m.as_str());
+        }
+    }
+    for m in DISPATCH_ID_RE.find_iter(&prose_without_urls) {
+        let trimmed = m.as_str().trim_end_matches('-');
+        let end = m.start() + trimmed.len();
+        if !trimmed.is_empty()
+            && has_strict_token_boundaries(&prose_without_urls, m.start(), end, false)
+        {
+            push_unique(&mut references, trimmed);
+        }
+    }
+    for m in HASH_REF_RE.find_iter(&prose_without_urls) {
+        if has_strict_token_boundaries(&prose_without_urls, m.start(), m.end(), false) {
+            push_unique(&mut references, m.as_str());
+        }
+    }
+    for m in MENTION_RE.find_iter(&prose_without_urls) {
+        let trimmed = m.as_str().trim_end_matches('.');
+        let end = m.start() + trimmed.len();
+        if trimmed.len() > 1
+            && has_strict_token_boundaries(&prose_without_urls, m.start(), end, true)
+        {
+            push_unique(&mut references, trimmed);
+        }
+    }
+
+    (urls, references)
+}
+
+/// Checks strict left/right token boundaries so prefixes/suffixes joined by alphanumeric, `_`,
+/// `-`, or identifier-continuing `.` characters (e.g. `ENG-42-old`, `ENG-42.v2`, `@ops-lead`,
+/// `user@example.com`) never falsely match a shorter token.
+fn has_strict_token_boundaries(
+    text: &str,
+    start: usize,
+    end: usize,
+    reject_leading_dot_and_email: bool,
+) -> bool {
+    let before_ok = match text[..start].chars().next_back() {
+        None => true,
+        Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') => false,
+        Some(c) if reject_leading_dot_and_email && matches!(c, '.' | '+' | '@') => false,
+        Some(_) => true,
+    };
+    if !before_ok {
+        return false;
+    }
+
+    let after = &text[end..];
+    let mut chars = after.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') => false,
+        Some('.') => !chars
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric() || matches!(next, '_' | '-')),
+        Some(_) => true,
     }
 }
 
@@ -361,27 +463,6 @@ fn trim_trailing_url_punctuation(raw: &str) -> &str {
         break;
     }
     url
-}
-
-fn contains_reference_token(haystack: &str, token: &str) -> bool {
-    let mut search_from = 0;
-    while let Some(rel_idx) = haystack[search_from..].find(token) {
-        let start = search_from + rel_idx;
-        let end = start + token.len();
-        let before_ok = haystack[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-        let after_ok = haystack[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-        if before_ok && after_ok {
-            return true;
-        }
-        search_from = end;
-    }
-    false
 }
 
 /// Extracts all CommonMark-style fenced code blocks (```` ``` ```` or `~~~`, fence length >= 3)
@@ -472,50 +553,79 @@ mod tests {
     }
 
     #[test]
-    fn structural_snapshot_enforces_code_blocks_urls_and_refs() {
-        let input = "Hey @ops-lead, please check ENG-42 and PR #19 for tkt_abc12345 at https://example.com/pr/19.\n\n```rust\nlet x = 42;\n```\n";
+    fn structural_snapshot_enforces_exact_code_blocks_urls_and_refs() {
+        let input = "Hey @ops, please check ENG-42 and PR #19 for tkt_abc12345 at https://example.com/pr/19.\n\n```rust\nlet x = 42;\n```\n";
         let snap = StructuralSnapshot::capture(input);
 
-        // Valid rewrite preserving all invariants.
-        let valid = "Please review ENG-42 and PR #19 for tkt_abc12345 (@ops-lead): https://example.com/pr/19\n\n```rust\nlet x = 42;\n```";
-        assert!(snap.validate_output(valid, 32 * 1024).is_ok());
+        // Valid rewrite preserving all exact invariants.
+        let valid = "Please review ENG-42. Also PR #19 for tkt_abc12345 (@ops): https://example.com/pr/19\n\n```rust\nlet x = 42;\n```";
+        assert!(snap.validate_output(valid, 32 * 1024, None).is_ok());
 
-        // Mangled code block rejected.
-        let bad_code = "Please review ENG-42 and PR #19 for tkt_abc12345 (@ops-lead): https://example.com/pr/19\n\n```rust\nlet x = 99;\n```";
-        assert_eq!(
-            snap.validate_output(bad_code, 32 * 1024),
-            Err(OutputValidationError::CodeBlockMangled)
-        );
-
-        // Dropped URL rejected.
-        let bad_url = "Please review ENG-42 and PR #19 for tkt_abc12345 (@ops-lead).\n\n```rust\nlet x = 42;\n```";
+        // Caller max_output_bytes ceiling rejects oversized rewrites cleanly.
         assert!(matches!(
-            snap.validate_output(bad_url, 32 * 1024),
+            snap.validate_output(valid, 32 * 1024, Some(40)),
+            Err(OutputValidationError::ExcessiveBloat { max_bytes: 40, .. })
+        ));
+
+        // Mutated URL suffix (`example.com/pr/199` or host `.evil.test`) MUST be rejected!
+        let mutated_url_num =
+            valid.replace("https://example.com/pr/19", "https://example.com/pr/199");
+        assert!(matches!(
+            snap.validate_output(&mutated_url_num, 32 * 1024, None),
             Err(OutputValidationError::UrlMissing { .. })
         ));
 
-        // Dropped ticket reference rejected.
-        let bad_ref = "Please review PR #19 for tkt_abc12345 (@ops-lead): https://example.com/pr/19\n\n```rust\nlet x = 42;\n```";
+        let host_snap = StructuralSnapshot::capture("Check https://example.com today.");
         assert!(matches!(
-            snap.validate_output(bad_ref, 32 * 1024),
+            host_snap.validate_output(
+                "Check https://example.com.evil.test today.",
+                32 * 1024,
+                None
+            ),
+            Err(OutputValidationError::UrlMissing { .. })
+        ));
+
+        // Mutated reference suffixes (`ENG-42-old`, `@ops-lead`, `#190`) MUST be rejected!
+        let mutated_issue = valid.replace("ENG-42.", "ENG-42-old.");
+        assert!(matches!(
+            snap.validate_output(&mutated_issue, 32 * 1024, None),
             Err(OutputValidationError::ReferenceMissing { .. })
         ));
 
+        let mutated_mention = valid.replace("@ops", "@ops-lead");
+        assert!(matches!(
+            snap.validate_output(&mutated_mention, 32 * 1024, None),
+            Err(OutputValidationError::ReferenceMissing { .. })
+        ));
+
+        let mutated_pr = valid.replace("#19", "#190");
+        assert!(matches!(
+            snap.validate_output(&mutated_pr, 32 * 1024, None),
+            Err(OutputValidationError::ReferenceMissing { .. })
+        ));
+
+        // Mangled code block rejected.
+        let bad_code = valid.replace("let x = 42;", "let x = 99;");
+        assert_eq!(
+            snap.validate_output(&bad_code, 32 * 1024, None),
+            Err(OutputValidationError::CodeBlockMangled)
+        );
+
         // Refusal rejected.
         assert_eq!(
-            snap.validate_output("I'm sorry, I can't assist with that.", 32 * 1024),
+            snap.validate_output("I'm sorry, I can't assist with that.", 32 * 1024, None),
             Err(OutputValidationError::RefusalDetected)
         );
 
         // Empty rejected.
         assert_eq!(
-            snap.validate_output("   \n ", 32 * 1024),
+            snap.validate_output("   \n ", 32 * 1024, None),
             Err(OutputValidationError::Empty)
         );
     }
 
     #[test]
-    fn fallback_tag_never_double_appends() {
+    fn fallback_tag_never_double_appends_and_fits_byte_limit() {
         let (tagged, appended) = append_fallback_tag("Need a quick decision.", "[unrefined]");
         assert!(appended);
         assert_eq!(tagged, "Need a quick decision.\n\n[unrefined]");
@@ -523,5 +633,18 @@ mod tests {
         let (second, second_appended) = append_fallback_tag(&tagged, "[unrefined]");
         assert!(!second_appended);
         assert_eq!(second, tagged);
+
+        // Fitting an oversized fallback text preserves the tag once within limit.
+        let long = format!("{}\n\n[unrefined]", "a".repeat(200));
+        let fitted = fit_fallback_within_limit(&long, "[unrefined]", 64);
+        assert!(fitted.len() <= 64);
+        assert!(fitted.ends_with("[unrefined]"));
+        assert_eq!(fitted.matches("[unrefined]").count(), 1);
+
+        // If the prefix already contained `[unrefined]` on its own line, do NOT duplicate it.
+        let already_tagged_mid = format!("Line one\n[unrefined]\n{}", "b".repeat(200));
+        let fitted_mid = fit_fallback_within_limit(&already_tagged_mid, "[unrefined]", 64);
+        assert!(fitted_mid.len() <= 64);
+        assert_eq!(fitted_mid.matches("[unrefined]").count(), 1);
     }
 }

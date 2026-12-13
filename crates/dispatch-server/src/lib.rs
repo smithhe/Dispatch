@@ -14,6 +14,7 @@ pub mod storage;
 pub mod worker;
 pub mod writing;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -35,7 +36,7 @@ use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 use crate::owner::{InMemoryOwnerBackend, OwnerBackend, OwnerService, PostgresOwnerBackend};
 use crate::storage::ArtifactStore;
 use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
-use crate::writing::WritingPipeline;
+use crate::writing::{AcpWritingHarness, WritingPipeline, WritingPipelineConfig};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -44,6 +45,57 @@ pub struct AppState {
     pub db: Option<Repositories>,
     pub worker: WorkerService,
     pub owner: OwnerService,
+    pub writing_pipeline: Option<Arc<WritingPipeline>>,
+}
+
+/// Builds an optional shared [`WritingPipeline`] from environment key/value pairs using fail-open
+/// initialization whenever `DISPATCH_WRITING_ENABLED` is enabled.
+///
+/// Returns `None` when the writing pipeline is not enabled in the environment so default local
+/// deployments and tests incur zero overhead.
+pub fn init_writing_pipeline_from_map(
+    env: &HashMap<String, String>,
+) -> Option<Arc<WritingPipeline>> {
+    match WritingPipelineConfig::from_map(env) {
+        Ok(cfg) if cfg.enabled => {
+            let harness = Arc::new(AcpWritingHarness::new(cfg.acp.clone()));
+            Some(Arc::new(WritingPipeline::from_config_fail_open(
+                cfg, harness,
+            )))
+        }
+        Ok(_) => None,
+        Err(err) => {
+            let enabled_requested = env
+                .get("DISPATCH_WRITING_ENABLED")
+                .map(|raw| {
+                    matches!(
+                        raw.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
+            tracing::warn!(
+                error = %err,
+                enabled_requested,
+                "failed to load DISPATCH_WRITING_* configuration"
+            );
+            if enabled_requested {
+                let mut fallback_cfg = WritingPipelineConfig::default();
+                if let Some(raw_tag) = env.get("DISPATCH_WRITING_FALLBACK_TAG") {
+                    fallback_cfg.fallback_tag = raw_tag.clone();
+                }
+                fallback_cfg.fallback_tag = fallback_cfg.sanitized_fallback_tag();
+                Some(Arc::new(WritingPipeline::unconfigured(fallback_cfg)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn init_writing_pipeline_from_env() -> Option<Arc<WritingPipeline>> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    init_writing_pipeline_from_map(&env)
 }
 
 fn init_artifact_store(config: &ServerConfig) -> Option<Arc<ArtifactStore>> {
@@ -65,7 +117,11 @@ impl AppState {
         let config = Arc::new(config);
         let auth = AuthService::in_memory(Arc::clone(&config));
         let artifacts = init_artifact_store(&config);
-        let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
+        let writing_pipeline = init_writing_pipeline_from_env();
+        let mut worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
+        if let Some(ref pipeline) = writing_pipeline {
+            worker = worker.with_writing_pipeline(Arc::clone(pipeline));
+        }
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         Self {
             config,
@@ -73,12 +129,17 @@ impl AppState {
             db: None,
             worker,
             owner,
+            writing_pipeline,
         }
     }
 
     pub fn with_auth(config: Arc<ServerConfig>, auth: AuthService) -> Self {
         let artifacts = init_artifact_store(&config);
-        let worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
+        let writing_pipeline = init_writing_pipeline_from_env();
+        let mut worker = WorkerService::new(Arc::new(InMemoryWorkerBackend::new()), artifacts);
+        if let Some(ref pipeline) = writing_pipeline {
+            worker = worker.with_writing_pipeline(Arc::clone(pipeline));
+        }
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         Self {
             config,
@@ -86,12 +147,13 @@ impl AppState {
             db: None,
             worker,
             owner,
+            writing_pipeline,
         }
     }
 
     /// Constructs [`AppState`] backed by a PostgreSQL [`sqlx::PgPool`], wiring
     /// [`PostgresSessionStore`], [`PostgresWorkerTokenStore`], [`PostgresWorkerBackend`],
-    /// and [`PostgresOwnerBackend`].
+    /// [`PostgresOwnerBackend`], and any environment-configured [`WritingPipeline`].
     pub fn with_postgres(config: Arc<ServerConfig>, pool: sqlx::PgPool) -> Self {
         let repos = Repositories::new(pool.clone());
         let auth = AuthService::new(
@@ -102,10 +164,14 @@ impl AppState {
             system_clock(),
         );
         let artifacts = init_artifact_store(&config);
-        let worker = WorkerService::new(
+        let writing_pipeline = init_writing_pipeline_from_env();
+        let mut worker = WorkerService::new(
             Arc::new(PostgresWorkerBackend::new(repos.clone())),
             artifacts,
         );
+        if let Some(ref pipeline) = writing_pipeline {
+            worker = worker.with_writing_pipeline(Arc::clone(pipeline));
+        }
         let owner = OwnerService::new(
             Arc::new(PostgresOwnerBackend::new(repos.clone())),
             Arc::clone(&config),
@@ -116,6 +182,7 @@ impl AppState {
             db: Some(repos),
             worker,
             owner,
+            writing_pipeline,
         }
     }
 
@@ -123,7 +190,7 @@ impl AppState {
     /// writing pipeline.
     pub fn with_worker_backend(mut self, backend: Arc<dyn WorkerBackend>) -> Self {
         let artifacts = self.worker.artifacts().cloned();
-        let writing = self.worker.writing_pipeline().cloned();
+        let writing = self.writing_pipeline.clone();
         let mut worker = WorkerService::new(backend, artifacts);
         if let Some(pipeline) = writing {
             worker = worker.with_writing_pipeline(pipeline);
@@ -142,7 +209,7 @@ impl AppState {
     /// writing pipeline.
     pub fn with_artifact_store(mut self, artifacts: Arc<ArtifactStore>) -> Self {
         let backend = Arc::clone(self.worker.backend());
-        let writing = self.worker.writing_pipeline().cloned();
+        let writing = self.writing_pipeline.clone();
         let mut worker = WorkerService::new(backend, Some(artifacts));
         if let Some(pipeline) = writing {
             worker = worker.with_writing_pipeline(pipeline);
@@ -152,9 +219,10 @@ impl AppState {
     }
 
     /// Attaches an optional central human-facing [`WritingPipeline`] for Decision Inbox cards
-    /// created by worker question escalations.
+    /// created by worker question escalations and shared server services.
     pub fn with_writing_pipeline(mut self, pipeline: Arc<WritingPipeline>) -> Self {
-        self.worker = self.worker.with_writing_pipeline(pipeline);
+        self.worker = self.worker.with_writing_pipeline(Arc::clone(&pipeline));
+        self.writing_pipeline = Some(pipeline);
         self
     }
 }

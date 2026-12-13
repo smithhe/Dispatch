@@ -63,9 +63,11 @@ use thiserror::Error;
 
 pub use config::{
     AcpHarnessConfig, DEFAULT_ACP_ARGS, DEFAULT_ACP_BINARY, DEFAULT_ACP_CANCEL_GRACE,
-    DEFAULT_ACP_HANDSHAKE_TIMEOUT, DEFAULT_FALLBACK_TAG, DEFAULT_MAX_INPUT_BYTES,
-    DEFAULT_MAX_RETRIES, DEFAULT_MAX_SKILL_FILE_BYTES, DEFAULT_PER_STAGE_TIMEOUT,
-    DEFAULT_RETRY_BACKOFF, DEFAULT_STAGE_NAMES, DEFAULT_TOTAL_TIMEOUT, WritingPipelineConfig,
+    DEFAULT_ACP_HANDSHAKE_TIMEOUT, DEFAULT_FALLBACK_TAG, DEFAULT_MAX_CONCURRENT_STAGES,
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_RETRIES, DEFAULT_MAX_SKILL_FILE_BYTES,
+    DEFAULT_PER_STAGE_TIMEOUT, DEFAULT_RETRY_BACKOFF, DEFAULT_STAGE_NAMES, DEFAULT_TOTAL_TIMEOUT,
+    MAX_ACP_CANCEL_GRACE, MAX_ACP_HANDSHAKE_TIMEOUT, MAX_PER_STAGE_TIMEOUT, MAX_RETRY_BACKOFF,
+    MAX_TOTAL_TIMEOUT, WritingPipelineConfig,
 };
 pub use harness::{
     AcpWritingHarness, MockWritingHarness, NoopWritingHarness, StageRefineRequest,
@@ -76,7 +78,7 @@ pub use pipeline::{
 };
 pub use policy::{
     AttributionContext, AudienceScope, HumanChannel, OutputValidationError, StructuralSnapshot,
-    append_fallback_tag,
+    append_fallback_tag, fit_fallback_within_limit,
 };
 pub use stages::{
     LoadedStage, StageOrigin, StageSource, WritingStage, default_stage_chain_from_skill_dirs,
@@ -94,4 +96,7 @@ pub enum WritingError {
 
     #[error("skill file `{path}` rejected: {reason}")]
     SkillFileRejected { path: String, reason: String },
+
+    #[error("skill file `{path}` was not found")]
+    SkillFileNotFound { path: String },
 }

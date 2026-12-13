@@ -3,14 +3,16 @@
 //! Operators configure an ordered chain of [`WritingStage`] entries (for example
 //! `unslop -> unbot -> owner-voice`) pointing at local Markdown `SKILL.md` files or inline
 //! instructions. Skill file loading enforces strict filesystem hygiene:
-//! - rejects symlinks (including symlinked parent components escaping configured allowed roots),
+//! - requires explicit non-empty `allowed_roots` confining every `StageSource::SkillFile`,
+//! - normalizes paths consistently against matched roots and walks every relative component
+//!   failing closed on any symlink or metadata error,
 //! - rejects non-regular files (directories, FIFOs, sockets, devices),
 //! - enforces a hard byte ceiling (`max_skill_file_bytes`) before reading into memory, and
 //! - validates UTF-8 and non-empty instructional content.
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -217,6 +219,10 @@ pub fn default_stage_chain_from_skill_dirs(
 }
 
 /// Resolves and loads every configured [`WritingStage`] in exact order.
+///
+/// When an optional stage (`stage.required == false`) points to an absent skill file inside an
+/// allowed root (`WritingError::SkillFileNotFound`), it is logged and omitted cleanly. Security
+/// violations (symlinks, traversal, root escapes, oversized/non-regular files) always fail closed.
 pub fn resolve_stages(
     stages: &[WritingStage],
     allowed_roots: &[PathBuf],
@@ -235,8 +241,23 @@ pub fn resolve_stages(
             });
         }
 
-        let loaded_stage = load_stage_instructions(stage, allowed_roots, max_skill_file_bytes)?;
-        loaded.push(loaded_stage);
+        match load_stage_instructions(stage, allowed_roots, max_skill_file_bytes) {
+            Ok(loaded_stage) => loaded.push(loaded_stage),
+            Err(WritingError::SkillFileNotFound { path }) if !stage.required => {
+                tracing::warn!(
+                    stage = %normalized_name,
+                    path = %path,
+                    "optional writing stage skill file not found; skipping stage"
+                );
+            }
+            Err(WritingError::SkillFileNotFound { path }) => {
+                return Err(WritingError::StageLoad {
+                    stage: normalized_name,
+                    reason: format!("skill file `{path}` was not found"),
+                });
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     Ok(loaded)
@@ -253,13 +274,16 @@ pub fn load_stage_instructions(
 
     match &stage.source {
         StageSource::SkillFile { path } => {
-            let instructions =
-                load_skill_file(path, allowed_roots, max_skill_file_bytes).map_err(|err| {
-                    WritingError::StageLoad {
+            let instructions = match load_skill_file(path, allowed_roots, max_skill_file_bytes) {
+                Ok(text) => text,
+                Err(err @ WritingError::SkillFileNotFound { .. }) => return Err(err),
+                Err(err) => {
+                    return Err(WritingError::StageLoad {
                         stage: name.clone(),
                         reason: err.to_string(),
-                    }
-                })?;
+                    });
+                }
+            };
             Ok(LoadedStage {
                 name,
                 instructions,
@@ -291,12 +315,15 @@ pub fn load_stage_instructions(
 /// Safely loads a Markdown `SKILL.md` file from disk.
 ///
 /// Safety checks performed before reading:
-/// 1. Rejects relative parent-directory traversal (`..`) when `allowed_roots` is empty, and
-///    always verifies root confinement against canonicalized `allowed_roots` when non-empty.
-/// 2. Uses `std::fs::symlink_metadata` to reject symlinks and non-regular files (directories,
-///    FIFOs, devices, sockets).
-/// 3. Reads at most `max_bytes + 1` bytes using `Read::take` to prevent unbounded heap allocation.
-/// 4. Strips optional YAML frontmatter (`---\n...\n---`) while preserving the Markdown body.
+/// 1. Requires a non-empty `allowed_roots` allowlist confining all skill files.
+/// 2. Rejects any `..` traversal components and normalizes relative/`./` paths consistently.
+/// 3. Verifies the path matches an allowed root and walks **every** relative path component under
+///    that root using `std::fs::symlink_metadata`, failing closed on any symlink or I/O error
+///    (returning [`WritingError::SkillFileNotFound`] only if the target file itself is absent
+///    inside a verified, symlink-free root directory).
+/// 4. Rejects non-regular files (directories, FIFOs, devices, sockets) and enforces a hard byte
+///    ceiling (`max_bytes`) via `Read::take`.
+/// 5. Strips optional YAML frontmatter (`---\n...\n---`) while preserving the Markdown body.
 pub fn load_skill_file(
     path: &Path,
     allowed_roots: &[PathBuf],
@@ -310,27 +337,96 @@ pub fn load_skill_file(
         });
     }
 
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
+    if allowed_roots.is_empty() {
         return Err(WritingError::SkillFileRejected {
             path: display_path,
-            reason: "skill file path must not contain `..` traversal components".to_string(),
+            reason: "allowed_skill_roots must be non-empty when loading skill files".to_string(),
         });
     }
 
-    let meta = std::fs::symlink_metadata(path).map_err(|err| WritingError::SkillFileRejected {
+    let normalized_path = normalize_lexical_absolute(path, &display_path)?;
+
+    // Match against a configured allowed root and verify NO path component beneath the root is a
+    // symlink (failing closed on lexical mismatch or metadata errors).
+    let mut matched_root: Option<(PathBuf, PathBuf)> = None;
+    for root in allowed_roots {
+        let Ok(normalized_root) = normalize_lexical_absolute(root, &root.display().to_string())
+        else {
+            continue;
+        };
+        let Ok(canonical_root) = std::fs::canonicalize(&normalized_root) else {
+            continue;
+        };
+
+        if let Ok(rel) = normalized_path.strip_prefix(&normalized_root) {
+            matched_root = Some((canonical_root, rel.to_path_buf()));
+            break;
+        }
+        if let Ok(rel) = normalized_path.strip_prefix(&canonical_root) {
+            matched_root = Some((canonical_root, rel.to_path_buf()));
+            break;
+        }
+    }
+
+    let Some((canonical_root, relative_path)) = matched_root else {
+        return Err(WritingError::SkillFileRejected {
+            path: display_path,
+            reason: "skill file resides outside configured allowed_skill_roots".to_string(),
+        });
+    };
+
+    if relative_path.as_os_str().is_empty() {
+        return Err(WritingError::SkillFileRejected {
+            path: display_path,
+            reason: "skill file path must refer to a regular file, not a root directory"
+                .to_string(),
+        });
+    }
+
+    // Walk every component beneath `canonical_root`, rejecting any symlink or unreadable parent
+    // fail-closed, and distinguishing a missing final leaf (`SkillFileNotFound`) cleanly.
+    let components: Vec<_> = relative_path.components().collect();
+    let mut cursor = canonical_root.clone();
+    let mut leaf_meta = None;
+
+    for (idx, comp) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        cursor.push(comp);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(WritingError::SkillFileRejected {
+                        path: display_path,
+                        reason: "symlinks are not permitted for skill files or parent directories"
+                            .to_string(),
+                    });
+                }
+                if is_last {
+                    leaf_meta = Some(meta);
+                } else if !meta.file_type().is_dir() {
+                    return Err(WritingError::SkillFileRejected {
+                        path: display_path,
+                        reason: "skill file parent component is not a directory".to_string(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(WritingError::SkillFileNotFound { path: display_path });
+            }
+            Err(err) => {
+                return Err(WritingError::SkillFileRejected {
+                    path: display_path,
+                    reason: format!("unable to inspect skill path component metadata: {err}"),
+                });
+            }
+        }
+    }
+
+    let meta = leaf_meta.ok_or_else(|| WritingError::SkillFileRejected {
         path: display_path.clone(),
-        reason: format!("unable to inspect skill file metadata: {err}"),
+        reason: "skill file path did not resolve to a file".to_string(),
     })?;
 
-    if meta.file_type().is_symlink() {
-        return Err(WritingError::SkillFileRejected {
-            path: display_path,
-            reason: "symlinks are not permitted for skill files".to_string(),
-        });
-    }
     if !meta.file_type().is_file() {
         return Err(WritingError::SkillFileRejected {
             path: display_path,
@@ -339,48 +435,16 @@ pub fn load_skill_file(
     }
 
     let canonical_file =
-        std::fs::canonicalize(path).map_err(|err| WritingError::SkillFileRejected {
+        std::fs::canonicalize(&cursor).map_err(|err| WritingError::SkillFileRejected {
             path: display_path.clone(),
             reason: format!("unable to canonicalize skill file path: {err}"),
         })?;
-
-    if !allowed_roots.is_empty() {
-        let mut inside_root = false;
-        for root in allowed_roots {
-            if let Ok(canonical_root) = std::fs::canonicalize(root)
-                && canonical_file.starts_with(&canonical_root)
-            {
-                // Verify no symlinked directory components exist between the allowed root and file.
-                if let Ok(relative) = path.strip_prefix(root) {
-                    let mut cursor = root.to_path_buf();
-                    let mut saw_symlink = false;
-                    for comp in relative.components() {
-                        cursor.push(comp);
-                        if let Ok(comp_meta) = std::fs::symlink_metadata(&cursor)
-                            && comp_meta.file_type().is_symlink()
-                        {
-                            saw_symlink = true;
-                            break;
-                        }
-                    }
-                    if saw_symlink {
-                        return Err(WritingError::SkillFileRejected {
-                            path: display_path,
-                            reason: "skill file path traverses a symlink inside an allowed root"
-                                .to_string(),
-                        });
-                    }
-                }
-                inside_root = true;
-                break;
-            }
-        }
-        if !inside_root {
-            return Err(WritingError::SkillFileRejected {
-                path: display_path,
-                reason: "skill file resides outside configured allowed_skill_roots".to_string(),
-            });
-        }
+    if !canonical_file.starts_with(&canonical_root) || canonical_file != cursor {
+        return Err(WritingError::SkillFileRejected {
+            path: display_path,
+            reason: "skill file canonical path escaped allowed root or traversed a symlink"
+                .to_string(),
+        });
     }
 
     if meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
@@ -442,6 +506,47 @@ pub fn load_skill_file(
     Ok(instructions.to_string())
 }
 
+/// Converts `path` into an absolute lexically normalized path (`./` removed) while rejecting any
+/// `..` parent traversal component fail-closed.
+fn normalize_lexical_absolute(path: &Path, display_path: &str) -> Result<PathBuf, WritingError> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(WritingError::SkillFileRejected {
+            path: display_path.to_string(),
+            reason: "skill file path must not contain `..` traversal components".to_string(),
+        });
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| WritingError::SkillFileRejected {
+                path: display_path.to_string(),
+                reason: format!("failed resolving relative skill path: {err}"),
+            })?
+            .join(path)
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(WritingError::SkillFileRejected {
+                    path: display_path.to_string(),
+                    reason: "skill file path must not contain `..` traversal components"
+                        .to_string(),
+                });
+            }
+            other => clean.push(other),
+        }
+    }
+    Ok(clean)
+}
+
 /// Strips optional leading YAML frontmatter (`---\n...\n---`) from a standard `SKILL.md` file
 /// and returns the trimmed Markdown instructional body.
 fn extract_skill_markdown_body(raw: &str) -> &str {
@@ -494,7 +599,14 @@ mod tests {
         )
         .expect("write skill");
 
-        let loaded = load_skill_file(&valid_skill, &[root.path().to_path_buf()], 1024)
+        // Empty allowed_roots MUST fail closed.
+        let empty_roots_err =
+            load_skill_file(&valid_skill, &[], 1024).expect_err("reject empty allowed_skill_roots");
+        assert!(empty_roots_err.to_string().contains("non-empty"));
+
+        // Valid load with `./` normalization inside allowed root.
+        let dot_path = root.path().join(".").join("unslop").join("SKILL.md");
+        let loaded = load_skill_file(&dot_path, &[root.path().to_path_buf()], 1024)
             .expect("load valid skill");
         assert_eq!(loaded, "Cut filler words and keep facts.");
 
@@ -515,7 +627,16 @@ mod tests {
             .expect_err("reject directory");
         assert!(dir_err.to_string().contains("regular file"));
 
-        // Symlink rejected on Unix.
+        // Missing file inside valid root returns SkillFileNotFound so optional stages can skip it.
+        let missing = root.path().join("owner-voice").join("SKILL.md");
+        let missing_err = load_skill_file(&missing, &[root.path().to_path_buf()], 1024)
+            .expect_err("missing file");
+        assert!(matches!(
+            missing_err,
+            WritingError::SkillFileNotFound { .. }
+        ));
+
+        // Symlinked file and symlinked parent directory rejected on Unix even with `./` mismatch.
         #[cfg(unix)]
         {
             let link_path = root.path().join("link.md");
@@ -523,6 +644,45 @@ mod tests {
             let link_err = load_skill_file(&link_path, &[root.path().to_path_buf()], 1024)
                 .expect_err("reject symlink");
             assert!(link_err.to_string().contains("symlink"));
+
+            let dir_link = root.path().join("alias");
+            std::os::unix::fs::symlink(valid_skill.parent().unwrap(), &dir_link)
+                .expect("create dir symlink");
+            let nested_via_link = root.path().join(".").join("alias").join("SKILL.md");
+            let nested_err = load_skill_file(&nested_via_link, &[root.path().to_path_buf()], 1024)
+                .expect_err("reject parent symlink");
+            assert!(nested_err.to_string().contains("symlink"));
         }
+    }
+
+    #[test]
+    fn resolve_stages_skips_missing_optional_skill_file_but_rejects_security_violations() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+
+        let unslop = root.path().join("unslop").join("SKILL.md");
+        std::fs::create_dir_all(unslop.parent().unwrap()).expect("mkdir");
+        std::fs::write(&unslop, "Cut filler.").expect("write unslop");
+
+        let missing_optional = root.path().join("owner-voice").join("SKILL.md");
+        let stages = vec![
+            WritingStage::from_skill_file("unslop", &unslop),
+            WritingStage::from_skill_file("owner-voice", &missing_optional).with_required(false),
+        ];
+
+        let resolved =
+            resolve_stages(&stages, &[root.path().to_path_buf()], 1024).expect("skip missing");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "unslop");
+
+        // Optional stage outside allowed root MUST still fail closed!
+        let outside_optional = outside.path().join("bad.md");
+        let bad_stages = vec![
+            WritingStage::from_skill_file("unslop", &unslop),
+            WritingStage::from_skill_file("owner-voice", &outside_optional).with_required(false),
+        ];
+        let err = resolve_stages(&bad_stages, &[root.path().to_path_buf()], 1024)
+            .expect_err("must reject optional stage outside allowed root");
+        assert!(err.to_string().contains("outside configured"));
     }
 }

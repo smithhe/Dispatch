@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::WritingError;
 use super::stages::{
-    DEFAULT_GENERIC_STAGE_NAMES, WritingStage, default_stage_chain_from_skill_dirs,
+    DEFAULT_GENERIC_STAGE_NAMES, StageSource, WritingStage, default_stage_chain_from_skill_dirs,
 };
 
 /// Default generic stage names when skill search directories are provided without an explicit
@@ -26,6 +26,8 @@ pub const DEFAULT_MAX_RETRIES: usize = 1;
 pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(150);
 /// Default maximum input payload size accepted for writing refinement (32 KiB).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 32 * 1024;
+/// Default maximum concurrent writing stage executions across the pipeline.
+pub const DEFAULT_MAX_CONCURRENT_STAGES: usize = 4;
 /// Default visible marker appended when the pipeline fails open.
 pub const DEFAULT_FALLBACK_TAG: &str = "[unrefined]";
 /// Default local ACP binary for [`super::AcpWritingHarness`].
@@ -37,17 +39,39 @@ pub const DEFAULT_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default grace window after sending ACP `session/cancel` before process-group termination.
 pub const DEFAULT_ACP_CANCEL_GRACE: Duration = Duration::from_millis(200);
 
+/// Upper ceiling for `per_stage_timeout` (2 minutes).
+pub const MAX_PER_STAGE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper ceiling for `total_timeout` (5 minutes).
+pub const MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Upper ceiling for `retry_backoff` (10 seconds).
+pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+/// Upper ceiling for ACP `handshake_timeout` (30 seconds).
+pub const MAX_ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper ceiling for ACP `cancel_grace` (5 seconds).
+pub const MAX_ACP_CANCEL_GRACE: Duration = Duration::from_secs(5);
+
 /// Hard upper ceiling on configured `max_retries` so misconfiguration cannot stall escalations.
 const MAX_ALLOWED_RETRIES: usize = 5;
 /// Hard upper ceiling on `max_input_bytes` (256 KiB).
 const MAX_ALLOWED_INPUT_BYTES: usize = 256 * 1024;
+/// Hard upper ceiling on `max_concurrent_stages`.
+const MAX_ALLOWED_CONCURRENT_STAGES: usize = 64;
 
 /// Configuration for the local ACP stdio writing harness (`agy acp --stdio`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHarnessConfig {
     pub binary: String,
     pub args: Vec<String>,
+    /// Optional explicit working directory. When `None` (the recommended default), each stage runs
+    /// inside a fresh, empty `0700` temporary directory that is deleted on teardown — never the
+    /// server's own working directory.
     pub working_directory: Option<PathBuf>,
+    /// When `false` (default), `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, and `TMPDIR` are
+    /// pointed at isolated `0700` subdirectories inside the ephemeral sandbox temp dir rather than
+    /// inherited from the host user. Set `true` only if the configured ACP binary requires reading
+    /// local user auth config under `HOME`/`XDG_*`.
+    #[serde(default)]
+    pub inherit_user_home: bool,
     /// Additional non-secret environment variable names explicitly permitted past `env_clear()`.
     /// Secret-looking keys (`*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASSWORD*`, etc.) are always blocked.
     pub extra_env_allowlist: Vec<String>,
@@ -61,6 +85,7 @@ impl Default for AcpHarnessConfig {
             binary: DEFAULT_ACP_BINARY.to_string(),
             args: DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
             working_directory: None,
+            inherit_user_home: false,
             extra_env_allowlist: Vec::new(),
             handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
             cancel_grace: DEFAULT_ACP_CANCEL_GRACE,
@@ -76,10 +101,22 @@ impl AcpHarnessConfig {
                 reason: "ACP binary must not be empty".to_string(),
             });
         }
-        if self.handshake_timeout.is_zero() {
+        if self.handshake_timeout.is_zero() || self.handshake_timeout > MAX_ACP_HANDSHAKE_TIMEOUT {
             return Err(WritingError::InvalidConfig {
                 field: "acp.handshake_timeout",
-                reason: "ACP handshake_timeout must be greater than zero".to_string(),
+                reason: format!(
+                    "ACP handshake_timeout must be between 1ms and {:?}",
+                    MAX_ACP_HANDSHAKE_TIMEOUT
+                ),
+            });
+        }
+        if self.cancel_grace > MAX_ACP_CANCEL_GRACE {
+            return Err(WritingError::InvalidConfig {
+                field: "acp.cancel_grace",
+                reason: format!(
+                    "ACP cancel_grace must not exceed {:?}",
+                    MAX_ACP_CANCEL_GRACE
+                ),
             });
         }
         Ok(())
@@ -94,7 +131,8 @@ pub struct WritingPipelineConfig {
     pub enabled: bool,
     /// Ordered writing stages executed sequentially (`stage_1 -> stage_2 -> ...`).
     pub stages: Vec<WritingStage>,
-    /// Optional allowlist of root directories confining `StageSource::SkillFile` paths.
+    /// Allowlist of root directories confining `StageSource::SkillFile` paths. Required whenever
+    /// any stage loads a skill file from disk.
     pub allowed_skill_roots: Vec<PathBuf>,
     /// Maximum byte size allowed when reading a `SKILL.md` file from disk.
     pub max_skill_file_bytes: usize,
@@ -108,10 +146,17 @@ pub struct WritingPipelineConfig {
     pub retry_backoff: Duration,
     /// Maximum UTF-8 byte length of human-facing prose accepted by the pipeline.
     pub max_input_bytes: usize,
+    /// Maximum concurrent harness stage executions permitted simultaneously.
+    #[serde(default = "default_max_concurrent_stages")]
+    pub max_concurrent_stages: usize,
     /// Visible marker appended when the pipeline fails open (for example `"[unrefined]"`).
     pub fallback_tag: String,
     /// Subprocess settings for [`super::AcpWritingHarness`].
     pub acp: AcpHarnessConfig,
+}
+
+const fn default_max_concurrent_stages() -> usize {
+    DEFAULT_MAX_CONCURRENT_STAGES
 }
 
 impl Default for WritingPipelineConfig {
@@ -126,6 +171,7 @@ impl Default for WritingPipelineConfig {
             max_retries: DEFAULT_MAX_RETRIES,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_concurrent_stages: DEFAULT_MAX_CONCURRENT_STAGES,
             fallback_tag: DEFAULT_FALLBACK_TAG.to_string(),
             acp: AcpHarnessConfig::default(),
         }
@@ -167,10 +213,12 @@ impl WritingPipelineConfig {
     /// - `DISPATCH_WRITING_MAX_RETRIES`
     /// - `DISPATCH_WRITING_RETRY_BACKOFF_MS`
     /// - `DISPATCH_WRITING_MAX_INPUT_BYTES`
+    /// - `DISPATCH_WRITING_MAX_CONCURRENT_STAGES`
     /// - `DISPATCH_WRITING_FALLBACK_TAG`
     /// - `DISPATCH_WRITING_ACP_BIN`
     /// - `DISPATCH_WRITING_ACP_ARGS` (comma-separated)
     /// - `DISPATCH_WRITING_ACP_CWD`
+    /// - `DISPATCH_WRITING_ACP_INHERIT_HOME` (`true`/`false`, default `false`)
     /// - `DISPATCH_WRITING_ACP_HANDSHAKE_TIMEOUT_MS`
     /// - `DISPATCH_WRITING_ACP_CANCEL_GRACE_MS`
     pub fn from_map(env: &HashMap<String, String>) -> Result<Self, WritingError> {
@@ -230,6 +278,9 @@ impl WritingPipelineConfig {
         if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_MAX_INPUT_BYTES") {
             cfg.max_input_bytes = parse_usize("DISPATCH_WRITING_MAX_INPUT_BYTES", raw)?;
         }
+        if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_MAX_CONCURRENT_STAGES") {
+            cfg.max_concurrent_stages = parse_usize("DISPATCH_WRITING_MAX_CONCURRENT_STAGES", raw)?;
+        }
         if let Some(raw) = env.get("DISPATCH_WRITING_FALLBACK_TAG") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -250,6 +301,9 @@ impl WritingPipelineConfig {
         if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_CWD") {
             cfg.acp.working_directory = Some(PathBuf::from(raw));
         }
+        if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_INHERIT_HOME") {
+            cfg.acp.inherit_user_home = parse_bool("DISPATCH_WRITING_ACP_INHERIT_HOME", raw)?;
+        }
         if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_HANDSHAKE_TIMEOUT_MS") {
             cfg.acp.handshake_timeout =
                 Duration::from_millis(parse_u64("DISPATCH_WRITING_ACP_HANDSHAKE_TIMEOUT_MS", raw)?);
@@ -263,7 +317,8 @@ impl WritingPipelineConfig {
         Ok(cfg)
     }
 
-    /// Validates all numeric bounds, timeouts, fallback tag, ACP config, and stage metadata.
+    /// Validates all numeric bounds, timeouts, fallback tag, ACP config, root confinement, and
+    /// stage metadata.
     pub fn validate(&self) -> Result<(), WritingError> {
         if self.max_skill_file_bytes == 0 {
             return Err(WritingError::InvalidConfig {
@@ -271,16 +326,22 @@ impl WritingPipelineConfig {
                 reason: "must be greater than zero".to_string(),
             });
         }
-        if self.per_stage_timeout.is_zero() {
+        if self.per_stage_timeout.is_zero() || self.per_stage_timeout > MAX_PER_STAGE_TIMEOUT {
             return Err(WritingError::InvalidConfig {
                 field: "per_stage_timeout",
-                reason: "must be greater than zero".to_string(),
+                reason: format!("must be between 1ms and {:?}", MAX_PER_STAGE_TIMEOUT),
             });
         }
-        if self.total_timeout.is_zero() {
+        if self.total_timeout.is_zero() || self.total_timeout > MAX_TOTAL_TIMEOUT {
             return Err(WritingError::InvalidConfig {
                 field: "total_timeout",
-                reason: "must be greater than zero".to_string(),
+                reason: format!("must be between 1ms and {:?}", MAX_TOTAL_TIMEOUT),
+            });
+        }
+        if self.retry_backoff > MAX_RETRY_BACKOFF {
+            return Err(WritingError::InvalidConfig {
+                field: "retry_backoff",
+                reason: format!("must not exceed {:?}", MAX_RETRY_BACKOFF),
             });
         }
         if self.max_retries > MAX_ALLOWED_RETRIES {
@@ -295,24 +356,53 @@ impl WritingPipelineConfig {
                 reason: format!("must be between 1 and {MAX_ALLOWED_INPUT_BYTES} bytes"),
             });
         }
-        if self.fallback_tag.trim().is_empty() {
+        if self.max_concurrent_stages == 0
+            || self.max_concurrent_stages > MAX_ALLOWED_CONCURRENT_STAGES
+        {
             return Err(WritingError::InvalidConfig {
-                field: "fallback_tag",
-                reason: "fallback_tag must not be empty".to_string(),
+                field: "max_concurrent_stages",
+                reason: format!("must be between 1 and {MAX_ALLOWED_CONCURRENT_STAGES}"),
             });
         }
-        if self.fallback_tag.len() > 128 || self.fallback_tag.chars().any(char::is_control) {
+        if !is_valid_fallback_tag(&self.fallback_tag) {
             return Err(WritingError::InvalidConfig {
                 field: "fallback_tag",
-                reason: "fallback_tag must be <= 128 chars with no control characters".to_string(),
+                reason: "fallback_tag must be 1..=128 chars with no control characters".to_string(),
             });
         }
         self.acp.validate()?;
+        let has_skill_file = self
+            .stages
+            .iter()
+            .any(|s| matches!(s.source, StageSource::SkillFile { .. }));
+        if has_skill_file && self.allowed_skill_roots.is_empty() {
+            return Err(WritingError::InvalidConfig {
+                field: "allowed_skill_roots",
+                reason: "allowed_skill_roots must be non-empty when any stage loads a skill file"
+                    .to_string(),
+            });
+        }
         for stage in &self.stages {
             stage.validate_metadata()?;
         }
         Ok(())
     }
+
+    /// Returns a sanitized copy of `fallback_tag`, falling back to [`DEFAULT_FALLBACK_TAG`] if the
+    /// configured value is empty, oversized, or contains control characters.
+    pub fn sanitized_fallback_tag(&self) -> String {
+        let trimmed = self.fallback_tag.trim();
+        if is_valid_fallback_tag(trimmed) {
+            trimmed.to_string()
+        } else {
+            DEFAULT_FALLBACK_TAG.to_string()
+        }
+    }
+}
+
+pub(crate) fn is_valid_fallback_tag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_control)
 }
 
 fn non_empty_env<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
@@ -435,6 +525,7 @@ mod tests {
         );
         env.insert("DISPATCH_WRITING_TOTAL_TIMEOUT_MS".into(), "12000".into());
         env.insert("DISPATCH_WRITING_MAX_RETRIES".into(), "2".into());
+        env.insert("DISPATCH_WRITING_MAX_CONCURRENT_STAGES".into(), "3".into());
         env.insert(
             "DISPATCH_WRITING_FALLBACK_TAG".into(),
             "_[bypassed]_".into(),
@@ -452,8 +543,10 @@ mod tests {
         assert_eq!(cfg.per_stage_timeout, Duration::from_secs(5));
         assert_eq!(cfg.total_timeout, Duration::from_secs(12));
         assert_eq!(cfg.max_retries, 2);
+        assert_eq!(cfg.max_concurrent_stages, 3);
         assert_eq!(cfg.fallback_tag, "_[bypassed]_");
         assert_eq!(cfg.allowed_skill_roots, vec![dir.path().to_path_buf()]);
+        assert!(!cfg.acp.inherit_user_home);
     }
 
     #[test]
@@ -477,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_retries_and_empty_timeout() {
+    fn rejects_invalid_retries_extreme_timeouts_and_unconfined_skill_files() {
         let cfg = WritingPipelineConfig {
             max_retries: 10,
             ..WritingPipelineConfig::default()
@@ -489,5 +582,24 @@ mod tests {
             ..WritingPipelineConfig::default()
         };
         assert!(cfg2.validate().is_err());
+
+        let cfg3 = WritingPipelineConfig {
+            total_timeout: Duration::from_secs(u64::MAX / 2),
+            ..WritingPipelineConfig::default()
+        };
+        assert!(cfg3.validate().is_err());
+
+        let cfg4 = WritingPipelineConfig {
+            retry_backoff: Duration::from_secs(60),
+            ..WritingPipelineConfig::default()
+        };
+        assert!(cfg4.validate().is_err());
+
+        let cfg5 = WritingPipelineConfig {
+            stages: vec![WritingStage::from_skill_file("unslop", "/tmp/unslop.md")],
+            allowed_skill_roots: vec![],
+            ..WritingPipelineConfig::default()
+        };
+        assert!(cfg5.validate().is_err());
     }
 }
