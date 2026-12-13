@@ -20,9 +20,9 @@ use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
 use url::{Host, Url};
 
 pub use antigravity::{
-    AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig, ForceKillResult,
-    GracefulCancelResult, MockAcpProcessTransport, MockProcessBehavior, ProcessLaunchSpec,
-    ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
+    AcpPermissionPolicy, AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig,
+    ForceKillResult, GracefulCancelResult, MockAcpProcessTransport, MockProcessBehavior,
+    ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
 pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig};

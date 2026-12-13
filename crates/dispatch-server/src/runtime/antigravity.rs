@@ -15,9 +15,9 @@ use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
 use tokio::sync::Mutex;
 
 pub use super::antigravity_transport::{
-    AcpProcessTransport, ForceKillResult, GracefulCancelResult, MockAcpProcessTransport,
-    MockProcessBehavior, ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt,
-    StdAcpProcessTransport,
+    AcpPermissionPolicy, AcpProcessTransport, ForceKillResult, GracefulCancelResult,
+    MockAcpProcessTransport, MockProcessBehavior, ProcessLaunchSpec, ProcessProbeState,
+    ProcessSpawnReceipt, StdAcpProcessTransport,
 };
 use super::types::{
     CheckpointAck, RuntimeError, RuntimeLaunchReceipt, RuntimeLaunchRequest, RuntimeSessionHandle,

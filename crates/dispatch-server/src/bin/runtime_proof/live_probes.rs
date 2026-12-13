@@ -13,8 +13,8 @@ use dispatch_core::{
 use dispatch_server::auth::crypto::generate_public_id;
 use dispatch_server::runtime::{
     AntigravityAdapter, AntigravityAdapterConfig, CodexAdapter, CodexAdapterConfig,
-    CursorCloudAdapter, CursorCloudAdapterConfig, McpBridgeConfig, RuntimeAdapter,
-    RuntimeLaunchRequest, RuntimeSecret, RuntimeSessionStatus, RuntimeStopVerification,
+    CursorCloudAdapter, CursorCloudAdapterConfig, RuntimeAdapter, RuntimeLaunchRequest,
+    RuntimeSecret, RuntimeSessionStatus, RuntimeStopVerification,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -838,6 +838,9 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
     };
 
     let suffix = generate_public_id("cur_", 6).unwrap_or_else(|_| "cur_probe".to_string());
+    // Cursor Cloud `/v0/agents` does not accept per-launch MCP bridge credentials on the wire;
+    // VM-side MCP wiring is provisioned via Cursor Cloud environment secrets and
+    // `scripts/cursor-tailnet-bootstrap.sh` / `.cursor/environment.json`.
     let mut req = RuntimeLaunchRequest::new(
         ExecutionId::new(format!("exec_{suffix}")).expect("exec"),
         OrgId::new("org_probe").expect("org"),
@@ -847,35 +850,32 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         None,
         RuntimeKind::CursorCloud,
         cli.prompt.clone().unwrap_or_else(|| {
-            "Call dispatch_status over the configured Dispatch MCP bridge and report readiness."
+            "Verify repository checkout readiness and report current environment status."
                 .to_string()
         }),
-    )
-    .with_mcp_bridge(McpBridgeConfig::new(
-        &dispatch_url,
-        RuntimeSecret::new(worker_token.as_str()),
-    ));
+    );
     req.repository = Some(repository.clone());
     req.branch = cli.branch.clone();
 
-    // 2. Launch Cursor Cloud task with MCP bridge config.
+    // 2. Launch Cursor Cloud agent via `/v0/agents`.
     let t = Instant::now();
     let receipt = match adapter.launch(req).await {
         Ok(r) => {
             if is_healthy_session_status(&r.initial_status) {
                 steps.push(step_ok(
-                    "cursor_launch_with_mcp_bridge",
+                    "cursor_launch_agent",
                     t,
                     Some(json!({
-                        "task_id": r.handle.session_id,
+                        "agent_id": r.handle.session_id,
                         "repository": repository,
                         "dispatch_url": dispatch_url,
                         "initial_status": r.initial_status,
+                        "mcp_provisioning": "vm_environment_secrets_and_bootstrap",
                     })),
                 ));
             } else {
                 steps.push(step_err(
-                    "cursor_launch_with_mcp_bridge",
+                    "cursor_launch_agent",
                     t,
                     redact_all_secrets(
                         &format!(
@@ -890,7 +890,7 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
         }
         Err(err) => {
             steps.push(step_err(
-                "cursor_launch_with_mcp_bridge",
+                "cursor_launch_agent",
                 t,
                 redact_all_secrets(&err.to_string(), &secrets),
             ));

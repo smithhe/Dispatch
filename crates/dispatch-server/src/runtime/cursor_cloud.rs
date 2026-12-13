@@ -6,8 +6,12 @@
 //! - Disables HTTP redirects (`Policy::none()`) and enforces bounded response reading.
 //! - Marks `Authorization: Bearer <api_key>` sensitive and redacts secrets across `Debug` and
 //!   all error paths.
-//! - Fails closed to `Unknown` on stop unless a terminal Cursor status is positively verified,
-//!   and never auto-deletes agents on stop so run logs remain auditable.
+//! - Rejects per-launch `mcp_bridge` payloads explicitly (`InvalidRequest`) rather than silently
+//!   dropping credentials, since Cursor Cloud `/v0/agents` provisions VM-side MCP via environment
+//!   secrets + `.cursor/environment.json` + `scripts/cursor-tailnet-bootstrap.sh`.
+//! - Verifies async stops via bounded `GET /v0/agents/{id}` polling (checking already-terminal
+//!   state on 4xx stop rejections), fails closed to `Unknown` when unconfirmed, and never
+//!   auto-deletes agents on stop so run logs remain auditable.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,6 +24,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use url::Url;
 
 use super::types::{
@@ -46,6 +51,10 @@ pub struct CursorCloudAdapterConfig {
     pub api_key: RuntimeSecret,
     /// Per-request HTTP timeout.
     pub request_timeout: Duration,
+    /// Bounded grace window spent polling `GET /v0/agents/{id}` after an async stop request.
+    pub cancel_grace_period: Duration,
+    /// Delay between `GET /v0/agents/{id}` polls during `cancel_grace_period`.
+    pub cancel_poll_interval: Duration,
     /// Maximum allowed HTTP response body size in bytes.
     pub max_response_bytes: usize,
     /// User-Agent header sent on outbound requests.
@@ -61,6 +70,8 @@ impl CursorCloudAdapterConfig {
             api_base_url: api_base_url.into(),
             api_key,
             request_timeout: Duration::from_secs(20),
+            cancel_grace_period: Duration::from_secs(5),
+            cancel_poll_interval: Duration::from_millis(200),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             user_agent: DEFAULT_RUNTIME_USER_AGENT.to_string(),
             private_network_hint: None,
@@ -71,6 +82,12 @@ impl CursorCloudAdapterConfig {
     pub fn validate(&self) -> Result<Url, RuntimeError> {
         let parsed = validate_http_endpoint_url("cursor_cloud.api_base_url", &self.api_base_url)?;
         self.api_key.validate_header_safe("cursor_cloud.api_key")?;
+        if self.cancel_poll_interval.is_zero() {
+            return Err(RuntimeError::InvalidConfig {
+                field: "cursor_cloud.cancel_poll_interval",
+                reason: "duration must be strictly greater than zero".to_string(),
+            });
+        }
         validate_max_response_bytes("cursor_cloud.max_response_bytes", self.max_response_bytes)?;
         Ok(parsed)
     }
@@ -82,6 +99,8 @@ impl fmt::Debug for CursorCloudAdapterConfig {
             .field("api_base_url", &self.api_base_url)
             .field("api_key", &"[REDACTED]")
             .field("request_timeout", &self.request_timeout)
+            .field("cancel_grace_period", &self.cancel_grace_period)
+            .field("cancel_poll_interval", &self.cancel_poll_interval)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("user_agent", &self.user_agent)
             .field("private_network_hint", &self.private_network_hint)
@@ -232,6 +251,12 @@ impl RuntimeAdapter for CursorCloudAdapter {
     ) -> Result<RuntimeLaunchReceipt, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::CursorCloud, req.runtime_kind)?;
         req.validate()?;
+
+        if req.mcp_bridge.is_some() {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "cursor_cloud /v0/agents does not support per-launch mcp_bridge injection; provision VM-side MCP credentials via Cursor Cloud environment secrets and scripts/cursor-tailnet-bootstrap.sh".to_string(),
+            });
+        }
 
         let repository = req
             .repository
@@ -445,10 +470,28 @@ impl RuntimeAdapter for CursorCloudAdapter {
         };
 
         if !response.status().is_success() {
-            let code = response.status().as_u16();
+            let status_code = response.status();
             let snippet = read_redacted_error_snippet(&mut response, &secrets).await;
+            // If Cursor rejects `/stop` with a 4xx (e.g. 400/409/422 because the agent already
+            // finished or stopped right before the request arrived), inspect `GET /v0/agents/{id}`
+            // so natural `AlreadyTerminal` / `ConfirmedStopped` outcomes are preserved honestly.
+            if status_code.is_client_error()
+                && let Ok(current) = self.fetch_agent_status(handle).await
+                && let Some(ver) = status_to_stop_verification(&current)
+            {
+                if ver.is_confirmed_stopped() {
+                    self.idempotency
+                        .lock()
+                        .await
+                        .remove(&handle.idempotency_key);
+                }
+                return Ok(ver);
+            }
             return Ok(RuntimeStopVerification::Unknown {
-                reason: format!("cursor cloud stop returned HTTP {code}: {snippet}"),
+                reason: format!(
+                    "cursor cloud stop returned HTTP {}: {snippet}",
+                    status_code.as_u16()
+                ),
             });
         }
 
@@ -484,31 +527,47 @@ impl RuntimeAdapter for CursorCloudAdapter {
             return Ok(ver);
         }
 
-        // Otherwise follow up with `GET /v0/agents/{id}` to positively verify termination before
-        // releasing any locks. Never auto-delete the agent so run logs stay auditable.
-        match self.fetch_agent_status(handle).await {
-            Ok(status) => {
-                if let Some(ver) = status_to_stop_verification(&status) {
-                    if ver.is_confirmed_stopped() {
-                        self.idempotency
-                            .lock()
-                            .await
-                            .remove(&handle.idempotency_key);
+        // Otherwise poll `GET /v0/agents/{id}` in a bounded grace loop to positively verify async
+        // termination before releasing any locks. Never auto-delete the agent so run logs stay
+        // auditable.
+        let deadline = Instant::now() + self.config.cancel_grace_period;
+        loop {
+            match self.fetch_agent_status(handle).await {
+                Ok(status) => {
+                    if let Some(ver) = status_to_stop_verification(&status) {
+                        if ver.is_confirmed_stopped() {
+                            self.idempotency
+                                .lock()
+                                .await
+                                .remove(&handle.idempotency_key);
+                        }
+                        return Ok(ver);
                     }
-                    Ok(ver)
-                } else {
-                    Ok(RuntimeStopVerification::Unknown {
+                    if !matches!(status, RuntimeSessionStatus::Running) {
+                        return Ok(RuntimeStopVerification::Unknown {
+                            reason: format!(
+                                "cursor cloud agent status after stop was not terminal: {status:?}"
+                            ),
+                        });
+                    }
+                }
+                Err(err) => {
+                    return Ok(RuntimeStopVerification::Unknown {
                         reason: format!(
-                            "cursor cloud agent status after stop was not terminal: {status:?}"
+                            "failed verifying cursor cloud stop via GET /v0/agents/{{id}}: {err}"
                         ),
-                    })
+                    });
                 }
             }
-            Err(err) => Ok(RuntimeStopVerification::Unknown {
-                reason: format!(
-                    "failed verifying cursor cloud stop via GET /v0/agents/{{id}}: {err}"
-                ),
-            }),
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(RuntimeStopVerification::Unknown {
+                    reason: "cursor cloud agent still active after stop grace period".to_string(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(self.config.cancel_poll_interval)).await;
         }
     }
 
@@ -551,13 +610,18 @@ struct CursorAgentResponse {
     error: Option<Value>,
 }
 
+fn non_empty_trimmed(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn extract_cursor_error(err: &Option<Value>, fallback: &str, secrets: &[&str]) -> String {
     let raw = match err {
         Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
         Some(Value::Object(map)) => map
             .get("message")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| fallback.to_string()),
         _ => fallback.to_string(),
@@ -573,23 +637,21 @@ fn parse_cursor_agent_status(wire: &CursorAgentResponse, secrets: &[&str]) -> Ru
     };
     let normalized = raw_status.trim().to_ascii_uppercase();
     match normalized.as_str() {
-        "CREATING" | "RUNNING" | "WAITING_FOR_BACKGROUND_WORK" => RuntimeSessionStatus::Running,
+        "CREATING" | "RUNNING" | "WAITING_FOR_BACKGROUND_WORK" | "STOPPING" => {
+            RuntimeSessionStatus::Running
+        }
         "FINISHED" => RuntimeSessionStatus::Succeeded {
-            summary: wire.summary.as_deref().map(|s| redact_secrets(s, secrets)),
+            summary: non_empty_trimmed(&wire.summary).map(|s| redact_secrets(s, secrets)),
         },
         "ERROR" => RuntimeSessionStatus::Failed {
-            reason: wire
-                .reason
-                .as_deref()
+            reason: non_empty_trimmed(&wire.reason)
                 .map(|s| redact_secrets(s, secrets))
                 .unwrap_or_else(|| {
                     extract_cursor_error(&wire.error, "cursor cloud agent errored", secrets)
                 }),
         },
         "CANCELLED" | "STOPPED" | "EXPIRED" => RuntimeSessionStatus::Cancelled {
-            reason: wire
-                .reason
-                .as_deref()
+            reason: non_empty_trimmed(&wire.reason)
                 .map(|s| redact_secrets(s, secrets))
                 .or_else(|| {
                     Some(format!(

@@ -65,7 +65,9 @@ async fn proof2_cursor_cloud_bridge_and_real_dispatch_mcp_subprocess_e2e() {
     let sub = harness.subtask("ticket_cursor_p2");
     let exec_id = ExecutionId::new("exec_cursor_p2").unwrap();
 
-    // 1. Verify McpBridgeConfig & RuntimeLaunchRequest never leak bearer token in Debug or errors.
+    // 1. Verify McpBridgeConfig never leaks bearer token in Debug, and CursorCloudAdapter
+    //    fails closed on per-launch `mcp_bridge` rather than silently discarding credentials
+    //    (since Cursor Cloud `/v0/agents` uses VM-side environment secrets + bootstrap script).
     let bridge = McpBridgeConfig::new(
         &harness.server_url,
         RuntimeSecret::new(&harness.token_cursor),
@@ -73,43 +75,58 @@ async fn proof2_cursor_cloud_bridge_and_real_dispatch_mcp_subprocess_e2e() {
     assert!(!format!("{bridge:?}").contains(&harness.token_cursor));
     assert!(format!("{bridge:?}").contains("[REDACTED]"));
 
-    let launch_req = harness
+    let rejected_bridge_req = harness
         .launch_req(
-            exec_id.clone(),
+            ExecutionId::new("exec_cursor_p2_bridge_reject").unwrap(),
             ticket_id.clone(),
             RuntimeKind::CursorCloud,
-            "Verify Cursor Cloud MCP bridge end-to-end",
+            "Cursor /v0/agents must reject per-launch mcp_bridge",
         )
         .with_mcp_bridge(bridge);
-    assert!(!format!("{launch_req:?}").contains(&harness.token_cursor));
-
-    // Confirm remote error echoing both secrets is strictly redacted before returning.
-    *harness.cursor_state.echo_secret_on_error.lock().unwrap() = Some(format!(
-        "{} {}",
-        harness.cursor_api_key, harness.token_cursor
-    ));
-    let failed_req = harness
-        .launch_req(
-            ExecutionId::new("exec_cursor_p2_err").unwrap(),
-            ticket_id.clone(),
-            RuntimeKind::CursorCloud,
-            "Trigger redacted error check",
+    assert!(!format!("{rejected_bridge_req:?}").contains(&harness.token_cursor));
+    let bridge_err = harness
+        .supervisor
+        .launch_execution(
+            &sub,
+            &harness.agent_cursor,
+            &harness.roster,
+            rejected_bridge_req,
         )
-        .with_mcp_bridge(McpBridgeConfig::new(
-            &harness.server_url,
-            RuntimeSecret::new(&harness.token_cursor),
-        ));
+        .await
+        .expect_err("CursorCloudAdapter must fail closed on per-launch mcp_bridge");
+    assert!(
+        matches!(
+            bridge_err,
+            SupervisorError::Runtime(dispatch_server::runtime::RuntimeError::InvalidRequest { .. })
+        ),
+        "expected InvalidRequest, got {bridge_err:?}"
+    );
+
+    // Confirm remote error echoing API key is strictly redacted before returning.
+    *harness.cursor_state.echo_secret_on_error.lock().unwrap() =
+        Some(harness.cursor_api_key.clone());
+    let failed_req = harness.launch_req(
+        ExecutionId::new("exec_cursor_p2_err").unwrap(),
+        ticket_id.clone(),
+        RuntimeKind::CursorCloud,
+        "Trigger redacted error check",
+    );
     let err_str = harness
         .supervisor
         .launch_execution(&sub, &harness.agent_cursor, &harness.roster, failed_req)
         .await
         .expect_err("expected mock 400 rejection")
         .to_string();
-    assert!(!err_str.contains(&harness.token_cursor));
     assert!(!err_str.contains(&harness.cursor_api_key));
     *harness.cursor_state.echo_secret_on_error.lock().unwrap() = None;
 
-    // 2. Launch Cursor Cloud execution via ExecutionSupervisor + CursorCloudAdapter.
+    // 2. Launch Cursor Cloud execution via ExecutionSupervisor + CursorCloudAdapter (`/v0/agents`).
+    let launch_req = harness.launch_req(
+        exec_id.clone(),
+        ticket_id.clone(),
+        RuntimeKind::CursorCloud,
+        "Verify Cursor Cloud MCP bridge end-to-end",
+    );
     let receipt = harness
         .supervisor
         .launch_execution(&sub, &harness.agent_cursor, &harness.roster, launch_req)

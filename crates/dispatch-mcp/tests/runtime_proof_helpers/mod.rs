@@ -391,13 +391,11 @@ impl CrossCrateHarness {
             ..MockCodexState::default()
         });
         let (codex_ws_url, codex_task) = spawn_mock_codex_ws(Arc::clone(&codex_state)).await;
-        let codex_adapter = Arc::new(
-            CodexAdapter::new(
-                CodexAdapterConfig::new(codex_ws_url)
-                    .with_auth_token(RuntimeSecret::new(codex_auth)),
-            )
-            .unwrap(),
-        );
+        let mut codex_cfg =
+            CodexAdapterConfig::new(codex_ws_url).with_auth_token(RuntimeSecret::new(codex_auth));
+        codex_cfg.cancel_grace_period = Duration::from_millis(100);
+        codex_cfg.cancel_poll_interval = Duration::from_millis(20);
+        let codex_adapter = Arc::new(CodexAdapter::new(codex_cfg).unwrap());
 
         let cursor_api_key = "cur_synthetic_api_key_999".to_string();
         let cursor_state = Arc::new(MockCursorState {
@@ -407,6 +405,8 @@ impl CrossCrateHarness {
         let (cursor_url, cursor_task) = spawn_mock_cursor_http(Arc::clone(&cursor_state)).await;
         let mut cursor_cfg =
             CursorCloudAdapterConfig::new(cursor_url, RuntimeSecret::new(&cursor_api_key));
+        cursor_cfg.cancel_grace_period = Duration::from_millis(100);
+        cursor_cfg.cancel_poll_interval = Duration::from_millis(20);
         cursor_cfg.private_network_hint = Some("tailnet-private".to_string());
         let cursor_adapter = Arc::new(CursorCloudAdapter::new(cursor_cfg).unwrap());
 

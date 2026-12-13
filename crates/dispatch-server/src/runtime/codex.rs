@@ -5,13 +5,18 @@
 //! `localhost` / `[::1]` for local mock tests:
 //! - Performs `initialize` request + `initialized` notification handshake on every WebSocket
 //!   connection before dispatching RPCs.
-//! - Launches isolated runs via `thread/start` followed by `turn/start`.
-//! - Polls status via `thread/read` (`includeTurns: true`), reattaches via `thread/resume`, and
-//!   verifies cancellation via `turn/interrupt` + `thread/read` (failing closed to `Unknown`).
+//! - Launches isolated runs via `thread/start` (configuring Dispatch as a stdio `dispatch-mcp`
+//!   server when `mcp_bridge` is supplied) followed by `turn/start`.
+//! - Polls status via `thread/read` (`includeTurns: true`), emitting `Heartbeat` whenever turn
+//!   items or server notifications advance while returning plain `Running` on idle polls so real
+//!   stalls still trip the stall timeout.
+//! - Reattaches via `thread/resume` (falling back to `thread/read` with `includeTurns: true` when
+//!   turns are omitted) and verifies cancellation via `turn/interrupt` + bounded `thread/read`
+//!   polling (checking already-terminal state on reject and failing closed to `Unknown`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -51,6 +56,10 @@ pub struct CodexAdapterConfig {
     pub connect_timeout: Duration,
     /// Per-RPC timeout for Codex WebSocket calls.
     pub request_timeout: Duration,
+    /// Bounded grace window spent polling `thread/read` after async `turn/interrupt`.
+    pub cancel_grace_period: Duration,
+    /// Delay between `thread/read` polls during `cancel_grace_period`.
+    pub cancel_poll_interval: Duration,
     /// Maximum allowed incoming WebSocket message / frame size in bytes.
     pub max_frame_bytes: usize,
 }
@@ -63,6 +72,8 @@ impl CodexAdapterConfig {
             auth_token: None,
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(15),
+            cancel_grace_period: Duration::from_secs(5),
+            cancel_poll_interval: Duration::from_millis(100),
             max_frame_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
@@ -91,6 +102,12 @@ impl CodexAdapterConfig {
                 reason: "duration must be strictly greater than zero".to_string(),
             });
         }
+        if self.cancel_poll_interval.is_zero() {
+            return Err(RuntimeError::InvalidConfig {
+                field: "codex.cancel_poll_interval",
+                reason: "duration must be strictly greater than zero".to_string(),
+            });
+        }
         validate_max_response_bytes("codex.max_frame_bytes", self.max_frame_bytes)?;
         Ok(())
     }
@@ -106,8 +123,28 @@ impl fmt::Debug for CodexAdapterConfig {
             )
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
+            .field("cancel_grace_period", &self.cancel_grace_period)
+            .field("cancel_poll_interval", &self.cancel_poll_interval)
             .field("max_frame_bytes", &self.max_frame_bytes)
             .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexProgressWatermark {
+    turn_count: usize,
+    latest_turn_id: Option<String>,
+    latest_turn_items: usize,
+}
+
+impl CodexProgressWatermark {
+    fn from_thread(thread: &CodexThreadWire) -> Self {
+        let latest = thread.turns.last();
+        Self {
+            turn_count: thread.turns.len(),
+            latest_turn_id: latest.map(|t| t.id.clone()),
+            latest_turn_items: latest.map(|t| t.items.len()).unwrap_or(0),
+        }
     }
 }
 
@@ -117,6 +154,9 @@ pub struct CodexAdapter {
     connection: Mutex<Option<CodexWsStream>>,
     idempotency: Mutex<HashMap<String, RuntimeSessionHandle>>,
     active_turns: Mutex<HashMap<String, String>>,
+    progress_watermarks: Mutex<HashMap<String, CodexProgressWatermark>>,
+    notified_threads: Mutex<HashSet<String>>,
+    saw_unscoped_notification: AtomicBool,
     next_rpc_id: AtomicU64,
 }
 
@@ -151,6 +191,9 @@ impl CodexAdapter {
             connection: Mutex::new(None),
             idempotency: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
+            progress_watermarks: Mutex::new(HashMap::new()),
+            notified_threads: Mutex::new(HashSet::new()),
+            saw_unscoped_notification: AtomicBool::new(false),
             next_rpc_id: AtomicU64::new(1),
         })
     }
@@ -166,8 +209,28 @@ impl CodexAdapter {
         secrets
     }
 
+    async fn record_server_notification(&self, parsed: &Value) {
+        // Only treat server-pushed notifications (not server-initiated requests with an `id`)
+        // as thread activity hints.
+        if parsed.get("id").is_some_and(|v| !v.is_null()) {
+            return;
+        }
+        let thread_id = parsed
+            .pointer("/params/threadId")
+            .or_else(|| parsed.pointer("/params/thread/id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(tid) = thread_id {
+            self.notified_threads.lock().await.insert(tid.to_string());
+        } else {
+            self.saw_unscoped_notification.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Sends a single JSON-RPC request frame on `stream` and reads until the matching `rpc_id`
-    /// response arrives, skipping interleaved server notifications and server-initiated requests.
+    /// response arrives, skipping interleaved server notifications (recording activity hints) and
+    /// server-initiated requests.
     async fn send_rpc_on_stream(
         &self,
         stream: &mut CodexWsStream,
@@ -227,12 +290,13 @@ impl CodexAdapter {
                                 message: redact_secrets(&err.to_string(), secrets),
                             })
                         })?;
-                        if parsed.get("method").is_some()
-                            || parsed.get("id").and_then(Value::as_u64) != Some(rpc_id)
-                        {
+                        if parsed.get("method").is_some() {
                             // Unsolicited notification or server-initiated request (even if its
-                            // numeric `id` collides with our client `rpc_id` sequence); skip
-                            // without failing or desynchronizing this RPC.
+                            // numeric `id` collides with our client `rpc_id` sequence).
+                            self.record_server_notification(&parsed).await;
+                            continue;
+                        }
+                        if parsed.get("id").and_then(Value::as_u64) != Some(rpc_id) {
                             continue;
                         }
                         if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
@@ -430,25 +494,69 @@ impl CodexAdapter {
         parse_thread_envelope(val)
     }
 
+    async fn clear_thread_caches(&self, handle: &RuntimeSessionHandle) {
+        self.idempotency
+            .lock()
+            .await
+            .remove(&handle.idempotency_key);
+        self.active_turns.lock().await.remove(&handle.session_id);
+        self.progress_watermarks
+            .lock()
+            .await
+            .remove(&handle.session_id);
+        self.notified_threads
+            .lock()
+            .await
+            .remove(&handle.session_id);
+    }
+
     async fn update_turn_cache_and_map_status(
         &self,
         handle: &RuntimeSessionHandle,
         thread: &CodexThreadWire,
+        detect_heartbeat: bool,
     ) -> RuntimeSessionStatus {
+        let secrets = self.collect_secrets(&[]);
         if let Some(in_progress) = latest_in_progress_turn_id(&thread.turns) {
             self.active_turns
                 .lock()
                 .await
                 .insert(handle.session_id.clone(), in_progress);
         }
-        let status = map_codex_thread_status(thread);
+        let mut status = map_codex_thread_status(thread, &secrets);
         if status.is_terminal() {
-            self.idempotency
+            self.clear_thread_caches(handle).await;
+            return status;
+        }
+
+        if detect_heartbeat && matches!(status, RuntimeSessionStatus::Running) {
+            let new_wm = CodexProgressWatermark::from_thread(thread);
+            let wm_advanced = {
+                let mut watermarks = self.progress_watermarks.lock().await;
+                let advanced = watermarks
+                    .get(&handle.session_id)
+                    .is_some_and(|prev| prev != &new_wm);
+                watermarks.insert(handle.session_id.clone(), new_wm.clone());
+                advanced
+            };
+            let saw_notif = self
+                .notified_threads
                 .lock()
                 .await
-                .remove(&handle.idempotency_key);
-            self.active_turns.lock().await.remove(&handle.session_id);
+                .remove(&handle.session_id)
+                || self.saw_unscoped_notification.swap(false, Ordering::SeqCst);
+
+            if wm_advanced || saw_notif {
+                status = RuntimeSessionStatus::Heartbeat {
+                    at: Utc::now(),
+                    detail: Some(format!(
+                        "codex turn progress (turns={}, items={})",
+                        new_wm.turn_count, new_wm.latest_turn_items
+                    )),
+                };
+            }
         }
+
         status
     }
 
@@ -517,30 +625,40 @@ impl RuntimeAdapter for CodexAdapter {
             start_params.insert("sandbox".to_string(), Value::String(sandbox.clone()));
         }
         if let Some(ref bridge) = req.mcp_bridge {
-            let mut mcp_entry = Map::new();
-            mcp_entry.insert(
-                "url".to_string(),
+            // Configure Dispatch as a stdio `dispatch-mcp` MCP server (since `dispatch-server`
+            // exposes REST routes and MCP is served over stdio by `dispatch-mcp`).
+            let mcp_bin = bridge
+                .extra_env
+                .get("DISPATCH_MCP_BIN")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dispatch-mcp");
+            let mut env_map = Map::new();
+            for (k, v) in &bridge.extra_env {
+                if k != "DISPATCH_MCP_BIN"
+                    && k != "DISPATCH_SERVER_URL"
+                    && k != "DISPATCH_WORKER_TOKEN"
+                {
+                    env_map.insert(k.clone(), Value::String(v.clone()));
+                }
+            }
+            env_map.insert(
+                "DISPATCH_SERVER_URL".to_string(),
                 Value::String(bridge.endpoint_url.clone()),
             );
-            mcp_entry.insert(
-                "http_headers".to_string(),
-                json!({
-                    "Authorization": bridge.worker_token.bearer_header_value().as_str(),
-                }),
+            env_map.insert(
+                "DISPATCH_WORKER_TOKEN".to_string(),
+                Value::String(bridge.worker_token.expose().to_string()),
             );
-            if !bridge.extra_env.is_empty() {
-                let extra_map: Map<String, Value> = bridge
-                    .extra_env
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                    .collect();
-                mcp_entry.insert("env".to_string(), Value::Object(extra_map));
-            }
             start_params.insert(
                 "config".to_string(),
                 json!({
                     "mcp_servers": {
-                        "dispatch": Value::Object(mcp_entry),
+                        "dispatch": {
+                            "command": mcp_bin,
+                            "args": [],
+                            "env": Value::Object(env_map),
+                        }
                     }
                 }),
             );
@@ -624,6 +742,9 @@ impl RuntimeAdapter for CodexAdapter {
             });
         }
 
+        let secrets = self.collect_secrets(&extra_secrets);
+        let initial_status = map_codex_turn_status(&parsed_turn.turn, &secrets);
+
         let handle = RuntimeSessionHandle {
             session_id: thread_id.clone(),
             execution_id: req.execution_id,
@@ -635,9 +756,19 @@ impl RuntimeAdapter for CodexAdapter {
             profile: req.profile,
         };
 
-        let initial_status = map_codex_turn_status(&parsed_turn.turn);
         if !initial_status.is_terminal() {
-            self.active_turns.lock().await.insert(thread_id, turn_id);
+            self.active_turns
+                .lock()
+                .await
+                .insert(thread_id.clone(), turn_id.clone());
+            self.progress_watermarks.lock().await.insert(
+                thread_id,
+                CodexProgressWatermark {
+                    turn_count: 1,
+                    latest_turn_id: Some(turn_id),
+                    latest_turn_items: parsed_turn.turn.items.len(),
+                },
+            );
             self.idempotency
                 .lock()
                 .await
@@ -660,7 +791,9 @@ impl RuntimeAdapter for CodexAdapter {
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
 
         match self.read_thread_wire(&handle.session_id).await {
-            Ok(thread) => Ok(self.update_turn_cache_and_map_status(handle, &thread).await),
+            Ok(thread) => Ok(self
+                .update_turn_cache_and_map_status(handle, &thread, true)
+                .await),
             Err(RuntimeError::Transport { message, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
             }
@@ -693,6 +826,7 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> Result<RuntimeStopVerification, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
+        let secrets = self.collect_secrets(&[]);
 
         // 1. Resolve `active_turn_id` from memory or hydrate from `thread/read` (e.g., after
         //    coordinator restart). If the thread is already terminal, report honestly.
@@ -714,12 +848,8 @@ impl RuntimeAdapter for CodexAdapter {
                         });
                     }
                 };
-                if let Some(terminal_ver) = verify_thread_already_stopped(&thread) {
-                    self.idempotency
-                        .lock()
-                        .await
-                        .remove(&handle.idempotency_key);
-                    self.active_turns.lock().await.remove(&handle.session_id);
+                if let Some(terminal_ver) = verify_thread_already_stopped(&thread, &secrets) {
+                    self.clear_thread_caches(handle).await;
                     return Ok(terminal_ver);
                 }
                 match latest_in_progress_turn_id(&thread.turns)
@@ -736,8 +866,10 @@ impl RuntimeAdapter for CodexAdapter {
             }
         };
 
-        // 2. Send `turn/interrupt` for `(threadId, turnId)`.
-        if let Err(err) = self
+        // 2. Send `turn/interrupt` for `(threadId, turnId)`. If the server rejects `turn/interrupt`
+        //    (e.g., the turn finished naturally right before cancel arrived), inspect `thread/read`
+        //    before failing closed so natural `Completed`/`Failed` outcomes are preserved!
+        match self
             .rpc_call(
                 "turn/interrupt",
                 json!({
@@ -748,41 +880,60 @@ impl RuntimeAdapter for CodexAdapter {
                 &[],
             )
             .await
-            .map_err(RpcCallError::into_runtime_error)
         {
-            return Ok(RuntimeStopVerification::Unknown {
-                reason: err.to_string(),
-            });
-        }
-
-        // 3. Verify termination via `thread/read` (`includeTurns: true`). Only confirm stop when
-        //    the thread is no longer active and the latest turn is terminal.
-        let verified_thread = match self.read_thread_wire(&handle.session_id).await {
-            Ok(t) => t,
-            Err(err) => {
+            Ok(_) => {}
+            Err(RpcCallError::ServerRejected(err)) => {
+                if let Ok(thread) = self.read_thread_wire(&handle.session_id).await
+                    && let Some(ver) = verify_thread_already_stopped(&thread, &secrets)
+                {
+                    self.clear_thread_caches(handle).await;
+                    return Ok(ver);
+                }
                 return Ok(RuntimeStopVerification::Unknown {
-                    reason: format!("failed verifying codex interrupt via thread/read: {err}"),
+                    reason: err.to_string(),
                 });
             }
-        };
+            Err(err) => {
+                return Ok(RuntimeStopVerification::Unknown {
+                    reason: err.into_runtime_error().to_string(),
+                });
+            }
+        }
 
-        if let Some(ver) = verify_thread_already_stopped(&verified_thread) {
-            self.idempotency
-                .lock()
-                .await
-                .remove(&handle.idempotency_key);
-            self.active_turns.lock().await.remove(&handle.session_id);
-            Ok(ver)
-        } else {
+        // 3. Verify async interrupt completion via bounded `thread/read` (`includeTurns: true`)
+        //    polling. Only confirm stop when the thread is no longer active and the latest turn
+        //    is terminal.
+        let deadline = Instant::now() + self.config.cancel_grace_period;
+        loop {
+            let verified_thread = match self.read_thread_wire(&handle.session_id).await {
+                Ok(t) => t,
+                Err(err) => {
+                    return Ok(RuntimeStopVerification::Unknown {
+                        reason: format!("failed verifying codex interrupt via thread/read: {err}"),
+                    });
+                }
+            };
+
+            if let Some(ver) = verify_thread_already_stopped(&verified_thread, &secrets) {
+                self.clear_thread_caches(handle).await;
+                return Ok(ver);
+            }
+
             if let Some(in_prog) = latest_in_progress_turn_id(&verified_thread.turns) {
                 self.active_turns
                     .lock()
                     .await
                     .insert(handle.session_id.clone(), in_prog);
             }
-            Ok(RuntimeStopVerification::Unknown {
-                reason: "codex turn still active after turn/interrupt".to_string(),
-            })
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(RuntimeStopVerification::Unknown {
+                    reason: "codex turn still active after turn/interrupt grace period".to_string(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(self.config.cancel_poll_interval)).await;
         }
     }
 
@@ -804,8 +955,30 @@ impl RuntimeAdapter for CodexAdapter {
             .map_err(RpcCallError::into_runtime_error)
         {
             Ok(val) => {
-                let thread = parse_thread_envelope(val)?;
-                Ok(self.update_turn_cache_and_map_status(handle, &thread).await)
+                let mut thread = parse_thread_envelope(val)?;
+                // `thread/resume` does not take `includeTurns: true` and may omit turns on an
+                // idle/finished thread; always follow up with `thread/read` (`includeTurns: true`)
+                // whenever turns are absent and the thread is not actively running so terminal
+                // outcomes are never misclassified.
+                let status_type = thread.status.as_ref().map(|s| s.kind.as_str());
+                if thread.turns.is_empty() && !matches!(status_type, Some("active" | "systemError"))
+                {
+                    match self.read_thread_wire(&handle.session_id).await {
+                        Ok(full_thread) => thread = full_thread,
+                        Err(RuntimeError::Transport { message, .. }) => {
+                            return Ok(RuntimeSessionStatus::Disconnected { reason: message });
+                        }
+                        Err(RuntimeError::Timeout { operation, .. }) => {
+                            return Ok(RuntimeSessionStatus::Disconnected {
+                                reason: format!("codex `{operation}` timed out during reattach"),
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(self
+                    .update_turn_cache_and_map_status(handle, &thread, false)
+                    .await)
             }
             Err(RuntimeError::Transport { message, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
@@ -835,8 +1008,12 @@ impl RuntimeAdapter for CodexAdapter {
         });
         if !removed_sessions.is_empty() {
             let mut turns = self.active_turns.lock().await;
+            let mut watermarks = self.progress_watermarks.lock().await;
+            let mut notified = self.notified_threads.lock().await;
             for sid in removed_sessions {
                 turns.remove(&sid);
+                watermarks.remove(&sid);
+                notified.remove(&sid);
             }
         }
     }
@@ -886,6 +1063,8 @@ struct CodexTurnWire {
     id: String,
     status: String,
     #[serde(default)]
+    items: Vec<Value>,
+    #[serde(default)]
     error: Option<Value>,
 }
 
@@ -906,20 +1085,22 @@ fn latest_in_progress_turn_id(turns: &[CodexTurnWire]) -> Option<String> {
         .map(|t| t.id.clone())
 }
 
-fn extract_error_text(err: &Option<Value>, fallback: &str) -> String {
-    match err {
+fn extract_error_text(err: &Option<Value>, fallback: &str, secrets: &[&str]) -> String {
+    let raw = match err {
         Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
         Some(Value::Object(map)) => map
             .get("message")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| fallback.to_string()),
         _ => fallback.to_string(),
-    }
+    };
+    redact_secrets(&raw, secrets)
 }
 
-fn map_codex_turn_status(turn: &CodexTurnWire) -> RuntimeSessionStatus {
+fn map_codex_turn_status(turn: &CodexTurnWire, secrets: &[&str]) -> RuntimeSessionStatus {
     match turn.status.as_str() {
         "inProgress" => RuntimeSessionStatus::Running,
         "completed" => RuntimeSessionStatus::Succeeded { summary: None },
@@ -927,15 +1108,18 @@ fn map_codex_turn_status(turn: &CodexTurnWire) -> RuntimeSessionStatus {
             reason: Some("codex turn interrupted".to_string()),
         },
         "failed" => RuntimeSessionStatus::Failed {
-            reason: extract_error_text(&turn.error, "codex turn failed"),
+            reason: extract_error_text(&turn.error, "codex turn failed", secrets),
         },
         other => RuntimeSessionStatus::Unknown {
-            reason: format!("unrecognized codex turn status `{other}`"),
+            reason: format!(
+                "unrecognized codex turn status `{}`",
+                redact_secrets(other, secrets)
+            ),
         },
     }
 }
 
-fn map_codex_thread_status(thread: &CodexThreadWire) -> RuntimeSessionStatus {
+fn map_codex_thread_status(thread: &CodexThreadWire, secrets: &[&str]) -> RuntimeSessionStatus {
     let status_type = thread.status.as_ref().map(|s| s.kind.as_str());
     let latest_turn = thread.turns.last();
 
@@ -946,22 +1130,27 @@ fn map_codex_thread_status(thread: &CodexThreadWire) -> RuntimeSessionStatus {
         let reason = thread
             .status
             .as_ref()
-            .map(|s| extract_error_text(&s.error, "codex thread system error"))
+            .map(|s| extract_error_text(&s.error, "codex thread system error", secrets))
             .unwrap_or_else(|| "codex thread system error".to_string());
         return RuntimeSessionStatus::Failed { reason };
     }
 
     if let Some(turn) = latest_turn {
-        return map_codex_turn_status(turn);
+        return map_codex_turn_status(turn, secrets);
     }
 
     match status_type {
-        Some("idle") => RuntimeSessionStatus::Running,
+        Some("idle") => RuntimeSessionStatus::Unknown {
+            reason: "codex thread is idle with no turns".to_string(),
+        },
         Some("notLoaded") => RuntimeSessionStatus::Disconnected {
             reason: "codex thread is not loaded".to_string(),
         },
         Some(other) => RuntimeSessionStatus::Unknown {
-            reason: format!("unrecognized codex thread status `{other}`"),
+            reason: format!(
+                "unrecognized codex thread status `{}`",
+                redact_secrets(other, secrets)
+            ),
         },
         None => RuntimeSessionStatus::Unknown {
             reason: "codex thread payload missing status and turns".to_string(),
@@ -969,7 +1158,10 @@ fn map_codex_thread_status(thread: &CodexThreadWire) -> RuntimeSessionStatus {
     }
 }
 
-fn verify_thread_already_stopped(thread: &CodexThreadWire) -> Option<RuntimeStopVerification> {
+fn verify_thread_already_stopped(
+    thread: &CodexThreadWire,
+    secrets: &[&str],
+) -> Option<RuntimeStopVerification> {
     let status_type = thread.status.as_ref().map(|s| s.kind.as_str());
     if status_type == Some("active") {
         return None;
@@ -978,7 +1170,7 @@ fn verify_thread_already_stopped(thread: &CodexThreadWire) -> Option<RuntimeStop
         let detail = thread
             .status
             .as_ref()
-            .map(|s| extract_error_text(&s.error, "codex thread system error"));
+            .map(|s| extract_error_text(&s.error, "codex thread system error", secrets));
         return Some(RuntimeStopVerification::AlreadyTerminal {
             outcome: TerminalOutcome::Failed,
             detail,
@@ -995,7 +1187,11 @@ fn verify_thread_already_stopped(thread: &CodexThreadWire) -> Option<RuntimeStop
         }),
         "failed" => Some(RuntimeStopVerification::AlreadyTerminal {
             outcome: TerminalOutcome::Failed,
-            detail: Some(extract_error_text(&latest.error, "codex turn failed")),
+            detail: Some(extract_error_text(
+                &latest.error,
+                "codex turn failed",
+                secrets,
+            )),
         }),
         _ => None,
     }

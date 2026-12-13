@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::types::{CheckpointAck, RuntimeClock, RuntimeError, RuntimeSessionStatus, TokioClock};
-use super::{redact_secrets, validate_session_id};
+use super::{DEFAULT_MAX_RESPONSE_BYTES, redact_secrets, validate_session_id};
 
 /// Explicit allowlist of non-secret environment variables inherited by worker processes when
 /// spawning via [`StdAcpProcessTransport`] after `Command::env_clear()`.
@@ -41,8 +41,10 @@ const SAFE_INHERITED_ENV_ALLOWLIST: &[&str] = &[
 /// process group to terminate before reporting `StillAlive`.
 const FORCE_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCE_KILL_REAP_POLL: Duration = Duration::from_millis(25);
-/// Strict upper bound on buffered bytes per stdout line (prevents OOM on newline-free output).
-const MAX_DRAIN_LINE_BYTES: usize = 16 * 1024;
+/// Strict upper bound on buffered bytes per stdout line (matches `DEFAULT_MAX_RESPONSE_BYTES` /
+/// 2 MiB so real `agy acp --stdio` `initialize`, `session/new`, and `session/prompt` payloads are
+/// never silently truncated while still bounding heap memory on newline-free output).
+const MAX_DRAIN_LINE_BYTES: usize = DEFAULT_MAX_RESPONSE_BYTES;
 /// Bounded queue depth for asynchronous non-blocking child `stdin` writes.
 const STDIN_QUEUE_CAPACITY: usize = 16;
 /// Default timeout for the ACP `initialize` + `session/new` stdio handshake during spawn.
@@ -216,12 +218,40 @@ enum PromptTurnOutcome {
     Failed { reason: String },
 }
 
+/// Policy governing how [`StdAcpProcessTransport`] answers agent-initiated ACP
+/// `session/request_permission` JSON-RPC requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcpPermissionPolicy {
+    /// Fail-closed default: reject permission requests (selecting `reject_once` / `reject_always`
+    /// when offered, or returning `cancelled`).
+    #[default]
+    Reject,
+    /// Permit requested tool actions once (`allow_once` / `allow_always` when offered).
+    AllowOnce,
+}
+
 impl PromptTurnOutcome {
     fn tombstone_label(&self) -> &'static str {
         match self {
             Self::Completed { .. } => "exited_success",
             Self::Cancelled { .. } => "exited_cancelled",
             Self::Failed { .. } => "exited_failure",
+        }
+    }
+
+    fn terminal_outcome(&self) -> TerminalOutcome {
+        match self {
+            Self::Completed { .. } => TerminalOutcome::Completed,
+            Self::Cancelled { .. } => TerminalOutcome::Cancelled,
+            Self::Failed { .. } => TerminalOutcome::Failed,
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match self {
+            Self::Completed { summary } => summary.clone(),
+            Self::Cancelled { reason } => reason.clone(),
+            Self::Failed { reason } => Some(reason.clone()),
         }
     }
 
@@ -307,6 +337,7 @@ pub struct StdAcpProcessTransport {
     verified_cancelling_pgids: VerifiedCancellingMap,
     verified_cancel_ttl: Duration,
     handshake_timeout: Duration,
+    permission_policy: AcpPermissionPolicy,
     state_dir: Option<PathBuf>,
     /// Leaf lock serializing persisted state-file tombstone updates (`mark_process_state_exited`)
     /// and deletion (`cleanup_reconciled_state`) across concurrent `spawn_blocking` tasks so
@@ -323,6 +354,7 @@ impl Default for StdAcpProcessTransport {
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
             handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
+            permission_policy: AcpPermissionPolicy::default(),
             state_dir: None,
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
@@ -336,6 +368,7 @@ impl fmt::Debug for StdAcpProcessTransport {
             .field("state_dir", &self.state_dir)
             .field("verified_cancel_ttl", &self.verified_cancel_ttl)
             .field("handshake_timeout", &self.handshake_timeout)
+            .field("permission_policy", &self.permission_policy)
             .finish()
     }
 }
@@ -355,6 +388,7 @@ impl StdAcpProcessTransport {
             verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
             handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
+            permission_policy: AcpPermissionPolicy::default(),
             state_dir: Some(state_dir.into()),
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
@@ -364,6 +398,13 @@ impl StdAcpProcessTransport {
     /// Overrides the timeout for the ACP `initialize` + `session/new` stdio handshake.
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Overrides the [`AcpPermissionPolicy`] used when answering agent-initiated
+    /// `session/request_permission` requests.
+    pub fn with_permission_policy(mut self, policy: AcpPermissionPolicy) -> Self {
+        self.permission_policy = policy;
         self
     }
 
@@ -681,13 +722,19 @@ fn force_kill_managed_entry(
     entry: &ManagedEntry,
     pid: &str,
     tombstone_ctx: Option<ForceKillTombstoneCtx<'_>>,
+    mark_cancel_requested: bool,
+    tombstone_label: &str,
 ) -> ForceKillResult {
     entry.close_stdin();
     let pgid = entry.pgid;
     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
-    // Mark cancellation requested while holding `entry.child` before signalling `SIGKILL` so a
-    // concurrent `probe_status` can never misclassify a force-killed child as a natural exit.
-    entry.cancel_requested.store(true, Ordering::SeqCst);
+    // When invoked as a cancellation escalation, mark `cancel_requested` while holding
+    // `entry.child` before signalling `SIGKILL` so a concurrent `probe_status` cannot misclassify
+    // a force-killed child as a natural exit. Post-turn natural teardown passes
+    // `mark_cancel_requested = false` so natural `Completed`/`Failed` outcomes are never clobbered.
+    if mark_cancel_requested {
+        entry.cancel_requested.store(true, Ordering::SeqCst);
+    }
 
     let _ = signal_process_group(pgid, "KILL");
     let _ = child.kill();
@@ -724,15 +771,14 @@ fn force_kill_managed_entry(
         };
 
         if leader_reaped && !group_alive {
-            // Persist the `"exited_cancelled"` tombstone while still holding `entry.child`
-            // (preserving the strict `entry.child -> state_file_lock` invariant across all
-            // live-child exit paths).
+            // Persist the exit tombstone while still holding `entry.child` (preserving the strict
+            // `entry.child -> state_file_lock` lock order across all live-child exit paths).
             if let Some(ctx) = tombstone_ctx {
                 mark_process_state_exited(
                     ctx.state_file_lock,
                     ctx.state_dir,
                     pid,
-                    "exited_cancelled",
+                    tombstone_label,
                     ctx.clock.now_utc(),
                 );
             }
@@ -760,10 +806,14 @@ fn force_kill_managed_entry(
 /// strictly capped at `MAX_DRAIN_LINE_BYTES` even on gigabytes of newline-free worker output.
 ///
 /// Routes ACP handshake responses (`id == 1 | 2`), asynchronous `session/prompt` turn completion
-/// (`id == 3`), and `session/update` / heartbeat notifications cleanly in a single reader loop.
+/// (`id == 3`), agent-initiated JSON-RPC requests (`session/request_permission` / `-32601`), and
+/// `session/update` / heartbeat notifications cleanly in a single reader loop.
+#[allow(clippy::too_many_arguments)]
 fn spawn_stdout_drain_thread(
     stdout: std::process::ChildStdout,
     handshake_tx: Sender<Value>,
+    stdin_reply_tx: Option<SyncSender<String>>,
+    permission_policy: AcpPermissionPolicy,
     last_heartbeat: SharedHeartbeat,
     prompt_outcome: SharedPromptOutcome,
     clock: Arc<dyn RuntimeClock>,
@@ -791,6 +841,8 @@ fn spawn_stdout_drain_thread(
                         process_acp_stdout_line(
                             &line_buf,
                             &handshake_tx,
+                            stdin_reply_tx.as_ref(),
+                            permission_policy,
                             &last_heartbeat,
                             &prompt_outcome,
                             &clock,
@@ -817,9 +869,48 @@ fn spawn_stdout_drain_thread(
         });
 }
 
+fn build_acp_permission_response(id: &Value, params: &Value, policy: AcpPermissionPolicy) -> Value {
+    let preferred_kinds: &[&str] = match policy {
+        AcpPermissionPolicy::Reject => &["reject_once", "reject_always"],
+        AcpPermissionPolicy::AllowOnce => &["allow_once", "allow_always"],
+    };
+    let selected_id = params
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|opts| {
+            preferred_kinds.iter().find_map(|wanted| {
+                opts.iter().find_map(|opt| {
+                    let kind = opt.get("kind").and_then(Value::as_str)?;
+                    if kind == *wanted {
+                        opt.get("optionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+    let outcome = match selected_id {
+        Some(option_id) => json!({
+            "outcome": "selected",
+            "optionId": option_id,
+        }),
+        None => json!({ "outcome": "cancelled" }),
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "outcome": outcome },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_acp_stdout_line(
     raw_line: &[u8],
     handshake_tx: &Sender<Value>,
+    stdin_reply_tx: Option<&SyncSender<String>>,
+    permission_policy: AcpPermissionPolicy,
     last_heartbeat: &SharedHeartbeat,
     prompt_outcome: &SharedPromptOutcome,
     clock: &Arc<dyn RuntimeClock>,
@@ -834,7 +925,7 @@ fn process_acp_stdout_line(
 
     let secret_refs: Vec<&str> = secret_values.iter().map(|s| s.as_str()).collect();
 
-    // JSON-RPC responses (no `"method"` field) for `initialize`, `session/new`, and `session/prompt`.
+    // 1. JSON-RPC responses (no `"method"` field) for `initialize`, `session/new`, and `session/prompt`.
     if parsed.get("method").is_none()
         && let Some(id) = parsed.get("id").and_then(Value::as_u64)
     {
@@ -856,6 +947,33 @@ fn process_acp_stdout_line(
     }
 
     let method = parsed.get("method").and_then(Value::as_str);
+
+    // 2. Agent-initiated JSON-RPC requests (both `"method"` AND non-null `"id"`): always answer
+    //    promptly so the ACP agent never deadlocks waiting on permission or tool callbacks.
+    if let (Some(req_method), Some(req_id)) = (method, parsed.get("id").filter(|v| !v.is_null())) {
+        if let Some(reply_tx) = stdin_reply_tx {
+            let reply = if req_method == "session/request_permission" {
+                build_acp_permission_response(
+                    req_id,
+                    parsed.get("params").unwrap_or(&Value::Null),
+                    permission_policy,
+                )
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("method not supported by dispatch acp client: {req_method}"),
+                    }
+                })
+            };
+            let _ = reply_tx.try_send(reply.to_string());
+        }
+        return;
+    }
+
+    // 3. Notifications / liveness heartbeats.
     let is_heartbeat = matches!(
         method,
         Some("session/update" | "session/heartbeat" | "heartbeat" | "session/progress")
@@ -906,32 +1024,46 @@ fn parse_acp_prompt_response(parsed: &Value, secret_refs: &[&str]) -> PromptTurn
     }
 }
 
+/// Builds an ACP stdio `mcpServers` entry launching `dispatch-mcp` (since `dispatch-server`
+/// exposes REST APIs and MCP is served over stdio via the `dispatch-mcp` binary).
 fn build_acp_mcp_servers(env: &[(String, Zeroizing<String>)]) -> Value {
-    let mut url: Option<&str> = None;
-    let mut token: Option<&str> = None;
+    let mut server_url: Option<&str> = None;
+    let mut worker_token: Option<&str> = None;
+    let mut mcp_bin: &str = "dispatch-mcp";
+    let mut extra_pairs: Vec<(&str, &str)> = Vec::new();
+
     for (k, v) in env {
         match k.as_str() {
-            "DISPATCH_MCP_URL" if !v.is_empty() => url = Some(v.as_str()),
-            "DISPATCH_WORKER_TOKEN" if !v.is_empty() => token = Some(v.as_str()),
-            _ => {}
+            "DISPATCH_MCP_URL" if !v.is_empty() => server_url = Some(v.as_str()),
+            "DISPATCH_WORKER_TOKEN" if !v.is_empty() => worker_token = Some(v.as_str()),
+            "DISPATCH_MCP_BIN" if !v.trim().is_empty() => mcp_bin = v.trim(),
+            "DISPATCH_SERVER_URL" => {}
+            other => extra_pairs.push((other, v.as_str())),
         }
     }
-    let Some(endpoint_url) = url else {
+    let Some(endpoint_url) = server_url else {
         return json!([]);
     };
-    let mut headers = Vec::new();
-    if let Some(tok) = token {
-        headers.push(json!({
-            "name": "Authorization",
-            "value": format!("Bearer {tok}"),
+    let mut env_entries: Vec<Value> = extra_pairs
+        .into_iter()
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect();
+    env_entries.push(json!({
+        "name": "DISPATCH_SERVER_URL",
+        "value": endpoint_url,
+    }));
+    if let Some(tok) = worker_token {
+        env_entries.push(json!({
+            "name": "DISPATCH_WORKER_TOKEN",
+            "value": tok,
         }));
     }
     json!([
         {
-            "type": "http",
             "name": "dispatch",
-            "url": endpoint_url,
-            "headers": headers,
+            "command": mcp_bin,
+            "args": [],
+            "env": env_entries,
         }
     ])
 }
@@ -1049,22 +1181,11 @@ fn shutdown_finished_acp_entry(
         std::thread::sleep(FORCE_KILL_REAP_POLL);
     }
 
-    // Escalate to force-kill (without writing an `"exited_cancelled"` tombstone so we preserve the
-    // natural ACP `PromptTurnOutcome` tombstone instead).
-    let res = force_kill_managed_entry(entry, pid, None);
-    if matches!(res, ForceKillResult::ConfirmedKilled { .. }) {
-        if let Some(ctx) = tombstone_ctx {
-            mark_process_state_exited(
-                ctx.state_file_lock,
-                ctx.state_dir,
-                pid,
-                outcome.tombstone_label(),
-                ctx.clock.now_utc(),
-            );
-        }
-        return true;
-    }
-    false
+    // Escalate to force-kill WITHOUT setting `cancel_requested` so the natural ACP
+    // `PromptTurnOutcome` is never clobbered to `Cancelled`, and persist the natural tombstone
+    // atomically while holding `entry.child` (`entry.child -> state_file_lock` invariant).
+    let res = force_kill_managed_entry(entry, pid, tombstone_ctx, false, outcome.tombstone_label());
+    matches!(res, ForceKillResult::ConfirmedKilled { .. })
 }
 
 fn spawn_stderr_drain_thread(mut stderr: std::process::ChildStderr) {
@@ -1142,8 +1263,10 @@ impl AcpProcessTransport for StdAcpProcessTransport {
     async fn spawn(&self, spec: ProcessLaunchSpec) -> Result<ProcessSpawnReceipt, RuntimeError> {
         let children = Arc::clone(&self.children);
         let state_dir = self.state_dir.clone();
+        let state_file_lock = Arc::clone(&self.state_file_lock);
         let clock = Arc::clone(&self.clock);
         let handshake_timeout = self.handshake_timeout;
+        let permission_policy = self.permission_policy;
         let process_id = generate_unique_process_id(&spec.execution_id);
         let pid_key = process_id.clone();
 
@@ -1191,10 +1314,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             let (handshake_tx, handshake_rx) = mpsc::channel::<Value>();
             let last_heartbeat = Arc::new(StdMutex::new(None));
             let prompt_outcome = Arc::new(StdMutex::new(None));
+            let stdin_tx = child.stdin.take().map(spawn_stdin_writer_thread);
             if let Some(stdout) = child.stdout.take() {
                 spawn_stdout_drain_thread(
                     stdout,
                     handshake_tx,
+                    stdin_tx.clone(),
+                    permission_policy,
                     Arc::clone(&last_heartbeat),
                     Arc::clone(&prompt_outcome),
                     Arc::clone(&clock),
@@ -1204,7 +1330,6 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             if let Some(stderr) = child.stderr.take() {
                 spawn_stderr_drain_thread(stderr);
             }
-            let stdin_tx = child.stdin.take().map(spawn_stdin_writer_thread);
 
             let entry = Arc::new(ManagedEntry {
                 pgid,
@@ -1216,23 +1341,43 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 cancel_requested: AtomicBool::new(false),
             });
 
-            // Helper to terminate the spawned child cleanly if the ACP handshake fails before
-            // `session/prompt` is dispatched; fails closed with `AmbiguousLaunch` if force-kill
-            // cannot confirm termination.
-            let abort_spawn = |err: RuntimeError| -> RuntimeError {
-                match force_kill_managed_entry(&entry, &pid_key, None) {
-                    ForceKillResult::ConfirmedKilled { .. } => err,
+            // Track the child BEFORE the ACP handshake so if termination cannot be confirmed on
+            // abort (`AmbiguousLaunch`), the live OS process group stays tracked rather than
+            // dropped untracked.
+            children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid_key.clone(), Arc::clone(&entry));
+
+            // Helper to terminate the spawned child cleanly on handshake/prompt failure, removing
+            // tracking (and any state_dir file) ONLY when termination is positively confirmed.
+            let abort_spawn = |err: RuntimeError, remove_state_file: bool| -> RuntimeError {
+                match force_kill_managed_entry(&entry, &pid_key, None, true, "exited_cancelled") {
+                    ForceKillResult::ConfirmedKilled { .. } => {
+                        children
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pid_key);
+                        if remove_state_file
+                            && let Some(ref dir) = state_dir
+                        {
+                            let _guard =
+                                state_file_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            remove_process_state_file(dir, &pid_key);
+                        }
+                        err
+                    }
                     ForceKillResult::StillAlive { detail } => RuntimeError::AmbiguousLaunch {
                         runtime: RuntimeKind::Antigravity,
                         message: format!(
-                            "acp handshake failed ({err}) and spawned process group remains alive ({})",
+                            "acp launch failed ({err}) and spawned process group remains alive ({})",
                             detail.unwrap_or_else(|| "still alive".to_string())
                         ),
                     },
                     ForceKillResult::Unknown { reason } => RuntimeError::AmbiguousLaunch {
                         runtime: RuntimeKind::Antigravity,
                         message: format!(
-                            "acp handshake failed ({err}) and could not confirm termination: {reason}"
+                            "acp launch failed ({err}) and could not confirm termination: {reason}"
                         ),
                     },
                 }
@@ -1255,10 +1400,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 }
             });
             if let Err(send_err) = entry.try_send_stdin(init_msg.to_string()) {
-                return Err(abort_spawn(RuntimeError::Transport {
-                    runtime: RuntimeKind::Antigravity,
-                    message: format!("failed to send acp initialize: {send_err}"),
-                }));
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!("failed to send acp initialize: {send_err}"),
+                    },
+                    false,
+                ));
             }
             if let Err(err) = wait_for_acp_response(
                 &handshake_rx,
@@ -1268,7 +1416,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 handshake_deadline,
                 &secret_refs,
             ) {
-                return Err(abort_spawn(err));
+                return Err(abort_spawn(err, false));
             }
 
             // 2. ACP `session/new` request (id = 2) with resolved `cwd` and `mcpServers`.
@@ -1292,10 +1440,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 }
             });
             if let Err(send_err) = entry.try_send_stdin(session_new_msg.to_string()) {
-                return Err(abort_spawn(RuntimeError::Transport {
-                    runtime: RuntimeKind::Antigravity,
-                    message: format!("failed to send acp session/new: {send_err}"),
-                }));
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!("failed to send acp session/new: {send_err}"),
+                    },
+                    false,
+                ));
             }
             let session_new_result = match wait_for_acp_response(
                 &handshake_rx,
@@ -1306,7 +1457,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 &secret_refs,
             ) {
                 Ok(res) => res,
-                Err(err) => return Err(abort_spawn(err)),
+                Err(err) => return Err(abort_spawn(err, false)),
             };
             drop(handshake_rx);
 
@@ -1317,25 +1468,21 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
             else {
-                return Err(abort_spawn(RuntimeError::Protocol {
-                    runtime: RuntimeKind::Antigravity,
-                    message: "acp `session/new` response missing sessionId".to_string(),
-                }));
+                return Err(abort_spawn(
+                    RuntimeError::Protocol {
+                        runtime: RuntimeKind::Antigravity,
+                        message: "acp `session/new` response missing sessionId".to_string(),
+                    },
+                    false,
+                ));
             };
             if let Err(err) = validate_session_id(RuntimeKind::Antigravity, &acp_session_id) {
-                return Err(abort_spawn(err));
+                return Err(abort_spawn(err, false));
             }
             *entry
                 .acp_session_id
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(acp_session_id.clone());
-
-            // Track the child BEFORE persisting state_dir and dispatching `session/prompt` so
-            // cancel/force_kill can always reach it.
-            children
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(pid_key.clone(), Arc::clone(&entry));
 
             if let Some(ref dir) = state_dir
                 && let Err(save_err) = save_process_state_file(
@@ -1350,43 +1497,19 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     },
                 )
             {
-                // Fail closed: if restart-recovery state cannot be durably persisted, terminate
-                // the spawned process group before returning. Only drop tracking if termination
-                // is confirmed; otherwise return `AmbiguousLaunch`.
-                match force_kill_managed_entry(&entry, &pid_key, None) {
-                    ForceKillResult::ConfirmedKilled { .. } => {
-                        children
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&pid_key);
-                        return Err(RuntimeError::Transport {
-                            runtime: RuntimeKind::Antigravity,
-                            message: format!(
-                                "failed to persist process state file in state_dir: {save_err}"
-                            ),
-                        });
-                    }
-                    ForceKillResult::StillAlive { detail } => {
-                        return Err(RuntimeError::AmbiguousLaunch {
-                            runtime: RuntimeKind::Antigravity,
-                            message: format!(
-                                "failed to persist process state file ({save_err}) and spawned process group remains alive ({})",
-                                detail.unwrap_or_else(|| "still alive".to_string())
-                            ),
-                        });
-                    }
-                    ForceKillResult::Unknown { reason } => {
-                        return Err(RuntimeError::AmbiguousLaunch {
-                            runtime: RuntimeKind::Antigravity,
-                            message: format!(
-                                "failed to persist process state file ({save_err}) and could not confirm termination: {reason}"
-                            ),
-                        });
-                    }
-                }
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!(
+                            "failed to persist process state file in state_dir: {save_err}"
+                        ),
+                    },
+                    false,
+                ));
             }
 
-            // 3. Dispatch ACP `session/prompt` (id = 3) asynchronously without blocking `spawn()`.
+            // 3. Dispatch ACP `session/prompt` (id = 3) asynchronously without blocking `spawn()`,
+            //    failing closed if the stdin pipe closed before the prompt could be queued.
             let prompt_msg = json!({
                 "jsonrpc": "2.0",
                 "id": ACP_SESSION_PROMPT_RPC_ID,
@@ -1401,7 +1524,15 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     ]
                 }
             });
-            let _ = entry.try_send_stdin(prompt_msg.to_string());
+            if let Err(send_err) = entry.try_send_stdin(prompt_msg.to_string()) {
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!("failed to send acp session/prompt: {send_err}"),
+                    },
+                    true,
+                ));
+            }
 
             Ok(ProcessSpawnReceipt {
                 process_id,
@@ -1663,12 +1794,31 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 Some(false) => {
                                     let already_cancelled =
                                         entry.cancel_requested.load(Ordering::SeqCst);
-                                    let (tombstone_label, outcome) = if already_cancelled {
-                                        ("exited_cancelled", TerminalOutcome::Cancelled)
+                                    let prompt_outcome = entry
+                                        .prompt_outcome
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    let (tombstone_label, outcome, detail) = if already_cancelled {
+                                        (
+                                            "exited_cancelled",
+                                            TerminalOutcome::Cancelled,
+                                            Some(format!("exited with {status}")),
+                                        )
+                                    } else if let Some(po) = prompt_outcome {
+                                        (po.tombstone_label(), po.terminal_outcome(), po.detail())
                                     } else if status.success() {
-                                        ("exited_success", TerminalOutcome::Completed)
+                                        (
+                                            "exited_success",
+                                            TerminalOutcome::Completed,
+                                            Some(format!("exited with {status}")),
+                                        )
                                     } else {
-                                        ("exited_failure", TerminalOutcome::Failed)
+                                        (
+                                            "exited_failure",
+                                            TerminalOutcome::Failed,
+                                            Some(format!("exited with {status}")),
+                                        )
                                     };
                                     if let Some(ref dir) = state_dir {
                                         mark_process_state_exited(
@@ -1687,7 +1837,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         .remove(&pid);
                                     return Ok(GracefulCancelResult::AlreadyExited {
                                         outcome: Some(outcome),
-                                        detail: Some(format!("exited with {status}")),
+                                        detail,
                                     });
                                 }
                                 Some(true) => {
@@ -1705,7 +1855,43 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 }
                             }
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            // If the ACP `session/prompt` turn already finished naturally while
+                            // the persistent stdio server stayed alive waiting on stdin, tear down
+                            // the process cleanly while preserving the natural `Completed`/`Failed`
+                            // outcome instead of clobbering it to `Cancelled`.
+                            let maybe_outcome = entry
+                                .prompt_outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(po) = maybe_outcome
+                                && !entry.cancel_requested.load(Ordering::SeqCst)
+                            {
+                                drop(child);
+                                let tombstone_ctx =
+                                    state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
+                                        state_file_lock: &state_file_lock,
+                                        state_dir: dir,
+                                        clock: &clock,
+                                    });
+                                if shutdown_finished_acp_entry(&entry, &pid, &po, tombstone_ctx) {
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    return Ok(GracefulCancelResult::AlreadyExited {
+                                        outcome: Some(po.terminal_outcome()),
+                                        detail: po.detail(),
+                                    });
+                                }
+                                return Ok(GracefulCancelResult::ProbeFailed {
+                                    reason: format!(
+                                        "acp turn finished before cancel but process `{pid}` did not confirm exit"
+                                    ),
+                                });
+                            }
+                        }
                         Err(err) => {
                             return Ok(GracefulCancelResult::ProbeFailed {
                                 reason: format!("try_wait failed: {err}"),
@@ -1760,13 +1946,37 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                     Some(false) => {
                                         let already_cancelled =
                                             entry.cancel_requested.load(Ordering::SeqCst);
-                                        let (tombstone_label, outcome) = if already_cancelled {
-                                            ("exited_cancelled", TerminalOutcome::Cancelled)
-                                        } else if status.success() {
-                                            ("exited_success", TerminalOutcome::Completed)
-                                        } else {
-                                            ("exited_failure", TerminalOutcome::Failed)
-                                        };
+                                        let prompt_outcome = entry
+                                            .prompt_outcome
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone();
+                                        let (tombstone_label, outcome, detail) =
+                                            if already_cancelled {
+                                                (
+                                                    "exited_cancelled",
+                                                    TerminalOutcome::Cancelled,
+                                                    Some(format!("exited with {status}")),
+                                                )
+                                            } else if let Some(po) = prompt_outcome {
+                                                (
+                                                    po.tombstone_label(),
+                                                    po.terminal_outcome(),
+                                                    po.detail(),
+                                                )
+                                            } else if status.success() {
+                                                (
+                                                    "exited_success",
+                                                    TerminalOutcome::Completed,
+                                                    Some(format!("exited with {status}")),
+                                                )
+                                            } else {
+                                                (
+                                                    "exited_failure",
+                                                    TerminalOutcome::Failed,
+                                                    Some(format!("exited with {status}")),
+                                                )
+                                            };
                                         if let Some(ref dir) = state_dir {
                                             mark_process_state_exited(
                                                 &state_file_lock,
@@ -1784,7 +1994,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                             .remove(&pid);
                                         return Ok(GracefulCancelResult::AlreadyExited {
                                             outcome: Some(outcome),
-                                            detail: Some(format!("exited with {status}")),
+                                            detail,
                                         });
                                     }
                                     Some(true) => {
@@ -1925,7 +2135,13 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     state_dir: dir,
                     clock: &clock,
                 });
-                let res = force_kill_managed_entry(&entry, &pid, tombstone_ctx);
+                let res = force_kill_managed_entry(
+                    &entry,
+                    &pid,
+                    tombstone_ctx,
+                    true,
+                    "exited_cancelled",
+                );
                 if matches!(res, ForceKillResult::ConfirmedKilled { .. }) {
                     entry.close_stdin();
                     transport_map

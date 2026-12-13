@@ -559,10 +559,11 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
     });
     let ws_url = spawn_mock_codex_ws(Arc::clone(&state)).await;
 
-    let adapter = CodexAdapter::new(
-        CodexAdapterConfig::new(ws_url).with_auth_token(RuntimeSecret::new(codex_secret)),
-    )
-    .expect("valid loopback ws config");
+    let mut codex_cfg =
+        CodexAdapterConfig::new(ws_url).with_auth_token(RuntimeSecret::new(codex_secret));
+    codex_cfg.cancel_grace_period = Duration::from_millis(120);
+    codex_cfg.cancel_poll_interval = Duration::from_millis(20);
+    let adapter = CodexAdapter::new(codex_cfg).expect("valid loopback ws config");
 
     let domain = TestDomain::new();
     let req = RuntimeLaunchRequest::new(
@@ -576,11 +577,11 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
         "Implement feature X",
     )
     .with_mcp_bridge(McpBridgeConfig::new(
-        "http://127.0.0.1:9000/mcp",
+        "http://127.0.0.1:9000",
         RuntimeSecret::new(worker_secret),
     ));
 
-    // Launch and verify v2 handshake + MCP config injection via `ThreadStartParams.config`.
+    // Launch and verify v2 handshake + stdio `dispatch-mcp` injection via `ThreadStartParams.config`.
     let receipt = adapter.launch(req.clone()).await.expect("codex launch");
     assert!(!receipt.deduplicated);
     assert_eq!(state.initialize_count.load(Ordering::SeqCst), 1);
@@ -589,8 +590,16 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
     assert_eq!(state.turn_count.load(Ordering::SeqCst), 1);
     let wire_params = state.last_launch_params.lock().unwrap().clone().unwrap();
     assert_eq!(
-        wire_params["config"]["mcp_servers"]["dispatch"]["http_headers"]["Authorization"],
-        format!("Bearer {worker_secret}")
+        wire_params["config"]["mcp_servers"]["dispatch"]["command"],
+        "dispatch-mcp"
+    );
+    assert_eq!(
+        wire_params["config"]["mcp_servers"]["dispatch"]["env"]["DISPATCH_SERVER_URL"],
+        "http://127.0.0.1:9000"
+    );
+    assert_eq!(
+        wire_params["config"]["mcp_servers"]["dispatch"]["env"]["DISPATCH_WORKER_TOKEN"],
+        worker_secret
     );
 
     // Duplicate delivery with same idempotency_key must deduplicate without extra RPC launch.
@@ -656,26 +665,44 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
     let base_url = spawn_mock_cursor_http(Arc::clone(&state)).await;
 
     let mut cfg = CursorCloudAdapterConfig::new(base_url, RuntimeSecret::new(api_key));
+    cfg.cancel_grace_period = Duration::from_millis(120);
+    cfg.cancel_poll_interval = Duration::from_millis(20);
     cfg.private_network_hint = Some("tailnet-private".to_string());
     let adapter = CursorCloudAdapter::new(cfg).unwrap();
 
     let domain = TestDomain::new();
-    let req = with_cursor_repo(
+    // Cursor Cloud `/v0/agents` must fail closed if `mcp_bridge` is attached (never silently drop).
+    let bridge_req = with_cursor_repo(
         RuntimeLaunchRequest::new(
-            ExecutionId::new("exec-cursor-1").unwrap(),
+            ExecutionId::new("exec-cursor-bridge-reject").unwrap(),
             domain.org_id.clone(),
             domain.goal_id.clone(),
             TicketId::new("ticket-c1").unwrap(),
             domain.agent_cursor.clone(),
             None,
             RuntimeKind::CursorCloud,
-            "Run cloud refactor",
+            "Reject per-launch mcp_bridge",
         )
         .with_mcp_bridge(McpBridgeConfig::new(
             "https://mcp.example.internal/v1",
             RuntimeSecret::new(worker_tok),
         )),
     );
+    assert!(matches!(
+        adapter.launch(bridge_req).await.unwrap_err(),
+        RuntimeError::InvalidRequest { .. }
+    ));
+
+    let req = with_cursor_repo(RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-cursor-1").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-c1").unwrap(),
+        domain.agent_cursor.clone(),
+        None,
+        RuntimeKind::CursorCloud,
+        "Run cloud refactor",
+    ));
 
     let receipt = adapter.launch(req.clone()).await.unwrap();
     assert!(!receipt.deduplicated);
@@ -1503,12 +1530,11 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
     }
     assert!(dbg_all.contains("[REDACTED]"));
 
-    // Even if a remote HTTP error echoes the API key or worker token, errors MUST redact it!
+    // Even if a remote HTTP error echoes the API key, errors MUST redact it!
     let api_key = "cur_echo_secret_987654";
-    let worker_tok = "wrk_echo_secret_123456";
     let state = Arc::new(MockCursorState {
         expected_api_key: api_key.to_string(),
-        echo_secret_on_error: StdMutex::new(Some(format!("{api_key} and {worker_tok}"))),
+        echo_secret_on_error: StdMutex::new(Some(format!("Bearer {api_key}"))),
         ..MockCursorState::default()
     });
     let base_url = spawn_mock_cursor_http(Arc::clone(&state)).await;
@@ -1518,32 +1544,22 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
     ))
     .unwrap();
 
-    let req = with_cursor_repo(
-        RuntimeLaunchRequest::new(
-            ExecutionId::new("exec-redact-1").unwrap(),
-            domain.org_id,
-            domain.goal_id,
-            TicketId::new("ticket-redact").unwrap(),
-            domain.agent_cursor,
-            None,
-            RuntimeKind::CursorCloud,
-            "Trigger redacted error",
-        )
-        .with_mcp_bridge(McpBridgeConfig::new(
-            "https://mcp.example.internal/v1",
-            RuntimeSecret::new(worker_tok),
-        )),
-    );
+    let req = with_cursor_repo(RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-redact-1").unwrap(),
+        domain.org_id,
+        domain.goal_id,
+        TicketId::new("ticket-redact").unwrap(),
+        domain.agent_cursor,
+        None,
+        RuntimeKind::CursorCloud,
+        "Trigger redacted error",
+    ));
 
     let err = adapter.launch(req).await.unwrap_err();
     let err_str = err.to_string();
     assert!(
         !err_str.contains(api_key),
         "API key leaked in error: {err_str}"
-    );
-    assert!(
-        !err_str.contains(worker_tok),
-        "Worker token leaked in error: {err_str}"
     );
     assert!(err_str.contains("[REDACTED]"));
 }
@@ -2019,11 +2035,11 @@ async fn rejects_session_id_path_traversal_extra_env_overrides_and_contradictory
         let _ = axum::serve(listener, bad_stop_router).await;
     });
 
-    let cursor_adapter = CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
-        format!("http://{addr}"),
-        RuntimeSecret::new("cur_sec_key"),
-    ))
-    .unwrap();
+    let mut cursor_cfg =
+        CursorCloudAdapterConfig::new(format!("http://{addr}"), RuntimeSecret::new("cur_sec_key"));
+    cursor_cfg.cancel_grace_period = Duration::from_millis(80);
+    cursor_cfg.cancel_poll_interval = Duration::from_millis(20);
+    let cursor_adapter = CursorCloudAdapter::new(cursor_cfg).unwrap();
 
     let traversal_handle = dispatch_server::runtime::RuntimeSessionHandle {
         session_id: "../admin?leak=1".to_string(),
@@ -3403,13 +3419,13 @@ async fn stop_verification_handles_whitespace_detail_and_unknown_tokens_and_agy_
         let _ = axum::serve(listener, router).await;
     });
 
-    let cursor_adapter = Arc::new(
-        CursorCloudAdapter::new(CursorCloudAdapterConfig::new(
-            format!("http://{addr}"),
-            RuntimeSecret::new("cur_ws_detail_key"),
-        ))
-        .unwrap(),
+    let mut cursor_cfg = CursorCloudAdapterConfig::new(
+        format!("http://{addr}"),
+        RuntimeSecret::new("cur_ws_detail_key"),
     );
+    cursor_cfg.cancel_grace_period = Duration::from_millis(80);
+    cursor_cfg.cancel_poll_interval = Duration::from_millis(20);
+    let cursor_adapter = Arc::new(CursorCloudAdapter::new(cursor_cfg).unwrap());
 
     let handle = dispatch_server::runtime::RuntimeSessionHandle {
         session_id: "cursor-ws-detail-task".to_string(),
@@ -7111,4 +7127,376 @@ async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_curs
         missing_repo_err,
         RuntimeError::InvalidRequest { .. }
     ));
+}
+
+#[tokio::test]
+async fn council_round6_acp_stdio_mcp_permissions_natural_outcome_codex_async_stop_and_cursor_poll()
+{
+    let domain = TestDomain::new();
+
+    // 1) ACP `StdAcpProcessTransport`:
+    //    - Emits stdio `dispatch-mcp` in `session/new.params.mcpServers` (NOT `"type": "http"`).
+    //    - Answers agent-initiated `session/request_permission` (fail-closed `Reject`) AND
+    //      unsupported agent requests (`-32601`) without deadlocking.
+    //    - Preserves natural `Completed` outcome (`stopReason: "end_turn"`) even when `cancel()`
+    //      runs before `poll_status()` on a live persistent ACP child!
+    let log_file = tempfile::NamedTempFile::new().unwrap();
+    let log_path = log_file.path().to_string_lossy().to_string();
+    let acp_script = format!(
+        "read -r l1; printf '%s\\n' \"$l1\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+         read -r l2; printf '%s\\n' \"$l2\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-r6-sess\"}}}}\\n'; \
+         read -r l3; printf '%s\\n' \"$l3\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/request_permission\",\"params\":{{\"options\":[{{\"optionId\":\"allow-1\",\"kind\":\"allow_once\"}},{{\"optionId\":\"deny-1\",\"kind\":\"reject_once\"}}]}}}}\\n'; \
+         read -r perm_reply; printf '%s\\n' \"$perm_reply\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"fs/read_text_file\",\"params\":{{}}}}\\n'; \
+         read -r unsup_reply; printf '%s\\n' \"$unsup_reply\" >> \"{log_path}\"; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n'; \
+         sleep 30"
+    );
+    let agy = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), acp_script],
+        cancel_grace_period: Duration::from_millis(120),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    })
+    .unwrap();
+    let agy_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-r6-acp").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-r6-acp").unwrap(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Exercise ACP stdio MCP, permissions, and natural turn completion",
+    )
+    .with_mcp_bridge(McpBridgeConfig::new(
+        "http://127.0.0.1:9001",
+        RuntimeSecret::new("acp_stdio_tok_123"),
+    ));
+    let agy_receipt = agy.launch(agy_req).await.unwrap();
+    // Wait for permission exchange + unsupported reply + `end_turn` response while process stays alive.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Call `cancel()` directly BEFORE `poll_status()`: MUST preserve `AlreadyTerminal { Completed }`!
+    let agy_stop = agy.cancel(&agy_receipt.handle, "late stop").await.unwrap();
+    assert!(
+        matches!(
+            agy_stop,
+            RuntimeStopVerification::AlreadyTerminal {
+                outcome: TerminalOutcome::Completed,
+                ..
+            }
+        ),
+        "expected AlreadyTerminal(Completed) for finished ACP turn, got {agy_stop:?}"
+    );
+    let acp_frames: Vec<Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(acp_frames.len(), 5);
+    assert_eq!(acp_frames[1]["method"], "session/new");
+    assert_eq!(
+        acp_frames[1]["params"]["mcpServers"][0]["command"],
+        "dispatch-mcp"
+    );
+    assert!(
+        acp_frames[1]["params"]["mcpServers"][0]
+            .get("type")
+            .is_none()
+    );
+    // Permission reply selected `deny-1` (fail-closed `Reject` policy).
+    assert_eq!(acp_frames[3]["id"], 10);
+    assert_eq!(acp_frames[3]["result"]["outcome"]["optionId"], "deny-1");
+    // Unsupported agent method received `-32601` JSON-RPC error instead of hanging.
+    assert_eq!(acp_frames[4]["id"], 11);
+    assert_eq!(acp_frames[4]["error"]["code"], -32601);
+
+    // 2) Codex v2:
+    //    - Heartbeat emitted when turn items advance; plain `Running` when idle.
+    //    - `reattach()` falls back to `thread/read` (`includeTurns: true`) when `thread/resume` omits `turns`.
+    //    - Async `turn/interrupt` confirms via bounded `thread/read` polling (2nd poll).
+    //    - `turn/interrupt` rejected on already-completed turn checks `thread/read` -> `AlreadyTerminal { Completed }`.
+    //    - Remote error echoing `codex_secret` is redacted.
+    let codex_secret = "codex_r6_secret_tok_987";
+    let read_polls = Arc::new(AtomicUsize::new(0));
+    let read_polls_srv = Arc::clone(&read_polls);
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let polls = Arc::clone(&read_polls_srv);
+            let mode = Arc::clone(&mode_srv);
+            tokio::spawn(async move {
+                let mut ws = accept_hdr_async(
+                    stream,
+                    |_r: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> {
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(text.as_str()).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let resp = match method {
+                        "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        "thread/start" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "thread": { "id": "codex-r6-thread", "status": { "type": "idle" }, "turns": [] } }
+                        }),
+                        "turn/start" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "turn": { "id": "turn-r6-1", "status": "inProgress", "items": [] } }
+                        }),
+                        "thread/resume" => json!({
+                            // Omit `turns` on an idle thread so `reattach()` must call `thread/read`!
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "thread": { "id": "codex-r6-thread", "status": { "type": "idle" } } }
+                        }),
+                        "turn/interrupt" => {
+                            if mode.load(Ordering::SeqCst) == 3 {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32000, "message": "turn already completed" }
+                                })
+                            } else {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                            }
+                        }
+                        "thread/read" => {
+                            let m = mode.load(Ordering::SeqCst);
+                            let n = polls.fetch_add(1, Ordering::SeqCst);
+                            let thread = match m {
+                                0 => json!({
+                                    // Item added -> Heartbeat!
+                                    "id": "codex-r6-thread",
+                                    "status": { "type": "active" },
+                                    "turns": [{ "id": "turn-r6-1", "status": "inProgress", "items": [{ "type": "agentMessage" }] }]
+                                }),
+                                1 => {
+                                    // Async interrupt: first poll still active, second poll interrupted!
+                                    if n == 0 {
+                                        json!({
+                                            "id": "codex-r6-thread",
+                                            "status": { "type": "active" },
+                                            "turns": [{ "id": "turn-r6-1", "status": "inProgress", "items": [] }]
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": "codex-r6-thread",
+                                            "status": { "type": "idle" },
+                                            "turns": [{ "id": "turn-r6-1", "status": "interrupted", "items": [] }]
+                                        })
+                                    }
+                                }
+                                2 => json!({
+                                    // Failed turn echoing auth secret -> must be redacted!
+                                    "id": "codex-r6-thread",
+                                    "status": { "type": "idle" },
+                                    "turns": [{ "id": "turn-r6-1", "status": "failed", "error": { "message": format!("failed with {codex_secret}") } }]
+                                }),
+                                _ => json!({
+                                    // Already completed naturally
+                                    "id": "codex-r6-thread",
+                                    "status": { "type": "idle" },
+                                    "turns": [{ "id": "turn-r6-1", "status": "completed", "items": [] }]
+                                }),
+                            };
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": thread } })
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    };
+                    let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                }
+            });
+        }
+    });
+
+    let mut c_cfg = CodexAdapterConfig::new(format!("ws://{ws_addr}"))
+        .with_auth_token(RuntimeSecret::new(codex_secret));
+    c_cfg.cancel_grace_period = Duration::from_millis(300);
+    c_cfg.cancel_poll_interval = Duration::from_millis(20);
+    let codex = CodexAdapter::new(c_cfg).unwrap();
+    let c_receipt = codex
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-r6-codex").unwrap(),
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
+            TicketId::new("ticket-r6-codex").unwrap(),
+            domain.agent_codex.clone(),
+            None,
+            RuntimeKind::Codex,
+            "Codex Round 6 regression",
+        ))
+        .await
+        .unwrap();
+
+    // First poll sees 1 new item -> Heartbeat; second identical poll -> plain Running!
+    let p1 = codex.poll_status(&c_receipt.handle).await.unwrap();
+    assert!(matches!(p1, RuntimeSessionStatus::Heartbeat { .. }));
+    let p2 = codex.poll_status(&c_receipt.handle).await.unwrap();
+    assert_eq!(p2, RuntimeSessionStatus::Running);
+
+    // Mode 1: async `turn/interrupt` confirms on 2nd `thread/read` poll!
+    mode.store(1, Ordering::SeqCst);
+    read_polls.store(0, Ordering::SeqCst);
+    let c_stop = codex.cancel(&c_receipt.handle, "async stop").await.unwrap();
+    assert!(matches!(
+        c_stop,
+        RuntimeStopVerification::ConfirmedStopped { .. }
+    ));
+    assert!(read_polls.load(Ordering::SeqCst) >= 2);
+
+    // Mode 2: `reattach()` with omitted turns falls back to `thread/read` and redacts secrets!
+    mode.store(2, Ordering::SeqCst);
+    let c_reattach = codex.reattach(&c_receipt.handle).await.unwrap();
+    match c_reattach {
+        RuntimeSessionStatus::Failed { reason } => {
+            assert!(!reason.contains(codex_secret));
+            assert!(reason.contains("[REDACTED]"));
+        }
+        other => panic!("expected redacted Failed status, got {other:?}"),
+    }
+
+    // Mode 3: `turn/interrupt` rejected on already-completed turn -> `AlreadyTerminal { Completed }`!
+    mode.store(3, Ordering::SeqCst);
+    let c_already = codex
+        .cancel(&c_receipt.handle, "stop completed")
+        .await
+        .unwrap();
+    assert!(matches!(
+        c_already,
+        RuntimeStopVerification::AlreadyTerminal {
+            outcome: TerminalOutcome::Completed,
+            ..
+        }
+    ));
+
+    // 3) Cursor Cloud `/v0/agents`:
+    //    - Async stop confirms on 2nd `GET /v0/agents/{id}` poll (`STOPPING` -> `STOPPED`).
+    //    - HTTP 409 on stop of already-finished agent checks `GET` -> `AlreadyTerminal { Completed }`.
+    //    - Whitespace-only `reason` falls back cleanly to `error.message`.
+    let cur_polls = Arc::new(AtomicUsize::new(0));
+    let cur_mode = Arc::new(AtomicUsize::new(0));
+    let cur_polls_get = Arc::clone(&cur_polls);
+    let cur_mode_get = Arc::clone(&cur_mode);
+    let cur_mode_stop = Arc::clone(&cur_mode);
+    let cur_router = Router::new()
+        .route(
+            "/v0/agents/{tid}/stop",
+            post(move || {
+                let m = cur_mode_stop.load(Ordering::SeqCst);
+                async move {
+                    if m == 1 {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "error": "agent already finished" })),
+                        )
+                    } else {
+                        (StatusCode::OK, Json(json!({ "id": "bc-r6-1" })))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v0/agents/{tid}",
+            get(move || {
+                let m = cur_mode_get.load(Ordering::SeqCst);
+                let n = cur_polls_get.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match m {
+                        0 if n == 0 => (
+                            StatusCode::OK,
+                            Json(json!({ "id": "bc-r6-1", "status": "STOPPING" })),
+                        ),
+                        0 => (
+                            StatusCode::OK,
+                            Json(json!({ "id": "bc-r6-1", "status": "STOPPED" })),
+                        ),
+                        1 => (
+                            StatusCode::OK,
+                            Json(
+                                json!({ "id": "bc-r6-1", "status": "FINISHED", "summary": "done" }),
+                            ),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "bc-r6-1",
+                                "status": "ERROR",
+                                "reason": "   \t ",
+                                "error": { "message": "real cursor error detail" }
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+    let cur_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cur_addr = cur_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cur_listener, cur_router).await;
+    });
+    let mut cur_cfg = CursorCloudAdapterConfig::new(
+        format!("http://{cur_addr}"),
+        RuntimeSecret::new("cur_r6_key"),
+    );
+    cur_cfg.cancel_grace_period = Duration::from_millis(300);
+    cur_cfg.cancel_poll_interval = Duration::from_millis(20);
+    let cur_adapter = CursorCloudAdapter::new(cur_cfg).unwrap();
+    let cur_handle = dispatch_server::runtime::RuntimeSessionHandle {
+        session_id: "bc-r6-1".to_string(),
+        execution_id: ExecutionId::new("exec-r6-cur").unwrap(),
+        ticket_id: TicketId::new("ticket-r6-cur").unwrap(),
+        agent_id: domain.agent_cursor,
+        host_id: None,
+        runtime_kind: RuntimeKind::CursorCloud,
+        idempotency_key: "exec:exec-r6-cur:ticket:ticket-r6-cur".to_string(),
+        profile: None,
+    };
+
+    // Mode 0: async stop transitions STOPPING -> STOPPED on 2nd poll.
+    let cur_stop = cur_adapter.cancel(&cur_handle, "async stop").await.unwrap();
+    assert!(matches!(
+        cur_stop,
+        RuntimeStopVerification::ConfirmedStopped { .. }
+    ));
+    assert!(cur_polls.load(Ordering::SeqCst) >= 2);
+
+    // Mode 1: HTTP 409 stop falls back to GET -> AlreadyTerminal(Completed).
+    cur_mode.store(1, Ordering::SeqCst);
+    let cur_409 = cur_adapter
+        .cancel(&cur_handle, "stop finished")
+        .await
+        .unwrap();
+    assert!(matches!(
+        cur_409,
+        RuntimeStopVerification::AlreadyTerminal {
+            outcome: TerminalOutcome::Completed,
+            ..
+        }
+    ));
+
+    // Mode 2: whitespace-only `reason` falls back cleanly to `error.message`.
+    cur_mode.store(2, Ordering::SeqCst);
+    let cur_err_st = cur_adapter.poll_status(&cur_handle).await.unwrap();
+    assert_eq!(
+        cur_err_st,
+        RuntimeSessionStatus::Failed {
+            reason: "real cursor error detail".to_string()
+        }
+    );
 }
