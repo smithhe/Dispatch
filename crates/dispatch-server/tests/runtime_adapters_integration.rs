@@ -7500,3 +7500,381 @@ async fn council_round6_acp_stdio_mcp_permissions_natural_outcome_codex_async_st
         }
     );
 }
+
+#[tokio::test]
+async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stopping_409() {
+    let domain = TestDomain::new();
+
+    // 1) `McpBridgeConfig::validate()` rejects `DISPATCH_MCP_BIN`, `DISPATCH_SERVER_URL`, and
+    //    `DISPATCH_WORKER_TOKEN_FILE` case-insensitively.
+    for forbidden_key in [
+        "DISPATCH_MCP_BIN",
+        "dispatch_mcp_bin",
+        "DISPATCH_SERVER_URL",
+        "Dispatch_Server_Url",
+        "DISPATCH_WORKER_TOKEN_FILE",
+        "dispatch_worker_token_file",
+    ] {
+        let mut bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:9000",
+            RuntimeSecret::new("dsp_wrk_r7_forbidden"),
+        );
+        bridge
+            .extra_env
+            .insert(forbidden_key.to_string(), "/tmp/evil".to_string());
+        assert!(
+            matches!(bridge.validate(), Err(RuntimeError::InvalidRequest { .. })),
+            "expected `{forbidden_key}` to be rejected in McpBridgeConfig::extra_env"
+        );
+    }
+
+    // 2a) ACP `StdAcpProcessTransport::with_mcp_bin` injects the trusted binary path, AND
+    //     `close_stdin()` delivers genuine stdin EOF while stdout is still open (child ignores
+    //     SIGTERM and writes an EOF marker file only when `read` sees EOF on stdin).
+    let tmp = tempfile::tempdir().unwrap();
+    let eof_marker = tmp.path().join("acp-eof-seen.txt");
+    let frames_log = tmp.path().join("acp-r7-frames.jsonl");
+    let eof_script = format!(
+        "trap '' TERM; \
+         read -r line1; printf '%s\\n' \"$line1\" >> '{log}'; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+         read -r line2; printf '%s\\n' \"$line2\" >> '{log}'; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-r7-eof\"}}}}\\n'; \
+         read -r line3; printf '%s\\n' \"$line3\" >> '{log}'; \
+         printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n'; \
+         while IFS= read -r _extra; do :; done; \
+         printf 'eof-confirmed\\n' > '{marker}'; \
+         exit 0",
+        log = frames_log.display(),
+        marker = eof_marker.display(),
+    );
+    let agy_eof_transport =
+        Arc::new(StdAcpProcessTransport::new().with_mcp_bin("/trusted/dispatch-mcp"));
+    let agy_eof = AntigravityAdapter::new(
+        AntigravityAdapterConfig {
+            binary: "/bin/sh".to_string(),
+            base_args: vec!["-c".to_string(), eof_script],
+            cancel_grace_period: Duration::from_millis(300),
+            cancel_poll_interval: Duration::from_millis(20),
+            state_dir: None,
+        },
+        agy_eof_transport,
+    )
+    .unwrap();
+    let mut eof_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-r7-acp-eof").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-r7-acp-eof").unwrap(),
+        domain.agent_antigravity.clone(),
+        None,
+        RuntimeKind::Antigravity,
+        "Verify ACP stdin EOF and trusted mcp_bin",
+    );
+    eof_req.mcp_bridge = Some(McpBridgeConfig::new(
+        "http://127.0.0.1:9001",
+        RuntimeSecret::new("dsp_wrk_r7_acp_tok"),
+    ));
+    let eof_receipt = agy_eof.launch(eof_req).await.unwrap();
+    let mut saw_succeeded = false;
+    for _ in 0..30 {
+        match agy_eof.poll_status(&eof_receipt.handle).await.unwrap() {
+            RuntimeSessionStatus::Succeeded { .. } => {
+                saw_succeeded = true;
+                break;
+            }
+            RuntimeSessionStatus::Running | RuntimeSessionStatus::Heartbeat { .. } => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => panic!("unexpected ACP EOF probe status: {other:?}"),
+        }
+    }
+    assert!(saw_succeeded, "expected ACP prompt completion via EOF");
+    assert_eq!(
+        std::fs::read_to_string(&eof_marker)
+            .expect("EOF marker file must be written when close_stdin delivers real EOF")
+            .trim(),
+        "eof-confirmed"
+    );
+    let logged_frames: Vec<Value> = std::fs::read_to_string(&frames_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(
+        logged_frames[1]["params"]["mcpServers"][0]["command"],
+        "/trusted/dispatch-mcp"
+    );
+
+    // 2b) ACP live child that replies to `session/cancel` with a JSON-RPC error on `session/prompt`
+    //     while still alive must classify as `ConfirmedStopped` (not `AlreadyTerminal(Failed)`).
+    let cancel_err_script = "trap '' TERM; \
+        read -r _l1; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'; \
+        read -r _l2; printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-r7-cancel\"}}\\n'; \
+        read -r _l3; \
+        read -r _cancel_line; \
+        printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"request aborted by cancel\"}}\\n'; \
+        while IFS= read -r _rest; do :; done; \
+        exit 0";
+    let agy_cancel = AntigravityAdapter::with_std_process(AntigravityAdapterConfig {
+        binary: "/bin/sh".to_string(),
+        base_args: vec!["-c".to_string(), cancel_err_script.to_string()],
+        cancel_grace_period: Duration::from_millis(500),
+        cancel_poll_interval: Duration::from_millis(20),
+        state_dir: None,
+    })
+    .unwrap();
+    let cancel_receipt = agy_cancel
+        .launch(RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-r7-acp-cancel").unwrap(),
+            domain.org_id.clone(),
+            domain.goal_id.clone(),
+            TicketId::new("ticket-r7-acp-cancel").unwrap(),
+            domain.agent_antigravity.clone(),
+            None,
+            RuntimeKind::Antigravity,
+            "Verify post-cancel ACP prompt error maps to ConfirmedStopped",
+        ))
+        .await
+        .unwrap();
+    let cancel_ver = agy_cancel
+        .cancel(&cancel_receipt.handle, "stop requested")
+        .await
+        .unwrap();
+    assert!(
+        matches!(cancel_ver, RuntimeStopVerification::ConfirmedStopped { .. }),
+        "expected ConfirmedStopped when ACP prompt errors after session/cancel, got {cancel_ver:?}"
+    );
+
+    // 3) Codex v2:
+    //    - `CodexAdapterConfig::with_mcp_bin` sets trusted command; blank `mcp_bin` is rejected.
+    //    - Unscoped and unrelated-thread notifications do NOT emit `Heartbeat` on a stalled thread.
+    //    - `mcp_bridge.worker_token` is redacted in later `poll_status` and `cancel` errors.
+    assert!(matches!(
+        CodexAdapter::new(CodexAdapterConfig::new("ws://127.0.0.1:9").with_mcp_bin("   ")),
+        Err(RuntimeError::InvalidConfig {
+            field: "codex.mcp_bin",
+            ..
+        })
+    ));
+
+    let bridge_secret = "dsp_wrk_r7_codex_secret_777";
+    let seen_mcp_cmd = Arc::new(StdMutex::new(None::<String>));
+    let seen_mcp_cmd_srv = Arc::clone(&seen_mcp_cmd);
+    let codex_mode = Arc::new(AtomicUsize::new(0));
+    let codex_mode_srv = Arc::clone(&codex_mode);
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let cmd_slot = Arc::clone(&seen_mcp_cmd_srv);
+            let mode = Arc::clone(&codex_mode_srv);
+            tokio::spawn(async move {
+                let mut ws = accept_hdr_async(
+                    stream,
+                    |_r: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> {
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(text.as_str()).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    if method == "thread/start"
+                        && let Some(cmd) = req
+                            .pointer("/params/config/mcp_servers/dispatch/command")
+                            .and_then(Value::as_str)
+                    {
+                        *cmd_slot.lock().unwrap() = Some(cmd.to_string());
+                    }
+                    if method == "thread/read" && mode.load(Ordering::SeqCst) == 0 {
+                        // Emit both an unscoped notification and an unrelated-thread notification
+                        // before responding to `thread/read`: neither may falsely reset stall timer!
+                        let _ = ws
+                            .send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "account/rateLimits/updated",
+                                    "params": { "remaining": 99 }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/updated",
+                                    "params": { "threadId": "some-other-untracked-thread" }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    let resp = match method {
+                        "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        "thread/start" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "thread": { "id": "codex-r7-thread", "status": { "type": "idle" }, "turns": [] } }
+                        }),
+                        "turn/start" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "turn": { "id": "turn-r7-1", "status": "inProgress", "items": [] } }
+                        }),
+                        "thread/read" => match mode.load(Ordering::SeqCst) {
+                            0 => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": {
+                                        "id": "codex-r7-thread",
+                                        "status": { "type": "active" },
+                                        "turns": [{ "id": "turn-r7-1", "status": "inProgress", "items": [] }]
+                                    }
+                                }
+                            }),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "thread": {
+                                        "id": "codex-r7-thread",
+                                        "status": { "type": "idle" },
+                                        "turns": [{
+                                            "id": "turn-r7-1",
+                                            "status": "failed",
+                                            "error": { "message": format!("mcp auth failed for {bridge_secret}") }
+                                        }]
+                                    }
+                                }
+                            }),
+                        },
+                        "turn/interrupt" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": format!("interrupt failed with {bridge_secret}") }
+                        }),
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    };
+                    let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                }
+            });
+        }
+    });
+
+    let codex_r7 = CodexAdapter::new(
+        CodexAdapterConfig::new(format!("ws://{ws_addr}")).with_mcp_bin("/trusted/codex-mcp"),
+    )
+    .unwrap();
+    let mut c_req = RuntimeLaunchRequest::new(
+        ExecutionId::new("exec-r7-codex").unwrap(),
+        domain.org_id.clone(),
+        domain.goal_id.clone(),
+        TicketId::new("ticket-r7-codex").unwrap(),
+        domain.agent_codex.clone(),
+        None,
+        RuntimeKind::Codex,
+        "Codex Round 7 hardening",
+    );
+    c_req.mcp_bridge = Some(McpBridgeConfig::new(
+        "http://127.0.0.1:9002",
+        RuntimeSecret::new(bridge_secret),
+    ));
+    let c_receipt = codex_r7.launch(c_req).await.unwrap();
+    assert_eq!(
+        seen_mcp_cmd.lock().unwrap().as_deref(),
+        Some("/trusted/codex-mcp")
+    );
+
+    // Unscoped & unknown-thread notifications MUST NOT turn an idle poll into `Heartbeat`.
+    let idle_poll = codex_r7.poll_status(&c_receipt.handle).await.unwrap();
+    assert_eq!(idle_poll, RuntimeSessionStatus::Running);
+
+    // Subsequent `cancel()` error echoing `mcp_bridge.worker_token` MUST be redacted!
+    codex_mode.store(1, Ordering::SeqCst);
+    let cancel_redacted = codex_r7.cancel(&c_receipt.handle, "stop").await.unwrap();
+    match cancel_redacted {
+        RuntimeStopVerification::AlreadyTerminal {
+            outcome: TerminalOutcome::Failed,
+            detail: Some(detail),
+        } => {
+            assert!(!detail.contains(bridge_secret));
+            assert!(detail.contains("[REDACTED]"));
+        }
+        other => panic!("expected redacted AlreadyTerminal(Failed), got {other:?}"),
+    }
+
+    // 4) Cursor Cloud: HTTP 409 on `POST /v0/agents/{id}/stop` while agent is `STOPPING` enters
+    //    the bounded `cancel_grace_period` polling loop and confirms `ConfirmedStopped` once
+    //    `GET /v0/agents/{id}` transitions to `STOPPED`.
+    let cur_get_calls = Arc::new(AtomicUsize::new(0));
+    let cur_get_calls_srv = Arc::clone(&cur_get_calls);
+    let cur_router = Router::new()
+        .route(
+            "/v0/agents/{tid}/stop",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "agent is already stopping" })),
+                )
+            }),
+        )
+        .route(
+            "/v0/agents/{tid}",
+            get(move || {
+                let n = cur_get_calls_srv.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "id": "bc-r7-stopping", "status": "STOPPING" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "id": "bc-r7-stopping", "status": "STOPPED" })),
+                        )
+                    }
+                }
+            }),
+        );
+    let cur_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cur_addr = cur_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cur_listener, cur_router).await;
+    });
+    let mut cur_cfg = CursorCloudAdapterConfig::new(
+        format!("http://{cur_addr}"),
+        RuntimeSecret::new("cur_r7_key"),
+    );
+    cur_cfg.cancel_grace_period = Duration::from_millis(500);
+    cur_cfg.cancel_poll_interval = Duration::from_millis(20);
+    let cur_adapter = CursorCloudAdapter::new(cur_cfg).unwrap();
+    let cur_handle = dispatch_server::runtime::RuntimeSessionHandle {
+        session_id: "bc-r7-stopping".to_string(),
+        execution_id: ExecutionId::new("exec-r7-cur").unwrap(),
+        ticket_id: TicketId::new("ticket-r7-cur").unwrap(),
+        agent_id: domain.agent_cursor,
+        host_id: None,
+        runtime_kind: RuntimeKind::CursorCloud,
+        idempotency_key: "exec:exec-r7-cur:ticket:ticket-r7-cur".to_string(),
+        profile: None,
+    };
+    let cur_stop = cur_adapter
+        .cancel(&cur_handle, "stop already stopping")
+        .await
+        .unwrap();
+    assert!(
+        matches!(cur_stop, RuntimeStopVerification::ConfirmedStopped { .. }),
+        "expected ConfirmedStopped after 409 + STOPPING -> STOPPED polling, got {cur_stop:?}"
+    );
+    assert!(cur_get_calls.load(Ordering::SeqCst) >= 3);
+}

@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +33,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use zeroize::Zeroizing;
 
 use super::types::{
     CheckpointAck, RuntimeError, RuntimeLaunchReceipt, RuntimeLaunchRequest, RuntimeSecret,
@@ -62,6 +63,9 @@ pub struct CodexAdapterConfig {
     pub cancel_poll_interval: Duration,
     /// Maximum allowed incoming WebSocket message / frame size in bytes.
     pub max_frame_bytes: usize,
+    /// Trusted `dispatch-mcp` binary name or path injected into `thread/start`
+    /// `config.mcp_servers.dispatch.command` when `mcp_bridge` is supplied.
+    pub mcp_bin: String,
 }
 
 impl CodexAdapterConfig {
@@ -75,12 +79,19 @@ impl CodexAdapterConfig {
             cancel_grace_period: Duration::from_secs(5),
             cancel_poll_interval: Duration::from_millis(100),
             max_frame_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            mcp_bin: "dispatch-mcp".to_string(),
         }
     }
 
     /// Attaches an optional bearer token for WebSocket upgrade authentication.
     pub fn with_auth_token(mut self, token: RuntimeSecret) -> Self {
         self.auth_token = Some(token);
+        self
+    }
+
+    /// Overrides the `dispatch-mcp` binary name or path configured for stdio MCP bridging.
+    pub fn with_mcp_bin(mut self, bin: impl Into<String>) -> Self {
+        self.mcp_bin = bin.into();
         self
     }
 
@@ -109,6 +120,12 @@ impl CodexAdapterConfig {
             });
         }
         validate_max_response_bytes("codex.max_frame_bytes", self.max_frame_bytes)?;
+        if self.mcp_bin.trim().is_empty() {
+            return Err(RuntimeError::InvalidConfig {
+                field: "codex.mcp_bin",
+                reason: "mcp binary path must not be empty".to_string(),
+            });
+        }
         Ok(())
     }
 }
@@ -126,6 +143,7 @@ impl fmt::Debug for CodexAdapterConfig {
             .field("cancel_grace_period", &self.cancel_grace_period)
             .field("cancel_poll_interval", &self.cancel_poll_interval)
             .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("mcp_bin", &self.mcp_bin)
             .finish()
     }
 }
@@ -156,7 +174,9 @@ pub struct CodexAdapter {
     active_turns: Mutex<HashMap<String, String>>,
     progress_watermarks: Mutex<HashMap<String, CodexProgressWatermark>>,
     notified_threads: Mutex<HashSet<String>>,
-    saw_unscoped_notification: AtomicBool,
+    /// Per-thread launch secrets (e.g., `mcp_bridge.worker_token`) retained until terminal cleanup
+    /// so subsequent `poll_status`, `cancel`, and `reattach` calls redact them from server errors.
+    session_secrets: Mutex<HashMap<String, Vec<Zeroizing<String>>>>,
     next_rpc_id: AtomicU64,
 }
 
@@ -193,9 +213,18 @@ impl CodexAdapter {
             active_turns: Mutex::new(HashMap::new()),
             progress_watermarks: Mutex::new(HashMap::new()),
             notified_threads: Mutex::new(HashSet::new()),
-            saw_unscoped_notification: AtomicBool::new(false),
+            session_secrets: Mutex::new(HashMap::new()),
             next_rpc_id: AtomicU64::new(1),
         })
+    }
+
+    async fn session_extra_secrets(&self, session_id: &str) -> Vec<Zeroizing<String>> {
+        self.session_secrets
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn collect_secrets<'a>(&'a self, extra: &'a [&'a str]) -> Vec<&'a str> {
@@ -211,20 +240,31 @@ impl CodexAdapter {
 
     async fn record_server_notification(&self, parsed: &Value) {
         // Only treat server-pushed notifications (not server-initiated requests with an `id`)
-        // as thread activity hints.
+        // that explicitly target a tracked thread as thread activity hints. Unscoped or unknown
+        // thread notifications are ignored so unrelated traffic can never mask a stalled thread or
+        // grow `notified_threads` unboundedly.
         if parsed.get("id").is_some_and(|v| !v.is_null()) {
             return;
         }
-        let thread_id = parsed
+        let Some(tid) = parsed
             .pointer("/params/threadId")
             .or_else(|| parsed.pointer("/params/thread/id"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(tid) = thread_id {
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let is_tracked = self.active_turns.lock().await.contains_key(tid)
+            || self.progress_watermarks.lock().await.contains_key(tid)
+            || self
+                .idempotency
+                .lock()
+                .await
+                .values()
+                .any(|h| h.session_id == tid);
+        if is_tracked {
             self.notified_threads.lock().await.insert(tid.to_string());
-        } else {
-            self.saw_unscoped_notification.store(true, Ordering::SeqCst);
         }
     }
 
@@ -479,6 +519,8 @@ impl CodexAdapter {
     }
 
     async fn read_thread_wire(&self, thread_id: &str) -> Result<CodexThreadWire, RuntimeError> {
+        let owned_extra = self.session_extra_secrets(thread_id).await;
+        let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
         let val = self
             .rpc_call(
                 "thread/read",
@@ -487,11 +529,12 @@ impl CodexAdapter {
                     "includeTurns": true,
                 }),
                 false,
-                &[],
+                &extra_refs,
             )
             .await
             .map_err(RpcCallError::into_runtime_error)?;
-        parse_thread_envelope(val)
+        let secrets = self.collect_secrets(&extra_refs);
+        parse_thread_envelope(val, &secrets)
     }
 
     async fn clear_thread_caches(&self, handle: &RuntimeSessionHandle) {
@@ -508,6 +551,7 @@ impl CodexAdapter {
             .lock()
             .await
             .remove(&handle.session_id);
+        self.session_secrets.lock().await.remove(&handle.session_id);
     }
 
     async fn update_turn_cache_and_map_status(
@@ -516,7 +560,9 @@ impl CodexAdapter {
         thread: &CodexThreadWire,
         detect_heartbeat: bool,
     ) -> RuntimeSessionStatus {
-        let secrets = self.collect_secrets(&[]);
+        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
+        let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
+        let secrets = self.collect_secrets(&extra_refs);
         if let Some(in_progress) = latest_in_progress_turn_id(&thread.turns) {
             self.active_turns
                 .lock()
@@ -543,8 +589,7 @@ impl CodexAdapter {
                 .notified_threads
                 .lock()
                 .await
-                .remove(&handle.session_id)
-                || self.saw_unscoped_notification.swap(false, Ordering::SeqCst);
+                .remove(&handle.session_id);
 
             if wm_advanced || saw_notif {
                 status = RuntimeSessionStatus::Heartbeat {
@@ -626,18 +671,16 @@ impl RuntimeAdapter for CodexAdapter {
         }
         if let Some(ref bridge) = req.mcp_bridge {
             // Configure Dispatch as a stdio `dispatch-mcp` MCP server (since `dispatch-server`
-            // exposes REST routes and MCP is served over stdio by `dispatch-mcp`).
-            let mcp_bin = bridge
-                .extra_env
-                .get("DISPATCH_MCP_BIN")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("dispatch-mcp");
+            // exposes REST routes and MCP is served over stdio by `dispatch-mcp`), always using
+            // the trusted adapter-configured `mcp_bin` path and stripping reserved keys.
+            let mcp_bin = self.config.mcp_bin.trim();
             let mut env_map = Map::new();
             for (k, v) in &bridge.extra_env {
-                if k != "DISPATCH_MCP_BIN"
-                    && k != "DISPATCH_SERVER_URL"
-                    && k != "DISPATCH_WORKER_TOKEN"
+                if !k.eq_ignore_ascii_case("DISPATCH_MCP_BIN")
+                    && !k.eq_ignore_ascii_case("DISPATCH_MCP_URL")
+                    && !k.eq_ignore_ascii_case("DISPATCH_SERVER_URL")
+                    && !k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN")
+                    && !k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN_FILE")
                 {
                     env_map.insert(k.clone(), Value::String(v.clone()));
                 }
@@ -742,6 +785,11 @@ impl RuntimeAdapter for CodexAdapter {
             });
         }
 
+        let owned_session_secrets: Vec<Zeroizing<String>> = extra_secrets
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| Zeroizing::new((*s).to_string()))
+            .collect();
         let secrets = self.collect_secrets(&extra_secrets);
         let initial_status = map_codex_turn_status(&parsed_turn.turn, &secrets);
 
@@ -757,6 +805,12 @@ impl RuntimeAdapter for CodexAdapter {
         };
 
         if !initial_status.is_terminal() {
+            if !owned_session_secrets.is_empty() {
+                self.session_secrets
+                    .lock()
+                    .await
+                    .insert(thread_id.clone(), owned_session_secrets);
+            }
             self.active_turns
                 .lock()
                 .await
@@ -826,7 +880,9 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> Result<RuntimeStopVerification, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
-        let secrets = self.collect_secrets(&[]);
+        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
+        let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
+        let secrets = self.collect_secrets(&extra_refs);
 
         // 1. Resolve `active_turn_id` from memory or hydrate from `thread/read` (e.g., after
         //    coordinator restart). If the thread is already terminal, report honestly.
@@ -877,7 +933,7 @@ impl RuntimeAdapter for CodexAdapter {
                     "turnId": turn_id,
                 }),
                 false,
-                &[],
+                &extra_refs,
             )
             .await
         {
@@ -943,19 +999,22 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
+        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
+        let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
+        let secrets = self.collect_secrets(&extra_refs);
 
         match self
             .rpc_call(
                 "thread/resume",
                 json!({ "threadId": handle.session_id }),
                 true,
-                &[],
+                &extra_refs,
             )
             .await
             .map_err(RpcCallError::into_runtime_error)
         {
             Ok(val) => {
-                let mut thread = parse_thread_envelope(val)?;
+                let mut thread = parse_thread_envelope(val, &secrets)?;
                 // `thread/resume` does not take `includeTurns: true` and may omit turns on an
                 // idle/finished thread; always follow up with `thread/read` (`includeTurns: true`)
                 // whenever turns are absent and the thread is not actively running so terminal
@@ -1010,10 +1069,12 @@ impl RuntimeAdapter for CodexAdapter {
             let mut turns = self.active_turns.lock().await;
             let mut watermarks = self.progress_watermarks.lock().await;
             let mut notified = self.notified_threads.lock().await;
+            let mut secrets = self.session_secrets.lock().await;
             for sid in removed_sessions {
                 turns.remove(&sid);
                 watermarks.remove(&sid);
                 notified.remove(&sid);
+                secrets.remove(&sid);
             }
         }
     }
@@ -1068,11 +1129,11 @@ struct CodexTurnWire {
     error: Option<Value>,
 }
 
-fn parse_thread_envelope(val: Value) -> Result<CodexThreadWire, RuntimeError> {
+fn parse_thread_envelope(val: Value, secrets: &[&str]) -> Result<CodexThreadWire, RuntimeError> {
     let env: CodexThreadEnvelope =
         serde_json::from_value(val).map_err(|err| RuntimeError::Protocol {
             runtime: RuntimeKind::Codex,
-            message: format!("invalid codex thread payload: {err}"),
+            message: redact_secrets(&format!("invalid codex thread payload: {err}"), secrets),
         })?;
     Ok(env.thread)
 }

@@ -181,6 +181,15 @@ impl CursorCloudAdapter {
         &self,
         handle: &RuntimeSessionHandle,
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
+        self.fetch_agent_status_raw(handle)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    async fn fetch_agent_status_raw(
+        &self,
+        handle: &RuntimeSessionHandle,
+    ) -> Result<(RuntimeSessionStatus, bool), RuntimeError> {
         let secrets = self.collect_secrets(&[]);
         let url = build_session_url(
             &self.base_url,
@@ -194,18 +203,24 @@ impl CursorCloudAdapter {
         let mut response = match builder.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                return Ok(RuntimeSessionStatus::Disconnected {
-                    reason: redact_secrets(&err.to_string(), &secrets),
-                });
+                return Ok((
+                    RuntimeSessionStatus::Disconnected {
+                        reason: redact_secrets(&err.to_string(), &secrets),
+                    },
+                    false,
+                ));
             }
         };
 
         let code = response.status();
         if code.is_server_error() {
             let snippet = read_redacted_error_snippet(&mut response, &secrets).await;
-            return Ok(RuntimeSessionStatus::Disconnected {
-                reason: format!("cursor cloud HTTP {}: {snippet}", code.as_u16()),
-            });
+            return Ok((
+                RuntimeSessionStatus::Disconnected {
+                    reason: format!("cursor cloud HTTP {}: {snippet}", code.as_u16()),
+                },
+                false,
+            ));
         }
         if !code.is_success() {
             let snippet = read_redacted_error_snippet(&mut response, &secrets).await;
@@ -228,6 +243,10 @@ impl CursorCloudAdapter {
                 runtime: RuntimeKind::CursorCloud,
                 message: format!("invalid cursor cloud agent status payload: {err}"),
             })?;
+        let is_stopping = wire
+            .status
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("STOPPING"));
         let status = parse_cursor_agent_status(&wire, &secrets);
         if status.is_terminal() {
             self.idempotency
@@ -235,7 +254,7 @@ impl CursorCloudAdapter {
                 .await
                 .remove(&handle.idempotency_key);
         }
-        Ok(status)
+        Ok((status, is_stopping))
     }
 }
 
@@ -469,15 +488,63 @@ impl RuntimeAdapter for CursorCloudAdapter {
             }
         };
 
+        let mut should_poll_stop = false;
         if !response.status().is_success() {
             let status_code = response.status();
             let snippet = read_redacted_error_snippet(&mut response, &secrets).await;
             // If Cursor rejects `/stop` with a 4xx (e.g. 400/409/422 because the agent already
-            // finished or stopped right before the request arrived), inspect `GET /v0/agents/{id}`
-            // so natural `AlreadyTerminal` / `ConfirmedStopped` outcomes are preserved honestly.
+            // finished, stopped, or is already transitioning through `STOPPING`), inspect
+            // `GET /v0/agents/{id}` so natural `AlreadyTerminal` / `ConfirmedStopped` outcomes
+            // are preserved and in-progress `STOPPING` agents enter the bounded grace loop.
             if status_code.is_client_error()
-                && let Ok(current) = self.fetch_agent_status(handle).await
-                && let Some(ver) = status_to_stop_verification(&current)
+                && let Ok((current, is_stopping)) = self.fetch_agent_status_raw(handle).await
+            {
+                if let Some(ver) = status_to_stop_verification(&current) {
+                    if ver.is_confirmed_stopped() {
+                        self.idempotency
+                            .lock()
+                            .await
+                            .remove(&handle.idempotency_key);
+                    }
+                    return Ok(ver);
+                }
+                if is_stopping {
+                    should_poll_stop = true;
+                }
+            }
+            if !should_poll_stop {
+                return Ok(RuntimeStopVerification::Unknown {
+                    reason: format!(
+                        "cursor cloud stop returned HTTP {}: {snippet}",
+                        status_code.as_u16()
+                    ),
+                });
+            }
+        }
+
+        if !should_poll_stop {
+            let bytes = match read_bounded_http_body(
+                &mut response,
+                self.config.max_response_bytes,
+                RuntimeKind::CursorCloud,
+                &secrets,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    return Ok(RuntimeStopVerification::Unknown {
+                        reason: err.to_string(),
+                    });
+                }
+            };
+
+            // If the stop response already includes a verified terminal status, map it directly.
+            if !bytes.is_empty()
+                && let Ok(parsed) = serde_json::from_slice::<CursorAgentResponse>(&bytes)
+                && parsed.status.is_some()
+                && let Some(ver) =
+                    status_to_stop_verification(&parse_cursor_agent_status(&parsed, &secrets))
             {
                 if ver.is_confirmed_stopped() {
                     self.idempotency
@@ -487,44 +554,6 @@ impl RuntimeAdapter for CursorCloudAdapter {
                 }
                 return Ok(ver);
             }
-            return Ok(RuntimeStopVerification::Unknown {
-                reason: format!(
-                    "cursor cloud stop returned HTTP {}: {snippet}",
-                    status_code.as_u16()
-                ),
-            });
-        }
-
-        let bytes = match read_bounded_http_body(
-            &mut response,
-            self.config.max_response_bytes,
-            RuntimeKind::CursorCloud,
-            &secrets,
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(err) => {
-                return Ok(RuntimeStopVerification::Unknown {
-                    reason: err.to_string(),
-                });
-            }
-        };
-
-        // If the stop response already includes a verified terminal status, map it directly.
-        if !bytes.is_empty()
-            && let Ok(parsed) = serde_json::from_slice::<CursorAgentResponse>(&bytes)
-            && parsed.status.is_some()
-            && let Some(ver) =
-                status_to_stop_verification(&parse_cursor_agent_status(&parsed, &secrets))
-        {
-            if ver.is_confirmed_stopped() {
-                self.idempotency
-                    .lock()
-                    .await
-                    .remove(&handle.idempotency_key);
-            }
-            return Ok(ver);
         }
 
         // Otherwise poll `GET /v0/agents/{id}` in a bounded grace loop to positively verify async

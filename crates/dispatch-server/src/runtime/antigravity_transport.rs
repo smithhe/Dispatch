@@ -208,6 +208,7 @@ pub trait AcpProcessTransport: Send + Sync {
 
 type SharedHeartbeat = Arc<StdMutex<Option<(DateTime<Utc>, Option<String>)>>>;
 type SharedPromptOutcome = Arc<StdMutex<Option<PromptTurnOutcome>>>;
+type SharedStdinTx = Arc<StdMutex<Option<SyncSender<String>>>>;
 type VerifiedCancellingMap = Arc<StdMutex<HashMap<String, (u32, u64, Instant)>>>;
 
 /// Terminal outcome reported by the ACP `session/prompt` JSON-RPC response on stdio.
@@ -290,7 +291,7 @@ const DEFAULT_VERIFIED_CANCEL_TTL: Duration = Duration::from_secs(60);
 struct ManagedEntry {
     pgid: u32,
     child: StdMutex<Child>,
-    stdin_tx: StdMutex<Option<SyncSender<String>>>,
+    stdin_tx: SharedStdinTx,
     last_heartbeat: SharedHeartbeat,
     prompt_outcome: SharedPromptOutcome,
     acp_session_id: StdMutex<Option<String>>,
@@ -338,6 +339,7 @@ pub struct StdAcpProcessTransport {
     verified_cancel_ttl: Duration,
     handshake_timeout: Duration,
     permission_policy: AcpPermissionPolicy,
+    mcp_bin: String,
     state_dir: Option<PathBuf>,
     /// Leaf lock serializing persisted state-file tombstone updates (`mark_process_state_exited`)
     /// and deletion (`cleanup_reconciled_state`) across concurrent `spawn_blocking` tasks so
@@ -355,6 +357,7 @@ impl Default for StdAcpProcessTransport {
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
             handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
             permission_policy: AcpPermissionPolicy::default(),
+            mcp_bin: "dispatch-mcp".to_string(),
             state_dir: None,
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
@@ -369,6 +372,7 @@ impl fmt::Debug for StdAcpProcessTransport {
             .field("verified_cancel_ttl", &self.verified_cancel_ttl)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("permission_policy", &self.permission_policy)
+            .field("mcp_bin", &self.mcp_bin)
             .finish()
     }
 }
@@ -389,6 +393,7 @@ impl StdAcpProcessTransport {
             verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
             handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
             permission_policy: AcpPermissionPolicy::default(),
+            mcp_bin: "dispatch-mcp".to_string(),
             state_dir: Some(state_dir.into()),
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
@@ -405,6 +410,17 @@ impl StdAcpProcessTransport {
     /// `session/request_permission` requests.
     pub fn with_permission_policy(mut self, policy: AcpPermissionPolicy) -> Self {
         self.permission_policy = policy;
+        self
+    }
+
+    /// Overrides the `dispatch-mcp` binary name or path injected into ACP `session/new`
+    /// `mcpServers` entries (defaults to `"dispatch-mcp"`).
+    pub fn with_mcp_bin(mut self, bin: impl Into<String>) -> Self {
+        let bin = bin.into();
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            self.mcp_bin = trimmed.to_string();
+        }
         self
     }
 
@@ -812,7 +828,7 @@ fn force_kill_managed_entry(
 fn spawn_stdout_drain_thread(
     stdout: std::process::ChildStdout,
     handshake_tx: Sender<Value>,
-    stdin_reply_tx: Option<SyncSender<String>>,
+    stdin_reply_tx: SharedStdinTx,
     permission_policy: AcpPermissionPolicy,
     last_heartbeat: SharedHeartbeat,
     prompt_outcome: SharedPromptOutcome,
@@ -841,7 +857,7 @@ fn spawn_stdout_drain_thread(
                         process_acp_stdout_line(
                             &line_buf,
                             &handshake_tx,
-                            stdin_reply_tx.as_ref(),
+                            &stdin_reply_tx,
                             permission_policy,
                             &last_heartbeat,
                             &prompt_outcome,
@@ -909,7 +925,7 @@ fn build_acp_permission_response(id: &Value, params: &Value, policy: AcpPermissi
 fn process_acp_stdout_line(
     raw_line: &[u8],
     handshake_tx: &Sender<Value>,
-    stdin_reply_tx: Option<&SyncSender<String>>,
+    stdin_reply_tx: &SharedStdinTx,
     permission_policy: AcpPermissionPolicy,
     last_heartbeat: &SharedHeartbeat,
     prompt_outcome: &SharedPromptOutcome,
@@ -949,26 +965,48 @@ fn process_acp_stdout_line(
     let method = parsed.get("method").and_then(Value::as_str);
 
     // 2. Agent-initiated JSON-RPC requests (both `"method"` AND non-null `"id"`): always answer
-    //    promptly so the ACP agent never deadlocks waiting on permission or tool callbacks.
+    //    promptly so the ACP agent never deadlocks waiting on permission or tool callbacks. If the
+    //    stdin queue is full or closed, record a terminal failure (first-writer-wins) so the next
+    //    status probe tears down the wedged session cleanly instead of hanging silently.
     if let (Some(req_method), Some(req_id)) = (method, parsed.get("id").filter(|v| !v.is_null())) {
-        if let Some(reply_tx) = stdin_reply_tx {
-            let reply = if req_method == "session/request_permission" {
-                build_acp_permission_response(
-                    req_id,
-                    parsed.get("params").unwrap_or(&Value::Null),
-                    permission_policy,
-                )
-            } else {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32601,
-                        "message": format!("method not supported by dispatch acp client: {req_method}"),
-                    }
-                })
-            };
-            let _ = reply_tx.try_send(reply.to_string());
+        let reply = if req_method == "session/request_permission" {
+            build_acp_permission_response(
+                req_id,
+                parsed.get("params").unwrap_or(&Value::Null),
+                permission_policy,
+            )
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not supported by dispatch acp client: {req_method}"),
+                }
+            })
+        };
+        let send_err = {
+            let guard = stdin_reply_tx.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(tx) => match tx.try_send(reply.to_string()) {
+                    Ok(()) => None,
+                    Err(TrySendError::Full(_)) => Some("worker stdin queue is full"),
+                    Err(TrySendError::Disconnected(_)) => Some("worker stdin writer exited"),
+                },
+                None => Some("worker stdin is closed"),
+            }
+        };
+        if let Some(reason) = send_err {
+            let safe_method: String = redact_secrets(req_method, &secret_refs)
+                .chars()
+                .take(128)
+                .collect();
+            let mut outcome_guard = prompt_outcome.lock().unwrap_or_else(|e| e.into_inner());
+            if outcome_guard.is_none() {
+                *outcome_guard = Some(PromptTurnOutcome::Failed {
+                    reason: format!("failed to deliver acp reply for `{safe_method}`: {reason}"),
+                });
+            }
         }
         return;
     }
@@ -1024,25 +1062,42 @@ fn parse_acp_prompt_response(parsed: &Value, secret_refs: &[&str]) -> PromptTurn
     }
 }
 
-/// Builds an ACP stdio `mcpServers` entry launching `dispatch-mcp` (since `dispatch-server`
+/// Builds an ACP stdio `mcpServers` entry launching `mcp_bin` (since `dispatch-server`
 /// exposes REST APIs and MCP is served over stdio via the `dispatch-mcp` binary).
-fn build_acp_mcp_servers(env: &[(String, Zeroizing<String>)]) -> Value {
+fn build_acp_mcp_servers(env: &[(String, Zeroizing<String>)], mcp_bin: &str) -> Value {
     let mut server_url: Option<&str> = None;
     let mut worker_token: Option<&str> = None;
-    let mut mcp_bin: &str = "dispatch-mcp";
     let mut extra_pairs: Vec<(&str, &str)> = Vec::new();
 
     for (k, v) in env {
-        match k.as_str() {
-            "DISPATCH_MCP_URL" if !v.is_empty() => server_url = Some(v.as_str()),
-            "DISPATCH_WORKER_TOKEN" if !v.is_empty() => worker_token = Some(v.as_str()),
-            "DISPATCH_MCP_BIN" if !v.trim().is_empty() => mcp_bin = v.trim(),
-            "DISPATCH_SERVER_URL" => {}
-            other => extra_pairs.push((other, v.as_str())),
+        if k.eq_ignore_ascii_case("DISPATCH_MCP_URL") {
+            if !v.is_empty() {
+                server_url = Some(v.as_str());
+            }
+        } else if k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN") {
+            if !v.is_empty() {
+                worker_token = Some(v.as_str());
+            }
+        } else if k.eq_ignore_ascii_case("DISPATCH_MCP_BIN")
+            || k.eq_ignore_ascii_case("DISPATCH_SERVER_URL")
+            || k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN_FILE")
+        {
+            // Never allow untrusted launch env pairs to override the MCP binary path,
+            // authoritative Dispatch server URL, or token file source.
+        } else {
+            extra_pairs.push((k.as_str(), v.as_str()));
         }
     }
     let Some(endpoint_url) = server_url else {
         return json!([]);
+    };
+    let resolved_bin = {
+        let trimmed = mcp_bin.trim();
+        if trimmed.is_empty() {
+            "dispatch-mcp"
+        } else {
+            trimmed
+        }
     };
     let mut env_entries: Vec<Value> = extra_pairs
         .into_iter()
@@ -1061,7 +1116,7 @@ fn build_acp_mcp_servers(env: &[(String, Zeroizing<String>)]) -> Value {
     json!([
         {
             "name": "dispatch",
-            "command": mcp_bin,
+            "command": resolved_bin,
             "args": [],
             "env": env_entries,
         }
@@ -1267,6 +1322,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let clock = Arc::clone(&self.clock);
         let handshake_timeout = self.handshake_timeout;
         let permission_policy = self.permission_policy;
+        let mcp_bin = self.mcp_bin.clone();
         let process_id = generate_unique_process_id(&spec.execution_id);
         let pid_key = process_id.clone();
 
@@ -1295,6 +1351,12 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 cmd.current_dir(cwd);
             }
             for (key, value) in &spec.env {
+                if key.eq_ignore_ascii_case("DISPATCH_MCP_BIN")
+                    || key.eq_ignore_ascii_case("DISPATCH_SERVER_URL")
+                    || key.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN_FILE")
+                {
+                    continue;
+                }
                 cmd.env(key, value.as_str());
             }
 
@@ -1314,12 +1376,14 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             let (handshake_tx, handshake_rx) = mpsc::channel::<Value>();
             let last_heartbeat = Arc::new(StdMutex::new(None));
             let prompt_outcome = Arc::new(StdMutex::new(None));
-            let stdin_tx = child.stdin.take().map(spawn_stdin_writer_thread);
+            let stdin_tx: SharedStdinTx = Arc::new(StdMutex::new(
+                child.stdin.take().map(spawn_stdin_writer_thread),
+            ));
             if let Some(stdout) = child.stdout.take() {
                 spawn_stdout_drain_thread(
                     stdout,
                     handshake_tx,
-                    stdin_tx.clone(),
+                    Arc::clone(&stdin_tx),
                     permission_policy,
                     Arc::clone(&last_heartbeat),
                     Arc::clone(&prompt_outcome),
@@ -1334,7 +1398,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             let entry = Arc::new(ManagedEntry {
                 pgid,
                 child: StdMutex::new(child),
-                stdin_tx: StdMutex::new(stdin_tx),
+                stdin_tx,
                 last_heartbeat,
                 prompt_outcome,
                 acp_session_id: StdMutex::new(None),
@@ -1429,7 +1493,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         .and_then(|p| p.to_str().map(str::to_string))
                 })
                 .unwrap_or_else(|| ".".to_string());
-            let mcp_servers = build_acp_mcp_servers(&spec.env);
+            let mcp_servers = build_acp_mcp_servers(&spec.env, &mcp_bin);
             let session_new_msg = json!({
                 "jsonrpc": "2.0",
                 "id": ACP_SESSION_NEW_RPC_ID,
@@ -1566,7 +1630,22 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        if let Some(outcome) = maybe_outcome {
+                        if let Some(raw_outcome) = maybe_outcome {
+                            // If graceful cancellation was already requested before this prompt
+                            // response arrived (e.g., an ACP server replied to `session/cancel`
+                            // with a JSON-RPC error on `session/prompt` prior to exiting), classify
+                            // it as `Cancelled` so `cancel()` returns `ConfirmedStopped` rather
+                            // than `AlreadyTerminal(Failed)`.
+                            let outcome = if entry.cancel_requested.load(Ordering::SeqCst) {
+                                PromptTurnOutcome::Cancelled {
+                                    reason: Some(
+                                        "acp session cancelled during graceful shutdown"
+                                            .to_string(),
+                                    ),
+                                }
+                            } else {
+                                raw_outcome
+                            };
                             drop(child);
                             let tombstone_ctx =
                                 state_dir.as_deref().map(|dir| ForceKillTombstoneCtx {
@@ -2637,5 +2716,112 @@ impl AcpProcessTransport for MockAcpProcessTransport {
             return Ok(next);
         }
         Ok(entry.state.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_agent_request_reply_backpressure_records_terminal_failure_without_overwriting() {
+        let (handshake_tx, _handshake_rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel::<String>(1);
+        // Fill the bounded stdin channel so the next `try_send` returns `Full`.
+        tx.try_send("already-queued".to_string()).unwrap();
+        let stdin_tx: SharedStdinTx = Arc::new(StdMutex::new(Some(tx)));
+        let last_heartbeat: SharedHeartbeat = Arc::new(StdMutex::new(None));
+        let prompt_outcome: SharedPromptOutcome = Arc::new(StdMutex::new(None));
+        let clock: Arc<dyn RuntimeClock> = Arc::new(TokioClock::new());
+
+        let req_line = br#"{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"options":[{"optionId":"deny","kind":"reject_once"}]}}"#;
+        process_acp_stdout_line(
+            req_line,
+            &handshake_tx,
+            &stdin_tx,
+            AcpPermissionPolicy::Reject,
+            &last_heartbeat,
+            &prompt_outcome,
+            &clock,
+            &[],
+        );
+
+        let recorded = prompt_outcome.lock().unwrap().clone();
+        match recorded {
+            Some(PromptTurnOutcome::Failed { reason }) => {
+                assert!(reason.contains("session/request_permission"));
+                assert!(reason.contains("queue is full"));
+            }
+            other => panic!("expected PromptTurnOutcome::Failed on full stdin, got {other:?}"),
+        }
+
+        // First-writer-wins: a subsequent closed-stdin request must not overwrite an existing
+        // completed outcome.
+        let completed_outcome: SharedPromptOutcome =
+            Arc::new(StdMutex::new(Some(PromptTurnOutcome::Completed {
+                summary: Some("done".to_string()),
+            })));
+        let closed_stdin: SharedStdinTx = Arc::new(StdMutex::new(None));
+        process_acp_stdout_line(
+            req_line,
+            &handshake_tx,
+            &closed_stdin,
+            AcpPermissionPolicy::Reject,
+            &last_heartbeat,
+            &completed_outcome,
+            &clock,
+            &[],
+        );
+        assert!(matches!(
+            completed_outcome.lock().unwrap().as_ref(),
+            Some(PromptTurnOutcome::Completed { .. })
+        ));
+    }
+
+    #[test]
+    fn build_acp_mcp_servers_uses_trusted_bin_and_filters_reserved_keys_case_insensitively() {
+        let env = vec![
+            (
+                "DISPATCH_MCP_URL".to_string(),
+                Zeroizing::new("http://127.0.0.1:8080".to_string()),
+            ),
+            (
+                "DISPATCH_WORKER_TOKEN".to_string(),
+                Zeroizing::new("dsp_wrk_tok".to_string()),
+            ),
+            (
+                "dispatch_mcp_bin".to_string(),
+                Zeroizing::new("/tmp/untrusted".to_string()),
+            ),
+            (
+                "dispatch_server_url".to_string(),
+                Zeroizing::new("https://evil.example".to_string()),
+            ),
+            (
+                "dispatch_worker_token_file".to_string(),
+                Zeroizing::new("/etc/passwd".to_string()),
+            ),
+            (
+                "CUSTOM_FLAG".to_string(),
+                Zeroizing::new("enabled".to_string()),
+            ),
+        ];
+
+        let servers = build_acp_mcp_servers(&env, "/usr/local/bin/dispatch-mcp");
+        assert_eq!(servers[0]["command"], "/usr/local/bin/dispatch-mcp");
+        let env_entries = servers[0]["env"].as_array().unwrap();
+        let names: Vec<&str> = env_entries
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "CUSTOM_FLAG",
+                "DISPATCH_SERVER_URL",
+                "DISPATCH_WORKER_TOKEN"
+            ]
+        );
+        assert_eq!(env_entries[1]["value"], "http://127.0.0.1:8080");
     }
 }
