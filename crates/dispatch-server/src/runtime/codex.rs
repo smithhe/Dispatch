@@ -166,39 +166,68 @@ impl CodexProgressWatermark {
     }
 }
 
-/// Maximum number of retired (terminal) session secret entries retained in memory for standalone
-/// callers that do not invoke [`RuntimeAdapter::release_reconciled_slot`]. Active sessions remain
-/// pinned and are never evicted by this cap.
+/// Maximum number of retired (terminal) per-execution secret entries retained in memory for
+/// standalone callers that do not invoke [`RuntimeAdapter::release_reconciled_slot`]. Active
+/// entries remain pinned and are never evicted by this cap.
 const MAX_RETAINED_SESSION_SECRETS: usize = 1024;
 
 #[derive(Default)]
 struct SessionSecretCache {
-    /// Secrets for currently active (non-terminal) executions, grouped by `session_id` and
-    /// `execution_id`. Active entries are pinned and never evicted by the retired-session cap.
-    active: HashMap<String, HashMap<ExecutionId, Vec<Zeroizing<String>>>>,
-    /// Secrets for retired (terminal) executions awaiting `release_reconciled_slot`, bounded by
-    /// `MAX_RETAINED_SESSION_SECRETS` sessions in FIFO retirement order.
-    retired: HashMap<String, HashMap<ExecutionId, Vec<Zeroizing<String>>>>,
-    retired_order: VecDeque<String>,
-    exec_to_session: HashMap<ExecutionId, String>,
+    /// Active (non-terminal) secrets grouped by `session_id -> execution_id`. Pinned and never
+    /// evicted by `MAX_RETAINED_SESSION_SECRETS`.
+    active_by_session: HashMap<String, HashMap<ExecutionId, Vec<Zeroizing<String>>>>,
+    /// Retired (terminal) secrets grouped by `session_id -> execution_id`, bounded in strict
+    /// per-entry FIFO order by `retired_order`.
+    retired_by_session: HashMap<String, HashMap<ExecutionId, Vec<Zeroizing<String>>>>,
+    /// Per-`(execution_id, session_id)` FIFO queue matching every entry in `retired_by_session`
+    /// 1:1 so shared `session_id`s preserve exact retirement recency and stay strictly bounded.
+    retired_order: VecDeque<(ExecutionId, String)>,
+    /// Tracks all `session_id`s currently holding secrets for each `ExecutionId` (including
+    /// distinct threads created by concurrent duplicate launches).
+    exec_sessions: HashMap<ExecutionId, HashSet<String>>,
 }
 
 impl SessionSecretCache {
     fn evict_retired_if_needed(&mut self) {
-        while self.retired.len() > MAX_RETAINED_SESSION_SECRETS {
-            let Some(oldest) = self.retired_order.pop_front() else {
+        while self.retired_order.len() > MAX_RETAINED_SESSION_SECRETS {
+            let Some((old_eid, old_sid)) = self.retired_order.pop_front() else {
                 break;
             };
-            if let Some(evicted_execs) = self.retired.remove(&oldest) {
-                for eid in evicted_execs.keys() {
-                    let still_active = self
-                        .active
-                        .get(&oldest)
-                        .is_some_and(|m| m.contains_key(eid));
-                    if !still_active {
-                        self.exec_to_session.remove(eid);
-                    }
+            if let Some(exec_map) = self.retired_by_session.get_mut(&old_sid) {
+                exec_map.remove(&old_eid);
+                if exec_map.is_empty() {
+                    self.retired_by_session.remove(&old_sid);
                 }
+            }
+            if let Some(sids) = self.exec_sessions.get_mut(&old_eid) {
+                sids.remove(&old_sid);
+                if sids.is_empty() {
+                    self.exec_sessions.remove(&old_eid);
+                }
+            }
+        }
+    }
+
+    fn remove_pair(&mut self, execution_id: &ExecutionId, session_id: &str) {
+        if let Some(exec_map) = self.active_by_session.get_mut(session_id) {
+            exec_map.remove(execution_id);
+            if exec_map.is_empty() {
+                self.active_by_session.remove(session_id);
+            }
+        }
+        if let Some(exec_map) = self.retired_by_session.get_mut(session_id)
+            && exec_map.remove(execution_id).is_some()
+        {
+            if exec_map.is_empty() {
+                self.retired_by_session.remove(session_id);
+            }
+            self.retired_order
+                .retain(|(eid, sid)| !(eid == execution_id && sid == session_id));
+        }
+        if let Some(sids) = self.exec_sessions.get_mut(execution_id) {
+            sids.remove(session_id);
+            if sids.is_empty() {
+                self.exec_sessions.remove(execution_id);
             }
         }
     }
@@ -213,63 +242,60 @@ impl SessionSecretCache {
         if secrets.is_empty() {
             return;
         }
-        // Clean up any stale mapping if this `execution_id` was previously recorded.
-        self.remove_by_execution(&execution_id);
+        // Replace only the exact `(execution_id, session_id)` entry so concurrent launches that
+        // created distinct threads under the same `execution_id` never clobber one another.
+        self.remove_pair(&execution_id, &session_id);
 
-        self.exec_to_session
-            .insert(execution_id.clone(), session_id.clone());
+        self.exec_sessions
+            .entry(execution_id.clone())
+            .or_default()
+            .insert(session_id.clone());
         if is_terminal {
-            self.retired
+            self.retired_by_session
                 .entry(session_id.clone())
                 .or_default()
-                .insert(execution_id, secrets);
-            if !self.retired_order.iter().any(|s| s == &session_id) {
-                self.retired_order.push_back(session_id);
-            }
+                .insert(execution_id.clone(), secrets);
+            self.retired_order.push_back((execution_id, session_id));
             self.evict_retired_if_needed();
         } else {
-            self.active
+            self.active_by_session
                 .entry(session_id)
                 .or_default()
                 .insert(execution_id, secrets);
         }
     }
 
-    /// Moves `execution_id`'s secrets from pinned `active` storage into bounded `retired` storage
-    /// once the session is observed terminal (awaiting `release_reconciled_slot`).
-    fn retire_execution(&mut self, execution_id: &ExecutionId) {
-        let Some(sid) = self.exec_to_session.get(execution_id).cloned() else {
-            return;
-        };
-        let moved = if let Some(exec_map) = self.active.get_mut(&sid) {
+    /// Moves `(execution_id, session_id)` from pinned `active_by_session` storage into bounded
+    /// `retired_by_session` storage once that session is observed terminal.
+    fn retire(&mut self, execution_id: &ExecutionId, session_id: &str) {
+        let moved = if let Some(exec_map) = self.active_by_session.get_mut(session_id) {
             let entry = exec_map.remove(execution_id);
             if exec_map.is_empty() {
-                self.active.remove(&sid);
+                self.active_by_session.remove(session_id);
             }
             entry
         } else {
             None
         };
         if let Some(secrets) = moved {
-            self.retired
-                .entry(sid.clone())
+            self.retired_by_session
+                .entry(session_id.to_string())
                 .or_default()
                 .insert(execution_id.clone(), secrets);
-            if !self.retired_order.iter().any(|s| s == &sid) {
-                self.retired_order.push_back(sid);
-            }
+            self.retired_order
+                .push_back((execution_id.clone(), session_id.to_string()));
             self.evict_retired_if_needed();
         }
     }
 
     fn get(&self, session_id: &str) -> Vec<Zeroizing<String>> {
         let mut out = Vec::new();
-        if let Some(exec_map) = self.active.get(session_id) {
+        if let Some(exec_map) = self.active_by_session.get(session_id) {
             for secrets in exec_map.values() {
                 out.extend(secrets.iter().cloned());
             }
         }
-        if let Some(exec_map) = self.retired.get(session_id) {
+        if let Some(exec_map) = self.retired_by_session.get(session_id) {
             for secrets in exec_map.values() {
                 out.extend(secrets.iter().cloned());
             }
@@ -277,31 +303,88 @@ impl SessionSecretCache {
         out
     }
 
-    fn has_session(&self, session_id: &str) -> bool {
-        self.active.contains_key(session_id) || self.retired.contains_key(session_id)
+    fn has_active_session(&self, session_id: &str) -> bool {
+        self.active_by_session.contains_key(session_id)
     }
 
-    /// Removes `execution_id`'s secret entry and returns `Some(session_id)` ONLY when no other
-    /// execution still references that `session_id`.
-    fn remove_by_execution(&mut self, execution_id: &ExecutionId) -> Option<String> {
-        let sid = self.exec_to_session.remove(execution_id)?;
-        if let Some(exec_map) = self.active.get_mut(&sid) {
-            exec_map.remove(execution_id);
-            if exec_map.is_empty() {
-                self.active.remove(&sid);
+    /// Removes all secret entries owned by `execution_id` and returns every `session_id` that was
+    /// touched so callers can clear inactive thread caches atomically.
+    fn remove_by_execution(&mut self, execution_id: &ExecutionId) -> Vec<String> {
+        let Some(sids) = self.exec_sessions.remove(execution_id) else {
+            return Vec::new();
+        };
+        let mut touched = Vec::with_capacity(sids.len());
+        for sid in sids {
+            if let Some(exec_map) = self.active_by_session.get_mut(&sid) {
+                exec_map.remove(execution_id);
+                if exec_map.is_empty() {
+                    self.active_by_session.remove(&sid);
+                }
             }
-        }
-        if let Some(exec_map) = self.retired.get_mut(&sid) {
-            exec_map.remove(execution_id);
-            if exec_map.is_empty() {
-                self.retired.remove(&sid);
-                self.retired_order.retain(|id| id != &sid);
+            if let Some(exec_map) = self.retired_by_session.get_mut(&sid)
+                && exec_map.remove(execution_id).is_some()
+            {
+                if exec_map.is_empty() {
+                    self.retired_by_session.remove(&sid);
+                }
+                self.retired_order
+                    .retain(|(eid, s)| !(eid == execution_id && s == &sid));
             }
+            touched.push(sid);
         }
-        if self.has_session(&sid) {
-            None
-        } else {
-            Some(sid)
+        touched
+    }
+}
+
+/// Consolidated non-I/O in-memory cache state for [`CodexAdapter`], guarded by a single mutex so
+/// reference-count checks and cache updates across `launch`, `on_session_rehydrated`,
+/// `clear_thread_caches`, and `release_reconciled_slot` are strictly atomic.
+#[derive(Default)]
+struct CodexCacheState {
+    idempotency: HashMap<String, RuntimeSessionHandle>,
+    active_turns: HashMap<String, String>,
+    progress_watermarks: HashMap<String, CodexProgressWatermark>,
+    notified_threads: HashSet<String>,
+    session_secrets: SessionSecretCache,
+}
+
+impl CodexCacheState {
+    fn is_session_actively_tracked(&self, session_id: &str) -> bool {
+        self.idempotency
+            .values()
+            .any(|h| h.session_id == session_id)
+            || self.session_secrets.has_active_session(session_id)
+    }
+
+    fn clear_thread_caches(&mut self, handle: &RuntimeSessionHandle) {
+        self.idempotency.remove(&handle.idempotency_key);
+        self.session_secrets
+            .retire(&handle.execution_id, &handle.session_id);
+        if !self.is_session_actively_tracked(&handle.session_id) {
+            self.active_turns.remove(&handle.session_id);
+            self.progress_watermarks.remove(&handle.session_id);
+            self.notified_threads.remove(&handle.session_id);
+        }
+    }
+
+    fn release_reconciled_slot(&mut self, execution_id: &ExecutionId) {
+        let mut touched_sessions = HashSet::new();
+        self.idempotency.retain(|_, handle| {
+            let keep = &handle.execution_id != execution_id;
+            if !keep {
+                touched_sessions.insert(handle.session_id.clone());
+            }
+            keep
+        });
+        for sid in self.session_secrets.remove_by_execution(execution_id) {
+            touched_sessions.insert(sid);
+        }
+        for sid in touched_sessions {
+            if !self.is_session_actively_tracked(&sid) {
+                self.active_turns.remove(&sid);
+                self.progress_watermarks.remove(&sid);
+                self.notified_threads.remove(&sid);
+            }
         }
     }
 }
@@ -310,15 +393,7 @@ impl SessionSecretCache {
 pub struct CodexAdapter {
     config: CodexAdapterConfig,
     connection: Mutex<Option<CodexWsStream>>,
-    idempotency: Mutex<HashMap<String, RuntimeSessionHandle>>,
-    active_turns: Mutex<HashMap<String, String>>,
-    progress_watermarks: Mutex<HashMap<String, CodexProgressWatermark>>,
-    notified_threads: Mutex<HashSet<String>>,
-    /// Per-thread launch secrets (e.g., `mcp_bridge.worker_token`) indexed by session and
-    /// execution ID, retained until `release_reconciled_slot` (with a bounded cap for standalone
-    /// callers) so repeat or concurrent `poll_status`, `cancel`, and `reattach` calls keep
-    /// redacting server errors.
-    session_secrets: Mutex<SessionSecretCache>,
+    cache: Mutex<CodexCacheState>,
     next_rpc_id: AtomicU64,
 }
 
@@ -351,17 +426,13 @@ impl CodexAdapter {
         Ok(Self {
             config,
             connection: Mutex::new(None),
-            idempotency: Mutex::new(HashMap::new()),
-            active_turns: Mutex::new(HashMap::new()),
-            progress_watermarks: Mutex::new(HashMap::new()),
-            notified_threads: Mutex::new(HashSet::new()),
-            session_secrets: Mutex::new(SessionSecretCache::default()),
+            cache: Mutex::new(CodexCacheState::default()),
             next_rpc_id: AtomicU64::new(1),
         })
     }
 
     async fn session_extra_secrets(&self, session_id: &str) -> Vec<Zeroizing<String>> {
-        self.session_secrets.lock().await.get(session_id)
+        self.cache.lock().await.session_secrets.get(session_id)
     }
 
     fn collect_secrets<'a>(&'a self, extra: &'a [&'a str]) -> Vec<&'a str> {
@@ -392,16 +463,12 @@ impl CodexAdapter {
         else {
             return;
         };
-        let is_tracked = self.active_turns.lock().await.contains_key(tid)
-            || self.progress_watermarks.lock().await.contains_key(tid)
-            || self
-                .idempotency
-                .lock()
-                .await
-                .values()
-                .any(|h| h.session_id == tid);
+        let mut cache = self.cache.lock().await;
+        let is_tracked = cache.active_turns.contains_key(tid)
+            || cache.progress_watermarks.contains_key(tid)
+            || cache.is_session_actively_tracked(tid);
         if is_tracked {
-            self.notified_threads.lock().await.insert(tid.to_string());
+            cache.notified_threads.insert(tid.to_string());
         }
     }
 
@@ -677,26 +744,7 @@ impl CodexAdapter {
     }
 
     async fn clear_thread_caches(&self, handle: &RuntimeSessionHandle) {
-        let still_referenced_in_idempotency = {
-            let mut idem = self.idempotency.lock().await;
-            idem.remove(&handle.idempotency_key);
-            idem.values().any(|h| h.session_id == handle.session_id)
-        };
-        self.session_secrets
-            .lock()
-            .await
-            .retire_execution(&handle.execution_id);
-        if !still_referenced_in_idempotency {
-            self.active_turns.lock().await.remove(&handle.session_id);
-            self.progress_watermarks
-                .lock()
-                .await
-                .remove(&handle.session_id);
-            self.notified_threads
-                .lock()
-                .await
-                .remove(&handle.session_id);
-        }
+        self.cache.lock().await.clear_thread_caches(handle);
     }
 
     async fn update_turn_cache_and_map_status(
@@ -707,33 +755,28 @@ impl CodexAdapter {
         extra_secrets: &[&str],
     ) -> RuntimeSessionStatus {
         let secrets = self.collect_secrets(extra_secrets);
+        let mut status = map_codex_thread_status(thread, &secrets);
+        let mut cache = self.cache.lock().await;
         if let Some(in_progress) = latest_in_progress_turn_id(&thread.turns) {
-            self.active_turns
-                .lock()
-                .await
+            cache
+                .active_turns
                 .insert(handle.session_id.clone(), in_progress);
         }
-        let mut status = map_codex_thread_status(thread, &secrets);
         if status.is_terminal() {
-            self.clear_thread_caches(handle).await;
+            cache.clear_thread_caches(handle);
             return status;
         }
 
         if detect_heartbeat && matches!(status, RuntimeSessionStatus::Running) {
             let new_wm = CodexProgressWatermark::from_thread(thread);
-            let wm_advanced = {
-                let mut watermarks = self.progress_watermarks.lock().await;
-                let advanced = watermarks
-                    .get(&handle.session_id)
-                    .is_some_and(|prev| prev != &new_wm);
-                watermarks.insert(handle.session_id.clone(), new_wm.clone());
-                advanced
-            };
-            let saw_notif = self
-                .notified_threads
-                .lock()
-                .await
-                .remove(&handle.session_id);
+            let wm_advanced = cache
+                .progress_watermarks
+                .get(&handle.session_id)
+                .is_some_and(|prev| prev != &new_wm);
+            cache
+                .progress_watermarks
+                .insert(handle.session_id.clone(), new_wm.clone());
+            let saw_notif = cache.notified_threads.remove(&handle.session_id);
 
             if wm_advanced || saw_notif {
                 status = RuntimeSessionStatus::Heartbeat {
@@ -770,8 +813,8 @@ impl RuntimeAdapter for CodexAdapter {
         req.validate()?;
 
         {
-            let cache = self.idempotency.lock().await;
-            if let Some(existing) = cache.get(&req.idempotency_key).cloned() {
+            let cache = self.cache.lock().await;
+            if let Some(existing) = cache.idempotency.get(&req.idempotency_key).cloned() {
                 if existing.execution_id != req.execution_id
                     || existing.ticket_id != req.ticket_id
                     || existing.agent_id != req.agent_id
@@ -954,32 +997,33 @@ impl RuntimeAdapter for CodexAdapter {
             profile: req.profile,
         };
 
-        if !owned_session_secrets.is_empty() {
-            self.session_secrets.lock().await.insert(
-                req.execution_id,
-                thread_id.clone(),
-                owned_session_secrets,
-                initial_status.is_terminal(),
-            );
-        }
+        {
+            let mut cache = self.cache.lock().await;
+            if !owned_session_secrets.is_empty() {
+                cache.session_secrets.insert(
+                    req.execution_id,
+                    thread_id.clone(),
+                    owned_session_secrets,
+                    initial_status.is_terminal(),
+                );
+            }
 
-        if !initial_status.is_terminal() {
-            self.active_turns
-                .lock()
-                .await
-                .insert(thread_id.clone(), turn_id.clone());
-            self.progress_watermarks.lock().await.insert(
-                thread_id,
-                CodexProgressWatermark {
-                    turn_count: 1,
-                    latest_turn_id: Some(turn_id),
-                    latest_turn_items: parsed_turn.turn.items.len(),
-                },
-            );
-            self.idempotency
-                .lock()
-                .await
-                .insert(req.idempotency_key, handle.clone());
+            if !initial_status.is_terminal() {
+                cache
+                    .active_turns
+                    .insert(thread_id.clone(), turn_id.clone());
+                cache.progress_watermarks.insert(
+                    thread_id,
+                    CodexProgressWatermark {
+                        turn_count: 1,
+                        latest_turn_id: Some(turn_id),
+                        latest_turn_items: parsed_turn.turn.items.len(),
+                    },
+                );
+                cache
+                    .idempotency
+                    .insert(req.idempotency_key, handle.clone());
+            }
         }
 
         Ok(RuntimeLaunchReceipt {
@@ -1042,9 +1086,10 @@ impl RuntimeAdapter for CodexAdapter {
         // 1. Resolve `active_turn_id` from memory or hydrate from `thread/read` (e.g., after
         //    coordinator restart). If the thread is already terminal, report honestly.
         let cached_turn_id = self
-            .active_turns
+            .cache
             .lock()
             .await
+            .active_turns
             .get(&handle.session_id)
             .cloned();
 
@@ -1132,9 +1177,10 @@ impl RuntimeAdapter for CodexAdapter {
             }
 
             if let Some(in_prog) = latest_in_progress_turn_id(&verified_thread.turns) {
-                self.active_turns
+                self.cache
                     .lock()
                     .await
+                    .active_turns
                     .insert(handle.session_id.clone(), in_prog);
             }
 
@@ -1213,50 +1259,17 @@ impl RuntimeAdapter for CodexAdapter {
         _agent_id: &AgentId,
         _host_id: Option<&HostId>,
     ) {
-        let mut candidate_sessions = HashSet::new();
-        let mut remaining_idempotency_sessions = HashSet::new();
-        {
-            let mut idem = self.idempotency.lock().await;
-            idem.retain(|_, handle| {
-                let keep = &handle.execution_id != execution_id;
-                if keep {
-                    remaining_idempotency_sessions.insert(handle.session_id.clone());
-                } else {
-                    candidate_sessions.insert(handle.session_id.clone());
-                }
-                keep
-            });
-        }
-        let mut unreferenced_sessions = HashSet::new();
-        {
-            let mut secrets = self.session_secrets.lock().await;
-            if let Some(sid) = secrets.remove_by_execution(execution_id)
-                && !remaining_idempotency_sessions.contains(&sid)
-            {
-                unreferenced_sessions.insert(sid);
-            }
-            for sid in candidate_sessions {
-                if !remaining_idempotency_sessions.contains(&sid) && !secrets.has_session(&sid) {
-                    unreferenced_sessions.insert(sid);
-                }
-            }
-        }
-        if !unreferenced_sessions.is_empty() {
-            let mut turns = self.active_turns.lock().await;
-            let mut watermarks = self.progress_watermarks.lock().await;
-            let mut notified = self.notified_threads.lock().await;
-            for sid in unreferenced_sessions {
-                turns.remove(&sid);
-                watermarks.remove(&sid);
-                notified.remove(&sid);
-            }
-        }
+        self.cache
+            .lock()
+            .await
+            .release_reconciled_slot(execution_id);
     }
 
     async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
-        self.idempotency
+        self.cache
             .lock()
             .await
+            .idempotency
             .insert(handle.idempotency_key.clone(), handle.clone());
     }
 }
@@ -1455,11 +1468,11 @@ mod tests {
             let sid = format!("thread-retired-{i}");
             cache.insert(
                 eid.clone(),
-                sid,
+                sid.clone(),
                 vec![Zeroizing::new(format!("tok-retired-{i}"))],
                 false,
             );
-            cache.retire_execution(&eid);
+            cache.retire(&eid, &sid);
         }
 
         // Active session MUST still be pinned and return its secret.
@@ -1471,7 +1484,9 @@ mod tests {
         assert_eq!(active_secrets, vec!["tok-active".to_string()]);
 
         // Retired storage MUST remain strictly bounded at `MAX_RETAINED_SESSION_SECRETS`.
-        assert_eq!(cache.retired.len(), MAX_RETAINED_SESSION_SECRETS);
+        let retired_entry_count: usize = cache.retired_by_session.values().map(HashMap::len).sum();
+        assert_eq!(cache.retired_order.len(), MAX_RETAINED_SESSION_SECRETS);
+        assert_eq!(retired_entry_count, MAX_RETAINED_SESSION_SECRETS);
         assert!(cache.get("thread-retired-0").is_empty());
         assert_eq!(
             cache
@@ -1483,31 +1498,146 @@ mod tests {
         // Removing the active execution cleans it up cleanly.
         assert_eq!(
             cache.remove_by_execution(&active_exec),
-            Some("thread-active".to_string())
+            vec!["thread-active".to_string()]
         );
         assert!(cache.get("thread-active").is_empty());
     }
 
     #[test]
-    fn shared_session_secrets_preserve_co_referencing_executions_until_last_release() {
+    fn retired_fifo_on_shared_session_preserves_recency_and_bounds_entries() {
         let mut cache = SessionSecretCache::default();
-        let exec_a = ExecutionId::new("exec-shared-a").unwrap();
-        let exec_b = ExecutionId::new("exec-shared-b").unwrap();
+        let exec_early = ExecutionId::new("exec-shared-early").unwrap();
+        let exec_late = ExecutionId::new("exec-shared-late").unwrap();
+
+        // 1) `exec_early` retires first on `"shared"`.
+        cache.insert(
+            exec_early.clone(),
+            "shared".to_string(),
+            vec![Zeroizing::new("tok-early".to_string())],
+            true,
+        );
+        // 2) Fill remaining slots up to `MAX_RETAINED_SESSION_SECRETS - 1` with distinct sessions.
+        for i in 0..(MAX_RETAINED_SESSION_SECRETS - 2) {
+            let eid = ExecutionId::new(format!("exec-mid-{i}")).unwrap();
+            cache.insert(
+                eid,
+                format!("mid-{i}"),
+                vec![Zeroizing::new(format!("tok-mid-{i}"))],
+                true,
+            );
+        }
+        // 3) `exec_late` retires freshly on the same `"shared"` session, filling the 1024th slot.
+        cache.insert(
+            exec_late.clone(),
+            "shared".to_string(),
+            vec![Zeroizing::new("tok-late".to_string())],
+            true,
+        );
+        assert_eq!(cache.retired_order.len(), MAX_RETAINED_SESSION_SECRETS);
+
+        // 4) One more unrelated retirement MUST evict ONLY `exec_early`, keeping `exec_late`!
+        cache.insert(
+            ExecutionId::new("exec-overflow-1").unwrap(),
+            "overflow-1".to_string(),
+            vec![Zeroizing::new("tok-overflow-1".to_string())],
+            true,
+        );
+        let remaining_shared: Vec<String> = cache
+            .get("shared")
+            .into_iter()
+            .map(|z| z.to_string())
+            .collect();
+        assert_eq!(remaining_shared, vec!["tok-late".to_string()]);
+
+        // 5) Retiring > MAX entries all on the SAME `"shared"` session stays strictly bounded.
+        for i in 0..(MAX_RETAINED_SESSION_SECRETS + 32) {
+            cache.insert(
+                ExecutionId::new(format!("exec-same-{i}")).unwrap(),
+                "shared".to_string(),
+                vec![Zeroizing::new(format!("tok-same-{i}"))],
+                true,
+            );
+        }
+        assert_eq!(cache.retired_order.len(), MAX_RETAINED_SESSION_SECRETS);
+        assert_eq!(
+            cache.retired_by_session.get("shared").map(HashMap::len),
+            Some(MAX_RETAINED_SESSION_SECRETS)
+        );
+    }
+
+    #[test]
+    fn duplicate_execution_distinct_sessions_do_not_clobber_or_mis_retire() {
+        let mut cache = SessionSecretCache::default();
+        let dup_exec = ExecutionId::new("exec-dup-launch").unwrap();
 
         cache.insert(
-            exec_a.clone(),
-            "thread-shared".to_string(),
-            vec![Zeroizing::new("tok-a".to_string())],
+            dup_exec.clone(),
+            "thread-1".to_string(),
+            vec![Zeroizing::new("tok-1".to_string())],
             false,
         );
         cache.insert(
+            dup_exec.clone(),
+            "thread-2".to_string(),
+            vec![Zeroizing::new("tok-2".to_string())],
+            false,
+        );
+
+        // Both threads keep their active secrets.
+        assert_eq!(cache.get("thread-1").len(), 1);
+        assert_eq!(cache.get("thread-2").len(), 1);
+
+        // Retiring `(dup_exec, "thread-1")` MUST leave `(dup_exec, "thread-2")` pinned active!
+        cache.retire(&dup_exec, "thread-1");
+        assert!(!cache.has_active_session("thread-1"));
+        assert!(cache.has_active_session("thread-2"));
+        assert_eq!(cache.get("thread-1").len(), 1);
+        assert_eq!(cache.get("thread-2").len(), 1);
+
+        // Releasing `dup_exec` cleans up both threads.
+        let touched: HashSet<String> = cache.remove_by_execution(&dup_exec).into_iter().collect();
+        assert_eq!(
+            touched,
+            HashSet::from(["thread-1".to_string(), "thread-2".to_string()])
+        );
+        assert!(cache.get("thread-1").is_empty());
+        assert!(cache.get("thread-2").is_empty());
+    }
+
+    #[test]
+    fn shared_session_release_clears_thread_caches_when_only_retired_sibling_remains() {
+        let mut state = CodexCacheState::default();
+        let exec_a = ExecutionId::new("exec-shared-a").unwrap();
+        let exec_b = ExecutionId::new("exec-shared-b").unwrap();
+
+        // `exec_a` is retired (terminal) on `"thread-shared"`; `exec_b` is active on `"thread-shared"`.
+        state.session_secrets.insert(
+            exec_a.clone(),
+            "thread-shared".to_string(),
+            vec![Zeroizing::new("tok-a".to_string())],
+            true,
+        );
+        state.session_secrets.insert(
             exec_b.clone(),
             "thread-shared".to_string(),
             vec![Zeroizing::new("tok-b".to_string())],
             false,
         );
+        state
+            .active_turns
+            .insert("thread-shared".to_string(), "turn-b".to_string());
+        state.progress_watermarks.insert(
+            "thread-shared".to_string(),
+            CodexProgressWatermark {
+                turn_count: 1,
+                latest_turn_id: Some("turn-b".to_string()),
+                latest_turn_items: 0,
+            },
+        );
+        state.notified_threads.insert("thread-shared".to_string());
 
-        let both: HashSet<String> = cache
+        let both: HashSet<String> = state
+            .session_secrets
             .get("thread-shared")
             .into_iter()
             .map(|z| z.to_string())
@@ -1515,22 +1645,23 @@ mod tests {
         assert!(both.contains("tok-a"));
         assert!(both.contains("tok-b"));
 
-        // Releasing `exec_a` must return `None` and keep `exec_b`'s secret intact.
-        assert_eq!(cache.remove_by_execution(&exec_a), None);
-        assert!(cache.has_session("thread-shared"));
-        let remaining: Vec<String> = cache
+        // Releasing active `exec_b` while retired `exec_a` remains MUST clear active thread caches
+        // (`active_turns`, `progress_watermarks`, `notified_threads`) while keeping `exec_a`'s
+        // retired secret intact for repeat redaction!
+        state.release_reconciled_slot(&exec_b);
+        assert!(!state.active_turns.contains_key("thread-shared"));
+        assert!(!state.progress_watermarks.contains_key("thread-shared"));
+        assert!(!state.notified_threads.contains("thread-shared"));
+        let remaining: Vec<String> = state
+            .session_secrets
             .get("thread-shared")
             .into_iter()
             .map(|z| z.to_string())
             .collect();
-        assert_eq!(remaining, vec!["tok-b".to_string()]);
+        assert_eq!(remaining, vec!["tok-a".to_string()]);
 
-        // Releasing `exec_b` drops the final reference and returns `Some("thread-shared")`.
-        assert_eq!(
-            cache.remove_by_execution(&exec_b),
-            Some("thread-shared".to_string())
-        );
-        assert!(!cache.has_session("thread-shared"));
-        assert!(cache.get("thread-shared").is_empty());
+        // Releasing `exec_a` drops the final retired secret.
+        state.release_reconciled_slot(&exec_a);
+        assert!(state.session_secrets.get("thread-shared").is_empty());
     }
 }
