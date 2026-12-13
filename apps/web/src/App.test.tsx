@@ -1,9 +1,18 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory } from "@tanstack/react-router";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { DispatchApiClient } from "./api/client";
+import { WorkspaceApiProvider } from "./api/workspace";
 import { App } from "./App";
+import { TicketDetailPane } from "./components/TicketDetailPane";
 import type {
   DashboardResponse,
   OwnerTicketDetailResponse,
@@ -1040,13 +1049,16 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     );
     await user.click(within(reopenedPane).getByRole("button", { name: "Close" }));
 
-    // 6. Duplicate/coalesced local navigations (rapidly toggling filters/All Org Tickets)
+    // 6. Overlapping duplicate local navigations fired synchronously in the same tick
     // do not strand tokens or break subsequent external sidebar navigation reset
     const kindSelect = screen.getByLabelText("Filter by ticket kind");
     await user.selectOptions(kindSelect, "code");
     const allOrgBtn = screen.getByRole("button", { name: "All Org Tickets" });
-    await user.click(allOrgBtn);
-    await user.click(allOrgBtn);
+    fireEvent.click(allOrgBtn);
+    fireEvent.click(allOrgBtn);
+    await waitFor(() => {
+      expect(kindSelect).toHaveValue("");
+    });
     await user.type(filterInput, "transient");
     expect(filterInput).toHaveValue("transient");
     await user.click(within(nav).getByRole("link", { name: "Board" }));
@@ -1055,5 +1067,92 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 240));
     expect(filterInput).toHaveValue("");
+  });
+
+  it("restores failed draft and error when an in-flight PATCH rejects after reopening a ticket before detail hydration completes", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const { ApiError } = await import("./api/client");
+
+    const baseDetailA = await client.getTicketDetail("tkt_active_1");
+    let rejectSave!: (err: unknown) => void;
+    vi.mocked(client.updateTicket).mockImplementationOnce(
+      () =>
+        new Promise<OwnerTicketSummary>((_resolve, reject) => {
+          rejectSave = reject;
+        }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const renderPane = (ticketId: string | null) => (
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceApiProvider client={client}>
+          <TicketDetailPane
+            ticketId={ticketId}
+            agents={[]}
+            onClose={vi.fn()}
+            onSelectTicket={vi.fn()}
+            onRequestStageChange={vi.fn()}
+            onRequestStop={vi.fn()}
+          />
+        </WorkspaceApiProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(renderPane("tkt_active_1"));
+
+    const pane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    const titleInput = await within(pane).findByLabelText("Title");
+    await waitFor(() => {
+      expect(titleInput).toHaveValue("Build owner workspace API");
+    });
+
+    // Submit PATCH (remains pending), close pane, and evict cached detail so reopen starts unhydrated
+    await user.clear(titleInput);
+    await user.type(titleInput, "Pre-hydration failed title");
+    await user.click(
+      within(pane).getByRole("button", { name: "Save Changes" }),
+    );
+    await waitFor(() => {
+      expect(client.updateTicket).toHaveBeenCalledTimes(1);
+    });
+
+    rerender(renderPane(null));
+    queryClient.removeQueries({ queryKey: ["ticket-detail", "tkt_active_1"] });
+
+    let resolveDetail!: (detail: OwnerTicketDetailResponse) => void;
+    vi.mocked(client.getTicketDetail).mockImplementationOnce(
+      () =>
+        new Promise<OwnerTicketDetailResponse>((resolve) => {
+          resolveDetail = resolve;
+        }),
+    );
+
+    // Reopen tkt_active_1: activeTicketIdRef === "tkt_active_1" while loadedTicketIdRef === null
+    rerender(renderPane("tkt_active_1"));
+    const reopened = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    expect(
+      within(reopened).getByText("Loading ticket details..."),
+    ).toBeInTheDocument();
+
+    // Reject PATCH while still unhydrated, then resolve detail query with pre-save server ticket
+    rejectSave(
+      new ApiError(500, "internal_error", "Failed during pre-hydration reopen"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    resolveDetail(baseDetailA);
+
+    expect(
+      await within(reopened).findByText("Failed during pre-hydration reopen"),
+    ).toBeInTheDocument();
+    expect(await within(reopened).findByLabelText("Title")).toHaveValue(
+      "Pre-hydration failed title",
+    );
   });
 });
