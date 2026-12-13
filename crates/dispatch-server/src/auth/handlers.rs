@@ -482,7 +482,14 @@ pub async fn auth_csrf(
         ("owner_bearer" = [])
     ),
     responses(
-        (status = 200, description = "Active owner session revoked", body = LogoutResponse),
+        (
+            status = 200,
+            description = "Active owner session revoked; clears browser session and CSRF cookies when authenticated via web cookie.",
+            body = LogoutResponse,
+            headers(
+                ("Set-Cookie" = String, description = "Cleared session and CSRF cookies for browser cookie sessions")
+            )
+        ),
         (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse)
     )

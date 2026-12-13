@@ -1,0 +1,182 @@
+import { describe, expect, it, vi } from "vitest";
+import { ApiError, CSRF_HEADER_NAME, createApiClient } from "./client";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("createApiClient", () => {
+  it("supports async getBearerToken and forces credentials: omit on bearer, public, and worker requests", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        subject: "owner-1",
+        session_id: "sess_1",
+        auth_method: "native_bearer",
+        expires_at: "2026-12-31T00:00:00Z",
+      }),
+    );
+
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:8080/",
+      fetchImpl,
+      credentials: "include",
+      getBearerToken: async () => "dsp_own_async_token_123",
+    });
+
+    await client.getMeta();
+    expect(fetchImpl).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8080/api/v1/meta",
+      expect.objectContaining({ credentials: "omit" }),
+    );
+
+    await client.getAuthMe();
+    const authInit = fetchImpl.mock.calls[1]?.[1];
+    expect(authInit?.credentials).toBe("omit");
+    expect((authInit?.headers as Headers).get("Authorization")).toBe(
+      "Bearer dsp_own_async_token_123",
+    );
+
+    await client.getWorkerMe();
+    const workerInit = fetchImpl.mock.calls[2]?.[1];
+    expect(workerInit?.credentials).toBe("omit");
+    expect((workerInit?.headers as Headers).get("Authorization")).toBe(
+      "Bearer dsp_own_async_token_123",
+    );
+  });
+
+  it("scopes options.credentials to cookie-auth requests and auto-fetches CSRF on cookie mutations", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/csrf")) {
+        return jsonResponse({ csrf_token: "csrf_auto_fetched_456" });
+      }
+      return jsonResponse({
+        id: "view_1",
+        org_id: "org_1",
+        name: "Blocked",
+        layout: "board",
+        filters: { blocked_only: true },
+        created_at: "2026-12-13T00:00:00Z",
+        updated_at: "2026-12-13T00:00:00Z",
+      }, 201);
+    });
+
+    const client = createApiClient({
+      fetchImpl,
+      credentials: "same-origin",
+      getCsrfToken: async () => null,
+    });
+
+    const created = await client.createSavedView({
+      name: "Blocked",
+      layout: "board",
+      filters: { blocked_only: true },
+    });
+    expect(created.id).toBe("view_1");
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe("/api/v1/auth/csrf");
+    expect(fetchImpl.mock.calls[0]?.[1]?.credentials).toBe("same-origin");
+
+    const postInit = fetchImpl.mock.calls[1]?.[1];
+    expect(postInit?.method).toBe("POST");
+    expect(postInit?.credentials).toBe("same-origin");
+    expect((postInit?.headers as Headers).get(CSRF_HEADER_NAME)).toBe(
+      "csrf_auto_fetched_456",
+    );
+  });
+
+  it("supports async getCsrfToken without triggering an extra /auth/csrf request", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ revoked: true }),
+    );
+    const client = createApiClient({
+      fetchImpl,
+      getCsrfToken: async () => "csrf_from_provider_789",
+    });
+
+    await client.logout();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const headers = fetchImpl.mock.calls[0]?.[1]?.headers as Headers;
+    expect(headers.get(CSRF_HEADER_NAME)).toBe("csrf_from_provider_789");
+  });
+
+  it("validates bearer and CSRF tokens before calling Headers.set without echoing secrets", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const secretBearer = "super_secret_bearer\r\nInjected: yes";
+    const clientBadBearer = createApiClient({
+      fetchImpl,
+      getBearerToken: () => secretBearer,
+    });
+
+    let bearerError: unknown;
+    try {
+      await clientBadBearer.getAuthMe();
+    } catch (err) {
+      bearerError = err;
+    }
+    expect(bearerError).toBeInstanceOf(TypeError);
+    expect((bearerError as Error).message).not.toContain("super_secret_bearer");
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    const secretCsrf = "super_secret_csrf with space";
+    const clientBadCsrf = createApiClient({
+      fetchImpl,
+      getCsrfToken: () => secretCsrf,
+    });
+
+    let csrfError: unknown;
+    try {
+      await clientBadCsrf.logout();
+    } catch (err) {
+      csrfError = err;
+    }
+    expect(csrfError).toBeInstanceOf(TypeError);
+    expect((csrfError as Error).message).not.toContain("super_secret_csrf");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("surfaces structured ApiError payloads and builds query strings cleanly for owner endpoints", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith("/api/v1/tickets?")) {
+        return jsonResponse({
+          org_id: "org_1",
+          tickets: [],
+          stage_counts: [],
+          total: 0,
+        });
+      }
+      return jsonResponse(
+        { error: "conflict", message: "ticket workflow transition rejected" },
+        409,
+      );
+    });
+
+    const client = createApiClient({
+      fetchImpl,
+      getBearerToken: () => "dsp_own_valid",
+    });
+
+    await client.listTickets({
+      project_id: "proj_1",
+      blocked_only: true,
+      q: "oidc",
+    });
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
+      "/api/v1/tickets?project_id=proj_1&blocked_only=true&q=oidc",
+    );
+
+    await expect(
+      client.transitionTicketStage("tkt_1", { target_stage: "done" }),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      status: 409,
+      code: "conflict",
+      message: "ticket workflow transition rejected",
+    } satisfies Partial<ApiError>);
+  });
+});

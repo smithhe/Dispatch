@@ -105,6 +105,15 @@ pub struct PersistedStopControls {
     pub tickets: Vec<(TicketId, StopControl)>,
 }
 
+/// Persisted execution run paired with its durable timestamps for workspace views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRunRecord {
+    pub record: ExecutionRecord,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkRepository {
     pool: PgPool,
@@ -520,6 +529,110 @@ impl WorkRepository {
         .await
         .map_err(map_write_error)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_tickets_for_org(&self, org_id: &OrgId) -> Result<Vec<TicketRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1
+            ORDER BY updated_at DESC, created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_ticket_row).collect()
+    }
+
+    pub async fn list_child_tickets(
+        &self,
+        org_id: &OrgId,
+        parent_ticket_id: &TicketId,
+    ) -> Result<Vec<TicketRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1 AND parent_ticket_id = $2
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(parent_ticket_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_ticket_row).collect()
+    }
+
+    /// Updates blocker metadata on a ticket that is already in `Blocked` stage while preserving
+    /// its recorded `blocker_prior_stage`.
+    pub async fn update_ticket_blocker(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+        reason: &str,
+        owner: &str,
+        next_action: &str,
+    ) -> Result<bool, DbError> {
+        let reason = reason.trim();
+        let owner = owner.trim();
+        let next_action = next_action.trim();
+        if reason.is_empty() || owner.is_empty() || next_action.is_empty() {
+            return Err(WorkflowError::IncompleteBlockerMetadata.into());
+        }
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT stage
+            FROM tickets
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let stage = ticket_stage_from_str(&row.try_get::<String, _>("stage")?)?;
+        if stage != TicketStage::Blocked {
+            return Err(WorkflowError::NotBlocked.into());
+        }
+        sqlx::query(
+            r#"
+            UPDATE tickets
+            SET
+                blocker_reason = $3,
+                blocker_owner = $4,
+                blocker_next_action = $5,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .bind(reason)
+        .bind(owner)
+        .bind(next_action)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn list_tickets_for_goal(
@@ -1027,6 +1140,52 @@ impl WorkRepository {
         .await?;
 
         rows.iter().map(map_execution_row).collect()
+    }
+
+    pub async fn list_execution_run_records_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ExecutionRunRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note,
+                started_at, updated_at, finished_at
+            FROM execution_runs
+            WHERE org_id = $1
+            ORDER BY started_at DESC, id DESC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_execution_run_record_row).collect()
+    }
+
+    pub async fn list_execution_run_records_for_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Vec<ExecutionRunRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note,
+                started_at, updated_at, finished_at
+            FROM execution_runs
+            WHERE org_id = $1 AND ticket_id = $2
+            ORDER BY started_at DESC, id DESC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(map_execution_run_record_row).collect()
     }
 
     /// Returns `true` when any active or held execution (`running`, `cancelling`, or
@@ -1748,6 +1907,17 @@ fn map_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionRecord, DbE
         row.try_get("hold_reason")?,
         row.try_get("reconciliation_note")?,
     )?)
+}
+
+fn map_execution_run_record_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ExecutionRunRecord, DbError> {
+    Ok(ExecutionRunRecord {
+        record: map_execution_row(row)?,
+        started_at: row.try_get("started_at")?,
+        updated_at: row.try_get("updated_at")?,
+        finished_at: row.try_get("finished_at")?,
+    })
 }
 
 fn parse_stop_control_rows(

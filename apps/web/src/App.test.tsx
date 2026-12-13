@@ -1,0 +1,598 @@
+import { createMemoryHistory } from "@tanstack/react-router";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { DispatchApiClient } from "./api/client";
+import { App } from "./App";
+import type {
+  DashboardResponse,
+  OwnerTicketDetailResponse,
+  OwnerTicketSummary,
+  SavedViewItem,
+} from "./types";
+
+function createMockClient() {
+  const now = "2026-12-13T18:00:00Z";
+
+  let tickets: OwnerTicketSummary[] = [
+    {
+      id: "tkt_active_1",
+      org_id: "org_demo",
+      project_id: "proj_core",
+      goal_id: "goal_1",
+      goal_title: "Ship Kanban Workspace",
+      assigned_agent_id: "agent_codex",
+      assigned_agent_name: "Codex Builder",
+      assigned_agent_runtime: "codex",
+      title: "Build owner workspace API",
+      description: "Implement endpoints for Dashboard and Board",
+      kind: "code",
+      stage: "in_progress",
+      stopped: false,
+      active_execution_outcome: "running",
+      pending_question_count: 1,
+      child_ticket_count: 0,
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      id: "tkt_blocked_1",
+      org_id: "org_demo",
+      project_id: "proj_core",
+      goal_id: "goal_1",
+      goal_title: "Ship Kanban Workspace",
+      assigned_agent_id: "agent_cursor",
+      assigned_agent_name: "CursorCloud Reviewer",
+      assigned_agent_runtime: "cursor_cloud",
+      title: "Verify OIDC callback origins",
+      description: "Confirm strict allowlist configuration",
+      kind: "code",
+      stage: "blocked",
+      blocker: {
+        reason: "Awaiting OIDC redirect approval",
+        owner: "owner",
+        next_action: "Approve callback URI in Inbox",
+        prior_stage: "ready",
+      },
+      stopped: false,
+      pending_question_count: 0,
+      child_ticket_count: 0,
+      created_at: now,
+      updated_at: now,
+    },
+  ];
+
+  let savedViews: SavedViewItem[] = [
+    {
+      id: "view_blocked",
+      org_id: "org_demo",
+      name: "Blocked Triage",
+      layout: "board",
+      filters: { blocked_only: true },
+      created_at: now,
+      updated_at: now,
+    },
+  ];
+
+  const dashboard: DashboardResponse = {
+    org_id: "org_demo",
+    org_name: "Demo Org",
+    attention: {
+      total_attention_count: 2,
+      blocked_tickets: 1,
+      pending_decisions: 1,
+      pending_questions: 0,
+      active_holds: 0,
+      stopped_tickets: 0,
+      stopped_goals: 0,
+      items: [
+        {
+          id: "blocked:tkt_blocked_1",
+          kind: "blocked_ticket",
+          severity: "high",
+          title: "Verify OIDC callback origins",
+          summary:
+            "Awaiting OIDC redirect approval — Owner: owner · Next: Approve callback URI in Inbox",
+          project_id: "proj_core",
+          goal_id: "goal_1",
+          ticket_id: "tkt_blocked_1",
+        },
+      ],
+    },
+    agent_pulse: {
+      total_agents: 3,
+      online: 2,
+      busy: 1,
+      idle: 1,
+      offline: 1,
+      by_runtime: [
+        { runtime: "codex", total: 1, online: 1, busy: 1, idle: 0, offline: 0 },
+        {
+          runtime: "cursor_cloud",
+          total: 1,
+          online: 1,
+          busy: 0,
+          idle: 1,
+          offline: 0,
+        },
+        {
+          runtime: "antigravity",
+          total: 1,
+          online: 0,
+          busy: 0,
+          idle: 0,
+          offline: 1,
+        },
+      ],
+      active_executions: [
+        {
+          execution_id: "exec_1",
+          ticket_id: "tkt_active_1",
+          ticket_title: "Build owner workspace API",
+          goal_id: "goal_1",
+          agent_id: "agent_codex",
+          agent_name: "Codex Builder",
+          runtime: "codex",
+          outcome: "running",
+          started_at: now,
+        },
+      ],
+    },
+    active_goals: [
+      {
+        id: "goal_1",
+        project_id: "proj_core",
+        title: "Ship Kanban Workspace",
+        description: "End-to-end Atlas workspace",
+        status: "active",
+        usage: { active_secs: 5400, attempts: 5, review_rounds: 1 },
+        guardrails: {
+          max_active_secs: 14400,
+          max_attempts: 15,
+          max_review_rounds: 3,
+        },
+        guardrail_status: { status: "within_allowance" },
+        total_tickets: 2,
+        done_tickets: 0,
+        blocked_tickets: 1,
+        in_progress_tickets: 1,
+        stopped: false,
+        updated_at: now,
+      },
+    ],
+    stage_counts: [
+      { stage: "backlog", count: 0 },
+      { stage: "ready", count: 0 },
+      { stage: "in_progress", count: 1 },
+      { stage: "blocked", count: 1 },
+      { stage: "in_review", count: 0 },
+      { stage: "done", count: 0 },
+    ],
+    projects: [
+      {
+        project_id: "proj_core",
+        allowed_repositories: ["acme/dispatch"],
+        execution_guardrails: {
+          stall_timeout_secs: 900,
+          soft_checkpoint_secs: 2700,
+          hard_ceiling_secs: 3600,
+        },
+        goal_guardrails: {
+          max_active_secs: 14400,
+          max_attempts: 15,
+          max_review_rounds: 3,
+        },
+        goal_count: 1,
+        ticket_count: 2,
+      },
+    ],
+    agents: [
+      {
+        id: "agent_codex",
+        name: "Codex Builder",
+        role: "engineer",
+        runtime: "codex",
+        status: "active",
+        presence: "busy",
+        active_ticket_id: "tkt_active_1",
+      },
+      {
+        id: "agent_cursor",
+        name: "CursorCloud Reviewer",
+        role: "reviewer",
+        runtime: "cursor_cloud",
+        status: "active",
+        presence: "idle",
+      },
+      {
+        id: "agent_antigravity",
+        name: "Antigravity Planner",
+        role: "architect",
+        runtime: "antigravity",
+        status: "paused",
+        presence: "offline",
+      },
+    ],
+  };
+
+  const transitionTicketStage = vi.fn<DispatchApiClient["transitionTicketStage"]>(
+    async (ticketId, body) => {
+      const idx = tickets.findIndex((t) => t.id === ticketId);
+      const current = tickets[idx]!;
+      const nextStage =
+        body.target_stage ?? current.blocker?.prior_stage ?? current.stage;
+      const updated: OwnerTicketSummary = {
+        ...current,
+        stage: nextStage,
+        blocker:
+          nextStage === "blocked" && body.blocker
+            ? {
+                ...body.blocker,
+                prior_stage: current.stage,
+              }
+            : undefined,
+      };
+      tickets = tickets.map((t) => (t.id === ticketId ? updated : t));
+      return updated;
+    },
+  );
+
+  const stopTicket = vi.fn<DispatchApiClient["stopTicket"]>(
+    async (ticketId, body) => {
+      tickets = tickets.map((t) =>
+        t.id === ticketId ? { ...t, stopped: true } : t,
+      );
+      return {
+        ticket_id: ticketId,
+        scope: "ticket",
+        reason: body?.reason ?? "Stopped by owner",
+        affected_executions: 1,
+        stopped_at: now,
+      };
+    },
+  );
+
+  const createTicket = vi.fn<DispatchApiClient["createTicket"]>(
+    async (body) => {
+      const created: OwnerTicketSummary = {
+        id: "tkt_new_99",
+        org_id: "org_demo",
+        project_id: body.project_id,
+        goal_id: body.goal_id,
+        goal_title: "Ship Kanban Workspace",
+        title: body.title,
+        description: body.description ?? "",
+        kind: body.kind ?? "code",
+        stage: body.stage ?? "backlog",
+        stopped: false,
+        pending_question_count: 0,
+        child_ticket_count: 0,
+        created_at: now,
+        updated_at: now,
+      };
+      tickets = [created, ...tickets];
+      return created;
+    },
+  );
+
+  const client: DispatchApiClient = {
+    getHealth: vi.fn(async () => ({
+      status: "ok",
+      service: "dispatch-server",
+      version: "0.1.0",
+    })),
+    getMeta: vi.fn<DispatchApiClient["getMeta"]>(async () => ({
+      service: "dispatch-server",
+      version: "0.1.0",
+      stages: [
+        "backlog",
+        "ready",
+        "in_progress",
+        "blocked",
+        "in_review",
+        "done",
+      ],
+      runtimes: ["codex", "cursor_cloud", "antigravity"],
+      oidc_configured: true,
+      object_store_backend: "s3",
+      log_retention_days: 30,
+      execution_guardrails: {
+        stall_timeout_secs: 90,
+        soft_checkpoint_secs: 2700,
+        hard_ceiling_secs: 3600,
+      },
+      goal_guardrails: {
+        max_active_secs: 14400,
+        max_attempts: 15,
+        max_review_rounds: 3,
+      },
+    })),
+    getAuthMe: vi.fn(),
+    getCsrfToken: vi.fn(),
+    logout: vi.fn(),
+    startDesktopLogin: vi.fn(),
+    exchangeDesktopCode: vi.fn(),
+    issueWorkerToken: vi.fn(),
+    revokeWorkerToken: vi.fn(),
+    getWorkerMe: vi.fn(),
+    getDashboard: vi.fn(async () => dashboard),
+    listTickets: vi.fn(async (params) => {
+      const filtered = tickets.filter((t) => {
+        if (params?.blocked_only && t.stage !== "blocked") return false;
+        if (params?.stage && t.stage !== params.stage) return false;
+        if (params?.q) {
+          const needle = params.q.toLowerCase();
+          if (!t.title.toLowerCase().includes(needle)) return false;
+        }
+        return true;
+      });
+      return {
+        org_id: "org_demo",
+        tickets: filtered,
+        stage_counts: dashboard.stage_counts,
+        total: filtered.length,
+      };
+    }),
+    createTicket,
+    getTicketDetail: vi.fn(async (ticketId): Promise<OwnerTicketDetailResponse> => {
+      const found = tickets.find((t) => t.id === ticketId) ?? tickets[0]!;
+      return {
+        ticket: found,
+        executions: [
+          {
+            execution_id: "exec_1",
+            agent_id: "agent_codex",
+            agent_name: "Codex Builder",
+            runtime: "codex",
+            outcome: found.stopped ? "cancelling" : "running",
+            started_at: now,
+            updated_at: now,
+          },
+        ],
+        pending_questions: [],
+        review_gates: [],
+        stop_controls: found.stopped
+          ? [{ scope: "ticket", target_id: found.id, reason: "Stopped by owner" }]
+          : [],
+        child_tickets: [],
+      };
+    }),
+    updateTicket: vi.fn(async (ticketId, body) => {
+      const found = tickets.find((t) => t.id === ticketId)!;
+      const updated = {
+        ...found,
+        title: body.title ?? found.title,
+        description: body.description ?? found.description,
+      };
+      tickets = tickets.map((t) => (t.id === ticketId ? updated : t));
+      return updated;
+    }),
+    transitionTicketStage,
+    stopTicket,
+    searchWorkspace: vi.fn(async (params) => ({
+      org_id: "org_demo",
+      query: params.q,
+      tickets: tickets
+        .filter((t) => t.title.toLowerCase().includes(params.q.toLowerCase()))
+        .map((t) => ({
+          id: t.id,
+          project_id: t.project_id,
+          goal_id: t.goal_id,
+          title: t.title,
+          stage: t.stage,
+          kind: t.kind,
+        })),
+      goals: [],
+      projects: [],
+      agents: [],
+    })),
+    listSavedViews: vi.fn(async () => ({
+      org_id: "org_demo",
+      views: savedViews,
+    })),
+    createSavedView: vi.fn(async (body) => {
+      const item: SavedViewItem = {
+        id: "view_created_1",
+        org_id: "org_demo",
+        name: body.name,
+        layout: body.layout ?? "board",
+        filters: body.filters ?? { blocked_only: false },
+        created_at: now,
+        updated_at: now,
+      };
+      savedViews = [...savedViews, item];
+      return item;
+    }),
+    deleteSavedView: vi.fn(async (viewId) => {
+      savedViews = savedViews.filter((v) => v.id !== viewId);
+      return { view_id: viewId, deleted: true };
+    }),
+  };
+
+  return { client, transitionTicketStage, stopTicket, createTicket };
+}
+
+describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
+  it("renders Dashboard with Attention Required, 3-runtime Agent Pulse, Active Goals guardrails, and clean AI drawer metadata", async () => {
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    // Primary navigation landmarks & a11y attributes
+    expect(
+      await screen.findByRole("navigation", { name: "Primary navigation" }),
+    ).toBeInTheDocument();
+
+    // Dashboard sections
+    const attention = await screen.findByRole("region", {
+      name: "Attention Required",
+    });
+    expect(
+      within(attention).getByText("Verify OIDC callback origins"),
+    ).toBeInTheDocument();
+
+    const pulse = screen.getByRole("region", { name: "Agent Pulse" });
+    expect(within(pulse).getByText("Codex")).toBeInTheDocument();
+    expect(within(pulse).getByText("CursorCloud")).toBeInTheDocument();
+    expect(within(pulse).getByText("Antigravity")).toBeInTheDocument();
+
+    const goals = screen.getByRole("region", { name: "Active Goals" });
+    expect(within(goals).getByText("Ship Kanban Workspace")).toBeInTheDocument();
+    expect(within(goals).getByText("1h 30m / 4h")).toBeInTheDocument();
+    expect(within(goals).getByText("5 / 15")).toBeInTheDocument();
+    expect(within(goals).getByText("1 / 3")).toBeInTheDocument();
+
+    // AI drawer renders cleanly formatted fractional guardrail minutes (90s -> 1m 30s)
+    // and resizer has aria-controls & aria-valuetext
+    const resizer = screen.getByRole("separator", { name: "Resize AI panel" });
+    expect(resizer).toHaveAttribute("aria-controls", "ai-assistant-drawer");
+    expect(resizer.getAttribute("aria-valuetext")).toMatch(/\d+ pixels/);
+    expect(await screen.findByText(/1m 30s stall/)).toBeInTheDocument();
+  });
+
+  it("renders 6-column Board with prominent Blocked metadata, Board/List toggle, blocking prompt, and Detail Pane Stop Ticket", async () => {
+    const user = userEvent.setup();
+    const { client, transitionTicketStage, stopTicket } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/board"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    const board = await screen.findByRole("region", { name: "Kanban board" });
+    for (const colLabel of [
+      "Backlog",
+      "Ready",
+      "In Progress",
+      "Blocked",
+      "In Review",
+      "Done",
+    ]) {
+      expect(within(board).getByText(colLabel)).toBeInTheDocument();
+    }
+
+    // Blocked card prominently renders reason, owner, next action
+    expect(
+      await screen.findByText("Awaiting OIDC redirect approval"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Approve callback URI in Inbox"),
+    ).toBeInTheDocument();
+
+    // Moving an active card to Blocked prompts for blocker metadata
+    const stageSelect = screen.getByLabelText(
+      "Move stage for Build owner workspace API",
+    );
+    await user.selectOptions(stageSelect, "blocked");
+
+    const blockDialog = await screen.findByRole("dialog");
+    await user.type(
+      within(blockDialog).getByLabelText("Blocker Reason"),
+      "Waiting on DB review",
+    );
+    await user.type(
+      within(blockDialog).getByLabelText("Next Action"),
+      "Ping reviewer",
+    );
+    await user.click(
+      within(blockDialog).getByRole("button", { name: "Confirm Blocked" }),
+    );
+
+    await waitFor(() => {
+      expect(transitionTicketStage).toHaveBeenCalledWith(
+        "tkt_active_1",
+        expect.objectContaining({
+          target_stage: "blocked",
+          blocker: {
+            reason: "Waiting on DB review",
+            owner: "owner",
+            next_action: "Ping reviewer",
+          },
+        }),
+      );
+    });
+
+    // Toggle to List view
+    await user.click(screen.getByRole("button", { name: "List" }));
+    expect(
+      await screen.findByRole("region", { name: "Ticket list view" }),
+    ).toBeInTheDocument();
+
+    // Open ticket detail pane and trigger Stop Ticket
+    await user.click(
+      screen.getByRole("button", { name: "Build owner workspace API" }),
+    );
+    const detailPane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    await user.click(
+      within(detailPane).getByRole("button", { name: "Stop Ticket" }),
+    );
+    const stopDialog = await screen.findByRole("dialog");
+    await user.click(
+      within(stopDialog).getByRole("button", { name: "Stop Ticket" }),
+    );
+
+    await waitFor(() => {
+      expect(stopTicket).toHaveBeenCalledWith(
+        "tkt_active_1",
+        expect.objectContaining({ reason: "Stopped by owner from workspace" }),
+      );
+    });
+  });
+
+  it("supports mobile overlay AI drawer Escape dismissal and Quick Add modal", async () => {
+    const user = userEvent.setup();
+    const { client, createTicket } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/board"] });
+
+    // Simulate mobile width <= 900px
+    Object.defineProperty(window, "innerWidth", {
+      writable: true,
+      configurable: true,
+      value: 390,
+    });
+
+    render(<App apiClient={client} history={history} />);
+
+    // Wait for shell to mount, then verify AI drawer starts closed on <= 900px viewports
+    const aiToggle = await screen.findByRole("button", { name: /AI/ });
+    expect(
+      screen.queryByRole("complementary", { name: "AI Assistant panel" }),
+    ).not.toBeInTheDocument();
+
+    // Open AI drawer, verify scrim exists, then dismiss via Escape
+    await user.click(aiToggle);
+    expect(
+      await screen.findByRole("complementary", { name: "AI Assistant panel" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("ai-overlay-scrim")).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("complementary", { name: "AI Assistant panel" }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Quick Add creates a ticket cleanly
+    await user.click(screen.getByRole("button", { name: "+ Quick Add" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.type(
+      within(dialog).getByLabelText("Title"),
+      "Wire saved views toolbar",
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Create Ticket" }),
+    );
+
+    await waitFor(() => {
+      expect(createTicket).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Wire saved views toolbar",
+          project_id: "proj_core",
+          goal_id: "goal_1",
+        }),
+      );
+    });
+  });
+});

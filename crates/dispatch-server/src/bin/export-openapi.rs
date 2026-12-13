@@ -14,13 +14,18 @@ use dispatch_server::openapi::render_openapi_json;
 
 const DEFAULT_OUTPUT_PATH: &str = "openapi/dispatch.v1.json";
 
+#[derive(Debug, PartialEq, Eq)]
 enum OutputTarget {
     File(PathBuf),
     Stdout,
 }
 
-fn parse_args() -> anyhow::Result<Option<OutputTarget>> {
-    let mut args = std::env::args().skip(1);
+fn parse_args_from<I, S>(args: I) -> anyhow::Result<Option<OutputTarget>>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = args.into_iter().map(Into::into);
     let mut target: Option<OutputTarget> = None;
 
     while let Some(arg) = args.next() {
@@ -47,6 +52,9 @@ fn parse_args() -> anyhow::Result<Option<OutputTarget>> {
                 let Some(path) = args.next() else {
                     bail!("{arg} requires a file path argument");
                 };
+                if path.trim().is_empty() {
+                    bail!("{arg} requires a non-empty file path");
+                }
                 target = Some(parse_output_path(&path));
             }
             other => {
@@ -54,7 +62,7 @@ fn parse_args() -> anyhow::Result<Option<OutputTarget>> {
                     if target.is_some() {
                         bail!("specify at most one of --output or --stdout");
                     }
-                    if path.is_empty() {
+                    if path.trim().is_empty() {
                         bail!("--output= requires a non-empty file path");
                     }
                     target = Some(parse_output_path(path));
@@ -79,7 +87,7 @@ fn parse_output_path(raw: &str) -> OutputTarget {
 }
 
 fn main() -> anyhow::Result<()> {
-    let Some(target) = parse_args()? else {
+    let Some(target) = parse_args_from(std::env::args().skip(1))? else {
         return Ok(());
     };
 
@@ -108,4 +116,84 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_committed_openapi_path() {
+        let target = parse_args_from(Vec::<String>::new()).expect("default args");
+        assert_eq!(
+            target,
+            Some(OutputTarget::File(PathBuf::from(DEFAULT_OUTPUT_PATH)))
+        );
+    }
+
+    #[test]
+    fn supports_stdout_and_dash_output() {
+        assert_eq!(
+            parse_args_from(["--stdout"]).expect("stdout flag"),
+            Some(OutputTarget::Stdout)
+        );
+        assert_eq!(
+            parse_args_from(["-o", "-"]).expect("-o -"),
+            Some(OutputTarget::Stdout)
+        );
+        assert_eq!(
+            parse_args_from(["--output=-"]).expect("--output=-"),
+            Some(OutputTarget::Stdout)
+        );
+    }
+
+    #[test]
+    fn supports_explicit_file_paths() {
+        assert_eq!(
+            parse_args_from(["-o", "tmp/spec.json"]).expect("-o path"),
+            Some(OutputTarget::File(PathBuf::from("tmp/spec.json")))
+        );
+        assert_eq!(
+            parse_args_from(["--output", "tmp/spec.json"]).expect("--output path"),
+            Some(OutputTarget::File(PathBuf::from("tmp/spec.json")))
+        );
+        assert_eq!(
+            parse_args_from(["--output=tmp/spec.json"]).expect("--output=path"),
+            Some(OutputTarget::File(PathBuf::from("tmp/spec.json")))
+        );
+    }
+
+    #[test]
+    fn rejects_empty_or_whitespace_output_paths() {
+        for args in [
+            vec!["-o", ""],
+            vec!["-o", "   "],
+            vec!["--output", ""],
+            vec!["--output", "\t"],
+            vec!["--output="],
+            vec!["--output=   "],
+        ] {
+            let err = parse_args_from(args.clone())
+                .expect_err(&format!("expected error for args {args:?}"));
+            assert!(
+                err.to_string().contains("non-empty file path"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_and_unexpected_args() {
+        assert!(parse_args_from(["-o"]).is_err());
+        assert!(parse_args_from(["--output"]).is_err());
+        assert!(parse_args_from(["--stdout", "-o", "spec.json"]).is_err());
+        assert!(parse_args_from(["-o", "a.json", "--output=b.json"]).is_err());
+        assert!(parse_args_from(["--unknown"]).is_err());
+    }
+
+    #[test]
+    fn help_flag_returns_none() {
+        assert_eq!(parse_args_from(["--help"]).expect("--help"), None);
+        assert_eq!(parse_args_from(["-h"]).expect("-h"), None);
+    }
 }

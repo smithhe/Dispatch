@@ -95,6 +95,41 @@ impl ReviewGateRepository {
         Ok(gate)
     }
 
+    pub async fn list_gates_for_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<Vec<ReviewGate>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let pr_rows = sqlx::query(
+            r#"
+            SELECT repository, pr_number
+            FROM review_gates
+            WHERE org_id = $1 AND ticket_id = $2
+            ORDER BY repository ASC, pr_number ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut gates = Vec::with_capacity(pr_rows.len());
+        for row in pr_rows {
+            let repo = RepoIdentifier::parse(row.try_get::<String, _>("repository")?)?;
+            let pr_number: i64 = row.try_get("pr_number")?;
+            let pr = PullRequestRef::new(repo, pr_number)?;
+            if let Some(gate) = load_gate_in_tx(&mut tx, org_id, &pr, false).await? {
+                gates.push(gate);
+            }
+        }
+        tx.commit().await?;
+        Ok(gates)
+    }
+
     /// Atomically advances `head_sha` and increments monotonic `head_generation` (`BIGINT`) under
     /// a `FOR UPDATE` row lock on `review_gates`.
     ///
