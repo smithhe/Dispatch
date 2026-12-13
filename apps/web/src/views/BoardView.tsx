@@ -159,7 +159,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   );
 
   const debounceTimerRef = useRef<number | null>(null);
-  const pendingLocalNavKeysRef = useRef<Set<string>>(new Set());
+  const pendingLocalNavQueueRef = useRef<string[]>([]);
   const prevNavRef = useRef<{ searchKey: string; locationState: unknown }>({
     searchKey,
     locationState,
@@ -183,10 +183,11 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     options?: { replace?: boolean },
   ) {
     const nextKey = serializeBoardSearch(nextSearch);
-    if (nextKey === searchKeyRef.current) {
+    const queue = pendingLocalNavQueueRef.current;
+    if (queue.length === 0 && nextKey === searchKeyRef.current) {
       return;
     }
-    pendingLocalNavKeysRef.current.add(nextKey);
+    queue.push(nextKey);
     void navigate({
       to: "/board",
       search: nextSearch,
@@ -203,14 +204,17 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     }
     prevNavRef.current = { searchKey, locationState };
 
-    if (pendingLocalNavKeysRef.current.delete(searchKey)) {
-      // Echo of a locally initiated BoardView navigation; keep any newer searchDraft input.
+    const queue = pendingLocalNavQueueRef.current;
+    const matchIdx = queue.indexOf(searchKey);
+    if (matchIdx !== -1) {
+      // Echo of a locally initiated BoardView navigation; discard it and any superseded earlier entries.
+      queue.splice(0, matchIdx + 1);
       return;
     }
 
     // External navigation (sidebar link, Global Search, Dashboard, browser Back/Forward):
-    // cancel any pending search debounce and reset searchDraft to the destination route.
-    pendingLocalNavKeysRef.current.clear();
+    // clear pending local nav queue, cancel debounce, and reset searchDraft to the destination route.
+    queue.length = 0;
     cancelSearchDebounce();
     setSearchDraft(filters.q);
   }, [searchKey, locationState, filters.q]);
@@ -219,7 +223,10 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     setActiveViewId(null);
     setSearchDraft(nextQ);
     cancelSearchDebounce();
-    if (nextQ === filtersRef.current.q) {
+    if (
+      pendingLocalNavQueueRef.current.length === 0 &&
+      nextQ === filtersRef.current.q
+    ) {
       return;
     }
     debounceTimerRef.current = window.setTimeout(() => {

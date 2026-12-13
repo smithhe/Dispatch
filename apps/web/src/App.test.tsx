@@ -993,5 +993,50 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     // Wait past the 180ms debounce window to ensure stale draft is never re-applied
     await new Promise((resolve) => setTimeout(resolve, 240));
     expect(filterInput).toHaveValue("");
+
+    // 5. Offscreen PATCH failure preserves failed draft + error when reopening ticket
+    let rejectOffscreenSave!: (err: unknown) => void;
+    vi.mocked(client.updateTicket).mockImplementationOnce(
+      () =>
+        new Promise<OwnerTicketSummary>((_resolve, reject) => {
+          rejectOffscreenSave = reject;
+        }),
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: "Verify OIDC callback origins" }),
+    );
+    const paneOffscreen = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    const offscreenTitle = await within(paneOffscreen).findByLabelText("Title");
+    await user.clear(offscreenTitle);
+    await user.type(offscreenTitle, "Failed offscreen title draft");
+    await user.click(
+      within(paneOffscreen).getByRole("button", { name: "Save Changes" }),
+    );
+
+    // Close pane before the PATCH rejects
+    await user.click(
+      within(paneOffscreen).getByRole("button", { name: "Close" }),
+    );
+    const { ApiError } = await import("./api/client");
+    rejectOffscreenSave(
+      new ApiError(500, "internal_error", "Offscreen save failed"),
+    );
+
+    // Reopen ticket: error banner AND failed draft title are restored so user can retry
+    await user.click(
+      await screen.findByRole("button", { name: "Verify OIDC callback origins" }),
+    );
+    const reopenedPane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    expect(
+      await within(reopenedPane).findByText("Offscreen save failed"),
+    ).toBeInTheDocument();
+    expect(within(reopenedPane).getByLabelText("Title")).toHaveValue(
+      "Failed offscreen title draft",
+    );
   });
 });

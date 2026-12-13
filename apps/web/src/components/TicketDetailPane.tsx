@@ -70,7 +70,19 @@ export function TicketDetailPane({
       }
     >
   >({});
-  const failedSaveErrorByTicketRef = useRef<Record<string, string>>({});
+  const failedSaveByTicketRef = useRef<
+    Record<
+      string,
+      {
+        error: string;
+        draft: {
+          title: string;
+          description: string;
+          assignedAgentId: string;
+        };
+      }
+    >
+  >({});
   activeTicketIdRef.current = ticketId;
 
   function setDirtyState(next: boolean) {
@@ -101,6 +113,7 @@ export function TicketDetailPane({
     }
     if (loadedTicketIdRef.current !== ticketId) {
       if (!ticket || ticket.id !== ticketId) {
+        loadedTicketIdRef.current = null;
         editRevisionRef.current += 1;
         setDirtyState(false);
         setSaveMessage(null);
@@ -109,24 +122,33 @@ export function TicketDetailPane({
       }
       loadedTicketIdRef.current = ticket.id;
       const pendingDraft = pendingDraftsByTicketRef.current[ticket.id];
-      const deferredError = failedSaveErrorByTicketRef.current[ticket.id];
-      if (deferredError) {
-        delete failedSaveErrorByTicketRef.current[ticket.id];
-      }
+      const failedSave = failedSaveByTicketRef.current[ticket.id];
       if (pendingDraft) {
         editRevisionRef.current = pendingDraft.editRevision;
         setTitleDraft(pendingDraft.title);
         setDescDraft(pendingDraft.description);
         setAgentDraft(pendingDraft.assignedAgentId);
+        setDirtyState(false);
+        setSaveMessage(null);
+        setSaveError(null);
+      } else if (failedSave) {
+        delete failedSaveByTicketRef.current[ticket.id];
+        editRevisionRef.current += 1;
+        setTitleDraft(failedSave.draft.title);
+        setDescDraft(failedSave.draft.description);
+        setAgentDraft(failedSave.draft.assignedAgentId);
+        setDirtyState(true);
+        setSaveMessage(null);
+        setSaveError(failedSave.error);
       } else {
         editRevisionRef.current += 1;
         setTitleDraft(ticket.title);
         setDescDraft(ticket.description);
         setAgentDraft(ticket.assigned_agent_id ?? "");
+        setDirtyState(false);
+        setSaveMessage(null);
+        setSaveError(null);
       }
-      setDirtyState(false);
-      setSaveMessage(null);
-      setSaveError(deferredError ?? null);
     } else if (ticket && ticket.id === ticketId && !isDirty) {
       if (!pendingDraftsByTicketRef.current[ticket.id]) {
         setTitleDraft(ticket.title);
@@ -159,7 +181,7 @@ export function TicketDetailPane({
     },
     onSuccess: (updated, vars) => {
       delete pendingDraftsByTicketRef.current[vars.ticketId];
-      delete failedSaveErrorByTicketRef.current[vars.ticketId];
+      delete failedSaveByTicketRef.current[vars.ticketId];
       queryClient.setQueryData<OwnerTicketDetailResponse>(
         ["ticket-detail", vars.ticketId],
         (prev) => (prev ? { ...prev, ticket: updated } : prev),
@@ -188,8 +210,23 @@ export function TicketDetailPane({
     onError: (err, vars) => {
       const message =
         err instanceof ApiError ? err.message : "Failed to update ticket.";
+      const pendingDraft = pendingDraftsByTicketRef.current[vars.ticketId];
+      delete pendingDraftsByTicketRef.current[vars.ticketId];
       if (activeTicketIdRef.current !== vars.ticketId) {
-        failedSaveErrorByTicketRef.current[vars.ticketId] = message;
+        failedSaveByTicketRef.current[vars.ticketId] = {
+          error: message,
+          draft: pendingDraft
+            ? {
+                title: pendingDraft.title,
+                description: pendingDraft.description,
+                assignedAgentId: pendingDraft.assignedAgentId,
+              }
+            : {
+                title: vars.body.title ?? "",
+                description: vars.body.description ?? "",
+                assignedAgentId: vars.body.assigned_agent_id ?? "",
+              },
+        };
         return;
       }
       setDirtyState(true);
@@ -198,7 +235,6 @@ export function TicketDetailPane({
     },
     onSettled: (_data, _err, vars) => {
       inFlightTicketIdsRef.current.delete(vars.ticketId);
-      delete pendingDraftsByTicketRef.current[vars.ticketId];
       setPendingSavesByTicket((prev) => {
         const nextCount = (prev[vars.ticketId] ?? 1) - 1;
         if (nextCount <= 0) {
@@ -243,7 +279,7 @@ export function TicketDetailPane({
       assignedAgentId: agentDraft,
       editRevision,
     };
-    delete failedSaveErrorByTicketRef.current[ticket.id];
+    delete failedSaveByTicketRef.current[ticket.id];
     patchMutation.mutate({
       ticketId: ticket.id,
       editRevision,
