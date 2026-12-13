@@ -3,6 +3,7 @@ import {
   type FormEvent,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
@@ -11,7 +12,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
@@ -82,6 +83,19 @@ function filtersToSearchParams(
   };
 }
 
+function serializeBoardSearch(search: BoardSearchParams): string {
+  return JSON.stringify([
+    search.ticket ?? "",
+    search.projectId ?? "",
+    search.goalId ?? "",
+    search.agentId ?? "",
+    search.stage ?? "",
+    search.kind ?? "",
+    Boolean(search.blockedOnly),
+    search.q ?? "",
+  ]);
+}
+
 function savedViewMatches(
   view: SavedViewItem,
   filters: BoardFilterState,
@@ -109,11 +123,18 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const locationState = useRouterState({
+    select: (state) => state.location.state,
+  });
 
   // Router search params are the single source of truth so sidebar clicks,
   // browser Back, and Global Search jumps never retain stale filters.
   const filters = useMemo(
     () => searchParamsToFilters(initialSearch),
+    [initialSearch],
+  );
+  const searchKey = useMemo(
+    () => serializeBoardSearch(initialSearch),
     [initialSearch],
   );
   const [layout, setLayout] = useState<BoardLayoutMode>("board");
@@ -137,37 +158,92 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     blockPromptTicket || completePromptTicket || stopPromptTicket,
   );
 
-  useEffect(() => {
-    setSearchDraft(filters.q);
-  }, [filters.q]);
+  const debounceTimerRef = useRef<number | null>(null);
+  const pendingLocalNavKeysRef = useRef<Set<string>>(new Set());
+  const prevNavRef = useRef<{ searchKey: string; locationState: unknown }>({
+    searchKey,
+    locationState,
+  });
+  const filtersRef = useRef(filters);
+  const ticketRef = useRef(initialSearch.ticket);
+  const searchKeyRef = useRef(searchKey);
+  filtersRef.current = filters;
+  ticketRef.current = initialSearch.ticket;
+  searchKeyRef.current = searchKey;
 
-  useEffect(() => {
-    if (searchDraft === filters.q) {
+  function cancelSearchDebounce() {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }
+
+  function navigateBoard(
+    nextSearch: BoardSearchParams,
+    options?: { replace?: boolean },
+  ) {
+    const nextKey = serializeBoardSearch(nextSearch);
+    if (nextKey === searchKeyRef.current) {
       return;
     }
-    const timer = window.setTimeout(() => {
-      void navigate({
-        to: "/board",
-        search: filtersToSearchParams(
-          { ...filters, q: searchDraft },
-          initialSearch.ticket,
-        ),
-        replace: true,
-      });
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, [searchDraft, filters, initialSearch.ticket, navigate]);
-
-  function updateFilters(next: BoardFilterState) {
-    setActiveViewId(null);
+    pendingLocalNavKeysRef.current.add(nextKey);
     void navigate({
       to: "/board",
-      search: filtersToSearchParams(
+      search: nextSearch,
+      replace: options?.replace,
+    });
+  }
+
+  useEffect(() => cancelSearchDebounce, []);
+
+  useEffect(() => {
+    const prev = prevNavRef.current;
+    if (prev.searchKey === searchKey && prev.locationState === locationState) {
+      return;
+    }
+    prevNavRef.current = { searchKey, locationState };
+
+    if (pendingLocalNavKeysRef.current.delete(searchKey)) {
+      // Echo of a locally initiated BoardView navigation; keep any newer searchDraft input.
+      return;
+    }
+
+    // External navigation (sidebar link, Global Search, Dashboard, browser Back/Forward):
+    // cancel any pending search debounce and reset searchDraft to the destination route.
+    pendingLocalNavKeysRef.current.clear();
+    cancelSearchDebounce();
+    setSearchDraft(filters.q);
+  }, [searchKey, locationState, filters.q]);
+
+  function handleSearchDraftChange(nextQ: string) {
+    setActiveViewId(null);
+    setSearchDraft(nextQ);
+    cancelSearchDebounce();
+    if (nextQ === filtersRef.current.q) {
+      return;
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      navigateBoard(
+        filtersToSearchParams(
+          { ...filtersRef.current, q: nextQ },
+          ticketRef.current,
+        ),
+        { replace: true },
+      );
+    }, 180);
+  }
+
+  function updateFilters(next: BoardFilterState) {
+    cancelSearchDebounce();
+    setActiveViewId(null);
+    navigateBoard(
+      filtersToSearchParams(
         { ...next, q: searchDraft },
         initialSearch.ticket,
       ),
-      replace: true,
-    });
+      { replace: true },
+    );
   }
 
   const dashboardQuery = useQuery({
@@ -327,12 +403,9 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   }, [activeViewId, savedViews, filters, layout]);
 
   function openTicketDetail(ticketId: string | null) {
-    void navigate({
-      to: "/board",
-      search: (prev) => ({
-        ...prev,
-        ticket: ticketId ?? undefined,
-      }),
+    navigateBoard({
+      ...initialSearch,
+      ticket: ticketId ?? undefined,
     });
   }
 
@@ -356,6 +429,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   }
 
   function handleApplySavedView(view: SavedViewItem) {
+    cancelSearchDebounce();
     setActiveViewId(view.id);
     setLayout(view.layout);
     const blockedOnly = Boolean(view.filters.blocked_only);
@@ -369,35 +443,31 @@ export function BoardView({ initialSearch }: BoardViewProps) {
       q: view.filters.q ?? "",
     };
     setSearchDraft(nextFilters.q);
-    void navigate({
-      to: "/board",
-      search: filtersToSearchParams(nextFilters, initialSearch.ticket),
+    navigateBoard(filtersToSearchParams(nextFilters, initialSearch.ticket), {
       replace: true,
     });
   }
 
   function handleClearFilters() {
+    cancelSearchDebounce();
     setActiveViewId(null);
     setSearchDraft("");
-    void navigate({
-      to: "/board",
-      search: initialSearch.ticket ? { ticket: initialSearch.ticket } : {},
-    });
+    navigateBoard(initialSearch.ticket ? { ticket: initialSearch.ticket } : {});
   }
 
   function handleSaveViewSubmit(event: FormEvent) {
     event.preventDefault();
     const trimmed = newViewName.trim();
     if (!trimmed) return;
+    cancelSearchDebounce();
     if (searchDraft !== filters.q) {
-      void navigate({
-        to: "/board",
-        search: filtersToSearchParams(
+      navigateBoard(
+        filtersToSearchParams(
           { ...filters, q: searchDraft },
           initialSearch.ticket,
         ),
-        replace: true,
-      });
+        { replace: true },
+      );
     }
     createViewMutation.mutate(trimmed);
   }
@@ -605,10 +675,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               placeholder="Filter cards..."
               maxLength={256}
               value={searchDraft}
-              onChange={(e) => {
-                setActiveViewId(null);
-                setSearchDraft(e.target.value);
-              }}
+              onChange={(e) => handleSearchDraftChange(e.target.value)}
             />
           </div>
 

@@ -926,7 +926,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       "Verify OIDC callback origins v2",
     );
 
-    // Switch back to ticket A while A's first save is STILL pending: Save button must still be disabled!
+    // Switch back to ticket A while A's first save is STILL pending:
+    // form hydrates the in-flight draft, Save button stays disabled, and resolving shows clean "Saved changes."
     await user.click(within(paneB).getByRole("button", { name: "Close" }));
     await user.click(
       await screen.findByRole("button", { name: "Build owner workspace API" }),
@@ -937,12 +938,18 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       await within(paneAAgain).findByRole("button", { name: "Saving..." }),
     ).toBeDisabled();
+    expect(within(paneAAgain).getByLabelText("Title")).toHaveValue(
+      "Build owner workspace API v3",
+    );
 
-    // Finish A's save
+    // Finish A's save -> clean "Saved changes." (not misleading unsaved-edits banner)
     resolveTicketA({
       ...baseDetailA.ticket,
       title: "Build owner workspace API v3",
     });
+    expect(
+      await within(paneAAgain).findByText("Saved changes."),
+    ).toBeInTheDocument();
     await waitFor(() => {
       expect(
         within(paneAAgain).getByRole("button", { name: "Save Changes" }),
@@ -969,5 +976,22 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await waitFor(() => {
       expect(createdPillBtn.closest(".saved-view-pill")).toHaveClass("active");
     });
+
+    // 4. External navigation (sidebar Board link) within debounce window cancels pending searchDraft
+    await user.selectOptions(
+      screen.getByLabelText("Filter by ticket kind"),
+      "code",
+    );
+    await user.clear(filterInput);
+    await user.type(filterInput, "ephemeral");
+    expect(filterInput).toHaveValue("ephemeral");
+    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+    await user.click(within(nav).getByRole("link", { name: "Board" }));
+    await waitFor(() => {
+      expect(filterInput).toHaveValue("");
+    });
+    // Wait past the 180ms debounce window to ensure stale draft is never re-applied
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    expect(filterInput).toHaveValue("");
   });
 });
