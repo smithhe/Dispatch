@@ -271,12 +271,15 @@ fn redact_all_secrets(input: &str, secrets: &[Zeroizing<String>]) -> String {
         if !secret.is_empty() {
             out = redact_secret_occurrences(&out, secret.as_str());
             // Also scrub JSON-escaped representation when redacting serialized JSON output
-            // (e.g., secrets containing `"` or `\`).
-            if let Ok(json_quoted) = serde_json::to_string(secret.as_str()) {
-                let escaped = json_quoted.trim_matches('"');
-                if !escaped.is_empty() && escaped != secret.as_str() {
-                    out = redact_secret_occurrences(&out, escaped);
-                }
+            // (e.g., secrets containing `"` or `\`), stripping only the single outer quote pair.
+            if let Ok(json_quoted) = serde_json::to_string(secret.as_str()).map(Zeroizing::new)
+                && let Some(escaped) = json_quoted
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                && !escaped.is_empty()
+                && escaped != secret.as_str()
+            {
+                out = redact_secret_occurrences(&out, escaped);
             }
         }
     }
@@ -599,6 +602,7 @@ mod tests {
             Zeroizing::new("dsp_wrk_synthetic_secret_12345".to_string()),
             Zeroizing::new("codex_synthetic_auth_xyz".to_string()),
             Zeroizing::new("escaped\"secret\\value".to_string()),
+            Zeroizing::new("trailing_quote\"".to_string()),
         ];
         let raw = "failed with cur_synthetic_api_key_abc and dsp_wrk_synthetic_secret_12345 and codex_synthetic_auth_xyz";
         let scrubbed = redact_all_secrets(raw, &secrets);
@@ -612,12 +616,19 @@ mod tests {
         assert!(!empty_scrubbed.contains("raw_bearer_secret_999"));
         assert!(empty_scrubbed.contains("[REDACTED]"));
 
-        // JSON-escaped secret variants (quotes/backslashes) are also scrubbed from JSON output.
-        let json_payload = serde_json::to_string(&json!({ "err": "escaped\"secret\\value" }))
-            .expect("serialize json");
+        // JSON-escaped secret variants (including trailing quotes) are scrubbed while keeping valid JSON.
+        let json_payload = serde_json::to_string(&json!({
+            "err": "escaped\"secret\\value",
+            "trailing": "trailing_quote\"",
+        }))
+        .expect("serialize json");
         let json_scrubbed = redact_all_secrets(&json_payload, &secrets);
         assert!(!json_scrubbed.contains("escaped"));
-        assert!(json_scrubbed.contains("[REDACTED]"));
+        assert!(!json_scrubbed.contains("trailing_quote"));
+        let reparsed: Value =
+            serde_json::from_str(&json_scrubbed).expect("redacted JSON must remain valid JSON");
+        assert_eq!(reparsed["err"], "[REDACTED]");
+        assert_eq!(reparsed["trailing"], "[REDACTED]");
     }
 
     #[test]

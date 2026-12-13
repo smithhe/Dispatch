@@ -15,7 +15,7 @@
 # Optional environment variables:
 #   DISPATCH_MCP_BIN             Path or name of the static dispatch-mcp binary (default: dispatch-mcp)
 #   DISPATCH_TAILSCALE_HOSTNAME  Optional hostname registered on the tailnet
-#   TAILSCALE_STATE_DIR          Runtime state dir for tailscaled (default: ${XDG_RUNTIME_DIR:-/tmp}/dispatch-tailscale-state)
+#   TAILSCALE_STATE_DIR          Runtime state dir for tailscaled (default: ${XDG_RUNTIME_DIR:-/tmp/dispatch-tailscale-$(id -u)}/dispatch-tailscale-state)
 #   DISPATCH_PROXY_ENV_FILE      Path to write userspace proxy env exports (default: ${TAILSCALE_STATE_DIR}/proxy.env)
 #   TAILSCALE_USERSPACE_NETWORKING  "auto" (default), "1" (force userspace), or "0" (require TUN)
 #   TAILSCALE_SOCKS5_PORT        Local SOCKS5 port in userspace mode (default: 1055)
@@ -104,9 +104,14 @@ tailscale_daemon_alive() {
   local sock="$1"
   local status_json
   [[ -S "$sock" ]] || return 1
+  # Bound the status probe so a wedged socket cannot hang the startup wait loop indefinitely.
   # `tailscale status --json` exits non-zero when NeedsLogin/Stopped, yet still emits valid JSON
   # containing BackendState whenever a live tailscaled daemon answers on the socket.
-  status_json="$(tailscale --socket="$sock" status --json 2>/dev/null || true)"
+  if command -v timeout >/dev/null 2>&1; then
+    status_json="$(timeout 3 tailscale --socket="$sock" status --json 2>/dev/null || true)"
+  else
+    status_json="$(tailscale --socket="$sock" status --json 2>/dev/null || true)"
+  fi
   [[ "$status_json" == *'"BackendState"'* ]]
 }
 
@@ -123,8 +128,13 @@ TMP_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dispatch-cursor-bootstrap.XXXXXX")"
 AUTHKEY_TMP_FILE=""
 CURL_CFG_TMP_FILE=""
 TOKEN_TMP_FILE=""
+MCP_PID=""
 
 cleanup_secrets() {
+  if [[ -n "$MCP_PID" ]] && kill -0 "$MCP_PID" 2>/dev/null; then
+    kill "$MCP_PID" 2>/dev/null || true
+    wait "$MCP_PID" 2>/dev/null || true
+  fi
   if [[ -n "$AUTHKEY_TMP_FILE" && -f "$AUTHKEY_TMP_FILE" ]]; then
     rm -f "$AUTHKEY_TMP_FILE"
   fi
@@ -219,13 +229,18 @@ validate_positive_int "DISPATCH_HTTP_TIMEOUT_SECS" "$DISPATCH_HTTP_TIMEOUT_SECS"
 # 2. Join approved tailnet (kernel TUN or automatic userspace fallback)
 # ---------------------------------------------------------------------------
 
-# Persistent runtime state directory OUTSIDE TMP_WORK_DIR so background tailscaled keeps its
-# socket, state, and log intact after this bootstrap script exits.
-TS_STATE_DIR="${TAILSCALE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/dispatch-tailscale-state}"
+# Persistent runtime state directory OUTSIDE TMP_WORK_DIR, scoped by UID when falling back to /tmp,
+# and checked against symlink/ownership spoofing before use.
+DEFAULT_TS_BASE="${XDG_RUNTIME_DIR:-/tmp/dispatch-tailscale-$(id -u)}"
+TS_STATE_DIR="${TAILSCALE_STATE_DIR:-${DEFAULT_TS_BASE}/dispatch-tailscale-state}"
 mkdir -p "$TS_STATE_DIR"
+if [[ ! -d "$TS_STATE_DIR" || -L "$TS_STATE_DIR" || ! -O "$TS_STATE_DIR" ]]; then
+  die "TAILSCALE_STATE_DIR must be an owned, non-symlink directory: ${TS_STATE_DIR}"
+fi
 chmod 700 "$TS_STATE_DIR"
 TS_SOCKET="${TS_STATE_DIR}/tailscaled.sock"
 TS_LOG="${TS_STATE_DIR}/tailscaled.log"
+TS_MODE_FILE="${TS_STATE_DIR}/daemon.mode"
 
 USE_USERSPACE=0
 case "$TAILSCALE_USERSPACE_NETWORKING" in
@@ -245,6 +260,12 @@ case "$TAILSCALE_USERSPACE_NETWORKING" in
     die "TAILSCALE_USERSPACE_NETWORKING must be auto, 1, or 0"
     ;;
 esac
+
+if (( USE_USERSPACE == 1 )); then
+  REQUESTED_MODE_SPEC="userspace:${TAILSCALE_SOCKS5_PORT}:${TAILSCALE_HTTP_PROXY_PORT}"
+else
+  REQUESTED_MODE_SPEC="tun"
+fi
 
 if ! tailscale_daemon_alive "$TS_SOCKET"; then
   if [[ -e "$TS_SOCKET" ]]; then
@@ -280,7 +301,15 @@ if ! tailscale_daemon_alive "$TS_SOCKET"; then
     sleep 0.5
   done
   (( ready == 1 )) || die "tailscaled did not become ready within ${TAILSCALE_UP_TIMEOUT_SECS}s (check ${TS_LOG})"
+  printf '%s\n' "$REQUESTED_MODE_SPEC" > "$TS_MODE_FILE"
+  chmod 600 "$TS_MODE_FILE"
 else
+  if [[ -f "$TS_MODE_FILE" && ! -L "$TS_MODE_FILE" ]]; then
+    EXISTING_MODE_SPEC="$(trim_whitespace "$(<"$TS_MODE_FILE")")"
+    if [[ -n "$EXISTING_MODE_SPEC" && "$EXISTING_MODE_SPEC" != "$REQUESTED_MODE_SPEC" ]]; then
+      die "running tailscaled at ${TS_SOCKET} uses mode '${EXISTING_MODE_SPEC}', which conflicts with requested '${REQUESTED_MODE_SPEC}'"
+    fi
+  fi
   log_info "Reusing running tailscaled daemon at ${TS_SOCKET}"
 fi
 
@@ -308,7 +337,7 @@ fi
 log_info "Tailnet connection established"
 
 # ---------------------------------------------------------------------------
-# 3. Configure userspace proxy env (persisted for downstream processes) &
+# 3. Configure userspace proxy env (persisted safely for downstream shells) &
 #    verify Dispatch HTTPS /healthz and authenticated /api/v1/worker/me
 # ---------------------------------------------------------------------------
 
@@ -317,14 +346,15 @@ LOOPBACK_NO_PROXY="127.0.0.1,localhost,::1"
 
 if (( USE_USERSPACE == 1 )); then
   COMBINED_NO_PROXY="${LOOPBACK_NO_PROXY}${NO_PROXY:+,${NO_PROXY}}"
-  cat > "$PROXY_ENV_FILE" <<EOF
-export HTTP_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-export HTTPS_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
-export ALL_PROXY="socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
-export NO_PROXY="${COMBINED_NO_PROXY}"
-export no_proxy="${COMBINED_NO_PROXY}"
-EOF
-  chmod 644 "$PROXY_ENV_FILE"
+  mkdir -p "$(dirname "$PROXY_ENV_FILE")"
+  {
+    printf 'export HTTP_PROXY=%q\n' "http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
+    printf 'export HTTPS_PROXY=%q\n' "http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
+    printf 'export ALL_PROXY=%q\n' "socks5h://127.0.0.1:${TAILSCALE_SOCKS5_PORT}"
+    printf 'export NO_PROXY=%q\n' "$COMBINED_NO_PROXY"
+    printf 'export no_proxy=%q\n' "$COMBINED_NO_PROXY"
+  } > "$PROXY_ENV_FILE"
+  chmod 600 "$PROXY_ENV_FILE"
   log_info "Persisted userspace Tailscale proxy settings to ${PROXY_ENV_FILE} (source before invoking dispatch-mcp)"
   if ! is_loopback_url "$SERVER_URL"; then
     export HTTP_PROXY="http://127.0.0.1:${TAILSCALE_HTTP_PROXY_PORT}"
@@ -371,7 +401,7 @@ log_info "Worker bearer authentication verified"
 
 # ---------------------------------------------------------------------------
 # 4. Verify local static `dispatch-mcp` responds cleanly to MCP `initialize`
-#    and live `dispatch_status` (bounded timeout, zero token in argv)
+#    and live `dispatch_status` (keeping stdin open until both responses arrive)
 # ---------------------------------------------------------------------------
 
 log_info "Verifying local dispatch-mcp stdio initialize + dispatch_status (${MCP_BIN_PATH})"
@@ -380,27 +410,65 @@ MCP_NOTIF_PAYLOAD='{"jsonrpc":"2.0","method":"notifications/initialized"}'
 MCP_STATUS_PAYLOAD='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_status","arguments":{}}}'
 
 MCP_STDERR_FILE="${TMP_WORK_DIR}/dispatch-mcp.stderr"
-MCP_CMD=("$MCP_BIN_PATH")
-if command -v timeout >/dev/null 2>&1; then
-  MCP_CMD=("timeout" "${DISPATCH_HTTP_TIMEOUT_SECS}" "$MCP_BIN_PATH")
+coproc MCP_PROC {
+  unset DISPATCH_WORKER_TOKEN TAILSCALE_AUTHKEY
+  export DISPATCH_SERVER_URL="$SERVER_URL"
+  export DISPATCH_WORKER_TOKEN_FILE="$MCP_TOKEN_FILE_PATH"
+  exec "$MCP_BIN_PATH" 2>"$MCP_STDERR_FILE"
+}
+MCP_PID="$MCP_PROC_PID"
+MCP_OUT_FD="${MCP_PROC[0]}"
+MCP_IN_FD="${MCP_PROC[1]}"
+
+printf '%s\n' "$MCP_INIT_PAYLOAD" >&"$MCP_IN_FD"
+if ! IFS= read -r -t "$DISPATCH_HTTP_TIMEOUT_SECS" -u "$MCP_OUT_FD" FIRST_LINE; then
+  die "dispatch-mcp did not respond to initialize within ${DISPATCH_HTTP_TIMEOUT_SECS}s"
 fi
 
-MCP_STDOUT="$(
-  printf '%s\n%s\n%s\n' "$MCP_INIT_PAYLOAD" "$MCP_NOTIF_PAYLOAD" "$MCP_STATUS_PAYLOAD" \
-    | (
-        unset DISPATCH_WORKER_TOKEN TAILSCALE_AUTHKEY
-        export DISPATCH_SERVER_URL="$SERVER_URL"
-        export DISPATCH_WORKER_TOKEN_FILE="$MCP_TOKEN_FILE_PATH"
-        exec "${MCP_CMD[@]}"
-      ) 2>"$MCP_STDERR_FILE"
-)"
+printf '%s\n%s\n' "$MCP_NOTIF_PAYLOAD" "$MCP_STATUS_PAYLOAD" >&"$MCP_IN_FD"
+if ! IFS= read -r -t "$DISPATCH_HTTP_TIMEOUT_SECS" -u "$MCP_OUT_FD" SECOND_LINE; then
+  die "dispatch-mcp did not respond to dispatch_status within ${DISPATCH_HTTP_TIMEOUT_SECS}s"
+fi
 
-FIRST_LINE="$(printf '%s\n' "$MCP_STDOUT" | sed -n '1p')"
-SECOND_LINE="$(printf '%s\n' "$MCP_STDOUT" | sed -n '2p')"
-if [[ "$FIRST_LINE" != *'"jsonrpc":"2.0"'* || "$FIRST_LINE" != *'"dispatch-mcp"'* ]]; then
+# Close stdin to trigger clean EOF shutdown, then wait up to DISPATCH_HTTP_TIMEOUT_SECS.
+exec {MCP_IN_FD}>&-
+exec {MCP_OUT_FD}<&-
+
+MCP_EXITED=0
+for (( i = 0; i < DISPATCH_HTTP_TIMEOUT_SECS * 10; i++ )); do
+  if ! kill -0 "$MCP_PID" 2>/dev/null; then
+    MCP_EXITED=1
+    break
+  fi
+  sleep 0.1
+done
+if (( MCP_EXITED == 0 )); then
+  kill "$MCP_PID" 2>/dev/null || true
+  wait "$MCP_PID" 2>/dev/null || true
+  MCP_PID=""
+  die "dispatch-mcp did not exit cleanly on EOF within ${DISPATCH_HTTP_TIMEOUT_SECS}s"
+fi
+if ! wait "$MCP_PID"; then
+  MCP_PID=""
+  die "dispatch-mcp exited with non-zero status on EOF shutdown"
+fi
+MCP_PID=""
+
+if [[ "$FIRST_LINE" != *'"jsonrpc":"2.0"'* \
+   || "$FIRST_LINE" != *'"id":1'* \
+   || "$FIRST_LINE" != *'"result"'* \
+   || "$FIRST_LINE" == *'"error"'* \
+   || "$FIRST_LINE" != *'"dispatch-mcp"'* ]]; then
   die "dispatch-mcp initialize failed to return a clean JSON-RPC response on stdout"
 fi
-if [[ "$SECOND_LINE" != *'"jsonrpc":"2.0"'* || "$SECOND_LINE" != *'"id":2'* || "$SECOND_LINE" != *'"dispatch-server"'* ]]; then
+
+# `dispatch_status` wraps its JSON payload inside `content[0].text`, so inner quotes are JSON-escaped.
+if [[ "$SECOND_LINE" != *'"jsonrpc":"2.0"'* \
+   || "$SECOND_LINE" != *'"id":2'* \
+   || "$SECOND_LINE" != *'"result"'* \
+   || "$SECOND_LINE" == *'"error"'* \
+   || "$SECOND_LINE" == *'"isError":true'* \
+   || "$SECOND_LINE" != *'\"service\":\"dispatch-server\"'* ]]; then
   die "dispatch-mcp dispatch_status failed to verify live Dispatch server reachability"
 fi
 
@@ -409,7 +477,9 @@ MCP_STDERR_CONTENT=""
 if [[ -f "$MCP_STDERR_FILE" ]]; then
   MCP_STDERR_CONTENT="$(<"$MCP_STDERR_FILE")"
 fi
-if [[ "$MCP_STDOUT" == *"$WORKER_TOKEN_VALUE"* || "$MCP_STDERR_CONTENT" == *"$WORKER_TOKEN_VALUE"* ]]; then
+if [[ "$FIRST_LINE" == *"$WORKER_TOKEN_VALUE"* \
+   || "$SECOND_LINE" == *"$WORKER_TOKEN_VALUE"* \
+   || "$MCP_STDERR_CONTENT" == *"$WORKER_TOKEN_VALUE"* ]]; then
   die "dispatch-mcp output unexpectedly contained worker token material"
 fi
 unset WORKER_TOKEN_VALUE MCP_STDERR_CONTENT
