@@ -1009,7 +1009,20 @@ done
     assert!(trace.contains(r#""optionId":"deny_1""#));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn is_pid_terminated(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, after)| after.split_whitespace().next())
+            .and_then(|field| field.chars().next())
+            .is_some_and(|state| matches!(state, 'Z' | 'X' | 'x')),
+        Err(_) => false,
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn is_pid_terminated(pid: u32) -> bool {
     use std::process::Command;
 
@@ -1021,19 +1034,19 @@ fn is_pid_terminated(pid: u32) -> bool {
         return true;
     }
 
-    // In minimal containers whose PID 1 does not reap orphaned descendants promptly,
-    // `kill -0` still succeeds on unreaped zombies (`Z`/`X`). Treat zombie state as terminated.
-    let ps = Command::new("ps")
+    // Only treat `ps` output as terminated when `ps` succeeds and explicitly reports a zombie/dead
+    // state (`Z`/`X`/`x`). Return `false` on errors or empty output so the caller retries `kill -0`
+    // rather than silently false-passing.
+    match Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output();
-    match ps {
+        .output()
+    {
         Ok(out) if out.status.success() => {
             let stat = String::from_utf8_lossy(&out.stdout);
             let trimmed = stat.trim();
-            trimmed.is_empty() || trimmed.starts_with('Z') || trimmed.starts_with('X')
+            trimmed.starts_with('Z') || trimmed.starts_with('X') || trimmed.starts_with('x')
         }
-        Ok(_) => true,
-        Err(_) => false,
+        Ok(_) | Err(_) => false,
     }
 }
 
