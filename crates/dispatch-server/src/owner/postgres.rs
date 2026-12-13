@@ -3,16 +3,18 @@
 use async_trait::async_trait;
 use dispatch_core::{
     Agent, AgentId, DecisionCard, GoalId, OrgId, Organization, ProjectId, ProjectPolicy,
-    ReviewGate, StopControl, TicketId, TicketWorkflow, WorkflowError,
+    ReviewGate, StopControl, TicketId, WorkflowError,
 };
 
+use crate::db::review::load_gates_for_ticket_in_tx;
+use crate::db::work::{map_ticket_row, split_blocker};
 use crate::db::{
     DbError, ExecutionRunRecord, GoalRecord, PendingQuestionRecord, PersistedStopControls,
-    Repositories, SavedViewRecord, TicketRecord,
+    Repositories, SavedViewRecord, TicketRecord, map_write_error,
 };
 
 use super::OwnerError;
-use super::backend::OwnerBackend;
+use super::backend::{OwnerBackend, TicketMutation, resolve_locked_workflow};
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
 #[derive(Debug, Clone)]
@@ -174,68 +176,132 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
-    async fn update_ticket_metadata(
+    async fn mutate_ticket(
         &self,
         org_id: &OrgId,
         ticket_id: &TicketId,
-        title: Option<&str>,
-        description: Option<&str>,
+        mutation: &TicketMutation,
     ) -> Result<bool, OwnerError> {
-        self.repos
-            .work()
-            .update_ticket_metadata(org_id, ticket_id, title, description)
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_err)
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // 1. Lock the ticket row exclusively so concurrent stage/metadata updates serialize.
+        let existing_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing_row) = existing_row else {
+            return Ok(false);
+        };
+        let existing = map_ticket_row(&existing_row).map_err(map_db_err)?;
+
+        // 2. Validate assignee inside the same transaction if assigning an agent.
+        if let Some(Some(ref agent_id)) = mutation.assign_agent {
+            let agent_exists = sqlx::query(
+                r#"
+                SELECT 1
+                FROM agents
+                WHERE org_id = $1 AND id = $2
+                FOR SHARE
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(agent_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if agent_exists.is_none() {
+                return Err(OwnerError::BadRequest(
+                    "assigned agent does not exist in organization",
+                ));
+            }
+        }
+
+        // 3. When transitioning into `Done`, lock all linked `review_gates` `FOR UPDATE` in
+        // deterministic `(repository, pr_number)` order inside this exact same transaction so
+        // concurrent head advances, dismissals, or `changes_requested` reviews cannot race.
+        let linked_gates = if mutation.workflow.targets_done() {
+            load_gates_for_ticket_in_tx(&mut tx, org_id, ticket_id, true)
+                .await
+                .map_err(map_db_err)?
+        } else {
+            Vec::new()
+        };
+
+        let next_workflow =
+            resolve_locked_workflow(&existing.workflow, &mutation.workflow, &linked_gates)?;
+
+        let next_title = mutation.title.as_deref().unwrap_or(&existing.title);
+        let next_description = mutation
+            .description
+            .as_deref()
+            .unwrap_or(&existing.description);
+        let next_agent: Option<&str> = match &mutation.assign_agent {
+            Some(Some(id)) => Some(id.as_str()),
+            Some(None) => None,
+            None => existing.assigned_agent_id.as_ref().map(AgentId::as_str),
+        };
+        let (b_reason, b_owner, b_next, b_prior) = split_blocker(next_workflow.blocker());
+
+        sqlx::query(
+            r#"
+            UPDATE tickets
+            SET
+                title = $3,
+                description = $4,
+                assigned_agent_id = $5,
+                stage = $6,
+                blocker_reason = $7,
+                blocker_owner = $8,
+                blocker_next_action = $9,
+                blocker_prior_stage = $10,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .bind(next_title)
+        .bind(next_description)
+        .bind(next_agent)
+        .bind(next_workflow.stage().as_str())
+        .bind(b_reason)
+        .bind(b_owner)
+        .bind(b_next)
+        .bind(b_prior)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(true)
     }
 
-    async fn assign_ticket_agent(
-        &self,
-        org_id: &OrgId,
-        ticket_id: &TicketId,
-        agent_id: Option<&AgentId>,
-    ) -> Result<bool, OwnerError> {
-        self.repos
-            .work()
-            .assign_ticket_agent(org_id, ticket_id, agent_id)
-            .await
-            .map_err(map_db_err)
-    }
-
-    async fn update_ticket_blocker(
-        &self,
-        org_id: &OrgId,
-        ticket_id: &TicketId,
-        reason: &str,
-        owner: &str,
-        next_action: &str,
-    ) -> Result<bool, OwnerError> {
-        self.repos
-            .work()
-            .update_ticket_blocker(org_id, ticket_id, reason, owner, next_action)
-            .await
-            .map_err(map_db_err)
-    }
-
-    async fn apply_ticket_workflow_steps(
-        &self,
-        org_id: &OrgId,
-        ticket_id: &TicketId,
-        steps: &[TicketWorkflow],
-    ) -> Result<bool, OwnerError> {
-        self.repos
-            .work()
-            .apply_ticket_workflow_steps(org_id, ticket_id, steps)
-            .await
-            .map_err(map_db_err)
-    }
-
-    async fn list_execution_runs_for_org(
+    async fn list_active_execution_runs_for_org(
         &self,
         org_id: &OrgId,
     ) -> Result<Vec<ExecutionRunRecord>, OwnerError> {
         self.repos
             .work()
-            .list_execution_run_records_for_org(org_id)
+            .list_active_execution_run_records_for_org(org_id)
             .await
             .map_err(map_db_err)
     }

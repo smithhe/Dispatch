@@ -6,10 +6,9 @@ use std::fmt;
 use async_trait::async_trait;
 use chrono::Utc;
 use dispatch_core::{
-    Agent, AgentId, BlockerState, DecisionCard, DecisionCardId, ExecutionId, ExecutionOutcome,
-    ExecutionRecord, GoalId, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy,
-    RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, Team, TicketId, TicketKind,
-    TicketStage, TicketWorkflow, WorkflowError,
+    Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord,
+    GoalId, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy, RepoIdentifier, ReviewGate,
+    RosterError, StopControl, StopScope, Team, TicketId,
 };
 use tokio::sync::RwLock;
 
@@ -19,7 +18,7 @@ use crate::db::{
 };
 
 use super::OwnerError;
-use super::backend::OwnerBackend;
+use super::backend::{OwnerBackend, TicketMutation, resolve_locked_workflow};
 
 #[derive(Default)]
 struct MemoryOwnerState {
@@ -291,38 +290,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(())
     }
 
-    async fn update_ticket_metadata(
+    async fn mutate_ticket(
         &self,
         org_id: &OrgId,
         ticket_id: &TicketId,
-        title: Option<&str>,
-        description: Option<&str>,
+        mutation: &TicketMutation,
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
-        let Some(ticket) = guard.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) else {
-            return Ok(false);
-        };
-        if let Some(title) = title {
-            if title.trim().is_empty() {
-                return Err(OwnerError::BadRequest("ticket title must not be empty"));
-            }
-            ticket.title = title.to_string();
-        }
-        if let Some(description) = description {
-            ticket.description = description.to_string();
-        }
-        ticket.updated_at = Utc::now();
-        Ok(true)
-    }
 
-    async fn assign_ticket_agent(
-        &self,
-        org_id: &OrgId,
-        ticket_id: &TicketId,
-        agent_id: Option<&AgentId>,
-    ) -> Result<bool, OwnerError> {
-        let mut guard = self.inner.write().await;
-        if let Some(agent_id) = agent_id
+        if let Some(Some(ref agent_id)) = mutation.assign_agent
             && !guard
                 .roster
                 .agent(agent_id)
@@ -332,65 +308,54 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 "assigned agent does not exist in organization",
             ));
         }
-        let Some(ticket) = guard.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) else {
-            return Ok(false);
-        };
-        ticket.assigned_agent_id = agent_id.cloned();
-        ticket.updated_at = Utc::now();
-        Ok(true)
-    }
 
-    async fn update_ticket_blocker(
-        &self,
-        org_id: &OrgId,
-        ticket_id: &TicketId,
-        reason: &str,
-        owner: &str,
-        next_action: &str,
-    ) -> Result<bool, OwnerError> {
-        let mut guard = self.inner.write().await;
-        let Some(ticket) = guard.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) else {
+        let Some(existing_workflow) = guard
+            .tickets
+            .get(&(org_id.clone(), ticket_id.clone()))
+            .map(|t| t.workflow.clone())
+        else {
             return Ok(false);
         };
-        let Some(existing_blocker) = ticket.workflow.blocker() else {
-            return Err(OwnerError::Conflict("ticket is not currently blocked"));
-        };
-        let updated = BlockerState {
-            reason: reason.trim().to_string(),
-            owner: owner.trim().to_string(),
-            next_action: next_action.trim().to_string(),
-            prior_stage: existing_blocker.prior_stage,
-        };
-        ticket.workflow = TicketWorkflow::new_blocked_with_kind(updated, ticket.workflow.kind())
-            .map_err(|_| OwnerError::BadRequest("incomplete blocker metadata"))?;
-        ticket.updated_at = Utc::now();
-        Ok(true)
-    }
 
-    async fn apply_ticket_workflow_steps(
-        &self,
-        org_id: &OrgId,
-        ticket_id: &TicketId,
-        steps: &[TicketWorkflow],
-    ) -> Result<bool, OwnerError> {
-        let mut guard = self.inner.write().await;
-        let Some(ticket) = guard.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) else {
-            return Ok(false);
+        let linked_gates: Vec<ReviewGate> = if mutation.workflow.targets_done() {
+            let mut gates: Vec<ReviewGate> = guard
+                .review_gates
+                .values()
+                .filter(|(g_org, t_id, _)| g_org == org_id && t_id.as_ref() == Some(ticket_id))
+                .map(|(_, _, gate)| gate.clone())
+                .collect();
+            gates.sort_by(|a, b| {
+                (a.pr().repository().as_str(), a.pr().number())
+                    .cmp(&(b.pr().repository().as_str(), b.pr().number()))
+            });
+            gates
+        } else {
+            Vec::new()
         };
-        let Some(final_workflow) = steps.last() else {
-            return Ok(true);
-        };
-        let mut cursor = ticket.workflow.clone();
-        for step in steps {
-            validate_memory_workflow_step(&cursor, step)?;
-            cursor = step.clone();
+
+        let next_workflow =
+            resolve_locked_workflow(&existing_workflow, &mutation.workflow, &linked_gates)?;
+
+        // All validations succeeded under the single write lock; apply all field updates together.
+        let ticket = guard
+            .tickets
+            .get_mut(&(org_id.clone(), ticket_id.clone()))
+            .ok_or(OwnerError::Internal)?;
+        if let Some(ref title) = mutation.title {
+            ticket.title = title.clone();
         }
-        ticket.workflow = final_workflow.clone();
+        if let Some(ref description) = mutation.description {
+            ticket.description = description.clone();
+        }
+        if let Some(ref assign) = mutation.assign_agent {
+            ticket.assigned_agent_id = assign.clone();
+        }
+        ticket.workflow = next_workflow;
         ticket.updated_at = Utc::now();
         Ok(true)
     }
 
-    async fn list_execution_runs_for_org(
+    async fn list_active_execution_runs_for_org(
         &self,
         org_id: &OrgId,
     ) -> Result<Vec<ExecutionRunRecord>, OwnerError> {
@@ -398,7 +363,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let mut runs: Vec<ExecutionRunRecord> = guard
             .executions
             .values()
-            .filter(|e| e.record.org_id() == org_id)
+            .filter(|e| e.record.org_id() == org_id && e.record.outcome().holds_ownership_lock())
             .cloned()
             .collect();
         runs.sort_by(|a, b| {
@@ -645,74 +610,4 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .get(&(org_id.clone(), project_id.clone()))
             .cloned())
     }
-}
-
-fn validate_memory_workflow_step(
-    existing: &TicketWorkflow,
-    next: &TicketWorkflow,
-) -> Result<(), OwnerError> {
-    if existing.kind() != next.kind() {
-        return Err(OwnerError::Conflict("ticket kind is immutable"));
-    }
-    if existing == next {
-        return Ok(());
-    }
-    if existing.stage() == TicketStage::Done {
-        return Err(OwnerError::Conflict(
-            "completed tickets cannot transition out of Done",
-        ));
-    }
-    if existing.stage() == TicketStage::Blocked {
-        let prior = existing
-            .blocker()
-            .map(|b| b.prior_stage)
-            .ok_or(OwnerError::Conflict("ticket is not blocked"))?;
-        if next.stage() == TicketStage::Blocked {
-            return Err(OwnerError::Conflict("ticket is already blocked"));
-        }
-        if next.stage() != prior {
-            return Err(OwnerError::Conflict(
-                "blocked ticket must restore its prior stage first",
-            ));
-        }
-        return Ok(());
-    }
-    if next.stage() == TicketStage::Blocked {
-        let blocker = next
-            .blocker()
-            .ok_or(OwnerError::BadRequest("blocker metadata is required"))?;
-        if blocker.prior_stage != existing.stage() {
-            return Err(OwnerError::Conflict("invalid blocker prior_stage"));
-        }
-        return Ok(());
-    }
-    if next.stage() == TicketStage::Done {
-        let valid_stage = match existing.kind() {
-            TicketKind::Code => existing.stage() == TicketStage::InReview,
-            TicketKind::NonCode => {
-                matches!(
-                    existing.stage(),
-                    TicketStage::InProgress | TicketStage::InReview
-                )
-            }
-        };
-        if !valid_stage {
-            return Err(OwnerError::Conflict(
-                "ticket is not in a valid stage for completion",
-            ));
-        }
-        return Ok(());
-    }
-
-    let mut candidate = existing.clone();
-    candidate
-        .transition_to(next.stage())
-        .map_err(|err| match err {
-            WorkflowError::InvalidTransition { .. }
-            | WorkflowError::MustUnblockFirst
-            | WorkflowError::UseCompleteForDone => {
-                OwnerError::Conflict("invalid ticket stage transition")
-            }
-            _ => OwnerError::BadRequest("invalid ticket workflow state"),
-        })
 }

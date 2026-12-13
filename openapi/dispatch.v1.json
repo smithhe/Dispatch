@@ -4134,6 +4134,16 @@
               }
             },
             "description": "Organization, project, goal, or parent ticket not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target goal is completed or cancelled"
           }
         },
         "security": [

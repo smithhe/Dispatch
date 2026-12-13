@@ -1035,3 +1035,242 @@ async fn stop_ticket_global_search_and_saved_views_crud() {
     // Silence unused field warning check for `agent_cursor`.
     assert_eq!(h.agent_cursor.as_str(), "agent_cursor");
 }
+
+#[tokio::test]
+async fn council_review_regressions_atomic_patch_multi_pr_gates_goal_status_and_severity_truncation()
+ {
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // 1. Multi-PR review-gate check: one approved PR + one locked PR (changes requested) MUST fail.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{}/stage", h.ticket_code),
+        Some(&h.owner_bearer),
+        Some(json!({ "target_stage": "in_review" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let repo = RepoIdentifier::parse("acme/dispatch").unwrap();
+    let sha1 = GitCommitSha::parse("a".repeat(40)).unwrap();
+    let pr1 = PullRequestRef::new(repo.clone(), 501).unwrap();
+    let mut gate1 =
+        ReviewGate::new(pr1.clone(), "author", sha1.clone(), ReviewPolicy::default()).unwrap();
+    gate1
+        .record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_501_ok").unwrap(),
+                pr1,
+                "reviewer1",
+                sha1.clone(),
+                ReviewVerdict::Approve,
+                1,
+                "approved",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    h.backend
+        .seed_review_gate(h.org_a.clone(), Some(h.ticket_code.clone()), gate1)
+        .await;
+
+    let pr2 = PullRequestRef::new(repo, 502).unwrap();
+    let mut gate2 =
+        ReviewGate::new(pr2.clone(), "author", sha1.clone(), ReviewPolicy::default()).unwrap();
+    gate2
+        .record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_502_rc").unwrap(),
+                pr2.clone(),
+                "reviewer2",
+                sha1.clone(),
+                ReviewVerdict::RequestChanges,
+                1,
+                "needs fix",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    h.backend
+        .seed_review_gate(h.org_a.clone(), Some(h.ticket_code.clone()), gate2.clone())
+        .await;
+
+    // 2. Atomic PATCH rollback: title + assignee + rejected Done transition must NOT persist
+    // partial title/assignee changes.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/tickets/{}", h.ticket_code),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "title": "Partial update that must roll back",
+            "clear_assigned_agent": true,
+            "stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, after_failed_patch) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/tickets/{}", h.ticket_code),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after_failed_patch["ticket"]["title"],
+        "Build owner workspace API"
+    );
+    assert_eq!(
+        after_failed_patch["ticket"]["assigned_agent_id"],
+        h.agent_codex.as_str()
+    );
+    assert_eq!(after_failed_patch["ticket"]["stage"], "in_review");
+
+    // Once sibling PR #502 is also approved, completing the code ticket succeeds.
+    gate2
+        .record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_502_ok").unwrap(),
+                pr2,
+                "reviewer2",
+                sha1,
+                ReviewVerdict::Approve,
+                2,
+                "fixed",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    h.backend
+        .seed_review_gate(h.org_a.clone(), Some(h.ticket_code.clone()), gate2)
+        .await;
+
+    let (status, completed) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{}/stage", h.ticket_code),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "target_stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(completed["stage"], "done");
+
+    // 3. create_ticket rejects Completed and Cancelled goals (409) while allowing Paused goals.
+    let goal_completed = GoalId::new("goal_done_1").unwrap();
+    let goal_cancelled = GoalId::new("goal_cancel_1").unwrap();
+    let goal_paused = GoalId::new("goal_paused_1").unwrap();
+    for (id, status_val) in [
+        (&goal_completed, GoalStatus::Completed),
+        (&goal_cancelled, GoalStatus::Cancelled),
+        (&goal_paused, GoalStatus::Paused),
+    ] {
+        h.backend
+            .seed_goal(GoalRecord {
+                id: id.clone(),
+                org_id: h.org_a.clone(),
+                project_id: h.project_a.clone(),
+                title: format!("Goal {}", id.as_str()),
+                description: String::new(),
+                status: status_val,
+                usage: GoalUsage::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await;
+    }
+
+    for terminal_goal in [&goal_completed, &goal_cancelled] {
+        let (status, _) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/v1/tickets",
+            Some(&h.owner_bearer),
+            Some(json!({
+                "project_id": h.project_a.as_str(),
+                "goal_id": terminal_goal.as_str(),
+                "title": "Must be rejected"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    let (status, paused_created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/tickets",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "project_id": h.project_a.as_str(),
+            "goal_id": goal_paused.as_str(),
+            "title": "Allowed planning ticket on paused goal"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(paused_created["goal_id"], goal_paused.as_str());
+
+    // 4. Dashboard attention truncation preserves High-severity goal stops ahead of 25+ Medium items.
+    for i in 0..30 {
+        h.backend
+            .seed_pending_question(PendingQuestionRecord {
+                id: format!("q_bulk_{i:02}"),
+                org_id: h.org_a.clone(),
+                project_id: h.project_a.clone(),
+                goal_id: Some(h.goal_a.clone()),
+                ticket_id: Some(h.ticket_blocked.clone()),
+                execution_id: None,
+                decision_card_id: None,
+                asked_by: Some(h.agent_codex.clone()),
+                question: format!("Bulk question {i}"),
+                options: vec![],
+                status: PendingQuestionStatus::Pending,
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await;
+    }
+    h.backend
+        .seed_goal_stop(
+            h.org_a.clone(),
+            h.goal_a.clone(),
+            dispatch_core::StopControl::new(dispatch_core::StopScope::Goal, "Emergency goal halt")
+                .unwrap(),
+        )
+        .await;
+
+    let (status, dash) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/dashboard",
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = dash["attention"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 25);
+    let expected_goal_stop_id = format!("stop_goal:{}", h.goal_a.as_str());
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == expected_goal_stop_id.as_str()),
+        "high-severity goal stop must not be truncated behind medium-severity items"
+    );
+}

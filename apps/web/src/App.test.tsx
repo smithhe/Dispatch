@@ -595,4 +595,100 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       );
     });
   });
+
+  it("syncs Board URL filters cleanly, reconciles Stage vs Blocked-only, surfaces deleteView errors, and handles Detail Pane save/Escape/Done states", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const { ApiError } = await import("./api/client");
+
+    // Make deleteSavedView fail to verify error feedback
+    vi.mocked(client.deleteSavedView).mockRejectedValueOnce(
+      new ApiError(500, "internal_error", "Failed to delete view on server"),
+    );
+
+    const history = createMemoryHistory({
+      initialEntries: ["/board?stage=in_progress&goalId=goal_1"],
+    });
+
+    const firstRender = render(<App apiClient={client} history={history} />);
+
+    // Visible Stage filter reflects URL param
+    const stageFilter = await screen.findByLabelText("Filter by stage");
+    expect(stageFilter).toHaveValue("in_progress");
+
+    // Toggling Blocked-only clears the conflicting stage filter
+    await user.click(screen.getByRole("button", { name: "Blocked only" }));
+    await waitFor(() => {
+      expect(stageFilter).toHaveValue("");
+    });
+
+    // Clicking sidebar Board link resets all URL filters cleanly
+    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+    await user.click(within(nav).getByRole("link", { name: "Board" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Filter by goal")).toHaveValue("");
+      expect(
+        screen.getByRole("button", { name: "Blocked only" }),
+      ).toHaveAttribute("aria-pressed", "false");
+    });
+
+    // Deleting a saved view surfaces API error in an alert banner
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Delete saved view Blocked Triage",
+      }),
+    );
+    expect(
+      await screen.findByText("Failed to delete view on server"),
+    ).toBeInTheDocument();
+
+    // Open Ticket Detail pane, save changes, verify "Saved changes." survives refetch
+    await user.click(
+      await screen.findByRole("button", { name: "Build owner workspace API" }),
+    );
+    const detailPane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    const titleInput = within(detailPane).getByLabelText("Title");
+    await user.clear(titleInput);
+    await user.type(titleInput, "Build owner workspace API v2");
+    await user.click(
+      within(detailPane).getByRole("button", { name: "Save Changes" }),
+    );
+    expect(
+      await within(detailPane).findByText("Saved changes."),
+    ).toBeInTheDocument();
+
+    // Escape closes StopTicketModal WITHOUT closing TicketDetailPane behind it
+    await user.click(
+      within(detailPane).getByRole("button", { name: "Stop Ticket" }),
+    );
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("complementary", { name: "Ticket detail pane" }),
+    ).toBeInTheDocument();
+
+    // Done tickets have #detail-stage-select disabled
+    firstRender.unmount();
+    const doneClient = createMockClient().client;
+    const baseDetail = await doneClient.getTicketDetail("tkt_active_1");
+    vi.mocked(doneClient.getTicketDetail).mockResolvedValue({
+      ...baseDetail,
+      ticket: { ...baseDetail.ticket, stage: "done" },
+    });
+    const doneHistory = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+    render(<App apiClient={doneClient} history={doneHistory} />);
+    const donePane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    await waitFor(() => {
+      expect(within(donePane).getByLabelText("Stage")).toBeDisabled();
+    });
+  });
 });

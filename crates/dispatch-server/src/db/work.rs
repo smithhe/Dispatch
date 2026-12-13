@@ -1142,7 +1142,7 @@ impl WorkRepository {
         rows.iter().map(map_execution_row).collect()
     }
 
-    pub async fn list_execution_run_records_for_org(
+    pub async fn list_active_execution_run_records_for_org(
         &self,
         org_id: &OrgId,
     ) -> Result<Vec<ExecutionRunRecord>, DbError> {
@@ -1154,6 +1154,7 @@ impl WorkRepository {
                 started_at, updated_at, finished_at
             FROM execution_runs
             WHERE org_id = $1
+              AND outcome IN ('running', 'cancelling', 'unknown_hold')
             ORDER BY started_at DESC, id DESC
             "#,
         )
@@ -1776,7 +1777,7 @@ fn validate_execution_transition(
     Ok(())
 }
 
-fn split_blocker(
+pub(crate) fn split_blocker(
     blocker: Option<&BlockerState>,
 ) -> (Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
     match blocker {
@@ -1832,7 +1833,7 @@ fn map_routine_row(row: &sqlx::postgres::PgRow) -> Result<RoutineRecord, DbError
     })
 }
 
-fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord, DbError> {
+pub(crate) fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord, DbError> {
     let kind = ticket_kind_from_str(&row.try_get::<String, _>("kind")?)?;
     let stage = ticket_stage_from_str(&row.try_get::<String, _>("stage")?)?;
     let b_reason: Option<String> = row.try_get("blocker_reason")?;

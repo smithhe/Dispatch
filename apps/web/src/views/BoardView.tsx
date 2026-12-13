@@ -1,4 +1,4 @@
-import { type DragEvent, type FormEvent, useEffect, useState } from "react";
+import { type DragEvent, type FormEvent, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -33,7 +33,41 @@ export interface BoardSearchParams {
   goalId?: string;
   agentId?: string;
   stage?: TicketStage;
+  kind?: TicketKind;
+  blockedOnly?: boolean;
   q?: string;
+}
+
+function searchParamsToFilters(search: BoardSearchParams): BoardFilterState {
+  const blockedOnly = Boolean(search.blockedOnly);
+  return {
+    ...EMPTY_BOARD_FILTERS,
+    projectId: search.projectId ?? "",
+    goalId: search.goalId ?? "",
+    agentId: search.agentId ?? "",
+    stage: blockedOnly ? "" : (search.stage ?? ""),
+    kind: search.kind ?? "",
+    blockedOnly,
+    q: search.q ?? "",
+  };
+}
+
+function filtersToSearchParams(
+  filters: BoardFilterState,
+  ticket?: string,
+): BoardSearchParams {
+  const blockedOnly = filters.blockedOnly ? true : undefined;
+  const stage = blockedOnly ? undefined : filters.stage || undefined;
+  return {
+    ticket: ticket || undefined,
+    projectId: filters.projectId || undefined,
+    goalId: filters.goalId || undefined,
+    agentId: filters.agentId || undefined,
+    stage,
+    kind: filters.kind || undefined,
+    blockedOnly,
+    q: filters.q.length > 0 ? filters.q : undefined,
+  };
 }
 
 export interface BoardViewProps {
@@ -45,14 +79,12 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  const [filters, setFilters] = useState<BoardFilterState>(() => ({
-    ...EMPTY_BOARD_FILTERS,
-    projectId: initialSearch.projectId ?? "",
-    goalId: initialSearch.goalId ?? "",
-    agentId: initialSearch.agentId ?? "",
-    stage: initialSearch.stage ?? "",
-    q: initialSearch.q ?? "",
-  }));
+  // Router search params are the single source of truth so sidebar clicks,
+  // browser Back, and Global Search jumps never retain stale filters.
+  const filters = useMemo(
+    () => searchParamsToFilters(initialSearch),
+    [initialSearch],
+  );
   const [layout, setLayout] = useState<BoardLayoutMode>("board");
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [savingViewOpen, setSavingViewOpen] = useState(false);
@@ -69,32 +101,18 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   const [actionError, setActionError] = useState<string | null>(null);
 
   const selectedTicketId = initialSearch.ticket ?? null;
+  const hasOpenModal = Boolean(
+    blockPromptTicket || completePromptTicket || stopPromptTicket,
+  );
 
-  // Sync URL filter search params when jumping from Dashboard or Global Search.
-  useEffect(() => {
-    if (
-      initialSearch.projectId !== undefined ||
-      initialSearch.goalId !== undefined ||
-      initialSearch.agentId !== undefined ||
-      initialSearch.stage !== undefined ||
-      initialSearch.q !== undefined
-    ) {
-      setFilters((prev) => ({
-        ...prev,
-        projectId: initialSearch.projectId ?? prev.projectId,
-        goalId: initialSearch.goalId ?? prev.goalId,
-        agentId: initialSearch.agentId ?? prev.agentId,
-        stage: initialSearch.stage ?? prev.stage,
-        q: initialSearch.q ?? prev.q,
-      }));
-    }
-  }, [
-    initialSearch.projectId,
-    initialSearch.goalId,
-    initialSearch.agentId,
-    initialSearch.stage,
-    initialSearch.q,
-  ]);
+  function updateFilters(next: BoardFilterState) {
+    setActiveViewId(null);
+    void navigate({
+      to: "/board",
+      search: filtersToSearchParams(next, initialSearch.ticket),
+      replace: true,
+    });
+  }
 
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
@@ -213,10 +231,16 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   const deleteViewMutation = useMutation({
     mutationFn: (viewId: string) => api.deleteSavedView(viewId),
     onSuccess: (_res, deletedId) => {
+      setActionError(null);
       if (activeViewId === deletedId) {
         setActiveViewId(null);
       }
       void queryClient.invalidateQueries({ queryKey: ["saved-views"] });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof ApiError ? err.message : "Failed to delete saved view.",
+      );
     },
   });
 
@@ -258,21 +282,29 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   function handleApplySavedView(view: SavedViewItem) {
     setActiveViewId(view.id);
     setLayout(view.layout);
-    setFilters({
+    const blockedOnly = Boolean(view.filters.blocked_only);
+    const nextFilters: BoardFilterState = {
       projectId: view.filters.project_id ?? "",
       goalId: view.filters.goal_id ?? "",
-      stage: view.filters.stage ?? "",
+      stage: blockedOnly ? "" : (view.filters.stage ?? ""),
       agentId: view.filters.agent_id ?? "",
       kind: view.filters.kind ?? "",
-      blockedOnly: Boolean(view.filters.blocked_only),
+      blockedOnly,
       q: view.filters.q ?? "",
+    };
+    void navigate({
+      to: "/board",
+      search: filtersToSearchParams(nextFilters, initialSearch.ticket),
+      replace: true,
     });
   }
 
   function handleClearFilters() {
     setActiveViewId(null);
-    setFilters(EMPTY_BOARD_FILTERS);
-    void navigate({ to: "/board", search: {} });
+    void navigate({
+      to: "/board",
+      search: initialSearch.ticket ? { ticket: initialSearch.ticket } : {},
+    });
   }
 
   function handleSaveViewSubmit(event: FormEvent) {
@@ -364,7 +396,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         </div>
       ) : null}
 
-      {actionError && !blockPromptTicket && !completePromptTicket && !stopPromptTicket ? (
+      {actionError && !hasOpenModal && !selectedTicketId ? (
         <div className="form-error" role="alert">
           {actionError}
         </div>
@@ -378,10 +410,9 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               className="field-select"
               aria-label="Filter by project"
               value={filters.projectId}
-              onChange={(e) => {
-                setActiveViewId(null);
-                setFilters((f) => ({ ...f, projectId: e.target.value }));
-              }}
+              onChange={(e) =>
+                updateFilters({ ...filters, projectId: e.target.value })
+              }
             >
               <option value="">All Projects</option>
               {projects.map((p) => (
@@ -395,10 +426,9 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               className="field-select"
               aria-label="Filter by goal"
               value={filters.goalId}
-              onChange={(e) => {
-                setActiveViewId(null);
-                setFilters((f) => ({ ...f, goalId: e.target.value }));
-              }}
+              onChange={(e) =>
+                updateFilters({ ...filters, goalId: e.target.value })
+              }
             >
               <option value="">All Goals</option>
               {goals.map((g) => (
@@ -410,12 +440,31 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
             <select
               className="field-select"
+              aria-label="Filter by stage"
+              value={filters.stage}
+              onChange={(e) =>
+                updateFilters({
+                  ...filters,
+                  stage: e.target.value as TicketStage | "",
+                  blockedOnly: false,
+                })
+              }
+            >
+              <option value="">All Stages</option>
+              {BOARD_COLUMNS.map((col) => (
+                <option key={col.id} value={col.id}>
+                  {col.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="field-select"
               aria-label="Filter by agent"
               value={filters.agentId}
-              onChange={(e) => {
-                setActiveViewId(null);
-                setFilters((f) => ({ ...f, agentId: e.target.value }));
-              }}
+              onChange={(e) =>
+                updateFilters({ ...filters, agentId: e.target.value })
+              }
             >
               <option value="">All Agents</option>
               {agents.map((a) => (
@@ -429,13 +478,12 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               className="field-select"
               aria-label="Filter by ticket kind"
               value={filters.kind}
-              onChange={(e) => {
-                setActiveViewId(null);
-                setFilters((f) => ({
-                  ...f,
+              onChange={(e) =>
+                updateFilters({
+                  ...filters,
                   kind: e.target.value as TicketKind | "",
-                }));
-              }}
+                })
+              }
             >
               <option value="">All Kinds</option>
               <option value="code">Code</option>
@@ -447,8 +495,12 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               className={`toggle-chip${filters.blockedOnly ? " active" : ""}`}
               aria-pressed={filters.blockedOnly}
               onClick={() => {
-                setActiveViewId(null);
-                setFilters((f) => ({ ...f, blockedOnly: !f.blockedOnly }));
+                const nextBlockedOnly = !filters.blockedOnly;
+                updateFilters({
+                  ...filters,
+                  blockedOnly: nextBlockedOnly,
+                  stage: nextBlockedOnly ? "" : filters.stage,
+                });
               }}
             >
               Blocked only
@@ -460,10 +512,9 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               aria-label="Filter board text"
               placeholder="Filter cards..."
               value={filters.q}
-              onChange={(e) => {
-                setActiveViewId(null);
-                setFilters((f) => ({ ...f, q: e.target.value }));
-              }}
+              onChange={(e) =>
+                updateFilters({ ...filters, q: e.target.value })
+              }
             />
           </div>
 
@@ -816,8 +867,16 @@ export function BoardView({ initialSearch }: BoardViewProps) {
       <TicketDetailPane
         ticketId={selectedTicketId}
         agents={agents}
-        onClose={() => openTicketDetail(null)}
-        onSelectTicket={(id) => openTicketDetail(id)}
+        stageError={!hasOpenModal ? actionError : null}
+        modalOpen={hasOpenModal}
+        onClose={() => {
+          setActionError(null);
+          openTicketDetail(null);
+        }}
+        onSelectTicket={(id) => {
+          setActionError(null);
+          openTicketDetail(id);
+        }}
         onRequestStageChange={handleRequestStageChange}
         onRequestStop={(ticket) => setStopPromptTicket(ticket)}
       />

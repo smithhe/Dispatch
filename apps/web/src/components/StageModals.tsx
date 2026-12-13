@@ -167,6 +167,15 @@ export function CompleteTicketModal({
     setPrMerged(ticket.kind === "code");
   }, [ticket]);
 
+  useEffect(() => {
+    if (!ticket) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") onCancel();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [ticket, onCancel]);
+
   if (!ticket) return null;
 
   return (
@@ -267,6 +276,15 @@ export function StopTicketModal({
       setReason("Stopped by owner from workspace");
     }
   }, [ticket]);
+
+  useEffect(() => {
+    if (!ticket) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") onCancel();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [ticket, onCancel]);
 
   if (!ticket) return null;
 

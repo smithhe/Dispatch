@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
@@ -19,6 +19,8 @@ import {
 export interface TicketDetailPaneProps {
   ticketId: string | null;
   agents: OwnerAgentSummary[];
+  stageError?: string | null;
+  modalOpen?: boolean;
   onClose: () => void;
   onSelectTicket: (ticketId: string) => void;
   onRequestStageChange: (
@@ -31,6 +33,8 @@ export interface TicketDetailPaneProps {
 export function TicketDetailPane({
   ticketId,
   agents,
+  stageError,
+  modalOpen = false,
   onClose,
   onSelectTicket,
   onRequestStageChange,
@@ -42,8 +46,10 @@ export function TicketDetailPane({
   const [titleDraft, setTitleDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [agentDraft, setAgentDraft] = useState("");
+  const [isDirty, setIsDirty] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const loadedTicketIdRef = useRef<string | null>(null);
 
   const detailQuery = useQuery({
     queryKey: ["ticket-detail", ticketId],
@@ -56,22 +62,37 @@ export function TicketDetailPane({
   const ticket = detail?.ticket;
 
   useEffect(() => {
+    if (!ticketId) {
+      loadedTicketIdRef.current = null;
+      setIsDirty(false);
+      setSaveMessage(null);
+      setSaveError(null);
+      return;
+    }
     if (!ticket) return;
-    setTitleDraft(ticket.title);
-    setDescDraft(ticket.description);
-    setAgentDraft(ticket.assigned_agent_id ?? "");
-    setSaveMessage(null);
-    setSaveError(null);
-  }, [ticket]);
+    if (loadedTicketIdRef.current !== ticket.id) {
+      loadedTicketIdRef.current = ticket.id;
+      setTitleDraft(ticket.title);
+      setDescDraft(ticket.description);
+      setAgentDraft(ticket.assigned_agent_id ?? "");
+      setIsDirty(false);
+      setSaveMessage(null);
+      setSaveError(null);
+    } else if (!isDirty) {
+      setTitleDraft(ticket.title);
+      setDescDraft(ticket.description);
+      setAgentDraft(ticket.assigned_agent_id ?? "");
+    }
+  }, [ticketId, ticket, isDirty]);
 
   useEffect(() => {
-    if (!ticketId) return;
+    if (!ticketId || modalOpen) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [ticketId, onClose]);
+  }, [ticketId, modalOpen, onClose]);
 
   const patchMutation = useMutation({
     mutationFn: () => {
@@ -86,6 +107,7 @@ export function TicketDetailPane({
       });
     },
     onSuccess: () => {
+      setIsDirty(false);
       setSaveError(null);
       setSaveMessage("Saved changes.");
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
@@ -171,6 +193,12 @@ export function TicketDetailPane({
             </div>
           ) : (
             <>
+              {stageError ? (
+                <div className="form-error" role="alert">
+                  {stageError}
+                </div>
+              ) : null}
+
               {/* Active Stop Controls */}
               {detail.stop_controls.length > 0 ? (
                 <section className="detail-section">
@@ -237,6 +265,7 @@ export function TicketDetailPane({
                       id="detail-stage-select"
                       className="field-select stage-select-compact"
                       value={ticket.stage}
+                      disabled={ticket.stage === "done"}
                       onChange={(e) =>
                         onRequestStageChange(
                           ticket,
@@ -269,7 +298,11 @@ export function TicketDetailPane({
                     className="field-input"
                     type="text"
                     value={titleDraft}
-                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onChange={(e) => {
+                      setTitleDraft(e.target.value);
+                      setIsDirty(true);
+                      setSaveMessage(null);
+                    }}
                   />
                 </div>
 
@@ -279,7 +312,11 @@ export function TicketDetailPane({
                     id="detail-description"
                     className="field-textarea"
                     value={descDraft}
-                    onChange={(e) => setDescDraft(e.target.value)}
+                    onChange={(e) => {
+                      setDescDraft(e.target.value);
+                      setIsDirty(true);
+                      setSaveMessage(null);
+                    }}
                   />
                 </div>
 
@@ -307,7 +344,11 @@ export function TicketDetailPane({
                       id="detail-assignee"
                       className="field-select"
                       value={agentDraft}
-                      onChange={(e) => setAgentDraft(e.target.value)}
+                      onChange={(e) => {
+                        setAgentDraft(e.target.value);
+                        setIsDirty(true);
+                        setSaveMessage(null);
+                      }}
                     >
                       <option value="">Unassigned</option>
                       {agents.map((a) => (

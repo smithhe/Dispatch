@@ -122,7 +122,8 @@ pub async fn list_tickets(
         (status = 400, description = "Invalid ticket payload or unsupported initial stage", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Organization, project, goal, or parent ticket not found", body = ErrorResponse)
+        (status = 404, description = "Organization, project, goal, or parent ticket not found", body = ErrorResponse),
+        (status = 409, description = "Target goal is completed or cancelled", body = ErrorResponse)
     )
 )]
 pub async fn create_ticket(

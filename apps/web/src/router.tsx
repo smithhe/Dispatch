@@ -6,7 +6,7 @@ import {
   type RouterHistory,
 } from "@tanstack/react-router";
 import { ShellLayout } from "./components/ShellLayout";
-import type { TicketStage } from "./types";
+import type { TicketKind, TicketStage } from "./types";
 import { BoardView, type BoardSearchParams } from "./views/BoardView";
 import { DashboardView } from "./views/DashboardView";
 import { PlaceholderView } from "./views/PlaceholderView";
@@ -31,6 +31,16 @@ function parseOptionalStage(value: unknown): TicketStage | undefined {
   return VALID_STAGES.includes(value as TicketStage)
     ? (value as TicketStage)
     : undefined;
+}
+
+function parseOptionalKind(value: unknown): TicketKind | undefined {
+  if (value === "code" || value === "non_code") return value;
+  return undefined;
+}
+
+function parseOptionalBool(value: unknown): boolean | undefined {
+  if (value === true || value === "true" || value === "1") return true;
+  return undefined;
 }
 
 const rootRoute = createRootRoute({
@@ -60,7 +70,12 @@ const boardRoute = createRoute({
     goalId: parseOptionalString(search.goalId),
     agentId: parseOptionalString(search.agentId),
     stage: parseOptionalStage(search.stage),
-    q: parseOptionalString(search.q),
+    kind: parseOptionalKind(search.kind),
+    blockedOnly: parseOptionalBool(search.blockedOnly),
+    q:
+      typeof search.q === "string" && search.q.length > 0
+        ? search.q
+        : undefined,
   }),
   component: function BoardRouteComponent() {
     const search = boardRoute.useSearch();

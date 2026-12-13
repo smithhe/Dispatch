@@ -8,7 +8,7 @@ use chrono::Utc;
 use dispatch_core::{
     Agent, AgentId, AgentStatus, ExecutionOutcome, GoalGuardrails, GoalId, OrgId, ProjectId,
     ReviewGate, ReviewGateBlockReason, ReviewGateDecision, RuntimeKind, ServerConfig, StopControl,
-    StopScope, TicketId, TicketKind, TicketStage, TicketWorkflow, WorkflowError,
+    StopScope, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -19,7 +19,7 @@ use crate::db::{
 };
 
 use super::OwnerError;
-use super::backend::OwnerBackend;
+use super::backend::{OwnerBackend, TicketMutation, TicketWorkflowMutation, ValidatedBlocker};
 use super::types::{
     ActiveExecutionSummary, AgentPresenceState, AgentPulseSummary, AttentionItem,
     AttentionItemKind, AttentionSeverity, BlockerInput, CreateSavedViewRequest,
@@ -120,7 +120,10 @@ impl OwnerService {
         let policies = self.backend.list_project_policies_for_org(&org_id).await?;
         let goals = self.backend.list_goals_for_org(&org_id).await?;
         let tickets = self.backend.list_tickets_for_org(&org_id).await?;
-        let executions = self.backend.list_execution_runs_for_org(&org_id).await?;
+        let executions = self
+            .backend
+            .list_active_execution_runs_for_org(&org_id)
+            .await?;
         let stops = self.backend.list_stop_controls(&org_id).await?;
         let decision_cards = self.backend.list_pending_decision_cards(&org_id).await?;
         let pending_questions = self.backend.list_pending_questions(&org_id).await?;
@@ -379,6 +382,26 @@ impl OwnerService {
             });
         }
 
+        for (goal_id, ctrl) in &stops.goals {
+            let goal = goals.iter().find(|g| &g.id == goal_id);
+            attention_items.push(AttentionItem {
+                id: format!("stop_goal:{}", goal_id.as_str()),
+                kind: AttentionItemKind::StopControl,
+                severity: AttentionSeverity::High,
+                title: format!(
+                    "Goal stopped: {}",
+                    goal.map(|g| g.title.as_str())
+                        .unwrap_or_else(|| goal_id.as_str())
+                ),
+                summary: ctrl.reason().to_string(),
+                project_id: goal.map(|g| g.project_id.clone()),
+                goal_id: Some(goal_id.clone()),
+                ticket_id: None,
+                decision_card_id: None,
+                created_at: None,
+            });
+        }
+
         for question in &pending_questions {
             attention_items.push(AttentionItem {
                 id: format!("question:{}", question.id),
@@ -419,25 +442,11 @@ impl OwnerService {
             });
         }
 
-        for (goal_id, ctrl) in &stops.goals {
-            let goal = goals.iter().find(|g| &g.id == goal_id);
-            attention_items.push(AttentionItem {
-                id: format!("stop_goal:{}", goal_id.as_str()),
-                kind: AttentionItemKind::StopControl,
-                severity: AttentionSeverity::High,
-                title: format!(
-                    "Goal stopped: {}",
-                    goal.map(|g| g.title.as_str())
-                        .unwrap_or_else(|| goal_id.as_str())
-                ),
-                summary: ctrl.reason().to_string(),
-                project_id: goal.map(|g| g.project_id.clone()),
-                goal_id: Some(goal_id.clone()),
-                ticket_id: None,
-                decision_card_id: None,
-                created_at: None,
-            });
-        }
+        // Guarantee High-severity items always precede Medium-severity items before truncating.
+        attention_items.sort_by_key(|item| match item.severity {
+            AttentionSeverity::High => 0u8,
+            AttentionSeverity::Medium => 1u8,
+        });
 
         let stopped_tickets_count = stopped_ticket_ids.len() as u64;
         let stopped_goals_count = stopped_goal_ids.len() as u64;
@@ -617,6 +626,13 @@ impl OwnerService {
                 "goal does not belong to the specified project",
             ));
         }
+        // Reject ticket creation against terminal goals (`Completed` / `Cancelled`).
+        // `Paused` goals remain open to owner backlog/ready planning (matching QuickAddModal).
+        if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+            return Err(OwnerError::Conflict(
+                "cannot create tickets under a completed or cancelled goal",
+            ));
+        }
 
         if let Some(ref agent_id) = req.assigned_agent_id {
             let agent = self.backend.get_agent(&org_id, agent_id).await?;
@@ -781,94 +797,44 @@ impl OwnerService {
                 "ticket description exceeds maximum length",
             ));
         }
+        let validated_blocker = req
+            .blocker
+            .as_ref()
+            .map(validate_blocker_input)
+            .transpose()?;
 
-        let existing = self
+        let assign_agent = if req.clear_assigned_agent {
+            Some(None)
+        } else {
+            req.assigned_agent_id.map(Some)
+        };
+
+        let workflow = if req.stage.is_none() && validated_blocker.is_none() {
+            TicketWorkflowMutation::None
+        } else {
+            TicketWorkflowMutation::Patch {
+                stage: req.stage,
+                blocker: validated_blocker,
+                verified: req.verified.unwrap_or(false),
+                pr_merged: req.pr_merged.unwrap_or(false),
+            }
+        };
+
+        let mutation = TicketMutation {
+            title: validated_title,
+            description: req.description,
+            assign_agent,
+            workflow,
+        };
+
+        // Atomically locks ticket (and linked review gates when targeting Done), validates all
+        // invariants against the live locked row, and commits metadata/assignee/workflow together.
+        let found = self
             .backend
-            .get_ticket(&org_id, ticket_id)
-            .await?
-            .ok_or(OwnerError::NotFound("ticket not found"))?;
-
-        if let Some(ref agent_id) = req.assigned_agent_id {
-            let exists = self.backend.get_agent(&org_id, agent_id).await?.is_some();
-            if !exists {
-                return Err(OwnerError::BadRequest(
-                    "assigned agent does not exist in organization",
-                ));
-            }
-        }
-
-        // Validate stage / blocker transition upfront before mutating metadata so failures are
-        // atomic from the caller's perspective.
-        let planned_workflow_action = self
-            .plan_patch_workflow_action(
-                &org_id,
-                &existing,
-                req.stage,
-                req.blocker.as_ref(),
-                req.verified.unwrap_or(false),
-                req.pr_merged.unwrap_or(false),
-            )
+            .mutate_ticket(&org_id, ticket_id, &mutation)
             .await?;
-
-        if validated_title.is_some() || req.description.is_some() {
-            let updated = self
-                .backend
-                .update_ticket_metadata(
-                    &org_id,
-                    ticket_id,
-                    validated_title.as_deref(),
-                    req.description.as_deref(),
-                )
-                .await?;
-            if !updated {
-                return Err(OwnerError::NotFound("ticket not found"));
-            }
-        }
-
-        if req.clear_assigned_agent {
-            let updated = self
-                .backend
-                .assign_ticket_agent(&org_id, ticket_id, None)
-                .await?;
-            if !updated {
-                return Err(OwnerError::NotFound("ticket not found"));
-            }
-        } else if let Some(ref agent_id) = req.assigned_agent_id {
-            let updated = self
-                .backend
-                .assign_ticket_agent(&org_id, ticket_id, Some(agent_id))
-                .await?;
-            if !updated {
-                return Err(OwnerError::NotFound("ticket not found"));
-            }
-        }
-
-        match planned_workflow_action {
-            PatchWorkflowAction::None => {}
-            PatchWorkflowAction::Steps(steps) => {
-                if !steps.is_empty() {
-                    let applied = self
-                        .backend
-                        .apply_ticket_workflow_steps(&org_id, ticket_id, &steps)
-                        .await?;
-                    if !applied {
-                        return Err(OwnerError::NotFound("ticket not found"));
-                    }
-                }
-            }
-            PatchWorkflowAction::UpdateBlocker {
-                reason,
-                owner,
-                next_action,
-            } => {
-                let updated = self
-                    .backend
-                    .update_ticket_blocker(&org_id, ticket_id, &reason, &owner, &next_action)
-                    .await?;
-                if !updated {
-                    return Err(OwnerError::NotFound("ticket not found"));
-                }
-            }
+        if !found {
+            return Err(OwnerError::NotFound("ticket not found"));
         }
 
         self.summarize_single_ticket(&org_id, ticket_id).await
@@ -885,43 +851,30 @@ impl OwnerService {
             return Err(OwnerError::NotFound("ticket not found"));
         };
 
-        let existing = self
-            .backend
-            .get_ticket(&org_id, ticket_id)
-            .await?
-            .ok_or(OwnerError::NotFound("ticket not found"))?;
+        let validated_blocker = req
+            .blocker
+            .as_ref()
+            .map(validate_blocker_input)
+            .transpose()?;
 
-        let target_stage = match req.target_stage {
-            Some(stage) => stage,
-            None => match existing.workflow.blocker() {
-                Some(blocker) => blocker.prior_stage,
-                None => {
-                    return Err(OwnerError::BadRequest(
-                        "target_stage is required unless unblocking a Blocked ticket",
-                    ));
-                }
+        let mutation = TicketMutation {
+            title: None,
+            description: None,
+            assign_agent: None,
+            workflow: TicketWorkflowMutation::TransitionStage {
+                target_stage: req.target_stage,
+                blocker: validated_blocker,
+                verified: req.verified.unwrap_or(false),
+                pr_merged: req.pr_merged.unwrap_or(false),
             },
         };
 
-        let steps = self
-            .plan_stage_transition(
-                &org_id,
-                &existing,
-                target_stage,
-                req.blocker.as_ref(),
-                req.verified.unwrap_or(false),
-                req.pr_merged.unwrap_or(false),
-            )
+        let found = self
+            .backend
+            .mutate_ticket(&org_id, ticket_id, &mutation)
             .await?;
-
-        if !steps.is_empty() {
-            let applied = self
-                .backend
-                .apply_ticket_workflow_steps(&org_id, ticket_id, &steps)
-                .await?;
-            if !applied {
-                return Err(OwnerError::NotFound("ticket not found"));
-            }
+        if !found {
+            return Err(OwnerError::NotFound("ticket not found"));
         }
 
         self.summarize_single_ticket(&org_id, ticket_id).await
@@ -1182,190 +1135,6 @@ impl OwnerService {
         })
     }
 
-    async fn plan_patch_workflow_action(
-        &self,
-        org_id: &OrgId,
-        existing: &TicketRecord,
-        requested_stage: Option<TicketStage>,
-        blocker: Option<&BlockerInput>,
-        verified: bool,
-        pr_merged: bool,
-    ) -> Result<PatchWorkflowAction, OwnerError> {
-        match (requested_stage, blocker) {
-            (None, None) => Ok(PatchWorkflowAction::None),
-            (None, Some(b)) => {
-                if existing.workflow.stage() != TicketStage::Blocked {
-                    return Err(OwnerError::BadRequest(
-                        "blocker metadata can only be updated while ticket is in blocked stage",
-                    ));
-                }
-                let (reason, owner, next_action) = validate_blocker_input(b)?;
-                Ok(PatchWorkflowAction::UpdateBlocker {
-                    reason,
-                    owner,
-                    next_action,
-                })
-            }
-            (Some(TicketStage::Blocked), Some(b))
-                if existing.workflow.stage() == TicketStage::Blocked =>
-            {
-                let (reason, owner, next_action) = validate_blocker_input(b)?;
-                Ok(PatchWorkflowAction::UpdateBlocker {
-                    reason,
-                    owner,
-                    next_action,
-                })
-            }
-            (Some(target), b) => {
-                let steps = self
-                    .plan_stage_transition(org_id, existing, target, b, verified, pr_merged)
-                    .await?;
-                Ok(PatchWorkflowAction::Steps(steps))
-            }
-        }
-    }
-
-    async fn plan_stage_transition(
-        &self,
-        org_id: &OrgId,
-        existing: &TicketRecord,
-        target: TicketStage,
-        blocker: Option<&BlockerInput>,
-        verified: bool,
-        pr_merged: bool,
-    ) -> Result<Vec<TicketWorkflow>, OwnerError> {
-        let current = &existing.workflow;
-        if current.stage() == target {
-            if target == TicketStage::Blocked && blocker.is_some() {
-                return Err(OwnerError::Conflict(
-                    "ticket is already blocked; use PATCH to update blocker metadata",
-                ));
-            }
-            return Ok(Vec::new());
-        }
-        if current.stage() == TicketStage::Done {
-            return Err(OwnerError::Conflict(
-                "completed tickets cannot transition out of done",
-            ));
-        }
-
-        let mut steps = Vec::new();
-        let mut cursor = current.clone();
-
-        if target == TicketStage::Blocked {
-            let input = blocker.ok_or(OwnerError::BadRequest(
-                "moving a ticket to blocked requires non-empty blocker reason, owner, and next_action",
-            ))?;
-            let (reason, owner, next_action) = validate_blocker_input(input)?;
-            cursor
-                .block(reason, owner, next_action)
-                .map_err(map_workflow_error)?;
-            steps.push(cursor);
-            return Ok(steps);
-        }
-
-        if cursor.stage() == TicketStage::Blocked {
-            let restored = cursor.unblock().map_err(map_workflow_error)?;
-            steps.push(cursor.clone());
-            if restored == target {
-                return Ok(steps);
-            }
-        }
-
-        if target == TicketStage::Done {
-            match cursor.kind() {
-                TicketKind::NonCode => {
-                    cursor
-                        .complete_non_code(verified)
-                        .map_err(map_workflow_error)?;
-                    steps.push(cursor);
-                    return Ok(steps);
-                }
-                TicketKind::Code => {
-                    if cursor.stage() != TicketStage::InReview {
-                        return Err(OwnerError::Conflict(
-                            "code tickets must be in in_review stage before completing",
-                        ));
-                    }
-                    if !pr_merged || !verified {
-                        return Err(OwnerError::Conflict(
-                            "code ticket completion requires both pr_merged and verified confirmation",
-                        ));
-                    }
-                    let gates = self
-                        .backend
-                        .list_review_gates_for_ticket(org_id, &existing.id)
-                        .await?;
-                    if gates.is_empty() {
-                        return Err(OwnerError::Conflict(
-                            "code ticket requires an approved pull request review gate before completion",
-                        ));
-                    }
-                    let mut completed = false;
-                    for gate in &gates {
-                        let mut candidate = cursor.clone();
-                        if candidate
-                            .complete_code_with_gate(
-                                gate.pr(),
-                                gate.head_sha(),
-                                gate.policy(),
-                                gate,
-                                pr_merged,
-                                verified,
-                            )
-                            .is_ok()
-                        {
-                            cursor = candidate;
-                            completed = true;
-                            break;
-                        }
-                    }
-                    if !completed {
-                        return Err(OwnerError::Conflict(
-                            "pull request review gate has not unlocked merge for this ticket",
-                        ));
-                    }
-                    steps.push(cursor);
-                    return Ok(steps);
-                }
-            }
-        }
-
-        // Canonical active stages: Backlog (0) <-> Ready (1) <-> InProgress (2) <-> InReview (3).
-        const ACTIVE_ORDER: [TicketStage; 4] = [
-            TicketStage::Backlog,
-            TicketStage::Ready,
-            TicketStage::InProgress,
-            TicketStage::InReview,
-        ];
-        let from_idx = ACTIVE_ORDER
-            .iter()
-            .position(|&s| s == cursor.stage())
-            .ok_or(OwnerError::Conflict("invalid stage transition"))?;
-        let to_idx = ACTIVE_ORDER
-            .iter()
-            .position(|&s| s == target)
-            .ok_or(OwnerError::Conflict("invalid stage transition"))?;
-
-        if from_idx < to_idx {
-            for next_stage in &ACTIVE_ORDER[(from_idx + 1)..=to_idx] {
-                cursor
-                    .transition_to(*next_stage)
-                    .map_err(map_workflow_error)?;
-                steps.push(cursor.clone());
-            }
-        } else {
-            for next_stage in ACTIVE_ORDER[to_idx..from_idx].iter().rev() {
-                cursor
-                    .transition_to(*next_stage)
-                    .map_err(map_workflow_error)?;
-                steps.push(cursor.clone());
-            }
-        }
-
-        Ok(steps)
-    }
-
     async fn summarize_single_ticket(
         &self,
         org_id: &OrgId,
@@ -1388,7 +1157,10 @@ impl OwnerService {
     ) -> Result<TicketEnrichmentContext, OwnerError> {
         let agents = self.backend.list_agents_for_org(org_id).await?;
         let goals = self.backend.list_goals_for_org(org_id).await?;
-        let executions = self.backend.list_execution_runs_for_org(org_id).await?;
+        let executions = self
+            .backend
+            .list_active_execution_runs_for_org(org_id)
+            .await?;
         let stops = self.backend.list_stop_controls(org_id).await?;
         let pending_questions = self.backend.list_pending_questions(org_id).await?;
 
@@ -1438,16 +1210,6 @@ impl OwnerService {
             stops,
         })
     }
-}
-
-enum PatchWorkflowAction {
-    None,
-    Steps(Vec<TicketWorkflow>),
-    UpdateBlocker {
-        reason: String,
-        owner: String,
-        next_action: String,
-    },
 }
 
 struct TicketEnrichmentContext {
@@ -1696,7 +1458,7 @@ fn validate_non_empty_bounded(
     Ok(trimmed.to_string())
 }
 
-fn validate_blocker_input(input: &BlockerInput) -> Result<(String, String, String), OwnerError> {
+fn validate_blocker_input(input: &BlockerInput) -> Result<ValidatedBlocker, OwnerError> {
     let reason = validate_non_empty_bounded(
         &input.reason,
         MAX_BLOCKER_FIELD_LEN,
@@ -1715,7 +1477,11 @@ fn validate_blocker_input(input: &BlockerInput) -> Result<(String, String, Strin
         "blocker next_action must not be empty",
         "blocker next_action exceeds maximum length",
     )?;
-    Ok((reason, owner, next_action))
+    Ok(ValidatedBlocker {
+        reason,
+        owner,
+        next_action,
+    })
 }
 
 fn parse_optional_project_id(raw: Option<&str>) -> Result<Option<ProjectId>, OwnerError> {
@@ -1793,39 +1559,6 @@ const fn runtime_label(runtime: RuntimeKind) -> &'static str {
         RuntimeKind::Codex => "codex",
         RuntimeKind::CursorCloud => "cursor_cloud cursor cloud",
         RuntimeKind::Antigravity => "antigravity",
-    }
-}
-
-fn map_workflow_error(err: WorkflowError) -> OwnerError {
-    match err {
-        WorkflowError::IncompleteBlockerMetadata
-        | WorkflowError::BlockedRequiresMetadata
-        | WorkflowError::UnexpectedBlockerMetadata => {
-            OwnerError::BadRequest("blocker reason, owner, and next_action must not be empty")
-        }
-        WorkflowError::AlreadyBlocked => OwnerError::Conflict("ticket is already blocked"),
-        WorkflowError::CannotBlockDone => OwnerError::Conflict("cannot block a completed ticket"),
-        WorkflowError::NotBlocked => OwnerError::Conflict("ticket is not currently blocked"),
-        WorkflowError::InvalidPriorStage => OwnerError::Conflict("invalid blocker prior stage"),
-        WorkflowError::MustUnblockFirst => {
-            OwnerError::Conflict("blocked ticket must be unblocked first")
-        }
-        WorkflowError::CompletionRequirementsUnmet => {
-            OwnerError::Conflict("ticket completion requirements are unmet")
-        }
-        WorkflowError::InvalidCompletionStage { .. } => {
-            OwnerError::Conflict("ticket is not in a valid stage for completion")
-        }
-        WorkflowError::CodeTicketRequiresPrMerge => {
-            OwnerError::Conflict("code ticket completion requires merged PR and verification")
-        }
-        WorkflowError::NonCodeTicketCannotUseReviewGate => {
-            OwnerError::Conflict("non-code ticket cannot use PR review gate")
-        }
-        WorkflowError::InvalidTransition { .. }
-        | WorkflowError::UseCompleteForDone
-        | WorkflowError::PullRequestMismatch { .. }
-        | WorkflowError::ReviewGate(_) => OwnerError::Conflict("invalid ticket stage transition"),
     }
 }
 

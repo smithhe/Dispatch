@@ -4114,6 +4114,129 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(restored["stage"], "ready");
 
+    // Atomic PATCH rollback in Postgres: failing transition to Done leaves title unchanged.
+    let (status, _) = send(
+        Method::PATCH,
+        format!("/api/v1/tickets/{ticket_id}?org_id={org_id}"),
+        Some(json!({
+            "title": "Must roll back in PG",
+            "stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, after_rollback) = send(
+        Method::GET,
+        format!("/api/v1/tickets/{ticket_id}?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_rollback["ticket"]["title"], "PG Kanban Ticket");
+    assert_eq!(after_rollback["ticket"]["stage"], "ready");
+
+    // Move to in_review and verify multi-PR review gate lock inside the same transaction.
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({ "target_stage": "in_review" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let pg_repo = RepoIdentifier::parse("acme/pg-dispatch").unwrap();
+    let pg_sha = sha_fill('c');
+    let pg_tkt = TicketId::new(&ticket_id).unwrap();
+    let pr_a = PullRequestRef::new(pg_repo.clone(), 10).unwrap();
+    let mut gate_a = ReviewGate::new(
+        pr_a.clone(),
+        "author",
+        pg_sha.clone(),
+        ReviewPolicy::default(),
+    )
+    .unwrap();
+    gate_a
+        .record_review_for_current_generation(
+            ReviewRecord::new(
+                ReviewId::new("rev_pg_10").unwrap(),
+                pr_a,
+                "rev1",
+                pg_sha.clone(),
+                ReviewVerdict::Approve,
+                1,
+                "lgtm",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    repos
+        .review_gates()
+        .create_gate(&org_id, Some(&pg_tkt), &gate_a)
+        .await
+        .unwrap();
+
+    let pr_b = PullRequestRef::new(pg_repo, 11).unwrap();
+    let gate_b = ReviewGate::new(
+        pr_b.clone(),
+        "author",
+        pg_sha.clone(),
+        ReviewPolicy::default(),
+    )
+    .unwrap();
+    repos
+        .review_gates()
+        .create_gate(&org_id, Some(&pg_tkt), &gate_b)
+        .await
+        .unwrap();
+
+    // Unapproved sibling PR #11 blocks completion even though PR #10 is approved.
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({
+            "target_stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Approving PR #11 unlocks completion atomically.
+    repos
+        .review_gates()
+        .record_review(
+            &org_id,
+            &pr_b,
+            ReviewRecord::new(
+                ReviewId::new("rev_pg_11").unwrap(),
+                pr_b.clone(),
+                "rev2",
+                pg_sha,
+                ReviewVerdict::Approve,
+                1,
+                "lgtm",
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let (status, pg_done) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{ticket_id}/stage?org_id={org_id}"),
+        Some(json!({
+            "target_stage": "done",
+            "pr_merged": true,
+            "verified": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_done["stage"], "done");
+
     let (status, stopped) = send(
         Method::POST,
         format!("/api/v1/tickets/{ticket_id}/stop?org_id={org_id}"),
