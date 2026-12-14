@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, PRAGMA};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use dispatch_core::TicketId;
+use dispatch_core::{AgentId, DecisionCardId, GoalId, ProjectId, TeamId, TicketId};
 use serde::Serialize;
 
 use crate::AppState;
@@ -15,16 +15,55 @@ use crate::auth::{ErrorResponse, OwnerPrincipal};
 
 use super::OwnerError;
 use super::types::{
-    CreateSavedViewRequest, CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse,
-    OrgScopeQuery, OwnerTicketDetailResponse, OwnerTicketSummary, SavedViewItem,
-    SavedViewListResponse, StopTicketRequest, StopTicketResponse, TicketListQuery,
-    TicketListResponse, TransitionTicketStageRequest, UpdateTicketRequest, WorkspaceSearchQuery,
-    WorkspaceSearchResponse,
+    AgentsTeamsResponse, CreateGoalRequest, CreateRosterRequest, CreateRosterRequestResponse,
+    CreateRoutineRequest, CreateSavedViewRequest, CreateTicketRequest, DashboardResponse,
+    DeleteSavedViewResponse, GoalListQuery, GoalListResponse, InboxListQuery, InboxListResponse,
+    OrgScopeQuery, OwnerAgentDetail, OwnerGoalDetail, OwnerProjectDetail, OwnerRoutineItem,
+    OwnerSettingsResponse, OwnerTicketDetailResponse, OwnerTicketSummary, ProjectListResponse,
+    ResolveInboxCardRequest, ResolveInboxCardResponse, RotateAgentTokenRequest,
+    RotateAgentTokenResponse, RoutineListResponse, SavedViewItem, SavedViewListResponse,
+    StopGoalRequest, StopGoalResponse, StopTicketRequest, StopTicketResponse,
+    TeamLinearMappingsItem, TicketListQuery, TicketListResponse, TransitionTicketStageRequest,
+    UpdateAgentConfigRequest, UpdateLinearMappingsRequest, UpdateProjectPolicyRequest,
+    UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
+    WorkspaceSearchQuery, WorkspaceSearchResponse,
 };
 
 fn parse_ticket_id(path: Result<Path<String>, PathRejection>) -> Result<TicketId, OwnerError> {
     let Path(raw) = path.map_err(|_| OwnerError::BadRequest("invalid ticket_id path parameter"))?;
     TicketId::new(raw).map_err(|_| OwnerError::BadRequest("invalid ticket_id format"))
+}
+
+fn parse_card_id(path: Result<Path<String>, PathRejection>) -> Result<DecisionCardId, OwnerError> {
+    let Path(raw) = path.map_err(|_| OwnerError::BadRequest("invalid card_id path parameter"))?;
+    DecisionCardId::new(raw).map_err(|_| OwnerError::BadRequest("invalid card_id format"))
+}
+
+fn parse_agent_id(path: Result<Path<String>, PathRejection>) -> Result<AgentId, OwnerError> {
+    let Path(raw) = path.map_err(|_| OwnerError::BadRequest("invalid agent_id path parameter"))?;
+    AgentId::new(raw).map_err(|_| OwnerError::BadRequest("invalid agent_id format"))
+}
+
+fn parse_goal_id(path: Result<Path<String>, PathRejection>) -> Result<GoalId, OwnerError> {
+    let Path(raw) = path.map_err(|_| OwnerError::BadRequest("invalid goal_id path parameter"))?;
+    GoalId::new(raw).map_err(|_| OwnerError::BadRequest("invalid goal_id format"))
+}
+
+fn parse_project_id(path: Result<Path<String>, PathRejection>) -> Result<ProjectId, OwnerError> {
+    let Path(raw) =
+        path.map_err(|_| OwnerError::BadRequest("invalid project_id path parameter"))?;
+    ProjectId::new(raw).map_err(|_| OwnerError::BadRequest("invalid project_id format"))
+}
+
+fn parse_team_id(path: Result<Path<String>, PathRejection>) -> Result<TeamId, OwnerError> {
+    let Path(raw) = path.map_err(|_| OwnerError::BadRequest("invalid team_id path parameter"))?;
+    TeamId::new(raw).map_err(|_| OwnerError::BadRequest("invalid team_id format"))
+}
+
+fn parse_routine_id(path: Result<Path<String>, PathRejection>) -> Result<String, OwnerError> {
+    let Path(raw) =
+        path.map_err(|_| OwnerError::BadRequest("invalid routine_id path parameter"))?;
+    Ok(raw)
 }
 
 fn parse_view_id(path: Result<Path<String>, PathRejection>) -> Result<String, OwnerError> {
@@ -412,5 +451,596 @@ pub async fn delete_saved_view(
         .owner
         .delete_saved_view(query.org_id.as_deref(), &view_id)
         .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+// ---------------------------------------------------------------------------
+// Decision Inbox Handlers (`/api/v1/inbox/*`)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/inbox` — lists human-action-only Decision Cards with structured metadata.
+#[utoipa::path(
+    get,
+    path = "/api/v1/inbox",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(InboxListQuery),
+    responses(
+        (status = 200, description = "Filtered Decision Inbox cards", body = InboxListResponse),
+        (status = 400, description = "Invalid inbox filter parameters", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_inbox(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<InboxListQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state.owner.list_inbox(query).await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/inbox/{card_id}/resolve` — resolves a pending Decision Card atomically with
+/// linked pending questions and blocked tickets (`409` if already resolved).
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/{card_id}/resolve",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("card_id" = DecisionCardId, Path, description = "Decision card identifier to resolve"),
+        OrgScopeQuery
+    ),
+    request_body = ResolveInboxCardRequest,
+    responses(
+        (status = 200, description = "Decision card resolved atomically", body = ResolveInboxCardResponse),
+        (status = 400, description = "Invalid resolution payload or unselected alternative option", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Decision card or organization not found", body = ErrorResponse),
+        (status = 409, description = "Decision card is already resolved", body = ErrorResponse)
+    )
+)]
+pub async fn resolve_inbox_card(
+    State(state): State<AppState>,
+    owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<ResolveInboxCardRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let card_id = parse_card_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .resolve_inbox_card(&owner, query.org_id.as_deref(), &card_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+// ---------------------------------------------------------------------------
+// Agents & Teams Handlers (`/api/v1/agents*`)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/agents` — returns org team hierarchy, persistent agent roster across the three
+/// supported runtimes, active execution pulse, and non-secret worker token metadata.
+#[utoipa::path(
+    get,
+    path = "/api/v1/agents",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(OrgScopeQuery),
+    responses(
+        (status = 200, description = "Organization teams and persistent agent roster", body = AgentsTeamsResponse),
+        (status = 400, description = "Invalid organization query parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_agents_and_teams(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state
+        .owner
+        .list_agents_and_teams(&state.auth, query.org_id.as_deref())
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `PATCH /api/v1/agents/{agent_id}` — updates an agent's runtime kind (`codex`, `cursor_cloud`,
+/// or `antigravity`), optional host binding, availability status, and model/profile metadata.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/agents/{agent_id}",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("agent_id" = AgentId, Path, description = "Agent identifier to update"),
+        OrgScopeQuery
+    ),
+    request_body = UpdateAgentConfigRequest,
+    responses(
+        (status = 200, description = "Updated agent roster record", body = OwnerAgentDetail),
+        (status = 400, description = "Invalid agent configuration payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Agent or organization not found", body = ErrorResponse),
+        (status = 409, description = "Cannot change runtime or host while agent holds an active execution", body = ErrorResponse)
+    )
+)]
+pub async fn update_agent_config(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateAgentConfigRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let agent_id = parse_agent_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .update_agent_config(&state.auth, query.org_id.as_deref(), &agent_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/agents/{agent_id}/tokens/rotate` — revokes active worker tokens for the agent
+/// and issues a fresh short-lived worker bearer token returned once with `Cache-Control: no-store`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agents/{agent_id}/tokens/rotate",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("agent_id" = AgentId, Path, description = "Agent identifier whose worker token will be rotated"),
+        OrgScopeQuery
+    ),
+    request_body = RotateAgentTokenRequest,
+    responses(
+        (status = 200, description = "Fresh worker bearer token issued once after revoking active tokens", body = RotateAgentTokenResponse),
+        (status = 400, description = "Invalid token rotation parameters", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Agent or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn rotate_agent_token(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<RotateAgentTokenRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let agent_id = parse_agent_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .rotate_agent_token(&state.auth, query.org_id.as_deref(), &agent_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/agents/roster-requests` — submits a roster change request (hire/promote/reassign/
+/// retire) that surfaces as a human-action Decision Card in the Decision Inbox.
+#[utoipa::path(
+    post,
+    path = "/api/v1/agents/roster-requests",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = CreateRosterRequest,
+    responses(
+        (status = 201, description = "Roster change Decision Card created in Inbox", body = CreateRosterRequestResponse),
+        (status = 400, description = "Invalid roster change request payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization, project, team, or target agent not found", body = ErrorResponse)
+    )
+)]
+pub async fn create_roster_request(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    payload: Result<Json<CreateRosterRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let body = parse_json(payload)?;
+    let response = state.owner.create_roster_request(body).await?;
+    Ok(no_store_json(StatusCode::CREATED, response))
+}
+
+// ---------------------------------------------------------------------------
+// Goals & Routines Handlers (`/api/v1/goals*`, `/api/v1/routines*`)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/goals` — lists goals with scope inheritance, guardrail usage, ticket counts,
+/// and active stop controls.
+#[utoipa::path(
+    get,
+    path = "/api/v1/goals",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(GoalListQuery),
+    responses(
+        (status = 200, description = "Organization goals with scope inheritance and guardrail usage", body = GoalListResponse),
+        (status = 400, description = "Invalid goal filter parameters", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_goals(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<GoalListQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state.owner.list_goals(query).await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/goals` — creates a manual goal validating scope narrowing and guardrail ceilings
+/// against the parent project policy.
+#[utoipa::path(
+    post,
+    path = "/api/v1/goals",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = CreateGoalRequest,
+    responses(
+        (status = 201, description = "Goal created with validated policy scope", body = OwnerGoalDetail),
+        (status = 400, description = "Invalid goal payload or scope widening rejected", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization or project not found", body = ErrorResponse)
+    )
+)]
+pub async fn create_goal(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    payload: Result<Json<CreateGoalRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let body = parse_json(payload)?;
+    let response = state.owner.create_goal(body).await?;
+    Ok(no_store_json(StatusCode::CREATED, response))
+}
+
+/// `POST /api/v1/goals/{goal_id}/stop` — triggers `Stop Goal` (`StopScope::Goal`), propagating
+/// cancellation atomically across all active executions under the goal.
+#[utoipa::path(
+    post,
+    path = "/api/v1/goals/{goal_id}/stop",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("goal_id" = GoalId, Path, description = "Goal identifier to stop"),
+        OrgScopeQuery
+    ),
+    request_body = StopGoalRequest,
+    responses(
+        (status = 200, description = "Goal stop control recorded and propagated", body = StopGoalResponse),
+        (status = 400, description = "Invalid goal identifier or stop reason", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Goal or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn stop_goal(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<StopGoalRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let goal_id = parse_goal_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .stop_goal(query.org_id.as_deref(), &goal_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `GET /api/v1/routines` — lists recurring schedule routines for the organization.
+#[utoipa::path(
+    get,
+    path = "/api/v1/routines",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(OrgScopeQuery),
+    responses(
+        (status = 200, description = "Recurring schedule routines", body = RoutineListResponse),
+        (status = 400, description = "Invalid organization query parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_routines(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state.owner.list_routines(query.org_id.as_deref()).await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/routines` — creates a recurring schedule routine validating cron expression and
+/// organization-scoped references.
+#[utoipa::path(
+    post,
+    path = "/api/v1/routines",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = CreateRoutineRequest,
+    responses(
+        (status = 201, description = "Recurring routine created", body = OwnerRoutineItem),
+        (status = 400, description = "Invalid cron expression or routine payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization, project, or goal not found", body = ErrorResponse),
+        (status = 409, description = "Target goal is completed or cancelled", body = ErrorResponse)
+    )
+)]
+pub async fn create_routine(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    payload: Result<Json<CreateRoutineRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let body = parse_json(payload)?;
+    let response = state.owner.create_routine(body).await?;
+    Ok(no_store_json(StatusCode::CREATED, response))
+}
+
+/// `PATCH /api/v1/routines/{routine_id}` — updates or pauses/resumes a recurring routine.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/routines/{routine_id}",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("routine_id" = String, Path, description = "Routine identifier to update"),
+        OrgScopeQuery
+    ),
+    request_body = UpdateRoutineRequest,
+    responses(
+        (status = 200, description = "Updated routine", body = OwnerRoutineItem),
+        (status = 400, description = "Invalid cron expression or update payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Routine, goal, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Routine references a completed or cancelled goal", body = ErrorResponse)
+    )
+)]
+pub async fn update_routine(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateRoutineRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let routine_id = parse_routine_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .update_routine(query.org_id.as_deref(), &routine_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+// ---------------------------------------------------------------------------
+// Projects & Settings Handlers (`/api/v1/projects*`, `/api/v1/settings*`)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/projects` — lists project scope policies and per-repo auto-merge opt-in settings.
+#[utoipa::path(
+    get,
+    path = "/api/v1/projects",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(OrgScopeQuery),
+    responses(
+        (status = 200, description = "Organization project policies", body = ProjectListResponse),
+        (status = 400, description = "Invalid organization query parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_projects(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state.owner.list_projects(query.org_id.as_deref()).await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `PATCH /api/v1/projects/{project_id}/policy` — updates a project's scope policy, guardrails,
+/// and generic per-repo auto-merge opt-in flags without stranding child goal scopes.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/projects/{project_id}/policy",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("project_id" = ProjectId, Path, description = "Project identifier whose policy will be updated"),
+        OrgScopeQuery
+    ),
+    request_body = UpdateProjectPolicyRequest,
+    responses(
+        (status = 200, description = "Updated project scope policy", body = OwnerProjectDetail),
+        (status = 400, description = "Invalid policy repositories, environments, or auto-merge subset", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Project or organization not found", body = ErrorResponse),
+        (status = 409, description = "Policy narrowing would invalidate existing child goal scopes", body = ErrorResponse)
+    )
+)]
+pub async fn update_project_policy(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateProjectPolicyRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let project_id = parse_project_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .update_project_policy(query.org_id.as_deref(), &project_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `GET /api/v1/settings` — returns secret-free OIDC status, default guardrails, writing pipeline
+/// status, and per-Linear-team 6-stage mappings.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(OrgScopeQuery),
+    responses(
+        (status = 200, description = "Owner workspace settings and Linear status mappings", body = OwnerSettingsResponse),
+        (status = 400, description = "Invalid organization query parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_settings(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state
+        .owner
+        .get_settings(state.writing_pipeline.as_deref(), query.org_id.as_deref())
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `PATCH /api/v1/settings/linear-mappings/{team_id}` — atomically replaces a team's canonical
+/// 6-stage Linear workflow state mappings.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/settings/linear-mappings/{team_id}",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("team_id" = TeamId, Path, description = "Team identifier whose Linear status mappings will be updated"),
+        OrgScopeQuery
+    ),
+    request_body = UpdateLinearMappingsRequest,
+    responses(
+        (status = 200, description = "Updated team Linear workflow state mappings", body = TeamLinearMappingsItem),
+        (status = 400, description = "Invalid or duplicate Linear status mappings", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Team or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn update_linear_mappings(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateLinearMappingsRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let team_id = parse_team_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .update_linear_mappings(query.org_id.as_deref(), &team_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+// ---------------------------------------------------------------------------
+// Workspace AI Assistant Handler (`/api/v1/ai/chat`)
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/ai/chat` — owner-authenticated contextual workspace assistant backed by a
+/// sandboxed pluggable harness with secret redaction and honest fail-open status.
+#[utoipa::path(
+    post,
+    path = "/api/v1/ai/chat",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = WorkspaceAiChatRequest,
+    responses(
+        (status = 200, description = "Grounded secret-free AI assistant response or honest unconfigured/unavailable status", body = WorkspaceAiChatResponse),
+        (status = 400, description = "Invalid chat message or history payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn workspace_ai_chat(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    payload: Result<Json<WorkspaceAiChatRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let body = parse_json(payload)?;
+    let response = state.owner.workspace_ai_chat(&state.ai_chat, body).await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

@@ -164,7 +164,8 @@ export function TicketDetailPane({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (
         document.querySelector('[role="dialog"][aria-modal="true"]') ||
-        document.getElementById("global-search-results")
+        document.getElementById("global-search-results") ||
+        document.activeElement?.classList.contains("search-input")
       ) {
         return;
       }

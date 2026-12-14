@@ -2,9 +2,11 @@
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    AgentId, AgentStatus, BlockerState, DecisionCardId, ExecutionGuardrails, ExecutionId,
-    ExecutionOutcome, GitCommitSha, GoalGuardrailStatus, GoalGuardrails, GoalId, GoalUsage, OrgId,
-    ProjectId, RuntimeKind, StopScope, TicketId, TicketKind, TicketStage,
+    ActionType, AgentId, AgentStatus, BlockerState, CredentialId, DecisionCardId,
+    ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, GoalGuardrailStatus,
+    GoalGuardrails, GoalId, GoalUsage, HostId, ObjectStoreBackend, OrgId, ProjectId, RuntimeKind,
+    Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome, TicketId, TicketKind,
+    TicketStage,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -96,6 +98,16 @@ impl From<AgentStatus> for OwnerAgentStatus {
             AgentStatus::Active => Self::Active,
             AgentStatus::Paused => Self::Paused,
             AgentStatus::Disabled => Self::Disabled,
+        }
+    }
+}
+
+impl From<OwnerAgentStatus> for AgentStatus {
+    fn from(value: OwnerAgentStatus) -> Self {
+        match value {
+            OwnerAgentStatus::Active => Self::Active,
+            OwnerAgentStatus::Paused => Self::Paused,
+            OwnerAgentStatus::Disabled => Self::Disabled,
         }
     }
 }
@@ -613,4 +625,737 @@ pub struct CreateSavedViewRequest {
 pub struct DeleteSavedViewResponse {
     pub view_id: String,
     pub deleted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Decision Inbox (`/api/v1/inbox/*`)
+// ---------------------------------------------------------------------------
+
+/// Status filter accepted by `GET /api/v1/inbox`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxStatusFilter {
+    #[default]
+    Pending,
+    Resolved,
+    All,
+}
+
+/// Lifecycle status of an individual Decision Inbox card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxCardStatus {
+    Pending,
+    Resolved,
+}
+
+/// Canonical Decision Inbox card categories exposed by the owner API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerDecisionCardKind {
+    ClarificationQuestion,
+    PlanActionApproval,
+    InfraExactPlanApproval,
+    EscalationHoldResolution,
+}
+
+/// Explicit human owner action accepted by `POST /api/v1/inbox/{card_id}/resolve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxResolutionAction {
+    Accept,
+    ChooseAlternative,
+    RequestChanges,
+    AskQuestion,
+}
+
+/// Query filters for `GET /api/v1/inbox`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct InboxListQuery {
+    /// Optional organization identifier. Defaults to the primary organization when omitted.
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Filter by card status (`pending`, `resolved`, or `all`; defaults to `pending`).
+    pub status: Option<InboxStatusFilter>,
+    /// Filter by decision card kind.
+    pub kind: Option<OwnerDecisionCardKind>,
+    /// Filter by project identifier.
+    #[param(value_type = Option<String>)]
+    pub project_id: Option<String>,
+    /// Filter by goal identifier.
+    #[param(value_type = Option<String>)]
+    pub goal_id: Option<String>,
+}
+
+/// Secret-free evidence or artifact reference rendered on a Decision Inbox card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxEvidenceItem {
+    pub label: String,
+    pub kind: String,
+    pub reference: String,
+}
+
+/// Recorded follow-up question added by the owner while keeping a Decision Card pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxFollowUpQuestion {
+    pub asked_by: String,
+    pub question: String,
+    pub asked_at: DateTime<Utc>,
+}
+
+/// Recorded human resolution summary for a resolved Decision Inbox card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxResolutionSummary {
+    pub action: InboxResolutionAction,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub selected_option: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub resolved_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Human-action-only Decision Inbox card with structured decision context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxCardItem {
+    pub id: DecisionCardId,
+    pub org_id: OrgId,
+    pub project_id: ProjectId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub goal_id: Option<GoalId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub goal_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub ticket_id: Option<TicketId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub ticket_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub ticket_stage: Option<TicketStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub requested_by: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub requested_by_name: Option<String>,
+    pub title: String,
+    pub kind: OwnerDecisionCardKind,
+    pub status: InboxCardStatus,
+    pub why_you: String,
+    pub recommendation: String,
+    pub evidence: Vec<InboxEvidenceItem>,
+    pub impact: String,
+    pub after_your_answer: String,
+    pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub target_environment: Option<TargetEnvironment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub plan_sha256: Option<Sha256Digest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub execution_id: Option<ExecutionId>,
+    pub is_unknown_outcome_hold: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_questions: Vec<InboxFollowUpQuestion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub resolution: Option<InboxResolutionSummary>,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Response returned by `GET /api/v1/inbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxListResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_id: Option<OrgId>,
+    pub cards: Vec<InboxCardItem>,
+    pub pending_count: u64,
+    pub resolved_count: u64,
+    pub total: u64,
+}
+
+/// Request body for `POST /api/v1/inbox/{card_id}/resolve`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ResolveInboxCardRequest {
+    pub action: InboxResolutionAction,
+    /// Required when `action == choose_alternative`; must match one of the card's `options`.
+    #[serde(default)]
+    pub selected_option: Option<String>,
+    /// Required when `action` is `request_changes` or `ask_question`; optional otherwise.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Optional explicit confirmed terminal outcome when reconciling an unknown-outcome hold card.
+    #[serde(default)]
+    pub terminal_outcome: Option<TerminalOutcome>,
+}
+
+/// Response returned by `POST /api/v1/inbox/{card_id}/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResolveInboxCardResponse {
+    pub card: InboxCardItem,
+    pub answered_questions: u64,
+    pub ticket_unblocked: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Agents & Teams (`/api/v1/agents*`)
+// ---------------------------------------------------------------------------
+
+/// Non-secret metadata for an agent's worker bearer token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentWorkerTokenMetadata {
+    pub token_id: CredentialId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub label: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub active: bool,
+}
+
+/// Team summary returned by `GET /api/v1/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnerTeamItem {
+    pub id: TeamId,
+    pub org_id: OrgId,
+    pub name: String,
+    pub key: String,
+    pub agent_count: u64,
+}
+
+/// Detailed persistent agent roster entry returned by `GET /api/v1/agents` and `PATCH /api/v1/agents/{agent_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnerAgentDetail {
+    pub id: AgentId,
+    pub org_id: OrgId,
+    pub team_id: TeamId,
+    pub team_name: String,
+    pub name: String,
+    pub role: String,
+    pub runtime: RuntimeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub host_id: Option<HostId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub reports_to: Option<AgentId>,
+    pub direct_report_ids: Vec<AgentId>,
+    pub status: OwnerAgentStatus,
+    pub presence: AgentPresenceState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub active_execution: Option<ActiveExecutionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub credential_grants: Vec<CredentialId>,
+    pub execution_permissions: Vec<ActionType>,
+    pub tokens: Vec<AgentWorkerTokenMetadata>,
+}
+
+/// Response returned by `GET /api/v1/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentsTeamsResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_id: Option<OrgId>,
+    pub teams: Vec<OwnerTeamItem>,
+    pub agents: Vec<OwnerAgentDetail>,
+}
+
+/// Request body for `PATCH /api/v1/agents/{agent_id}`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateAgentConfigRequest {
+    /// Updated execution runtime (`codex`, `cursor_cloud`, or `antigravity`).
+    #[serde(default)]
+    pub runtime_kind: Option<RuntimeKind>,
+    /// Optional host binding identifier.
+    #[serde(default)]
+    pub host_id: Option<HostId>,
+    /// Set `true` to remove the agent's host binding.
+    #[serde(default)]
+    pub clear_host_id: bool,
+    /// Updated roster availability status (`active`, `paused`, or `disabled`).
+    #[serde(default)]
+    pub availability: Option<OwnerAgentStatus>,
+    /// Optional model identifier metadata.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Set `true` to clear the agent's configured model metadata.
+    #[serde(default)]
+    pub clear_model: bool,
+    /// Optional profile metadata.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Set `true` to clear the agent's configured profile metadata.
+    #[serde(default)]
+    pub clear_profile: bool,
+}
+
+/// Request body for `POST /api/v1/agents/{agent_id}/tokens/rotate`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct RotateAgentTokenRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    #[schema(minimum = 1)]
+    pub ttl_secs: Option<i64>,
+}
+
+/// One-time response returned by `POST /api/v1/agents/{agent_id}/tokens/rotate`.
+///
+/// The raw `bearer_token` is returned once with `Cache-Control: no-store` and never stored or logged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RotateAgentTokenResponse {
+    pub org_id: OrgId,
+    pub agent_id: AgentId,
+    pub revoked_count: u64,
+    pub token_id: CredentialId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub label: Option<String>,
+    pub bearer_token: String,
+    pub token_type: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for RotateAgentTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotateAgentTokenResponse")
+            .field("org_id", &self.org_id)
+            .field("agent_id", &self.agent_id)
+            .field("revoked_count", &self.revoked_count)
+            .field("token_id", &self.token_id)
+            .field("label", &self.label)
+            .field("bearer_token", &"[REDACTED]")
+            .field("token_type", &self.token_type)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Roster change action submitted via `POST /api/v1/agents/roster-requests`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RosterChangeAction {
+    Hire,
+    Promote,
+    Reassign,
+    Retire,
+}
+
+/// Request body for `POST /api/v1/agents/roster-requests`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateRosterRequest {
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    pub action: RosterChangeAction,
+    #[serde(default)]
+    pub target_agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub proposed_name: Option<String>,
+    #[serde(default)]
+    pub proposed_role: Option<String>,
+    #[serde(default)]
+    pub target_team_id: Option<TeamId>,
+    #[serde(default)]
+    pub proposed_runtime: Option<RuntimeKind>,
+    pub justification: String,
+}
+
+/// Response returned by `POST /api/v1/agents/roster-requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CreateRosterRequestResponse {
+    pub decision_card: InboxCardItem,
+}
+
+// ---------------------------------------------------------------------------
+// Goals & Schedules (`/api/v1/goals*`, `/api/v1/routines*`)
+// ---------------------------------------------------------------------------
+
+/// Query filters for `GET /api/v1/goals`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct GoalListQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    #[param(value_type = Option<String>)]
+    pub project_id: Option<String>,
+    pub status: Option<OwnerGoalStatus>,
+}
+
+/// Effective policy scope summary rendered on Goals and Projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PolicyScopeSummary {
+    pub allowed_repositories: Vec<String>,
+    pub allowed_environments: Vec<TargetEnvironment>,
+    pub allowed_actions: Vec<ActionType>,
+    pub inherited_from_project: bool,
+}
+
+/// Goal detail entry returned by `GET /api/v1/goals` and `POST /api/v1/goals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnerGoalDetail {
+    pub id: GoalId,
+    pub org_id: OrgId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub description: String,
+    pub status: OwnerGoalStatus,
+    pub scope: PolicyScopeSummary,
+    pub usage: GoalUsage,
+    pub guardrails: GoalGuardrails,
+    pub guardrail_status: GoalGuardrailStatus,
+    pub total_tickets: u64,
+    pub done_tickets: u64,
+    pub blocked_tickets: u64,
+    pub in_progress_tickets: u64,
+    pub stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub stop_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Response returned by `GET /api/v1/goals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GoalListResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_id: Option<OrgId>,
+    pub goals: Vec<OwnerGoalDetail>,
+}
+
+/// Request body for `POST /api/v1/goals`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateGoalRequest {
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
+    pub project_id: ProjectId,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional repository subset narrowing the project's `allowed_repositories`.
+    #[serde(default)]
+    pub allowed_repositories: Option<Vec<String>>,
+    /// Optional environment subset narrowing the project's `allowed_environments`.
+    #[serde(default)]
+    pub allowed_environments: Option<Vec<TargetEnvironment>>,
+    /// Optional action subset narrowing the project's `allowed_actions`.
+    #[serde(default)]
+    pub allowed_actions: Option<Vec<ActionType>>,
+    /// Optional guardrail ceiling (must not exceed the project's configured goal guardrails).
+    #[serde(default)]
+    pub guardrails: Option<GoalGuardrails>,
+}
+
+/// Request body for `POST /api/v1/goals/{goal_id}/stop`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct StopGoalRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response returned by `POST /api/v1/goals/{goal_id}/stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StopGoalResponse {
+    pub goal_id: GoalId,
+    pub scope: StopScope,
+    pub reason: String,
+    pub affected_executions: u64,
+    pub stopped_at: DateTime<Utc>,
+}
+
+/// Recurring schedule routine entry returned by `/api/v1/routines*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnerRoutineItem {
+    pub id: String,
+    pub org_id: OrgId,
+    pub project_id: ProjectId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub goal_id: Option<GoalId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub assigned_agent_id: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub assigned_agent_name: Option<String>,
+    pub name: String,
+    pub schedule_cron: String,
+    pub prompt_template: String,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Response returned by `GET /api/v1/routines`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoutineListResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_id: Option<OrgId>,
+    pub routines: Vec<OwnerRoutineItem>,
+}
+
+/// Request body for `POST /api/v1/routines`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateRoutineRequest {
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
+    pub project_id: ProjectId,
+    #[serde(default)]
+    pub goal_id: Option<GoalId>,
+    #[serde(default)]
+    pub assigned_agent_id: Option<AgentId>,
+    pub name: String,
+    pub schedule_cron: String,
+    pub prompt_template: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Request body for `PATCH /api/v1/routines/{routine_id}`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateRoutineRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub schedule_cron: Option<String>,
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub goal_id: Option<GoalId>,
+    #[serde(default)]
+    pub clear_goal_id: bool,
+    #[serde(default)]
+    pub assigned_agent_id: Option<AgentId>,
+    #[serde(default)]
+    pub clear_assigned_agent_id: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Projects & Settings (`/api/v1/projects*`, `/api/v1/settings*`)
+// ---------------------------------------------------------------------------
+
+/// Detailed project policy returned by `GET /api/v1/projects` and `PATCH /api/v1/projects/{project_id}/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnerProjectDetail {
+    pub project_id: ProjectId,
+    pub org_id: OrgId,
+    pub allowed_repositories: Vec<String>,
+    /// Subset of `allowed_repositories` with explicit opt-in auto-merge enabled.
+    pub auto_merge_repositories: Vec<String>,
+    pub allowed_environments: Vec<TargetEnvironment>,
+    pub allowed_actions: Vec<ActionType>,
+    pub execution_guardrails: ExecutionGuardrails,
+    pub goal_guardrails: GoalGuardrails,
+    pub goal_count: u64,
+    pub ticket_count: u64,
+}
+
+/// Response returned by `GET /api/v1/projects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectListResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_id: Option<OrgId>,
+    pub projects: Vec<OwnerProjectDetail>,
+}
+
+/// Request body for `PATCH /api/v1/projects/{project_id}/policy`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateProjectPolicyRequest {
+    #[serde(default)]
+    pub allowed_repositories: Option<Vec<String>>,
+    /// Generic per-repository auto-merge opt-in list (must be a subset of `allowed_repositories`).
+    #[serde(default)]
+    pub auto_merge_repositories: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_environments: Option<Vec<TargetEnvironment>>,
+    #[serde(default)]
+    pub allowed_actions: Option<Vec<ActionType>>,
+    #[serde(default)]
+    pub execution_guardrails: Option<ExecutionGuardrails>,
+    #[serde(default)]
+    pub goal_guardrails: Option<GoalGuardrails>,
+}
+
+/// Secret-free OIDC authentication status summary returned by `GET /api/v1/settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OidcSettingsSummary {
+    pub configured: bool,
+    pub issuer_configured: bool,
+    pub desktop_redirect_configured: bool,
+    pub allowed_web_origins: Vec<String>,
+}
+
+/// Default execution & goal guardrails plus artifact retention summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GuardrailDefaultsSummary {
+    pub execution_guardrails: ExecutionGuardrails,
+    pub goal_guardrails: GoalGuardrails,
+    pub object_store_backend: ObjectStoreBackend,
+    pub log_retention_days: u32,
+}
+
+/// Secret-free status summary for the central human-facing writing pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WritingPipelineStatusSummary {
+    pub enabled: bool,
+    pub configured: bool,
+    pub stages: Vec<String>,
+    pub fallback_tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub degraded_reason: Option<String>,
+}
+
+/// Single canonical-stage to Linear workflow-state mapping entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LinearStageMappingEntry {
+    pub stage: TicketStage,
+    pub linear_state_id: String,
+    pub linear_state_name: String,
+    pub linear_state_type: String,
+}
+
+/// Per-Linear-team 6-stage status mapping bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TeamLinearMappingsItem {
+    pub team_id: TeamId,
+    pub team_name: String,
+    pub team_key: String,
+    pub mappings: Vec<LinearStageMappingEntry>,
+}
+
+/// Response returned by `GET /api/v1/settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OwnerSettingsResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_id: Option<OrgId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_name: Option<String>,
+    pub oidc: OidcSettingsSummary,
+    pub guardrail_defaults: GuardrailDefaultsSummary,
+    pub writing_pipeline: WritingPipelineStatusSummary,
+    pub linear_team_mappings: Vec<TeamLinearMappingsItem>,
+}
+
+/// Request body for `PATCH /api/v1/settings/linear-mappings/{team_id}`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdateLinearMappingsRequest {
+    pub mappings: Vec<LinearStageMappingEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// Workspace AI Assistant (`/api/v1/ai/chat`)
+// ---------------------------------------------------------------------------
+
+/// Role of a prior conversation message supplied to `POST /api/v1/ai/chat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AiChatRole {
+    User,
+    Assistant,
+}
+
+/// Single conversation history turn passed to `POST /api/v1/ai/chat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceAiHistoryTurn {
+    pub role: AiChatRole,
+    pub content: String,
+}
+
+/// Optional workspace context hint grounding `POST /api/v1/ai/chat` within the owner's `org_id`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct WorkspaceAiContextHint {
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub ticket_id: Option<TicketId>,
+    #[serde(default)]
+    pub goal_id: Option<GoalId>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub decision_card_id: Option<DecisionCardId>,
+}
+
+/// Request body for `POST /api/v1/ai/chat`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct WorkspaceAiChatRequest {
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
+    pub message: String,
+    #[serde(default)]
+    pub context: Option<WorkspaceAiContextHint>,
+    #[serde(default)]
+    pub history: Vec<WorkspaceAiHistoryTurn>,
+}
+
+/// Honest outcome status returned by `POST /api/v1/ai/chat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAiChatStatus {
+    Answered,
+    Unconfigured,
+    Unavailable,
+}
+
+/// Secret-free response returned by `POST /api/v1/ai/chat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceAiChatResponse {
+    pub status: WorkspaceAiChatStatus,
+    pub reply: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub model: Option<String>,
+    pub grounded_entities: Vec<String>,
+    pub redaction_applied: bool,
 }

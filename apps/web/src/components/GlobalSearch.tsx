@@ -34,23 +34,27 @@ export function GlobalSearch() {
         inputRef.current?.focus();
         inputRef.current?.select();
         setOpen(true);
-      } else if (event.key === "Escape" && open) {
+      } else if (event.key === "Escape") {
+        const searchFocused = Boolean(
+          containerRef.current?.contains(document.activeElement),
+        );
+        const resultsMounted = Boolean(
+          document.getElementById("global-search-results"),
+        );
+        if (!searchFocused && !resultsMounted) {
+          return;
+        }
         if (hasModal || event.defaultPrevented) {
           return;
         }
-        if (
-          debouncedQuery.length > 0 ||
-          document.activeElement === inputRef.current
-        ) {
-          event.preventDefault();
-        }
+        event.preventDefault();
         setOpen(false);
         inputRef.current?.blur();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, debouncedQuery]);
+  }, []);
 
   useEffect(() => {
     function onPointerDown(event: MouseEvent) {
@@ -87,7 +91,15 @@ export function GlobalSearch() {
   }
 
   return (
-    <div className="search-container" ref={containerRef}>
+    <div
+      className="search-container"
+      ref={containerRef}
+      onBlur={(event) => {
+        if (!containerRef.current?.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
       <div className="search-input-wrap">
         <input
           ref={inputRef}
@@ -116,6 +128,7 @@ export function GlobalSearch() {
           className="search-popover"
           role="region"
           aria-label="Search results"
+          onMouseDown={(event) => event.preventDefault()}
         >
           {searchQuery.isLoading ? (
             <div className="search-empty">Searching workspace...</div>

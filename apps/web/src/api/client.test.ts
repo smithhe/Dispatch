@@ -192,4 +192,74 @@ describe("createApiClient", () => {
       code: "invalid_csrf_response",
     } satisfies Partial<ApiError>);
   });
+
+  it("validates path segments and enforces CSRF on Atlas workspace mutation endpoints", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/csrf")) {
+        return jsonResponse({ csrf_token: "csrf_atlas_999" });
+      }
+      if (url.endsWith("/api/v1/ai/chat")) {
+        return jsonResponse({
+          status: "answered",
+          reply: "Grounded",
+          grounded_entities: [],
+          redaction_applied: false,
+        });
+      }
+      return jsonResponse({
+        agent_id: "agent_1",
+        token_id: "wtok_1",
+        bearer_token: "dsp_wrk_test",
+        expires_at: "2026-12-31T00:00:00Z",
+        revoked_count: 1,
+      });
+    });
+
+    const client = createApiClient({
+      fetchImpl,
+      credentials: "same-origin",
+      getCsrfToken: async () => null,
+    });
+
+    for (const badId of ["", "   ", "../etc", "a/b", "id?x=1", "id#frag"]) {
+      await expect(
+        client.resolveInboxCard(badId, { action: "accept" }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.updateAgentConfig(badId, { availability: "paused" }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.rotateAgentToken(badId, { ttl_secs: 3600 }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(client.stopGoal(badId, {})).rejects.toBeInstanceOf(
+        TypeError,
+      );
+      await expect(
+        client.updateRoutine(badId, { enabled: false }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.updateProjectPolicy(badId, {
+          allowed_repositories: [],
+          auto_merge_repositories: [],
+          allowed_environments: [],
+          allowed_actions: [],
+        }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.updateLinearMappings(badId, { mappings: [] }),
+      ).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // Cookie-auth mutations automatically fetch and attach CSRF header.
+    await client.rotateAgentToken("agent_1", { ttl_secs: 3600 });
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe("/api/v1/auth/csrf");
+    const rotateHeaders = fetchImpl.mock.calls[1]?.[1]?.headers as Headers;
+    expect(rotateHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_atlas_999");
+
+    await client.sendAiChat({ message: "Hello" });
+    const aiHeaders = fetchImpl.mock.calls[3]?.[1]?.headers as Headers;
+    expect(aiHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_atlas_999");
+  });
 });

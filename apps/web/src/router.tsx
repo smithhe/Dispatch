@@ -7,9 +7,13 @@ import {
 } from "@tanstack/react-router";
 import { ShellLayout } from "./components/ShellLayout";
 import type { TicketKind, TicketStage } from "./types";
+import { AgentsTeamsView } from "./views/AgentsTeamsView";
 import { BoardView, type BoardSearchParams } from "./views/BoardView";
 import { DashboardView } from "./views/DashboardView";
-import { PlaceholderView } from "./views/PlaceholderView";
+import { GoalsView } from "./views/GoalsView";
+import { InboxView } from "./views/InboxView";
+import { ProjectsView } from "./views/ProjectsView";
+import { SettingsView } from "./views/SettingsView";
 
 const VALID_STAGES: readonly TicketStage[] = [
   "backlog",
@@ -86,61 +90,31 @@ const boardRoute = createRoute({
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/inbox",
-  component: () => (
-    <PlaceholderView
-      title="Decision Inbox"
-      description="Clarification questions, plan approvals, exact-plan infrastructure approvals, and execution hold reconciliations."
-      nextMilestone="Ready for Decision Inbox interactive resolution cards in the upcoming milestone."
-    />
-  ),
+  component: InboxView,
 });
 
 const agentsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/agents",
-  component: () => (
-    <PlaceholderView
-      title="Agents & Teams"
-      description="Persistent agent roster, reporting hierarchy, credential grants, and runtime bindings across Antigravity, Codex, and CursorCloud."
-      nextMilestone="Agent Pulse is live on the Dashboard; full roster administration arrives in the next milestone."
-    />
-  ),
+  component: AgentsTeamsView,
 });
 
 const goalsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/goals",
-  component: () => (
-    <PlaceholderView
-      title="Goals"
-      description="Goal-scoped execution budgets, policy narrowing, and Stop Goal controls."
-      nextMilestone="Active Goals & guardrail gauges are live on the Dashboard; goal creation and policy editors arrive next."
-    />
-  ),
+  component: GoalsView,
 });
 
 const projectsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/projects",
-  component: () => (
-    <PlaceholderView
-      title="Projects"
-      description="Project repository scopes, target environment tiers, and issue tracker status mappings."
-      nextMilestone="Project filters are active on the Board; project policy editors arrive in the next milestone."
-    />
-  ),
+  component: ProjectsView,
 });
 
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
-  component: () => (
-    <PlaceholderView
-      title="Settings"
-      description="OIDC owner sessions, revocable worker tokens, object storage retention, and default execution guardrails."
-      nextMilestone="Server capability and guardrail metadata are displayed in the sidebar and AI panel."
-    />
-  ),
+  component: SettingsView,
 });
 
 const routeTree = rootRoute.addChildren([

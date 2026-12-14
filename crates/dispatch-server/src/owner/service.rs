@@ -17,6 +17,7 @@ use crate::db::{
     ExecutionRunRecord, GoalStatus, PendingQuestionStatus, PersistedStopControls, SavedViewRecord,
     TicketRecord,
 };
+use crate::runtime::ExecutionSupervisor;
 
 use super::OwnerError;
 use super::backend::{OwnerBackend, TicketMutation, TicketWorkflowMutation, ValidatedBlocker};
@@ -47,13 +48,37 @@ const MAX_DASHBOARD_ATTENTION_ITEMS: usize = 25;
 /// Coordinates authenticated owner workspace operations over an [`OwnerBackend`].
 #[derive(Clone)]
 pub struct OwnerService {
-    backend: Arc<dyn OwnerBackend>,
-    config: Arc<ServerConfig>,
+    pub(super) backend: Arc<dyn OwnerBackend>,
+    pub(super) config: Arc<ServerConfig>,
+    pub(super) supervisor: Option<Arc<ExecutionSupervisor>>,
 }
 
 impl OwnerService {
     pub fn new(backend: Arc<dyn OwnerBackend>, config: Arc<ServerConfig>) -> Self {
-        Self { backend, config }
+        Self {
+            backend,
+            config,
+            supervisor: None,
+        }
+    }
+
+    /// Attaches an [`ExecutionSupervisor`] so owner unknown-outcome hold reconciliations also
+    /// release live in-memory supervisor locks and adapter slots.
+    pub fn with_execution_supervisor(mut self, supervisor: Arc<ExecutionSupervisor>) -> Self {
+        self.supervisor = Some(supervisor);
+        self
+    }
+
+    /// Replaces the backing [`OwnerBackend`] while preserving server config and any attached
+    /// [`ExecutionSupervisor`].
+    pub(crate) fn with_backend(mut self, backend: Arc<dyn OwnerBackend>) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Returns any attached [`ExecutionSupervisor`].
+    pub fn execution_supervisor(&self) -> Option<&Arc<ExecutionSupervisor>> {
+        self.supervisor.as_ref()
     }
 
     pub fn backend(&self) -> &Arc<dyn OwnerBackend> {
@@ -65,7 +90,7 @@ impl OwnerService {
     /// When `requested` is `Some`, validates its format and verifies the organization exists
     /// (failing closed with `404` when absent). When `None`, deterministically selects the first
     /// organization by sorted ID, or `Ok(None)` when the workspace has no organizations yet.
-    async fn resolve_org(
+    pub(super) async fn resolve_org(
         &self,
         requested: Option<&str>,
     ) -> Result<Option<(OrgId, String)>, OwnerError> {
@@ -91,7 +116,10 @@ impl OwnerService {
             .map(|o| (o.id().clone(), o.name().to_string())))
     }
 
-    async fn resolve_required_org(&self, requested: Option<&OrgId>) -> Result<OrgId, OwnerError> {
+    pub(super) async fn resolve_required_org(
+        &self,
+        requested: Option<&OrgId>,
+    ) -> Result<OrgId, OwnerError> {
         if let Some(org_id) = requested {
             let exists = self.backend.get_organization(org_id).await?.is_some();
             if !exists {
@@ -261,6 +289,7 @@ impl OwnerService {
             }
         }
 
+        let goal_guardrails_map = self.backend.list_goal_guardrails_for_org(&org_id).await?;
         let mut project_goal_counts: HashMap<&ProjectId, u64> = HashMap::new();
         let mut active_goals = Vec::new();
         for goal in &goals {
@@ -268,10 +297,14 @@ impl OwnerService {
             if goal.status != GoalStatus::Active && goal.status != GoalStatus::Paused {
                 continue;
             }
-            let guardrails: GoalGuardrails = policy_by_project
+            let project_ceiling: GoalGuardrails = policy_by_project
                 .get(&goal.project_id)
                 .map(|p| p.goal_guardrails)
                 .unwrap_or(self.config.goal_guardrails);
+            let guardrails = super::backend::effective_goal_guardrails(
+                goal_guardrails_map.get(&goal.id).copied(),
+                project_ceiling,
+            );
             let guardrail_status = guardrails
                 .evaluate(goal.usage)
                 .map_err(|_| OwnerError::Internal)?;
@@ -903,10 +936,33 @@ impl OwnerService {
 
         let control = StopControl::new(StopScope::Ticket, reason.clone())
             .map_err(|_| OwnerError::BadRequest("invalid stop reason"))?;
-        let affected_executions = self
+        let mut affected_executions = self
             .backend
             .set_ticket_stop(&org_id, ticket_id, &control)
             .await?;
+
+        if let Some(ref supervisor) = self.supervisor {
+            match supervisor
+                .stop_ticket(&org_id, ticket_id, reason.clone())
+                .await
+            {
+                Ok(outcome) => {
+                    let sup_affected = (outcome.confirmed_cancelled.len()
+                        + outcome.entered_unknown_hold.len()
+                        + outcome.already_held_unknown.len())
+                        as u64;
+                    affected_executions = affected_executions.max(sup_affected);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        ticket_id = %ticket_id,
+                        error = %err,
+                        "ExecutionSupervisor::stop_ticket failed after durable stop persistence"
+                    );
+                }
+            }
+        }
 
         Ok(StopTicketResponse {
             ticket_id: ticket_id.clone(),
@@ -1442,7 +1498,7 @@ fn saved_view_to_item(record: SavedViewRecord) -> SavedViewItem {
     }
 }
 
-fn validate_non_empty_bounded(
+pub(super) fn validate_non_empty_bounded(
     raw: &str,
     max_len: usize,
     empty_msg: &'static str,
@@ -1484,7 +1540,9 @@ fn validate_blocker_input(input: &BlockerInput) -> Result<ValidatedBlocker, Owne
     })
 }
 
-fn parse_optional_project_id(raw: Option<&str>) -> Result<Option<ProjectId>, OwnerError> {
+pub(super) fn parse_optional_project_id(
+    raw: Option<&str>,
+) -> Result<Option<ProjectId>, OwnerError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => ProjectId::new(s)
             .map(Some)
@@ -1493,7 +1551,7 @@ fn parse_optional_project_id(raw: Option<&str>) -> Result<Option<ProjectId>, Own
     }
 }
 
-fn parse_optional_goal_id(raw: Option<&str>) -> Result<Option<GoalId>, OwnerError> {
+pub(super) fn parse_optional_goal_id(raw: Option<&str>) -> Result<Option<GoalId>, OwnerError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => GoalId::new(s)
             .map(Some)
@@ -1562,7 +1620,7 @@ const fn runtime_label(runtime: RuntimeKind) -> &'static str {
     }
 }
 
-fn generate_random_hex_id(prefix: &str) -> Result<String, OwnerError> {
+pub(super) fn generate_random_hex_id(prefix: &str) -> Result<String, OwnerError> {
     let mut bytes = [0u8; 8];
     OsRng
         .try_fill_bytes(&mut bytes)

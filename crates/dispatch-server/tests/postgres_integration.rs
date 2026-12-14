@@ -4299,5 +4299,489 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["deleted"], true);
 
+    // Extended owner workspace API parity backed by 0008_workspace_extensions.sql:
+    // 1. Agents & Teams update (model/profile/runtime) + worker token rotation + roster request.
+    let (status, agents_resp) =
+        send(Method::GET, format!("/api/v1/agents?org_id={org_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(agents_resp["agents"].as_array().unwrap().len(), 1);
+
+    let (status, updated_agent) = send(
+        Method::PATCH,
+        format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
+        Some(json!({
+            "runtime_kind": "antigravity",
+            "host_id": "pg-worker-hold",
+            "availability": "paused",
+            "model": "pg-model-v1",
+            "profile": "reviewer"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated_agent["runtime"], "antigravity");
+    assert_eq!(updated_agent["model"], "pg-model-v1");
+    assert_eq!(updated_agent["profile"], "reviewer");
+
+    let (status, rotated_tok) = send(
+        Method::POST,
+        format!("/api/v1/agents/{agent_id}/tokens/rotate?org_id={org_id}"),
+        Some(json!({ "label": "pg-rotated", "ttl_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        rotated_tok["bearer_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("dsp_wrk_")
+    );
+
+    let (status, roster_req) = send(
+        Method::POST,
+        "/api/v1/agents/roster-requests".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "action": "hire",
+            "proposed_name": "PG QA Agent",
+            "proposed_role": "qa",
+            "target_team_id": team_id.as_str(),
+            "proposed_runtime": "codex",
+            "justification": "Expand verification capacity"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let card_id = roster_req["decision_card"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Decision Inbox list + resolve + 409 double-resolve.
+    let (status, inbox) = send(
+        Method::GET,
+        format!("/api/v1/inbox?org_id={org_id}&status=pending"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        inbox["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == card_id.as_str())
+    );
+
+    let (status, resolved) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept", "note": "Approved in PG test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved["card"]["status"], "resolved");
+
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 3. Goals create (with scope narrowing + persisted per-goal guardrails) + Stop Goal + Routines.
+    let (status, new_goal) = send(
+        Method::POST,
+        "/api/v1/goals".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "project_id": project_id.as_str(),
+            "title": "PG Narrowed Goal",
+            "allowed_actions": ["read_repo"],
+            "guardrails": {
+                "max_active_secs": 3600,
+                "max_attempts": 6,
+                "max_review_rounds": 2
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let new_goal_id = new_goal["id"].as_str().unwrap().to_string();
+
+    // Confirm custom per-goal guardrails persist across GET /api/v1/goals in PostgreSQL.
+    let (status, pg_goals) =
+        send(Method::GET, format!("/api/v1/goals?org_id={org_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let pg_narrowed = pg_goals["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == new_goal_id.as_str())
+        .unwrap();
+    assert_eq!(pg_narrowed["guardrails"]["max_active_secs"], 3600);
+    assert_eq!(pg_narrowed["guardrails"]["max_attempts"], 6);
+    assert_eq!(pg_narrowed["guardrails"]["max_review_rounds"], 2);
+
+    // Verify unknown-outcome hold reconciliation in PostgreSQL releases execution_runs active lock
+    // and that ask_question keeps the card pending without releasing the hold.
+    let hold_exec_id = ExecutionId::new("exec_pg_hold_1").unwrap();
+    let hold_run = ExecutionRecord::from_persisted(
+        hold_exec_id.clone(),
+        org_id.clone(),
+        goal_id.clone(),
+        TicketId::new(&ticket_id).unwrap(),
+        Vec::new(),
+        agent_id.clone(),
+        Some(HostId::new("pg-worker-hold").unwrap()),
+        ExecutionOutcome::UnknownHold,
+        None,
+        Some("PG simulated transport disconnect".into()),
+        None,
+    )
+    .unwrap();
+    repos.work().insert_execution_run(&hold_run).await.unwrap();
+
+    let hold_card_id = DecisionCardId::new("card_pg_hold_1").unwrap();
+    let hold_card = DecisionCard::new(
+        hold_card_id.clone(),
+        org_id.clone(),
+        project_id.clone(),
+        "PG Unknown-Outcome Hold",
+        DecisionCardKind::EscalationHoldResolution {
+            execution_id: Some(hold_exec_id.clone()),
+            reason: "Lost worker heartbeat".into(),
+            is_unknown_outcome_hold: true,
+        },
+    )
+    .unwrap()
+    .with_context(
+        Some(goal_id.clone()),
+        Some(TicketId::new(&ticket_id).unwrap()),
+        None,
+    )
+    .unwrap();
+    repos
+        .decisions()
+        .create_decision_card(&hold_card)
+        .await
+        .unwrap();
+
+    // Non-host agent edit succeeds even while agent holds an active execution lock with same host,
+    // while an actual host_id change still returns 409 Conflict.
+    let (status, pg_busy_patch) = send(
+        Method::PATCH,
+        format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
+        Some(json!({ "host_id": "pg-worker-hold", "model": "codex-pg-busy-ok" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_busy_patch["model"], "codex-pg-busy-ok");
+
+    let (status, _) = send(
+        Method::PATCH,
+        format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
+        Some(json!({ "host_id": "pg-worker-other" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // `ask_question` keeps the hold card pending.
+    let (status, pg_asked) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "ask_question", "note": "Did any migration run?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_asked["card"]["status"], "pending");
+
+    // `accept` without `terminal_outcome` fails with 400; with explicit `cancelled` reconciles DB.
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, pg_reconciled) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={org_id}"),
+        Some(json!({
+            "action": "accept",
+            "terminal_outcome": "cancelled",
+            "note": "Confirmed aborted remotely"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_reconciled["card"]["status"], "resolved");
+    let active_after = repos
+        .work()
+        .list_active_execution_run_records_for_org(&org_id)
+        .await
+        .unwrap();
+    assert!(
+        !active_after
+            .iter()
+            .any(|r| r.record.execution_id() == &hold_exec_id),
+        "reconciled hold execution must release active ownership lock in Postgres"
+    );
+
+    // Order-independent unblock in Postgres: rejecting one card on a blocked ticket latches
+    // `tickets.decision_rejection_hold` so accepting a sibling card does NOT auto-unblock.
+    let (status, blk_tkt) = send(
+        Method::POST,
+        "/api/v1/tickets".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "project_id": project_id.as_str(),
+            "goal_id": goal_id.as_str(),
+            "title": "PG Multi-Card Blocked Ticket",
+            "stage": "ready"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let blk_tkt_id = TicketId::new(blk_tkt["id"].as_str().unwrap()).unwrap();
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{blk_tkt_id}/stage?org_id={org_id}"),
+        Some(json!({
+            "target_stage": "blocked",
+            "blocker": {
+                "reason": "Awaiting two cards",
+                "owner": "owner",
+                "next_action": "Resolve both"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let pg_card_a = DecisionCardId::new("card_pg_r2_a").unwrap();
+    let pg_card_b = DecisionCardId::new("card_pg_r2_b").unwrap();
+    repos
+        .decisions()
+        .create_decision_card(
+            &DecisionCard::new(
+                pg_card_a.clone(),
+                org_id.clone(),
+                project_id.clone(),
+                "PG Plan Approval",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "Guarded plan".into(),
+                    action: ActionType::OpenPullRequest,
+                    target_environment: None,
+                    repository: Some(RepoIdentifier::parse("acme/pg-dispatch").unwrap()),
+                },
+            )
+            .unwrap()
+            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .decisions()
+        .create_decision_card(
+            &DecisionCard::new(
+                pg_card_b.clone(),
+                org_id.clone(),
+                project_id.clone(),
+                "PG Clarification",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Confirm scope?".into(),
+                    options: vec!["Confirmed".into()],
+                },
+            )
+            .unwrap()
+            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{pg_card_a}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "request_changes", "note": "Needs revision" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, pg_sibling) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{pg_card_b}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_sibling["ticket_unblocked"], false);
+    let (status, pg_blk_after) = send(
+        Method::GET,
+        format!("/api/v1/tickets/{blk_tkt_id}?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_blk_after["ticket"]["stage"], "blocked");
+
+    // Leaving `blocked` via non-owner WorkRepository (used by Linear sync) MUST clear
+    // `tickets.decision_rejection_hold` so a fresh block cycle can auto-unblock cleanly.
+    repos
+        .work()
+        .update_ticket_workflow(
+            &org_id,
+            &blk_tkt_id,
+            &TicketWorkflow::new_with_kind(TicketStage::Ready, TicketKind::Code).unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .work()
+        .update_ticket_workflow(
+            &org_id,
+            &blk_tkt_id,
+            &TicketWorkflow::new_blocked_with_kind(
+                dispatch_core::BlockerState {
+                    reason: "Fresh block cycle".into(),
+                    owner: "owner".into(),
+                    next_action: "Confirm".into(),
+                    prior_stage: TicketStage::Ready,
+                },
+                TicketKind::Code,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pg_card_c = DecisionCardId::new("card_pg_r3_c").unwrap();
+    repos
+        .decisions()
+        .create_decision_card(
+            &DecisionCard::new(
+                pg_card_c.clone(),
+                org_id.clone(),
+                project_id.clone(),
+                "PG Fresh Cycle Clarification",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Proceed now?".into(),
+                    options: vec!["Proceed".into()],
+                },
+            )
+            .unwrap()
+            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, pg_fresh_acc) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{pg_card_c}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_fresh_acc["ticket_unblocked"], true);
+
+    let (status, stopped_goal) = send(
+        Method::POST,
+        format!("/api/v1/goals/{new_goal_id}/stop?org_id={org_id}"),
+        Some(json!({ "reason": "PG stop goal verification" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped_goal["scope"], "goal");
+
+    let (status, routine) = send(
+        Method::POST,
+        "/api/v1/routines".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "project_id": project_id.as_str(),
+            "name": "PG Nightly Check",
+            "schedule_cron": "0 3 * * *",
+            "prompt_template": "Verify nightly builds"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let routine_id = routine["id"].as_str().unwrap().to_string();
+
+    let (status, paused_routine) = send(
+        Method::PATCH,
+        format!("/api/v1/routines/{routine_id}?org_id={org_id}"),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused_routine["enabled"], false);
+
+    // 4. Projects policy update (scope narrowing conflict + generic auto_merge_repositories) + Settings + Linear mappings + AI chat.
+    let (status, _) = send(
+        Method::PATCH,
+        format!("/api/v1/projects/{project_id}/policy?org_id={org_id}"),
+        Some(json!({
+            "allowed_repositories": ["acme/dispatch"],
+            "auto_merge_repositories": ["acme/dispatch"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, proj) = send(
+        Method::PATCH,
+        format!("/api/v1/projects/{project_id}/policy?org_id={org_id}"),
+        Some(json!({
+            "allowed_repositories": ["acme/pg-dispatch", "acme/dispatch"],
+            "auto_merge_repositories": ["acme/pg-dispatch"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(proj["auto_merge_repositories"], json!(["acme/pg-dispatch"]));
+
+    let (status, lm) = send(
+        Method::PATCH,
+        format!("/api/v1/settings/linear-mappings/{team_id}?org_id={org_id}"),
+        Some(json!({
+            "mappings": [
+                { "stage": "backlog", "linear_state_id": "pg_st_1", "linear_state_name": "Backlog", "linear_state_type": "backlog" },
+                { "stage": "done", "linear_state_id": "pg_st_6", "linear_state_name": "Done", "linear_state_type": "completed" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lm["mappings"].as_array().unwrap().len(), 2);
+
+    let (status, settings) = send(
+        Method::GET,
+        format!("/api/v1/settings?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        settings["linear_team_mappings"][0]["mappings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (status, ai_resp) = send(
+        Method::POST,
+        "/api/v1/ai/chat".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "message": "Summarize PG workspace status",
+            "context": { "route": "/goals", "goal_id": new_goal_id }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ai_resp["status"], "unconfigured");
+
     db.cleanup().await;
 }

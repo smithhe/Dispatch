@@ -8,7 +8,11 @@ import {
   formatStageLabel,
   outcomePillClass,
 } from "../lib/format";
-import { formatElapsedOverLimit } from "../lib/meta";
+import {
+  formatElapsedOverLimit,
+  formatGuardrailDuration,
+  isServerMeta,
+} from "../lib/meta";
 import type { AttentionItem, DashboardGoalSummary } from "../types";
 
 function gaugeTone(ratio: number): "" | "warn" | "danger" {
@@ -168,6 +172,15 @@ function GoalGuardrailCard({
 export function DashboardView() {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
+
+  const metaQuery = useQuery({
+    queryKey: ["server-meta"],
+    queryFn: ({ signal }) => api.getMeta(signal),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const serverMeta =
+    metaQuery.data && isServerMeta(metaQuery.data) ? metaQuery.data : null;
 
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
@@ -486,7 +499,10 @@ export function DashboardView() {
           <div className="dash-card-head">
             <h2 className="dash-card-title">Active Goals &amp; Guardrails</h2>
             <span className="pill">
-              Default ceiling: 4h / 15 attempts / 3 review rounds
+              Default ceiling:{" "}
+              {serverMeta
+                ? `${formatGuardrailDuration(serverMeta.goal_guardrails.max_active_secs)} / ${serverMeta.goal_guardrails.max_attempts} attempts / ${serverMeta.goal_guardrails.max_review_rounds} review rounds`
+                : "4h / 15 attempts / 3 review rounds"}
             </span>
           </div>
 

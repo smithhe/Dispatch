@@ -781,6 +781,83 @@ impl AuthService {
             .map_err(|_| AuthError::Internal)
     }
 
+    /// Lists non-secret metadata for all worker bearer tokens bound to `(org_id, agent_id)`.
+    pub async fn list_worker_tokens_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Vec<WorkerTokenRecord>, AuthError> {
+        self.worker_tokens
+            .list_for_agent(org_id, agent_id)
+            .await
+            .map_err(|_| AuthError::Internal)
+    }
+
+    /// Atomically validates requested token parameters, revokes all active worker bearer tokens
+    /// bound to `(org_id, agent_id)`, and issues a fresh short-lived worker bearer token.
+    ///
+    /// Returns `(revoked_count, issued_token)` where `issued_token.bearer_token` MUST be returned
+    /// once over an authenticated `no-store` response and never logged.
+    pub async fn rotate_worker_token_for_agent(
+        &self,
+        org_id: OrgId,
+        agent_id: AgentId,
+        label: Option<String>,
+        ttl_secs: Option<i64>,
+    ) -> Result<(u64, IssuedWorkerToken), AuthError> {
+        let ttl = ttl_secs.unwrap_or(self.policy.default_worker_token_ttl_secs);
+        if ttl <= 0 || ttl > self.policy.max_worker_token_ttl_secs {
+            return Err(AuthError::BadRequest);
+        }
+        let normalized_label = match label {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 128 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(AuthError::BadRequest);
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let now = (self.clock)();
+        let expires_at = now + ChronoDuration::seconds(ttl);
+        let raw_id = generate_public_id("wtok_", 16).map_err(|_| AuthError::Internal)?;
+        let token_id = CredentialId::new(raw_id).map_err(|_| AuthError::Internal)?;
+        let bearer_token =
+            generate_secret_token(WORKER_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+
+        let record = WorkerTokenRecord::new(
+            token_id,
+            hash_worker_token(bearer_token.expose()),
+            org_id.clone(),
+            agent_id.clone(),
+            normalized_label,
+            now,
+            expires_at,
+        );
+
+        let revoked_count = self
+            .worker_tokens
+            .rotate_for_agent(&org_id, &agent_id, record.clone(), now)
+            .await
+            .map_err(|err| match err {
+                AuthStoreError::InvalidReference(_) => AuthError::BadRequest,
+                AuthStoreError::DuplicateId | AuthStoreError::Storage(_) => AuthError::Internal,
+            })?;
+
+        Ok((
+            revoked_count,
+            IssuedWorkerToken {
+                record,
+                bearer_token,
+            },
+        ))
+    }
+
     pub(crate) fn post_login_redirect_url(&self) -> Result<String, AuthError> {
         self.ensure_deployment_transport_safe()?;
 

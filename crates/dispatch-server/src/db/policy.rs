@@ -30,121 +30,20 @@ impl PolicyRepository {
     /// Inserts or updates a [`ProjectPolicy`] and its normalized environment tier rows atomically,
     /// rejecting any narrowing that would invalidate existing child [`GoalScope`] rows.
     pub async fn upsert_project_policy(&self, policy: &ProjectPolicy) -> Result<(), DbError> {
-        let repos = encode_repos(&policy.scope);
-        let actions = encode_actions(&policy.scope);
-
-        let mut tx = self.pool.begin().await?;
-
-        let res = sqlx::query(
-            r#"
-            INSERT INTO project_policies (
-                project_id,
-                org_id,
-                allowed_repositories,
-                allowed_actions,
-                stall_timeout_secs,
-                soft_checkpoint_secs,
-                hard_ceiling_secs,
-                max_active_secs,
-                max_attempts,
-                max_review_rounds
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            ON CONFLICT (project_id) DO UPDATE SET
-                allowed_repositories = EXCLUDED.allowed_repositories,
-                allowed_actions = EXCLUDED.allowed_actions,
-                stall_timeout_secs = EXCLUDED.stall_timeout_secs,
-                soft_checkpoint_secs = EXCLUDED.soft_checkpoint_secs,
-                hard_ceiling_secs = EXCLUDED.hard_ceiling_secs,
-                max_active_secs = EXCLUDED.max_active_secs,
-                max_attempts = EXCLUDED.max_attempts,
-                max_review_rounds = EXCLUDED.max_review_rounds,
-                updated_at = NOW()
-            WHERE project_policies.org_id = EXCLUDED.org_id
-            "#,
-        )
-        .bind(policy.project_id.as_str())
-        .bind(policy.org_id.as_str())
-        .bind(&repos)
-        .bind(&actions)
-        .bind(policy.execution_guardrails.stall_timeout_secs())
-        .bind(policy.execution_guardrails.soft_checkpoint_secs())
-        .bind(policy.execution_guardrails.hard_ceiling_secs())
-        .bind(policy.goal_guardrails.max_active_secs())
-        .bind(policy.goal_guardrails.max_attempts())
-        .bind(policy.goal_guardrails.max_review_rounds())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_write_error)?;
-
-        if res.rows_affected() == 0 {
-            return Err(DbError::Conflict(format!(
-                "project policy `{}` belongs to a different organization",
-                policy.project_id
-            )));
-        }
-
-        sqlx::query("DELETE FROM project_policy_environments WHERE project_id = $1")
-            .bind(policy.project_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-
-        for env in policy.scope.environments() {
-            sqlx::query(
-                r#"
-                INSERT INTO project_policy_environments (
-                    project_id,
-                    environment_name,
-                    environment_tier
-                )
-                VALUES ($1, $2, $3)
-                "#,
-            )
-            .bind(policy.project_id.as_str())
-            .bind(env.name())
-            .bind(env.tier().as_str())
-            .execute(&mut *tx)
+        self.upsert_project_policy_with_auto_merge(policy, None)
             .await
-            .map_err(map_write_error)?;
-        }
+    }
 
-        // Verify existing child goal scopes still narrow the updated project policy (locking
-        // children in deterministic order after the parent row is exclusively locked).
-        let child_goal_rows = sqlx::query(
-            r#"
-            SELECT goal_id, allowed_repositories, allowed_actions
-            FROM goal_scopes
-            WHERE org_id = $1 AND project_id = $2
-            ORDER BY goal_id ASC
-            FOR SHARE
-            "#,
-        )
-        .bind(policy.org_id.as_str())
-        .bind(policy.project_id.as_str())
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for child_row in child_goal_rows {
-            let child_goal_id: String = child_row.try_get("goal_id")?;
-            let env_rows = sqlx::query(
-                r#"
-                SELECT environment_name, environment_tier
-                FROM goal_scope_environments
-                WHERE goal_id = $1
-                ORDER BY environment_name ASC
-                "#,
-            )
-            .bind(&child_goal_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            let child_scope = build_policy_scope(
-                child_row.try_get::<Vec<String>, _>("allowed_repositories")?,
-                &env_rows,
-                child_row.try_get::<Vec<String>, _>("allowed_actions")?,
-            )?;
-            child_scope.validate_narrowing(&policy.scope)?;
-        }
-
+    /// Inserts or updates a [`ProjectPolicy`], its normalized environment tier rows, and
+    /// (optionally) `auto_merge_repositories` inside a single atomic transaction, rejecting any
+    /// narrowing that would invalidate existing child [`GoalScope`] rows.
+    pub async fn upsert_project_policy_with_auto_merge(
+        &self,
+        policy: &ProjectPolicy,
+        auto_merge_repos: Option<&[String]>,
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        upsert_project_policy_with_auto_merge_in_tx(&mut tx, policy, auto_merge_repos).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -201,116 +100,7 @@ impl PolicyRepository {
     /// [`SubtaskScope`] rows still narrow the updated goal scope.
     pub async fn upsert_goal_scope(&self, goal_scope: &GoalScope) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
-
-        let project = get_project_policy_in_tx(&mut tx, None, goal_scope.project_id(), true)
-            .await?
-            .ok_or_else(|| DbError::NotFound {
-                entity: "project_policy",
-                id: goal_scope.project_id().to_string(),
-            })?;
-        goal_scope.validate_against_project(&project)?;
-
-        let repos = encode_repos(goal_scope.scope());
-        let actions = encode_actions(goal_scope.scope());
-
-        let res = sqlx::query(
-            r#"
-            INSERT INTO goal_scopes (
-                goal_id,
-                org_id,
-                project_id,
-                allowed_repositories,
-                allowed_actions
-            )
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (goal_id) DO UPDATE SET
-                allowed_repositories = EXCLUDED.allowed_repositories,
-                allowed_actions = EXCLUDED.allowed_actions,
-                updated_at = NOW()
-            WHERE goal_scopes.org_id = EXCLUDED.org_id
-              AND goal_scopes.project_id = EXCLUDED.project_id
-            "#,
-        )
-        .bind(goal_scope.goal_id().as_str())
-        .bind(goal_scope.org_id().as_str())
-        .bind(goal_scope.project_id().as_str())
-        .bind(&repos)
-        .bind(&actions)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_write_error)?;
-
-        if res.rows_affected() == 0 {
-            return Err(DbError::Conflict(format!(
-                "goal scope `{}` org/project binding mismatch",
-                goal_scope.goal_id()
-            )));
-        }
-
-        sqlx::query("DELETE FROM goal_scope_environments WHERE goal_id = $1")
-            .bind(goal_scope.goal_id().as_str())
-            .execute(&mut *tx)
-            .await?;
-
-        for env in goal_scope.scope().environments() {
-            sqlx::query(
-                r#"
-                INSERT INTO goal_scope_environments (
-                    goal_id,
-                    environment_name,
-                    environment_tier
-                )
-                VALUES ($1, $2, $3)
-                "#,
-            )
-            .bind(goal_scope.goal_id().as_str())
-            .bind(env.name())
-            .bind(env.tier().as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_write_error)?;
-        }
-
-        // Verify existing direct top-level subtasks still narrow the updated goal scope.
-        let child_subtasks = sqlx::query(
-            r#"
-            SELECT ticket_id, allowed_repositories, allowed_actions
-            FROM subtask_scopes
-            WHERE org_id = $1
-              AND project_id = $2
-              AND goal_id = $3
-              AND parent_ticket_id IS NULL
-            ORDER BY ticket_id ASC
-            FOR SHARE
-            "#,
-        )
-        .bind(goal_scope.org_id().as_str())
-        .bind(goal_scope.project_id().as_str())
-        .bind(goal_scope.goal_id().as_str())
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for child_row in child_subtasks {
-            let child_ticket_id: String = child_row.try_get("ticket_id")?;
-            let env_rows = sqlx::query(
-                r#"
-                SELECT environment_name, environment_tier
-                FROM subtask_scope_environments
-                WHERE ticket_id = $1
-                ORDER BY environment_name ASC
-                "#,
-            )
-            .bind(&child_ticket_id)
-            .fetch_all(&mut *tx)
-            .await?;
-            let child_scope = build_policy_scope(
-                child_row.try_get::<Vec<String>, _>("allowed_repositories")?,
-                &env_rows,
-                child_row.try_get::<Vec<String>, _>("allowed_actions")?,
-            )?;
-            child_scope.validate_narrowing(goal_scope.scope())?;
-        }
-
+        upsert_goal_scope_in_tx(&mut tx, goal_scope).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -526,7 +316,334 @@ impl PolicyRepository {
     }
 }
 
-async fn get_project_policy_in_tx(
+pub(crate) async fn upsert_goal_scope_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    goal_scope: &GoalScope,
+) -> Result<(), DbError> {
+    let project = get_project_policy_in_tx(tx, None, goal_scope.project_id(), true)
+        .await?
+        .ok_or_else(|| DbError::NotFound {
+            entity: "project_policy",
+            id: goal_scope.project_id().to_string(),
+        })?;
+    goal_scope.validate_against_project(&project)?;
+
+    let repos = encode_repos(goal_scope.scope());
+    let actions = encode_actions(goal_scope.scope());
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO goal_scopes (
+            goal_id,
+            org_id,
+            project_id,
+            allowed_repositories,
+            allowed_actions
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (goal_id) DO UPDATE SET
+            allowed_repositories = EXCLUDED.allowed_repositories,
+            allowed_actions = EXCLUDED.allowed_actions,
+            updated_at = NOW()
+        WHERE goal_scopes.org_id = EXCLUDED.org_id
+          AND goal_scopes.project_id = EXCLUDED.project_id
+        "#,
+    )
+    .bind(goal_scope.goal_id().as_str())
+    .bind(goal_scope.org_id().as_str())
+    .bind(goal_scope.project_id().as_str())
+    .bind(&repos)
+    .bind(&actions)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_error)?;
+
+    if res.rows_affected() == 0 {
+        return Err(DbError::Conflict(format!(
+            "goal scope `{}` org/project binding mismatch",
+            goal_scope.goal_id()
+        )));
+    }
+
+    sqlx::query("DELETE FROM goal_scope_environments WHERE goal_id = $1")
+        .bind(goal_scope.goal_id().as_str())
+        .execute(&mut **tx)
+        .await?;
+
+    for env in goal_scope.scope().environments() {
+        sqlx::query(
+            r#"
+            INSERT INTO goal_scope_environments (
+                goal_id,
+                environment_name,
+                environment_tier
+            )
+            VALUES ($1, $2, $3)
+            "#,
+        )
+        .bind(goal_scope.goal_id().as_str())
+        .bind(env.name())
+        .bind(env.tier().as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_error)?;
+    }
+
+    // Verify existing direct top-level subtasks still narrow the updated goal scope.
+    let child_subtasks = sqlx::query(
+        r#"
+        SELECT ticket_id, allowed_repositories, allowed_actions
+        FROM subtask_scopes
+        WHERE org_id = $1
+          AND project_id = $2
+          AND goal_id = $3
+          AND parent_ticket_id IS NULL
+        ORDER BY ticket_id ASC
+        FOR SHARE
+        "#,
+    )
+    .bind(goal_scope.org_id().as_str())
+    .bind(goal_scope.project_id().as_str())
+    .bind(goal_scope.goal_id().as_str())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for child_row in child_subtasks {
+        let child_ticket_id: String = child_row.try_get("ticket_id")?;
+        let env_rows = sqlx::query(
+            r#"
+            SELECT environment_name, environment_tier
+            FROM subtask_scope_environments
+            WHERE ticket_id = $1
+            ORDER BY environment_name ASC
+            "#,
+        )
+        .bind(&child_ticket_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let child_scope = build_policy_scope(
+            child_row.try_get::<Vec<String>, _>("allowed_repositories")?,
+            &env_rows,
+            child_row.try_get::<Vec<String>, _>("allowed_actions")?,
+        )?;
+        child_scope.validate_narrowing(goal_scope.scope())?;
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn upsert_project_policy_with_auto_merge_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    policy: &ProjectPolicy,
+    auto_merge_repos: Option<&[String]>,
+) -> Result<(), DbError> {
+    let repos = encode_repos(&policy.scope);
+    let actions = encode_actions(&policy.scope);
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO project_policies (
+            project_id,
+            org_id,
+            allowed_repositories,
+            allowed_actions,
+            stall_timeout_secs,
+            soft_checkpoint_secs,
+            hard_ceiling_secs,
+            max_active_secs,
+            max_attempts,
+            max_review_rounds
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (project_id) DO UPDATE SET
+            allowed_repositories = EXCLUDED.allowed_repositories,
+            allowed_actions = EXCLUDED.allowed_actions,
+            stall_timeout_secs = EXCLUDED.stall_timeout_secs,
+            soft_checkpoint_secs = EXCLUDED.soft_checkpoint_secs,
+            hard_ceiling_secs = EXCLUDED.hard_ceiling_secs,
+            max_active_secs = EXCLUDED.max_active_secs,
+            max_attempts = EXCLUDED.max_attempts,
+            max_review_rounds = EXCLUDED.max_review_rounds,
+            updated_at = NOW()
+        WHERE project_policies.org_id = EXCLUDED.org_id
+        "#,
+    )
+    .bind(policy.project_id.as_str())
+    .bind(policy.org_id.as_str())
+    .bind(&repos)
+    .bind(&actions)
+    .bind(policy.execution_guardrails.stall_timeout_secs())
+    .bind(policy.execution_guardrails.soft_checkpoint_secs())
+    .bind(policy.execution_guardrails.hard_ceiling_secs())
+    .bind(policy.goal_guardrails.max_active_secs())
+    .bind(policy.goal_guardrails.max_attempts())
+    .bind(policy.goal_guardrails.max_review_rounds())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_error)?;
+
+    if res.rows_affected() == 0 {
+        return Err(DbError::Conflict(format!(
+            "project policy `{}` belongs to a different organization",
+            policy.project_id
+        )));
+    }
+
+    if let Some(auto_merge) = auto_merge_repos {
+        sqlx::query(
+            r#"
+            UPDATE project_policies
+            SET auto_merge_repositories = $3, updated_at = NOW()
+            WHERE org_id = $1 AND project_id = $2
+            "#,
+        )
+        .bind(policy.org_id.as_str())
+        .bind(policy.project_id.as_str())
+        .bind(auto_merge)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_error)?;
+    }
+
+    sqlx::query("DELETE FROM project_policy_environments WHERE project_id = $1")
+        .bind(policy.project_id.as_str())
+        .execute(&mut **tx)
+        .await?;
+
+    for env in policy.scope.environments() {
+        sqlx::query(
+            r#"
+            INSERT INTO project_policy_environments (
+                project_id,
+                environment_name,
+                environment_tier
+            )
+            VALUES ($1, $2, $3)
+            "#,
+        )
+        .bind(policy.project_id.as_str())
+        .bind(env.name())
+        .bind(env.tier().as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_error)?;
+    }
+
+    // Verify existing child goal scopes still narrow the updated project policy (locking
+    // children in deterministic order after the parent row is exclusively locked).
+    let child_goal_rows = sqlx::query(
+        r#"
+        SELECT goal_id, allowed_repositories, allowed_actions
+        FROM goal_scopes
+        WHERE org_id = $1 AND project_id = $2
+        ORDER BY goal_id ASC
+        FOR SHARE
+        "#,
+    )
+    .bind(policy.org_id.as_str())
+    .bind(policy.project_id.as_str())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for child_row in child_goal_rows {
+        let child_goal_id: String = child_row.try_get("goal_id")?;
+        let env_rows = sqlx::query(
+            r#"
+            SELECT environment_name, environment_tier
+            FROM goal_scope_environments
+            WHERE goal_id = $1
+            ORDER BY environment_name ASC
+            "#,
+        )
+        .bind(&child_goal_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let child_scope = build_policy_scope(
+            child_row.try_get::<Vec<String>, _>("allowed_repositories")?,
+            &env_rows,
+            child_row.try_get::<Vec<String>, _>("allowed_actions")?,
+        )?;
+        child_scope.validate_narrowing(&policy.scope)?;
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn get_project_policy_with_auto_merge_for_update_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    project_id: &ProjectId,
+) -> Result<Option<(ProjectPolicy, Vec<String>)>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            project_id,
+            org_id,
+            allowed_repositories,
+            allowed_actions,
+            auto_merge_repositories,
+            stall_timeout_secs,
+            soft_checkpoint_secs,
+            hard_ceiling_secs,
+            max_active_secs,
+            max_attempts,
+            max_review_rounds
+        FROM project_policies
+        WHERE org_id = $1 AND project_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(project_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let env_rows = sqlx::query(
+        r#"
+        SELECT environment_name, environment_tier
+        FROM project_policy_environments
+        WHERE project_id = $1
+        ORDER BY environment_name ASC
+        "#,
+    )
+    .bind(project_id.as_str())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let scope = build_policy_scope(
+        row.try_get::<Vec<String>, _>("allowed_repositories")?,
+        &env_rows,
+        row.try_get::<Vec<String>, _>("allowed_actions")?,
+    )?;
+    let execution_guardrails = ExecutionGuardrails::new(
+        row.try_get("stall_timeout_secs")?,
+        row.try_get("soft_checkpoint_secs")?,
+        row.try_get("hard_ceiling_secs")?,
+    )?;
+    let goal_guardrails = GoalGuardrails::new(
+        row.try_get("max_active_secs")?,
+        row.try_get("max_attempts")?,
+        row.try_get("max_review_rounds")?,
+    )?;
+    let auto_merge_repos: Vec<String> = row.try_get("auto_merge_repositories")?;
+
+    Ok(Some((
+        ProjectPolicy {
+            org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+            project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+            scope,
+            execution_guardrails,
+            goal_guardrails,
+        },
+        auto_merge_repos,
+    )))
+}
+
+pub(crate) async fn get_project_policy_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: Option<&OrgId>,
     project_id: &ProjectId,

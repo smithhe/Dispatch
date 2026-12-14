@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionRecord, GitCommitSha,
-    GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy,
-    PullRequestRef, RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, SubtaskScope,
-    Team, TicketId,
+    GoalGuardrails, GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, Organization, ProjectId,
+    ProjectPolicy, PullRequestRef, RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope,
+    SubtaskScope, Team, TicketId,
 };
 use tokio::sync::RwLock;
 
@@ -58,6 +58,7 @@ struct MemoryState {
     project_policies: HashMap<(OrgId, ProjectId), ProjectPolicy>,
     goals: HashMap<(OrgId, GoalId), GoalRecord>,
     goal_scopes: HashMap<(OrgId, GoalId), GoalScope>,
+    goal_guardrails: HashMap<(OrgId, GoalId), GoalGuardrails>,
     tickets: HashMap<(OrgId, TicketId), TicketRecord>,
     subtask_scopes: HashMap<(OrgId, TicketId), SubtaskScope>,
     executions: HashMap<(OrgId, ExecutionId), ActiveExecutionSnapshot>,
@@ -115,6 +116,19 @@ impl InMemoryWorkerBackend {
             .await
             .goals
             .insert((goal.org_id.clone(), goal.id.clone()), goal);
+    }
+
+    pub async fn seed_goal_guardrails(
+        &self,
+        org_id: OrgId,
+        goal_id: GoalId,
+        guardrails: GoalGuardrails,
+    ) {
+        self.inner
+            .write()
+            .await
+            .goal_guardrails
+            .insert((org_id, goal_id), guardrails);
     }
 
     pub async fn seed_goal_scope(&self, scope: GoalScope) {
@@ -383,6 +397,20 @@ impl WorkerBackend for InMemoryWorkerBackend {
             .goals
             .get(&(org_id.clone(), goal_id.clone()))
             .cloned())
+    }
+
+    async fn get_goal_guardrails(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<Option<GoalGuardrails>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .goal_guardrails
+            .get(&(org_id.clone(), goal_id.clone()))
+            .copied())
     }
 
     async fn get_project_policy(

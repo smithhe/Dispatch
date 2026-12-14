@@ -623,10 +623,15 @@ impl WorkRepository {
         };
 
         let mut cursor = map_ticket_row(&existing_row)?.workflow;
+        let initial_stage = cursor.stage();
         for step in steps {
             validate_ticket_workflow_transition(ticket_id, &cursor, step)?;
             cursor = step.clone();
         }
+        let stayed_blocked = initial_stage == TicketStage::Blocked
+            && steps
+                .iter()
+                .all(|step| step.stage() == TicketStage::Blocked);
 
         let (b_reason, b_owner, b_next, b_prior) = split_blocker(final_workflow.blocker());
         sqlx::query(
@@ -638,6 +643,7 @@ impl WorkRepository {
                 blocker_owner = $5,
                 blocker_next_action = $6,
                 blocker_prior_stage = $7,
+                decision_rejection_hold = CASE WHEN $8 THEN decision_rejection_hold ELSE FALSE END,
                 updated_at = NOW()
             WHERE org_id = $1 AND id = $2
             "#,
@@ -649,6 +655,7 @@ impl WorkRepository {
         .bind(b_owner)
         .bind(b_next)
         .bind(b_prior)
+        .bind(stayed_blocked)
         .execute(&mut **tx)
         .await
         .map_err(map_write_error)?;

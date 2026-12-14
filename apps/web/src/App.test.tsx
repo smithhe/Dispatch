@@ -14,10 +14,18 @@ import { WorkspaceApiProvider } from "./api/workspace";
 import { App } from "./App";
 import { TicketDetailPane } from "./components/TicketDetailPane";
 import type {
+  AgentsTeamsResponse,
   DashboardResponse,
+  InboxCardItem,
+  OwnerGoalDetail,
+  OwnerProjectDetail,
+  OwnerRoutineItem,
+  OwnerSettingsResponse,
   OwnerTicketDetailResponse,
   OwnerTicketSummary,
+  RotateAgentTokenResponse,
   SavedViewItem,
+  WorkspaceAiChatResponse,
 } from "./types";
 
 function createMockClient() {
@@ -82,6 +90,236 @@ function createMockClient() {
       updated_at: now,
     },
   ];
+
+  let inboxCards: InboxCardItem[] = [
+    {
+      id: "card_inbox_1",
+      org_id: "org_demo",
+      project_id: "proj_core",
+      goal_id: "goal_1",
+      goal_title: "Ship Kanban Workspace",
+      ticket_id: "tkt_blocked_1",
+      ticket_title: "Verify OIDC callback origins",
+      ticket_stage: "blocked",
+      requested_by: "agent_cursor",
+      requested_by_name: "CursorCloud Reviewer",
+      title: "Approve OIDC callback origin list",
+      kind: "clarification_question",
+      status: "pending",
+      why_you: "Owner approval required to add a new callback origin.",
+      recommendation: "Approve https://app.example.com first.",
+      evidence: [
+        {
+          label: "Clarification Question",
+          kind: "question",
+          reference: "Which callback origin should be added first?",
+        },
+      ],
+      impact: "Unblocks OIDC callback verification ticket.",
+      after_your_answer: "Restores blocked ticket to Ready.",
+      options: ["https://app.example.com", "https://staging.example.com"],
+      is_unknown_outcome_hold: false,
+      created_at: now,
+    },
+  ];
+
+  let agentsState: AgentsTeamsResponse = {
+    org_id: "org_demo",
+    teams: [
+      {
+        id: "team_core",
+        org_id: "org_demo",
+        name: "Core Platform",
+        key: "CORE",
+        agent_count: 3,
+      },
+    ],
+    agents: [
+      {
+        id: "agent_codex",
+        org_id: "org_demo",
+        team_id: "team_core",
+        team_name: "Core Platform",
+        name: "Codex Builder",
+        role: "engineer",
+        runtime: "codex",
+        direct_report_ids: ["agent_cursor"],
+        status: "active",
+        presence: "busy",
+        model: "codex-default",
+        profile: "builder",
+        active_execution: {
+          execution_id: "exec_1",
+          ticket_id: "tkt_active_1",
+          ticket_title: "Build owner workspace API",
+          goal_id: "goal_1",
+          agent_id: "agent_codex",
+          agent_name: "Codex Builder",
+          runtime: "codex",
+          outcome: "running",
+          started_at: now,
+        },
+        last_heartbeat_at: now,
+        credential_grants: [],
+        execution_permissions: ["read_repo", "open_pull_request"],
+        tokens: [],
+      },
+      {
+        id: "agent_cursor",
+        org_id: "org_demo",
+        team_id: "team_core",
+        team_name: "Core Platform",
+        name: "CursorCloud Reviewer",
+        role: "reviewer",
+        runtime: "cursor_cloud",
+        reports_to: "agent_codex",
+        direct_report_ids: [],
+        status: "active",
+        presence: "idle",
+        credential_grants: [],
+        execution_permissions: ["read_repo"],
+        tokens: [],
+      },
+      {
+        id: "agent_antigravity",
+        org_id: "org_demo",
+        team_id: "team_core",
+        team_name: "Core Platform",
+        name: "Antigravity Planner",
+        role: "architect",
+        runtime: "antigravity",
+        direct_report_ids: [],
+        status: "paused",
+        presence: "offline",
+        credential_grants: [],
+        execution_permissions: ["read_repo"],
+        tokens: [],
+      },
+    ],
+  };
+
+  let goalsState: OwnerGoalDetail[] = [
+    {
+      id: "goal_1",
+      org_id: "org_demo",
+      project_id: "proj_core",
+      title: "Ship Kanban Workspace",
+      description: "End-to-end Atlas workspace",
+      status: "active",
+      scope: {
+        allowed_repositories: ["acme/dispatch"],
+        allowed_environments: [{ name: "staging", tier: "staging" }],
+        allowed_actions: ["read_repo", "open_pull_request"],
+        inherited_from_project: true,
+      },
+      usage: { active_secs: 5400, attempts: 5, review_rounds: 1 },
+      guardrails: {
+        max_active_secs: 14400,
+        max_attempts: 15,
+        max_review_rounds: 3,
+      },
+      guardrail_status: { status: "within_allowance" },
+      total_tickets: 2,
+      done_tickets: 0,
+      blocked_tickets: 1,
+      in_progress_tickets: 1,
+      stopped: false,
+      created_at: now,
+      updated_at: now,
+    },
+  ];
+
+  let routinesState: OwnerRoutineItem[] = [
+    {
+      id: "rtn_1",
+      org_id: "org_demo",
+      project_id: "proj_core",
+      goal_id: "goal_1",
+      assigned_agent_id: "agent_codex",
+      assigned_agent_name: "Codex Builder",
+      name: "Weekday PR Audit",
+      schedule_cron: "0 9 * * 1-5",
+      prompt_template: "Check open pull requests for stale approvals.",
+      enabled: true,
+      created_at: now,
+      updated_at: now,
+    },
+  ];
+
+  let projectsState: OwnerProjectDetail[] = [
+    {
+      project_id: "proj_core",
+      org_id: "org_demo",
+      allowed_repositories: ["acme/dispatch"],
+      auto_merge_repositories: [],
+      allowed_environments: [{ name: "staging", tier: "staging" }],
+      allowed_actions: ["read_repo", "open_pull_request"],
+      execution_guardrails: {
+        stall_timeout_secs: 600,
+        soft_checkpoint_secs: 2700,
+        hard_ceiling_secs: 5400,
+      },
+      goal_guardrails: {
+        max_active_secs: 14400,
+        max_attempts: 15,
+        max_review_rounds: 3,
+      },
+      goal_count: 1,
+      ticket_count: 2,
+    },
+  ];
+
+  let settingsState: OwnerSettingsResponse = {
+    org_id: "org_demo",
+    org_name: "Demo Org",
+    oidc: {
+      configured: true,
+      issuer_configured: true,
+      desktop_redirect_configured: true,
+      allowed_web_origins: ["http://localhost:5173"],
+    },
+    guardrail_defaults: {
+      execution_guardrails: {
+        stall_timeout_secs: 600,
+        soft_checkpoint_secs: 2700,
+        hard_ceiling_secs: 5400,
+      },
+      goal_guardrails: {
+        max_active_secs: 14400,
+        max_attempts: 15,
+        max_review_rounds: 3,
+      },
+      object_store_backend: "s3",
+      log_retention_days: 30,
+    },
+    writing_pipeline: {
+      enabled: true,
+      configured: true,
+      stages: ["clarity", "tone"],
+      fallback_tag: "[unrefined]",
+    },
+    linear_team_mappings: [
+      {
+        team_id: "team_core",
+        team_name: "Core Platform",
+        team_key: "CORE",
+        mappings: [
+          {
+            stage: "backlog",
+            linear_state_id: "st_1",
+            linear_state_name: "Backlog",
+            linear_state_type: "backlog",
+          },
+          {
+            stage: "done",
+            linear_state_id: "st_6",
+            linear_state_name: "Done",
+            linear_state_type: "completed",
+          },
+        ],
+      },
+    ],
+  };
 
   const dashboard: DashboardResponse = {
     org_id: "org_demo",
@@ -416,6 +654,251 @@ function createMockClient() {
       savedViews = savedViews.filter((v) => v.id !== viewId);
       return { view_id: viewId, deleted: true };
     }),
+    listInbox: vi.fn<DispatchApiClient["listInbox"]>(async (params) => {
+      const status = params?.status ?? "pending";
+      const filtered = inboxCards.filter((c) => {
+        if (status !== "all" && c.status !== status) return false;
+        if (params?.kind && c.kind !== params.kind) return false;
+        return true;
+      });
+      return {
+        org_id: "org_demo",
+        cards: filtered,
+        pending_count: inboxCards.filter((c) => c.status === "pending").length,
+        resolved_count: inboxCards.filter((c) => c.status === "resolved")
+          .length,
+        total: filtered.length,
+      };
+    }),
+    resolveInboxCard: vi.fn<DispatchApiClient["resolveInboxCard"]>(
+      async (cardId, body) => {
+        const card = inboxCards.find((c) => c.id === cardId)!;
+        const resolved: InboxCardItem = {
+          ...card,
+          status: "resolved",
+          resolved_at: now,
+          resolution: {
+            action: body.action,
+            summary:
+              body.selected_option ?? body.note ?? "Approved by owner",
+            selected_option: body.selected_option ?? undefined,
+            note: body.note ?? undefined,
+            resolved_by: "owner-1",
+            resolved_at: now,
+          },
+        };
+        inboxCards = inboxCards.map((c) => (c.id === cardId ? resolved : c));
+        return {
+          card: resolved,
+          answered_questions: 1,
+          ticket_unblocked:
+            body.action === "accept" || body.action === "choose_alternative",
+        };
+      },
+    ),
+    listAgentsAndTeams: vi.fn<DispatchApiClient["listAgentsAndTeams"]>(
+      async () => agentsState,
+    ),
+    updateAgentConfig: vi.fn<DispatchApiClient["updateAgentConfig"]>(
+      async (agentId, body) => {
+        const existing = agentsState.agents.find((a) => a.id === agentId)!;
+        const updated = {
+          ...existing,
+          runtime: body.runtime_kind ?? existing.runtime,
+          status: body.availability ?? existing.status,
+          host_id: body.clear_host_id
+            ? undefined
+            : (body.host_id ?? existing.host_id),
+          model: body.clear_model ? undefined : (body.model ?? existing.model),
+          profile: body.clear_profile
+            ? undefined
+            : (body.profile ?? existing.profile),
+        };
+        agentsState = {
+          ...agentsState,
+          agents: agentsState.agents.map((a) =>
+            a.id === agentId ? updated : a,
+          ),
+        };
+        return updated;
+      },
+    ),
+    rotateAgentToken: vi.fn<DispatchApiClient["rotateAgentToken"]>(
+      async (agentId, body) => ({
+        org_id: "org_demo",
+        agent_id: agentId,
+        revoked_count: 1,
+        token_id: "wtok_rotated_1",
+        label: body?.label ?? undefined,
+        bearer_token: "dsp_wrk_onetime_secret_token_xyz",
+        token_type: "Bearer",
+        created_at: now,
+        expires_at: "2026-12-14T18:00:00Z",
+      }),
+    ),
+    createRosterRequest: vi.fn<DispatchApiClient["createRosterRequest"]>(
+      async (body) => {
+        const newCard: InboxCardItem = {
+          id: "card_roster_1",
+          org_id: "org_demo",
+          project_id: "proj_core",
+          title: `Roster Request: ${body.action} ${body.proposed_name ?? body.target_agent_id ?? "agent"}`,
+          kind: "plan_action_approval",
+          status: "pending",
+          why_you: "Roster changes require owner approval.",
+          recommendation: "Approve onboarding request.",
+          evidence: [],
+          impact: "Updates persistent agent roster.",
+          after_your_answer: "Authorizes provisioning.",
+          options: ["Approve roster change", "Reject request"],
+          is_unknown_outcome_hold: false,
+          created_at: now,
+        };
+        inboxCards = [...inboxCards, newCard];
+        return { decision_card: newCard };
+      },
+    ),
+    listGoals: vi.fn<DispatchApiClient["listGoals"]>(async () => ({
+      org_id: "org_demo",
+      goals: goalsState,
+    })),
+    createGoal: vi.fn<DispatchApiClient["createGoal"]>(async (body) => {
+      const created: OwnerGoalDetail = {
+        id: "goal_created_1",
+        org_id: "org_demo",
+        project_id: body.project_id,
+        title: body.title,
+        description: body.description ?? "",
+        status: "active",
+        scope: {
+          allowed_repositories: body.allowed_repositories ?? ["acme/dispatch"],
+          allowed_environments: [{ name: "staging", tier: "staging" }],
+          allowed_actions: body.allowed_actions ?? ["read_repo"],
+          inherited_from_project: !body.allowed_repositories,
+        },
+        usage: { active_secs: 0, attempts: 0, review_rounds: 0 },
+        guardrails: {
+          max_active_secs: 14400,
+          max_attempts: 15,
+          max_review_rounds: 3,
+        },
+        guardrail_status: { status: "within_allowance" },
+        total_tickets: 0,
+        done_tickets: 0,
+        blocked_tickets: 0,
+        in_progress_tickets: 0,
+        stopped: false,
+        created_at: now,
+        updated_at: now,
+      };
+      goalsState = [...goalsState, created];
+      return created;
+    }),
+    stopGoal: vi.fn<DispatchApiClient["stopGoal"]>(async (goalId, body) => {
+      goalsState = goalsState.map((g) =>
+        g.id === goalId
+          ? {
+              ...g,
+              stopped: true,
+              stop_reason: body?.reason ?? "Stopped by owner",
+            }
+          : g,
+      );
+      return {
+        goal_id: goalId,
+        scope: "goal",
+        reason: body?.reason ?? "Stopped by owner",
+        affected_executions: 1,
+        stopped_at: now,
+      };
+    }),
+    listRoutines: vi.fn<DispatchApiClient["listRoutines"]>(async () => ({
+      org_id: "org_demo",
+      routines: routinesState,
+    })),
+    createRoutine: vi.fn<DispatchApiClient["createRoutine"]>(async (body) => {
+      const created: OwnerRoutineItem = {
+        id: "rtn_created_1",
+        org_id: "org_demo",
+        project_id: body.project_id,
+        goal_id: body.goal_id ?? undefined,
+        assigned_agent_id: body.assigned_agent_id ?? undefined,
+        name: body.name,
+        schedule_cron: body.schedule_cron,
+        prompt_template: body.prompt_template,
+        enabled: body.enabled ?? true,
+        created_at: now,
+        updated_at: now,
+      };
+      routinesState = [...routinesState, created];
+      return created;
+    }),
+    updateRoutine: vi.fn<DispatchApiClient["updateRoutine"]>(
+      async (routineId, body) => {
+        const existing = routinesState.find((r) => r.id === routineId)!;
+        const updated = {
+          ...existing,
+          enabled: body.enabled ?? existing.enabled,
+          name: body.name ?? existing.name,
+          schedule_cron: body.schedule_cron ?? existing.schedule_cron,
+          prompt_template: body.prompt_template ?? existing.prompt_template,
+        };
+        routinesState = routinesState.map((r) =>
+          r.id === routineId ? updated : r,
+        );
+        return updated;
+      },
+    ),
+    listProjects: vi.fn<DispatchApiClient["listProjects"]>(async () => ({
+      org_id: "org_demo",
+      projects: projectsState,
+    })),
+    updateProjectPolicy: vi.fn<DispatchApiClient["updateProjectPolicy"]>(
+      async (projectId, body) => {
+        const existing = projectsState.find((p) => p.project_id === projectId)!;
+        const updated = {
+          ...existing,
+          allowed_repositories:
+            body.allowed_repositories ?? existing.allowed_repositories,
+          auto_merge_repositories:
+            body.auto_merge_repositories ?? existing.auto_merge_repositories,
+          allowed_environments:
+            body.allowed_environments ?? existing.allowed_environments,
+          allowed_actions: body.allowed_actions ?? existing.allowed_actions,
+        };
+        projectsState = projectsState.map((p) =>
+          p.project_id === projectId ? updated : p,
+        );
+        return updated;
+      },
+    ),
+    getSettings: vi.fn<DispatchApiClient["getSettings"]>(
+      async () => settingsState,
+    ),
+    updateLinearMappings: vi.fn<DispatchApiClient["updateLinearMappings"]>(
+      async (teamId, body) => {
+        const team = settingsState.linear_team_mappings.find(
+          (t) => t.team_id === teamId,
+        )!;
+        const updated = { ...team, mappings: body.mappings };
+        settingsState = {
+          ...settingsState,
+          linear_team_mappings: settingsState.linear_team_mappings.map((t) =>
+            t.team_id === teamId ? updated : t,
+          ),
+        };
+        return updated;
+      },
+    ),
+    sendAiChat: vi.fn<DispatchApiClient["sendAiChat"]>(async (body) => ({
+      status: "answered",
+      reply: `Grounded answer for "${body.message}" on ${body.context?.route ?? "/board"}`,
+      model: "mock-ai",
+      grounded_entities: body.context?.ticket_id
+        ? [`ticket:${body.context.ticket_id}`]
+        : [],
+      redaction_applied: false,
+    })),
   };
 
   return { client, transitionTicketStage, stopTicket, createTicket };
@@ -1209,4 +1692,815 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       ).not.toBeInTheDocument();
     });
   });
+
+  it("renders Decision Inbox structured card fields and resolves via Choose alternative", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/inbox"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Decision Inbox" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Owner approval required to add a new callback origin."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Approve https://app.example.com first."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Unblocks OIDC callback verification ticket."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Restores blocked ticket to Ready."),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByLabelText("Alternative options"),
+      "https://staging.example.com",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Choose alternative" }),
+    );
+
+    await waitFor(() => {
+      expect(client.resolveInboxCard).toHaveBeenCalledWith("card_inbox_1", {
+        action: "choose_alternative",
+        selected_option: "https://staging.example.com",
+        note: undefined,
+        terminal_outcome: undefined,
+      });
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Alternative Chosen",
+    );
+  });
+
+  it("renders Agents & Teams, edits runtime config, rotates one-time token (scrubbing on close), and submits roster request", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Agents & Teams" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Core Platform")).toBeInTheDocument();
+
+    // Edit runtime config on Antigravity Planner
+    const plannerCard = screen.getByRole("article", {
+      name: "Agent Antigravity Planner",
+    });
+    await user.click(
+      within(plannerCard).getByRole("button", { name: "Edit Runtime Config" }),
+    );
+    await user.selectOptions(
+      within(plannerCard).getByLabelText("Runtime"),
+      "codex",
+    );
+    await user.click(
+      within(plannerCard).getByRole("button", { name: "Save Config" }),
+    );
+
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_antigravity",
+        expect.objectContaining({ runtime_kind: "codex" }),
+      );
+    });
+
+    // Rotate worker token -> displays one-time secret, then scrubs from DOM when closed
+    const codexCard = screen.getByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Rotate Worker Token" }),
+    );
+    const rotateDialog = await screen.findByRole("dialog");
+    await user.click(
+      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
+    );
+    const tokenInput = await within(rotateDialog).findByLabelText(
+      "One-time Worker Bearer Token",
+    );
+    expect(tokenInput).toHaveValue("dsp_wrk_onetime_secret_token_xyz");
+
+    await user.click(within(rotateDialog).getByRole("button", { name: "Done" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByDisplayValue("dsp_wrk_onetime_secret_token_xyz"),
+    ).not.toBeInTheDocument();
+
+    // Submit roster change request -> routes to Decision Inbox
+    await user.click(
+      screen.getByRole("button", { name: "Request Roster Change" }),
+    );
+    const rosterDialog = await screen.findByRole("dialog");
+    await user.type(
+      within(rosterDialog).getByLabelText("Proposed name"),
+      "Release Verifier",
+    );
+    await user.type(
+      within(rosterDialog).getByLabelText("Proposed role"),
+      "qa-engineer",
+    );
+    await user.type(
+      within(rosterDialog).getByLabelText("Justification"),
+      "Need dedicated release QA.",
+    );
+    await user.click(
+      within(rosterDialog).getByRole("button", { name: "Submit to Inbox" }),
+    );
+    await waitFor(() => {
+      expect(client.createRosterRequest).toHaveBeenCalled();
+    });
+    expect(
+      await screen.findByText(/Roster request queued in Decision Inbox/),
+    ).toBeInTheDocument();
+  });
+
+  it("renders Goals & Schedules, creates a goal, triggers Stop Goal, and toggles a routine", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/goals"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Goals & Schedules" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Ship Kanban Workspace")).toBeInTheDocument();
+
+    // Stop Goal confirmation modal
+    await user.click(screen.getByRole("button", { name: "Stop Goal" }));
+    const stopDialog = await screen.findByRole("dialog");
+    await user.type(
+      within(stopDialog).getByLabelText("Reason"),
+      "Freeze for release verification",
+    );
+    await user.click(
+      within(stopDialog).getByRole("button", { name: "Confirm Stop Goal" }),
+    );
+    await waitFor(() => {
+      expect(client.stopGoal).toHaveBeenCalledWith("goal_1", {
+        reason: "Freeze for release verification",
+      });
+    });
+
+    // Switch to Recurring Schedules tab and pause routine
+    await user.click(
+      screen.getByRole("tab", { name: /Recurring Schedules/ }),
+    );
+    expect(await screen.findByText("Weekday PR Audit")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Pause" }));
+    await waitFor(() => {
+      expect(client.updateRoutine).toHaveBeenCalledWith("rtn_1", {
+        enabled: false,
+      });
+    });
+  });
+
+  it("renders Projects policy editor with generic per-repo auto-merge toggle and saves updates", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/projects"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Projects" }),
+    ).toBeInTheDocument();
+    const autoMergeToggle = await screen.findByLabelText(
+      "Auto-merge opt-in for acme/dispatch",
+    );
+    await user.click(autoMergeToggle);
+    await user.click(screen.getByRole("button", { name: "Save Policy" }));
+
+    await waitFor(() => {
+      expect(client.updateProjectPolicy).toHaveBeenCalledWith(
+        "proj_core",
+        expect.objectContaining({
+          allowed_repositories: ["acme/dispatch"],
+          auto_merge_repositories: ["acme/dispatch"],
+        }),
+      );
+    });
+  });
+
+  it("renders Settings status cards and updates per-Linear-team 6-stage mappings", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/settings"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Settings" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("OIDC & Auth Status")).toBeInTheDocument();
+    expect(screen.getByText("Central Writing Pipeline")).toBeInTheDocument();
+    expect(screen.getByText("clarity → tone")).toBeInTheDocument();
+
+    await user.type(
+      screen.getByLabelText("CORE Ready Linear state ID"),
+      "st_2",
+    );
+    await user.type(
+      screen.getByLabelText("CORE Ready Linear state name"),
+      "Todo",
+    );
+    await user.type(
+      screen.getByLabelText("CORE Ready Linear state type"),
+      "unstarted",
+    );
+    await user.click(screen.getByRole("button", { name: "Save Mappings" }));
+
+    await waitFor(() => {
+      expect(client.updateLinearMappings).toHaveBeenCalledWith(
+        "team_core",
+        expect.objectContaining({
+          mappings: expect.arrayContaining([
+            expect.objectContaining({
+              stage: "ready",
+              linear_state_id: "st_2",
+              linear_state_name: "Todo",
+              linear_state_type: "unstarted",
+            }),
+          ]),
+        }),
+      );
+    });
+  });
+
+  it("wires live AI Assistant panel chat with route context and handles GlobalSearch Escape on empty input", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+
+    render(<App apiClient={client} history={history} />);
+
+    // GlobalSearch Escape blurs even when input is empty (pre-debounce)
+    const searchInput = await screen.findByLabelText("Global search");
+    await user.click(searchInput);
+    expect(document.activeElement).toBe(searchInput);
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).not.toBe(searchInput);
+
+    // Send a message in the live AI Assistant panel
+    const aiInput = await screen.findByLabelText("Ask Workspace AI");
+    await user.type(aiInput, "What is blocking this sprint?");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => {
+      expect(client.sendAiChat).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: "What is blocking this sprint?",
+          context: expect.objectContaining({
+            route: "/board",
+            ticket_id: "tkt_active_1",
+          }),
+        }),
+      );
+    });
+    expect(
+      await screen.findByText(
+        'Grounded answer for "What is blocking this sprint?" on /board',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("reads serverMeta.goal_guardrails dynamically on DashboardView", async () => {
+    const { client } = createMockClient();
+    vi.mocked(client.getMeta).mockResolvedValueOnce({
+      service: "dispatch-server",
+      version: "0.1.0",
+      stages: [
+        "backlog",
+        "ready",
+        "in_progress",
+        "blocked",
+        "in_review",
+        "done",
+      ],
+      runtimes: ["codex", "cursor_cloud", "antigravity"],
+      oidc_configured: true,
+      object_store_backend: "s3",
+      log_retention_days: 30,
+      execution_guardrails: {
+        stall_timeout_secs: 600,
+        soft_checkpoint_secs: 2700,
+        hard_ceiling_secs: 5400,
+      },
+      goal_guardrails: {
+        max_active_secs: 7200,
+        max_attempts: 9,
+        max_review_rounds: 2,
+      },
+    });
+    const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    expect(
+      await screen.findByText(
+        "Default ceiling: 2h / 9 attempts / 2 review rounds",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("enforces Round-1 UI safeguards: explicit hold outcome, Roster hidden-field omission, Routine project switch & errors, and dirty-state preservation", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const { ApiError } = await import("./api/client");
+
+    // 1. Unknown-outcome hold card requires explicit terminal outcome selection before Reconcile Hold,
+    //    and Ask a question sends NO terminal_outcome and keeps the card pending.
+    vi.mocked(client.listInbox).mockResolvedValue({
+      org_id: "org_acme",
+      pending_count: 1,
+      resolved_count: 0,
+      total: 1,
+      cards: [
+        {
+          id: "card_hold_ui_1",
+          org_id: "org_acme",
+          project_id: "proj_dispatch",
+          title: "Unknown-outcome execution hold",
+          kind: "escalation_hold_resolution",
+          status: "pending",
+          why_you: "Execution lost transport before reporting a terminal state.",
+          recommendation: "Confirm remote state and reconcile hold.",
+          evidence: [],
+          impact: "Ownership locks remain held.",
+          after_your_answer: "Reconciles execution and releases locks.",
+          options: [],
+          is_unknown_outcome_hold: true,
+          follow_up_questions: [],
+          created_at: "2026-12-12T10:00:00Z",
+        },
+      ],
+    });
+    vi.mocked(client.resolveInboxCard).mockResolvedValueOnce({
+      card: {
+        id: "card_hold_ui_1",
+        org_id: "org_acme",
+        project_id: "proj_dispatch",
+        title: "Unknown-outcome execution hold",
+        kind: "escalation_hold_resolution",
+        status: "pending",
+        why_you: "Execution lost transport before reporting a terminal state.",
+        recommendation: "Confirm remote state and reconcile hold.",
+        evidence: [],
+        impact: "Ownership locks remain held.",
+        after_your_answer: "Reconciles execution and releases locks.",
+        options: [],
+        is_unknown_outcome_hold: true,
+        follow_up_questions: [
+          {
+            asked_by: "owner_1",
+            question: "Did the worker exit?",
+            asked_at: "2026-12-12T10:05:00Z",
+          },
+        ],
+        created_at: "2026-12-12T10:00:00Z",
+      },
+      answered_questions: 0,
+      ticket_unblocked: false,
+    });
+
+    const inboxHistory = createMemoryHistory({ initialEntries: ["/inbox"] });
+    const inboxRender = render(
+      <App apiClient={client} history={inboxHistory} />,
+    );
+    const reconcileBtn = await screen.findByRole("button", {
+      name: "Reconcile Hold",
+    });
+    expect(reconcileBtn).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Request changes" }),
+    ).not.toBeInTheDocument();
+
+    await user.type(
+      screen.getByLabelText("Note / change request / follow-up question"),
+      "Did the worker exit?",
+    );
+    await user.click(screen.getByRole("button", { name: "Ask a question" }));
+    await waitFor(() => {
+      expect(client.resolveInboxCard).toHaveBeenCalledWith(
+        "card_hold_ui_1",
+        expect.objectContaining({
+          action: "ask_question",
+          note: "Did the worker exit?",
+        }),
+      );
+    });
+    expect(
+      vi.mocked(client.resolveInboxCard).mock.calls[0]?.[1]?.terminal_outcome,
+    ).toBeUndefined();
+    expect(
+      await screen.findByText(
+        "Follow-up question recorded — card remains pending in your Decision Inbox.",
+      ),
+    ).toBeInTheDocument();
+
+    // Selecting an explicit terminal outcome enables Reconcile Hold.
+    await user.selectOptions(
+      screen.getByLabelText(
+        "Confirmed terminal outcome (required to reconcile hold)",
+      ),
+      "failed",
+    );
+    expect(reconcileBtn).toBeEnabled();
+    inboxRender.unmount();
+
+    // 2. Roster Change modal omits hidden target_team_id & proposed_runtime on Retire.
+    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const agentsRender = render(
+      <App apiClient={client} history={agentsHistory} />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Request Roster Change" }),
+    );
+    const rosterDialog = await screen.findByRole("dialog", {
+      name: "Request Roster Change",
+    });
+    await user.selectOptions(
+      within(rosterDialog).getByLabelText("Action"),
+      "retire",
+    );
+    await user.type(
+      within(rosterDialog).getByLabelText("Justification"),
+      "Decommissioning redundant worker",
+    );
+    await user.click(
+      within(rosterDialog).getByRole("button", {
+        name: "Submit to Inbox",
+      }),
+    );
+    await waitFor(() => {
+      expect(client.createRosterRequest).toHaveBeenCalled();
+    });
+    const rosterPayload = vi.mocked(client.createRosterRequest).mock.calls[0]?.[0];
+    expect(rosterPayload?.action).toBe("retire");
+    expect(rosterPayload?.target_team_id).toBeUndefined();
+    expect(rosterPayload?.proposed_runtime).toBeUndefined();
+    agentsRender.unmount();
+
+    // 3. Goals & Routines tab shows error banner on listRoutines failure and surfaces toggle error.
+    vi.mocked(client.listRoutines).mockRejectedValueOnce(
+      new ApiError(500, "internal_error", "Routines temporarily unavailable"),
+    );
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
+    const goalsRender = render(
+      <App apiClient={client} history={goalsHistory} />,
+    );
+    await user.click(
+      await screen.findByRole("tab", { name: /Recurring Schedules/i }),
+    );
+    expect(
+      await screen.findByText(
+        "Unable to load Recurring Schedules from dispatch-server.",
+      ),
+    ).toBeInTheDocument();
+    goalsRender.unmount();
+
+    // 4. ProjectsView & SettingsView preserve saved edits without snapping back to stale props
+    //    even if the post-save background refetch fails.
+    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projRender = render(<App apiClient={client} history={projHistory} />);
+    const autoMergeToggle = await screen.findByLabelText(
+      "Auto-merge opt-in for acme/dispatch",
+    );
+    expect(autoMergeToggle).not.toBeChecked();
+    await user.click(autoMergeToggle);
+    expect(autoMergeToggle).toBeChecked();
+    // Make the post-save listProjects refetch fail to prove local state + cache stay updated.
+    vi.mocked(client.listProjects).mockRejectedValueOnce(
+      new Error("transient refetch failure"),
+    );
+    await user.click(screen.getByRole("button", { name: "Save Policy" }));
+    expect(
+      await screen.findByText("Project policy saved."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    ).toBeChecked();
+
+    // Edits made while a Save Policy PATCH is in flight must not be overwritten on resolution.
+    let resolveInFlightPolicy!: (updated: OwnerProjectDetail) => void;
+    const savedBase = (await client.listProjects()).projects[0]!;
+    vi.mocked(client.updateProjectPolicy).mockImplementationOnce(
+      () =>
+        new Promise<OwnerProjectDetail>((resolve) => {
+          resolveInFlightPolicy = resolve;
+        }),
+    );
+    await user.click(screen.getByRole("button", { name: "Save Policy" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Save Policy" })).toBeDisabled();
+    });
+    // Uncheck auto-merge while the earlier save (with auto-merge checked) is still in flight.
+    await user.click(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    );
+    expect(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    ).not.toBeChecked();
+    resolveInFlightPolicy({
+      ...savedBase,
+      auto_merge_repositories: ["acme/dispatch"],
+    });
+    expect(
+      await screen.findByText(
+        "Saved previous policy — unsaved edits remain.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    ).not.toBeChecked();
+    projRender.unmount();
+
+    const settingsHistory = createMemoryHistory({
+      initialEntries: ["/settings"],
+    });
+    const settingsRender = render(
+      <App apiClient={client} history={settingsHistory} />,
+    );
+    const stateIdInput = await screen.findByLabelText(
+      "CORE Ready Linear state ID",
+    );
+    await user.type(stateIdInput, "st_ready_2");
+    await user.type(
+      screen.getByLabelText("CORE Ready Linear state name"),
+      "Ready",
+    );
+    await user.type(
+      screen.getByLabelText("CORE Ready Linear state type"),
+      "unstarted",
+    );
+    vi.mocked(client.getSettings).mockRejectedValueOnce(
+      new Error("transient settings refetch failure"),
+    );
+    await user.click(screen.getByRole("button", { name: "Save Mappings" }));
+    expect(
+      await screen.findByText(
+        "Saved Linear status mappings for Core Platform.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("CORE Ready Linear state ID"),
+    ).toHaveValue("st_ready_2");
+    settingsRender.unmount();
+  });
+
+  it("enforces product-review UI safeguards: Goals scope sync, Rotate Token race/Escape/TTL, AiDrawer clear/retry, GlobalSearch blur-Escape, and Projects Enter", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const { ApiError } = await import("./api/client");
+
+    // 1. GoalsView: opening + New Goal while listProjects is still pending syncs project/repos
+    //    once loaded, never sends allowed_actions: [], validates narrowed repos, supports Escape,
+    //    creates routines, and surfaces routine toggle errors.
+    const defaultProjects = await client.listProjects();
+    let resolveProjects!: (val: typeof defaultProjects) => void;
+    vi.mocked(client.listProjects).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveProjects = resolve;
+        }),
+    );
+
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
+    const goalsRender = render(
+      <App apiClient={client} history={goalsHistory} />,
+    );
+    await user.click(await screen.findByRole("button", { name: "+ New Goal" }));
+    const goalDialog = await screen.findByRole("dialog", {
+      name: "New Manual Goal",
+    });
+
+    // Resolve projects AFTER modal is already open!
+    resolveProjects(defaultProjects);
+    await waitFor(() => {
+      expect(within(goalDialog).getByLabelText("Project")).toHaveValue(
+        "proj_core",
+      );
+    });
+
+    await user.type(within(goalDialog).getByLabelText("Title"), "Harden Auth");
+    await user.click(within(goalDialog).getByLabelText("Narrow scope"));
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Create Goal" }),
+    );
+    await waitFor(() => {
+      expect(client.createGoal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          project_id: "proj_core",
+          title: "Harden Auth",
+          allowed_repositories: ["acme/dispatch"],
+        }),
+      );
+    });
+    expect(
+      vi.mocked(client.createGoal).mock.calls[0]?.[0]?.allowed_actions,
+    ).toBeUndefined();
+
+    // Opening + New Routine and dismissing with Escape works cleanly.
+    await user.click(screen.getByRole("button", { name: "+ New Routine" }));
+    const routineDialog = await screen.findByRole("dialog", {
+      name: "New Recurring Schedule",
+    });
+    await user.type(
+      within(routineDialog).getByLabelText("Routine Name"),
+      "Nightly Audit",
+    );
+    await user.type(
+      within(routineDialog).getByLabelText("Prompt Template"),
+      "Check open PRs",
+    );
+    await user.click(
+      within(routineDialog).getByRole("button", { name: "Create Routine" }),
+    );
+    await waitFor(() => {
+      expect(client.createRoutine).toHaveBeenCalledWith(
+        expect.objectContaining({
+          project_id: "proj_core",
+          name: "Nightly Audit",
+          schedule_cron: "0 9 * * 1-5",
+          prompt_template: "Check open PRs",
+        }),
+      );
+    });
+
+    // Switch to Recurring Schedules and verify routine toggle error banner
+    await user.click(
+      screen.getByRole("tab", { name: /Recurring Schedules/i }),
+    );
+    vi.mocked(client.updateRoutine).mockRejectedValueOnce(
+      new ApiError(409, "conflict", "Goal is completed"),
+    );
+    const pauseButtons = await screen.findAllByRole("button", {
+      name: "Pause",
+    });
+    await user.click(pauseButtons[0]!);
+    expect(await screen.findByText("Goal is completed")).toBeInTheDocument();
+
+    // Open + New Goal again and dismiss with Escape
+    await user.click(screen.getByRole("button", { name: "+ New Goal" }));
+    expect(
+      await screen.findByRole("dialog", { name: "New Manual Goal" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    goalsRender.unmount();
+
+    // 2. AgentsTeamsView: Rotate Token form TTL validation, Escape dismissal, and cross-agent
+    //    stale response isolation.
+    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const agentsRender = render(
+      <App apiClient={client} history={agentsHistory} />,
+    );
+    const rotateButtons = await screen.findAllByRole("button", {
+      name: "Rotate Worker Token",
+    });
+    await user.click(rotateButtons[0]!);
+    const rotateDialog = await screen.findByRole("dialog");
+    const ttlInput = within(rotateDialog).getByLabelText("TTL (hours)");
+    await user.clear(ttlInput);
+    await user.type(ttlInput, "999");
+    await user.click(
+      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
+    );
+    expect(
+      await within(rotateDialog).findByText(
+        "TTL must be a number between 1 and 720 hours.",
+      ),
+    ).toBeInTheDocument();
+    expect(client.rotateAgentToken).not.toHaveBeenCalled();
+
+    // Valid rotate stays in flight while user presses Escape -> stale token must NEVER appear
+    let resolveRotate!: (val: RotateAgentTokenResponse) => void;
+    vi.mocked(client.rotateAgentToken).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRotate = resolve;
+        }),
+    );
+    await user.clear(ttlInput);
+    await user.type(ttlInput, "24");
+    await user.click(
+      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
+    );
+    await waitFor(() => {
+      expect(client.rotateAgentToken).toHaveBeenCalledTimes(1);
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    resolveRotate({
+      org_id: "org_demo",
+      agent_id: "agent_codex",
+      token_id: "wtok_stale",
+      token_type: "Bearer",
+      bearer_token: "dsp_wrk_stale_must_not_render",
+      created_at: "2026-12-13T18:00:00Z",
+      expires_at: "2026-12-14T18:00:00Z",
+      revoked_count: 1,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      screen.queryByDisplayValue("dsp_wrk_stale_must_not_render"),
+    ).not.toBeInTheDocument();
+    agentsRender.unmount();
+
+    // 3. AiDrawer: unconfigured status, API error restores draft without orphan user message,
+    //    and Clear discards stale in-flight replies.
+    vi.mocked(client.sendAiChat)
+      .mockResolvedValueOnce({
+        status: "unconfigured",
+        reply: "Workspace AI is not configured.",
+        grounded_entities: [],
+        redaction_applied: false,
+      })
+      .mockRejectedValueOnce(new ApiError(500, "internal_error", "AI boom"));
+
+    let resolveLateAi!: (val: WorkspaceAiChatResponse) => void;
+    vi.mocked(client.sendAiChat).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLateAi = resolve;
+        }),
+    );
+
+    const dashHistory = createMemoryHistory({ initialEntries: ["/dashboard"] });
+    const dashRender = render(<App apiClient={client} history={dashHistory} />);
+    const aiInput = await screen.findByLabelText("Ask Workspace AI");
+    await user.type(aiInput, "Status check");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(
+      await screen.findByText("Workspace AI is not configured."),
+    ).toBeInTheDocument();
+
+    // Second turn fails -> user message is removed and draft is restored so retrying won't duplicate
+    await user.type(aiInput, "Retryable question");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("AI boom")).toBeInTheDocument();
+    expect(aiInput).toHaveValue("Retryable question");
+
+    // Third turn stays in flight -> click Clear -> stale reply must be discarded!
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    resolveLateAi({
+      status: "answered",
+      reply: "Stale reply after Clear",
+      grounded_entities: [],
+      redaction_applied: false,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      screen.queryByText("Stale reply after Clear"),
+    ).not.toBeInTheDocument();
+    dashRender.unmount();
+
+    // 4. GlobalSearch Tab-blur does not hijack subsequent Escape meant for TicketDetailPane.
+    const boardHistory = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+    const boardRender = render(
+      <App apiClient={client} history={boardHistory} />,
+    );
+    expect(
+      await screen.findByRole("complementary", { name: "Ticket detail pane" }),
+    ).toBeInTheDocument();
+    const searchInput = screen.getByLabelText("Global search");
+    await user.click(searchInput);
+    // Tab out of search (no search query -> popover not mounted, blur closes open state)
+    await user.tab();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("complementary", { name: "Ticket detail pane" }),
+      ).not.toBeInTheDocument();
+    });
+    boardRender.unmount();
+
+    // 5. ProjectsView: pressing Enter in the new environment input adds the environment pill.
+    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projRender = render(<App apiClient={client} history={projHistory} />);
+    const envInput = await screen.findByLabelText(
+      "New environment name for proj_core",
+    );
+    await user.type(envInput, "qa{Enter}");
+    expect(await screen.findByText(/qa \(staging\)/)).toBeInTheDocument();
+    projRender.unmount();
+  }, 15_000);
 });

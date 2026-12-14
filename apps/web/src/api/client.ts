@@ -78,6 +78,20 @@ export interface WorkspaceSearchParams {
   limit?: number;
 }
 
+export interface InboxListParams {
+  org_id?: string;
+  status?: components["schemas"]["InboxStatusFilter"];
+  kind?: components["schemas"]["OwnerDecisionCardKind"];
+  project_id?: string;
+  goal_id?: string;
+}
+
+export interface GoalListParams {
+  org_id?: string;
+  project_id?: string;
+  status?: components["schemas"]["OwnerGoalStatus"];
+}
+
 function isErrorResponse(value: unknown): value is ErrorResponse {
   return (
     typeof value === "object" &&
@@ -114,6 +128,14 @@ function assertValidSavedViewId(viewId: string): void {
   if (!SAVED_VIEW_ID_PATTERN.test(viewId)) {
     throw new TypeError(
       "viewId must be a valid saved view identifier (1..=128 ASCII alphanumeric, '_', or '-' characters).",
+    );
+  }
+}
+
+function assertValidRoutineId(routineId: string): void {
+  if (!SAVED_VIEW_ID_PATTERN.test(routineId)) {
+    throw new TypeError(
+      "routineId must be a valid routine identifier (1..=128 ASCII alphanumeric, '_', or '-' characters).",
     );
   }
 }
@@ -240,6 +262,93 @@ export interface DispatchApiClient {
     viewId: string,
     options?: MutationRequestOptions & { orgId?: string },
   ): Promise<JsonResponse<"/api/v1/saved-views/{view_id}", "delete">>;
+
+  // Decision Inbox
+  listInbox(
+    params?: InboxListParams,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/inbox", "get">>;
+  resolveInboxCard(
+    cardId: components["schemas"]["DecisionCardId"],
+    body: JsonRequestBody<"/api/v1/inbox/{card_id}/resolve", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/inbox/{card_id}/resolve", "post">>;
+
+  // Agents & Teams
+  listAgentsAndTeams(
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/agents", "get">>;
+  updateAgentConfig(
+    agentId: components["schemas"]["AgentId"],
+    body: JsonRequestBody<"/api/v1/agents/{agent_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}", "patch">>;
+  rotateAgentToken(
+    agentId: components["schemas"]["AgentId"],
+    body?: JsonRequestBody<"/api/v1/agents/{agent_id}/tokens/rotate", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/tokens/rotate", "post">>;
+  createRosterRequest(
+    body: JsonRequestBody<"/api/v1/agents/roster-requests", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/agents/roster-requests", "post", 201>>;
+
+  // Goals & Routines
+  listGoals(
+    params?: GoalListParams,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/goals", "get">>;
+  createGoal(
+    body: JsonRequestBody<"/api/v1/goals", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/goals", "post", 201>>;
+  stopGoal(
+    goalId: components["schemas"]["GoalId"],
+    body?: JsonRequestBody<"/api/v1/goals/{goal_id}/stop", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/goals/{goal_id}/stop", "post">>;
+  listRoutines(
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/routines", "get">>;
+  createRoutine(
+    body: JsonRequestBody<"/api/v1/routines", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/routines", "post", 201>>;
+  updateRoutine(
+    routineId: string,
+    body: JsonRequestBody<"/api/v1/routines/{routine_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/routines/{routine_id}", "patch">>;
+
+  // Projects & Settings
+  listProjects(
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/projects", "get">>;
+  updateProjectPolicy(
+    projectId: components["schemas"]["ProjectId"],
+    body: JsonRequestBody<"/api/v1/projects/{project_id}/policy", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/projects/{project_id}/policy", "patch">>;
+  getSettings(
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/settings", "get">>;
+  updateLinearMappings(
+    teamId: components["schemas"]["TeamId"],
+    body: JsonRequestBody<"/api/v1/settings/linear-mappings/{team_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<"/api/v1/settings/linear-mappings/{team_id}", "patch">
+  >;
+
+  // Workspace AI Assistant
+  sendAiChat(
+    body: JsonRequestBody<"/api/v1/ai/chat", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/ai/chat", "post">>;
 }
 
 export function createApiClient(
@@ -581,6 +690,203 @@ export function createApiClient(
           signal: opts?.signal,
         },
       );
+    },
+
+    listInbox(params, signal) {
+      const qs = buildQueryString({
+        org_id: params?.org_id,
+        status: params?.status,
+        kind: params?.kind,
+        project_id: params?.project_id,
+        goal_id: params?.goal_id,
+      });
+      return requestJson(`/api/v1/inbox${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    async resolveInboxCard(cardId, body, opts) {
+      assertValidDomainId(cardId, "cardId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/inbox/${encodeURIComponent(cardId)}/resolve${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+
+    listAgentsAndTeams(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/agents${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    async updateAgentConfig(agentId, body, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}${qs}`,
+        {
+          method: "PATCH",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async rotateAgentToken(agentId, body = {}, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/tokens/rotate${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    createRosterRequest(body, opts) {
+      return requestJson("/api/v1/agents/roster-requests", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+
+    listGoals(params, signal) {
+      const qs = buildQueryString({
+        org_id: params?.org_id,
+        project_id: params?.project_id,
+        status: params?.status,
+      });
+      return requestJson(`/api/v1/goals${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    createGoal(body, opts) {
+      return requestJson("/api/v1/goals", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async stopGoal(goalId, body = {}, opts) {
+      assertValidDomainId(goalId, "goalId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/goals/${encodeURIComponent(goalId)}/stop${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    listRoutines(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/routines${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    createRoutine(body, opts) {
+      return requestJson("/api/v1/routines", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async updateRoutine(routineId, body, opts) {
+      assertValidRoutineId(routineId);
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/routines/${encodeURIComponent(routineId)}${qs}`,
+        {
+          method: "PATCH",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+
+    listProjects(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/projects${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    async updateProjectPolicy(projectId, body, opts) {
+      assertValidDomainId(projectId, "projectId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/policy${qs}`,
+        {
+          method: "PATCH",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    getSettings(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/settings${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    async updateLinearMappings(teamId, body, opts) {
+      assertValidDomainId(teamId, "teamId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/settings/linear-mappings/${encodeURIComponent(teamId)}${qs}`,
+        {
+          method: "PATCH",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+
+    sendAiChat(body, opts) {
+      return requestJson("/api/v1/ai/chat", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
     },
   };
 }

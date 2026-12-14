@@ -7,33 +7,51 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GoalId, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy, RepoIdentifier, ReviewGate,
-    RosterError, StopControl, StopScope, Team, TicketId,
+    GoalGuardrails, GoalId, GoalScope, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy,
+    RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, Team, TeamId, TicketId,
+    TicketStage,
 };
+use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use crate::db::{
-    ExecutionRunRecord, GoalRecord, PendingQuestionRecord, PendingQuestionStatus,
-    PersistedStopControls, SavedViewRecord, TicketRecord,
+    ArtifactReference, ExecutionRunRecord, GoalRecord, GoalStatus, LinearTeamStatusMapping,
+    PendingQuestionRecord, PendingQuestionStatus, PersistedStopControls, RoutineRecord,
+    SavedViewRecord, TicketRecord,
 };
 
 use super::OwnerError;
-use super::backend::{OwnerBackend, TicketMutation, resolve_locked_workflow};
+use super::backend::{
+    AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
+    OwnerBackend, ProjectPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, TicketMutation, merge_locked_project_policy, resolve_locked_decision_card,
+    resolve_locked_workflow,
+};
 
 #[derive(Default)]
 struct MemoryOwnerState {
     roster: OrgRoster,
     organizations: HashMap<OrgId, Organization>,
+    teams: HashMap<(OrgId, TeamId), Team>,
+    agents: HashMap<(OrgId, AgentId), Agent>,
+    agent_metadata: HashMap<(OrgId, AgentId), AgentMetadata>,
     project_policies: HashMap<(OrgId, ProjectId), ProjectPolicy>,
+    project_auto_merge: HashMap<(OrgId, ProjectId), Vec<String>>,
     goals: HashMap<(OrgId, GoalId), GoalRecord>,
+    goal_scopes: HashMap<(OrgId, GoalId), GoalScope>,
+    goal_guardrails: HashMap<(OrgId, GoalId), GoalGuardrails>,
+    routines: HashMap<(OrgId, String), RoutineRecord>,
     tickets: HashMap<(OrgId, TicketId), TicketRecord>,
+    ticket_rejection_holds: HashSet<(OrgId, TicketId)>,
     executions: HashMap<(OrgId, ExecutionId), ExecutionRunRecord>,
     goal_stops: HashMap<(OrgId, GoalId), StopControl>,
     ticket_stops: HashMap<(OrgId, TicketId), StopControl>,
-    decision_cards: HashMap<(OrgId, DecisionCardId), DecisionCard>,
+    decision_cards: HashMap<(OrgId, DecisionCardId), DecisionCardRecord>,
     pending_questions: HashMap<(OrgId, String), PendingQuestionRecord>,
     review_gates: HashMap<(RepoIdentifier, i64), (OrgId, Option<TicketId>, ReviewGate)>,
     saved_views: HashMap<(OrgId, String), SavedViewRecord>,
+    artifacts: HashMap<(OrgId, String), ArtifactReference>,
+    linear_mappings: HashMap<(OrgId, TeamId), Vec<LinearTeamStatusMapping>>,
 }
 
 /// Reference in-memory [`OwnerBackend`] used by `AppState::new` and offline test harnesses.
@@ -62,11 +80,28 @@ impl InMemoryOwnerBackend {
     }
 
     pub async fn seed_team(&self, team: Team) -> Result<(), RosterError> {
-        self.inner.write().await.roster.register_team(team)
+        let mut guard = self.inner.write().await;
+        guard.roster.register_team(team.clone())?;
+        guard
+            .teams
+            .insert((team.org_id().clone(), team.id().clone()), team);
+        Ok(())
     }
 
     pub async fn seed_agent(&self, agent: Agent) -> Result<(), RosterError> {
-        self.inner.write().await.roster.register_agent(agent)
+        let mut guard = self.inner.write().await;
+        guard.roster.register_agent(agent.clone())?;
+        let key = (agent.org_id().clone(), agent.id().clone());
+        guard.agents.insert(key.clone(), agent);
+        guard
+            .agent_metadata
+            .entry(key)
+            .or_insert_with(|| AgentMetadata {
+                model: None,
+                profile: None,
+                updated_at: Some(Utc::now()),
+            });
+        Ok(())
     }
 
     pub async fn seed_project_policy(&self, policy: ProjectPolicy) {
@@ -120,11 +155,62 @@ impl InMemoryOwnerBackend {
     }
 
     pub async fn seed_decision_card(&self, card: DecisionCard) {
+        self.seed_decision_card_with_metadata(card, json!({})).await;
+    }
+
+    pub async fn seed_decision_card_with_metadata(
+        &self,
+        card: DecisionCard,
+        inbox_metadata: Value,
+    ) {
+        let now = Utc::now();
+        let resolved_at = card.resolution().map(|_| now);
+        self.inner.write().await.decision_cards.insert(
+            (card.org_id().clone(), card.id().clone()),
+            DecisionCardRecord {
+                card,
+                inbox_metadata,
+                created_at: now,
+                resolved_at,
+            },
+        );
+    }
+
+    pub async fn seed_goal_scope(&self, scope: GoalScope) {
         self.inner
             .write()
             .await
-            .decision_cards
-            .insert((card.org_id().clone(), card.id().clone()), card);
+            .goal_scopes
+            .insert((scope.org_id().clone(), scope.goal_id().clone()), scope);
+    }
+
+    pub async fn seed_routine(&self, routine: RoutineRecord) {
+        self.inner
+            .write()
+            .await
+            .routines
+            .insert((routine.org_id.clone(), routine.id.clone()), routine);
+    }
+
+    pub async fn seed_artifact(&self, artifact: ArtifactReference) {
+        self.inner
+            .write()
+            .await
+            .artifacts
+            .insert((artifact.org_id.clone(), artifact.id.clone()), artifact);
+    }
+
+    pub async fn seed_linear_mappings(
+        &self,
+        org_id: OrgId,
+        team_id: TeamId,
+        mappings: Vec<LinearTeamStatusMapping>,
+    ) {
+        self.inner
+            .write()
+            .await
+            .linear_mappings
+            .insert((org_id, team_id), mappings);
     }
 
     pub async fn seed_pending_question(&self, question: PendingQuestionRecord) {
@@ -175,8 +261,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
     async fn list_agents_for_org(&self, org_id: &OrgId) -> Result<Vec<Agent>, OwnerError> {
         let guard = self.inner.read().await;
         let mut agents: Vec<Agent> = guard
-            .roster
-            .agents()
+            .agents
+            .values()
             .filter(|a| a.org_id() == org_id)
             .cloned()
             .collect();
@@ -191,9 +277,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<Option<Agent>, OwnerError> {
         let guard = self.inner.read().await;
         Ok(guard
-            .roster
-            .agent(agent_id)
-            .filter(|a| a.org_id() == org_id)
+            .agents
+            .get(&(org_id.clone(), agent_id.clone()))
             .cloned())
     }
 
@@ -327,9 +412,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
 
         if let Some(Some(ref agent_id)) = mutation.assign_agent
             && !guard
-                .roster
-                .agent(agent_id)
-                .is_some_and(|a| a.org_id() == org_id)
+                .agents
+                .contains_key(&(org_id.clone(), agent_id.clone()))
         {
             return Err(OwnerError::BadRequest(
                 "assigned agent does not exist in organization",
@@ -369,8 +453,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if let Some(ref assign) = mutation.assign_agent {
             ticket.assigned_agent_id = assign.clone();
         }
+        let prev_stage = ticket.workflow.stage();
+        let next_stage = next_workflow.stage();
         ticket.workflow = next_workflow;
         ticket.updated_at = Utc::now();
+        if prev_stage != TicketStage::Blocked || next_stage != TicketStage::Blocked {
+            guard
+                .ticket_rejection_holds
+                .remove(&(org_id.clone(), ticket_id.clone()));
+        }
         Ok(true)
     }
 
@@ -528,8 +619,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let mut cards: Vec<DecisionCard> = guard
             .decision_cards
             .values()
-            .filter(|c| c.org_id() == org_id && c.resolution().is_none())
-            .cloned()
+            .filter(|rec| rec.card.org_id() == org_id && rec.card.resolution().is_none())
+            .map(|rec| rec.card.clone())
             .collect();
         cards.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(cards)
@@ -628,5 +719,700 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .project_policies
             .get(&(org_id.clone(), project_id.clone()))
             .cloned())
+    }
+
+    async fn list_teams_for_org(&self, org_id: &OrgId) -> Result<Vec<Team>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut teams: Vec<Team> = guard
+            .teams
+            .values()
+            .filter(|t| t.org_id() == org_id)
+            .cloned()
+            .collect();
+        teams.sort_by(|a, b| a.id().cmp(b.id()));
+        Ok(teams)
+    }
+
+    async fn list_agent_metadata_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<AgentId, AgentMetadata>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = HashMap::new();
+        for ((a_org, agent_id), meta) in &guard.agent_metadata {
+            if a_org == org_id {
+                out.insert(agent_id.clone(), meta.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn mutate_agent_config(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        mutation: &AgentConfigMutation,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), agent_id.clone());
+        let Some(existing) = guard.agents.get(&key).cloned() else {
+            return Ok(false);
+        };
+
+        let next_runtime = mutation.runtime_kind.unwrap_or_else(|| existing.runtime());
+        let next_host = match &mutation.host_id {
+            Some(opt) => opt.clone(),
+            None => existing.host_id().cloned(),
+        };
+        let host_changes = next_host.as_ref() != existing.host_id();
+        let runtime_changes = next_runtime != existing.runtime();
+        if host_changes || runtime_changes {
+            let has_active = guard.executions.values().any(|run| {
+                run.record.org_id() == org_id
+                    && run.record.agent_id() == agent_id
+                    && run.record.outcome().holds_ownership_lock()
+            });
+            if has_active {
+                return Err(OwnerError::Conflict(
+                    "cannot change runtime or host binding while agent holds an active execution",
+                ));
+            }
+        }
+
+        let next_status = mutation.status.unwrap_or_else(|| existing.status());
+
+        let mut rebuilt = match next_host {
+            Some(host) => Agent::new_with_host(
+                existing.id().clone(),
+                existing.org_id().clone(),
+                existing.team_id().clone(),
+                existing.name(),
+                existing.role(),
+                next_runtime,
+                host,
+            ),
+            None => Agent::new(
+                existing.id().clone(),
+                existing.org_id().clone(),
+                existing.team_id().clone(),
+                existing.name(),
+                existing.role(),
+                next_runtime,
+            ),
+        }
+        .map_err(|_| OwnerError::Internal)?
+        .with_credentials(existing.credential_grants().iter().cloned())
+        .with_permissions(existing.execution_permissions().iter().copied())
+        .with_status(next_status);
+
+        if let Some(manager_id) = existing.reports_to() {
+            rebuilt = rebuilt
+                .with_manager(manager_id.clone())
+                .map_err(|_| OwnerError::Internal)?;
+        }
+
+        guard.agents.insert(key.clone(), rebuilt);
+        let meta = guard.agent_metadata.entry(key).or_default();
+        if let Some(ref model_opt) = mutation.model {
+            meta.model = model_opt.clone();
+        }
+        if let Some(ref profile_opt) = mutation.profile {
+            meta.profile = profile_opt.clone();
+        }
+        meta.updated_at = Some(Utc::now());
+        Ok(true)
+    }
+
+    async fn list_decision_cards_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut cards: Vec<DecisionCardRecord> = guard
+            .decision_cards
+            .values()
+            .filter(|rec| rec.card.org_id() == org_id)
+            .cloned()
+            .collect();
+        cards.sort_by(|a, b| {
+            (a.created_at, a.card.id().as_str()).cmp(&(b.created_at, b.card.id().as_str()))
+        });
+        Ok(cards)
+    }
+
+    async fn get_decision_card_record(
+        &self,
+        org_id: &OrgId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<DecisionCardRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .decision_cards
+            .get(&(org_id.clone(), card_id.clone()))
+            .cloned())
+    }
+
+    async fn create_decision_card_with_metadata(
+        &self,
+        card: &DecisionCard,
+        inbox_metadata: &Value,
+    ) -> Result<(), OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (card.org_id().clone(), card.id().clone());
+        if guard.decision_cards.contains_key(&key) {
+            return Err(OwnerError::Conflict(
+                "decision card identifier already exists",
+            ));
+        }
+        let now = Utc::now();
+        guard.decision_cards.insert(
+            key,
+            DecisionCardRecord {
+                card: card.clone(),
+                inbox_metadata: inbox_metadata.clone(),
+                created_at: now,
+                resolved_at: card.resolution().map(|_| now),
+            },
+        );
+        Ok(())
+    }
+
+    async fn resolve_decision_card_atomic(
+        &self,
+        org_id: &OrgId,
+        card_id: &DecisionCardId,
+        input: &ResolveDecisionCardInput,
+    ) -> Result<ResolveDecisionCardOutcome, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), card_id.clone());
+        let Some(existing) = guard.decision_cards.get(&key).cloned() else {
+            return Err(OwnerError::NotFound("decision card not found"));
+        };
+
+        let now = Utc::now();
+        let plan =
+            resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input, now)?;
+
+        let (updated_card, updated_meta, answer_text, should_unblock, hold_reconciliation) =
+            match plan {
+                DecisionCardResolutionPlan::FollowUpPending {
+                    card,
+                    inbox_metadata,
+                } => {
+                    let next_record = DecisionCardRecord {
+                        card,
+                        inbox_metadata,
+                        created_at: existing.created_at,
+                        resolved_at: None,
+                    };
+                    guard.decision_cards.insert(key, next_record.clone());
+                    return Ok(ResolveDecisionCardOutcome {
+                        record: next_record,
+                        answered_questions: 0,
+                        ticket_unblocked: false,
+                    });
+                }
+                DecisionCardResolutionPlan::Resolved {
+                    card,
+                    inbox_metadata,
+                    answer_text,
+                    should_unblock,
+                    hold_reconciliation,
+                } => (
+                    card,
+                    inbox_metadata,
+                    answer_text,
+                    should_unblock,
+                    hold_reconciliation,
+                ),
+            };
+
+        // Reconcile linked unknown-outcome hold execution run atomically before committing card.
+        if let Some(ref target) = hold_reconciliation {
+            let target_outcome = ExecutionOutcome::from(target.terminal_outcome);
+            if let Some(ref exec_id) = target.execution_id {
+                let run_key = (org_id.clone(), exec_id.clone());
+                let Some(run) = guard.executions.get_mut(&run_key) else {
+                    return Err(OwnerError::Conflict(
+                        "linked unknown-outcome hold execution not found",
+                    ));
+                };
+                if run.record.outcome() == ExecutionOutcome::UnknownHold {
+                    let reconciled = ExecutionRecord::from_persisted(
+                        run.record.execution_id().clone(),
+                        run.record.org_id().clone(),
+                        run.record.goal_id().clone(),
+                        run.record.ticket_id().clone(),
+                        run.record.ancestor_ticket_ids().to_vec(),
+                        run.record.agent_id().clone(),
+                        run.record.host_id().cloned(),
+                        target_outcome,
+                        run.record.stop_requested(),
+                        run.record.hold_reason().map(str::to_string),
+                        Some(target.note.clone()),
+                    )
+                    .map_err(|_| OwnerError::Internal)?;
+                    run.record = reconciled;
+                    run.finished_at = Some(now);
+                    run.updated_at = now;
+                } else if run.record.outcome() != target_outcome {
+                    return Err(OwnerError::Conflict(
+                        "linked execution is not in unknown_hold and cannot be reconciled",
+                    ));
+                }
+            } else if let Some(ticket_id) = updated_card.ticket_id() {
+                for run in guard.executions.values_mut() {
+                    if run.record.org_id() == org_id
+                        && run.record.ticket_id() == ticket_id
+                        && run.record.outcome() == ExecutionOutcome::UnknownHold
+                        && let Ok(reconciled) = ExecutionRecord::from_persisted(
+                            run.record.execution_id().clone(),
+                            run.record.org_id().clone(),
+                            run.record.goal_id().clone(),
+                            run.record.ticket_id().clone(),
+                            run.record.ancestor_ticket_ids().to_vec(),
+                            run.record.agent_id().clone(),
+                            run.record.host_id().cloned(),
+                            target_outcome,
+                            run.record.stop_requested(),
+                            run.record.hold_reason().map(str::to_string),
+                            Some(target.note.clone()),
+                        )
+                    {
+                        run.record = reconciled;
+                        run.finished_at = Some(now);
+                        run.updated_at = now;
+                    }
+                }
+            }
+        }
+
+        let next_record = DecisionCardRecord {
+            card: updated_card.clone(),
+            inbox_metadata: updated_meta,
+            created_at: existing.created_at,
+            resolved_at: Some(now),
+        };
+        guard.decision_cards.insert(key, next_record.clone());
+
+        // Atomically answer linked pending questions (mirroring Postgres self-answer guard).
+        let mut answered_questions = 0u64;
+        for q in guard.pending_questions.values_mut() {
+            if &q.org_id == org_id
+                && q.decision_card_id.as_ref() == Some(card_id)
+                && q.status == PendingQuestionStatus::Pending
+                && q.asked_by
+                    .as_ref()
+                    .is_none_or(|a| !a.as_str().eq_ignore_ascii_case(&input.operator_id))
+            {
+                q.status = PendingQuestionStatus::Answered;
+                q.answer = Some(answer_text.clone());
+                q.answered_by = Some(input.operator_id.clone());
+                q.answered_at = Some(now);
+                q.updated_at = now;
+                answered_questions += 1;
+            }
+        }
+
+        // Atomically unblock linked blocked ticket when owner accepted or selected an alternative
+        // and no other pending questions or unresolved decision cards remain on the ticket.
+        let mut ticket_unblocked = false;
+        if let Some(ticket_id) = updated_card.ticket_id() {
+            let has_other_pending_q = guard.pending_questions.values().any(|q| {
+                &q.org_id == org_id
+                    && q.ticket_id.as_ref() == Some(ticket_id)
+                    && q.status == PendingQuestionStatus::Pending
+            });
+            let has_other_pending_cards = guard.decision_cards.values().any(|rec| {
+                rec.card.org_id() == org_id
+                    && rec.card.ticket_id() == Some(ticket_id)
+                    && rec.card.is_pending()
+            });
+            let ticket_key = (org_id.clone(), ticket_id.clone());
+            let has_rejection_hold = guard.ticket_rejection_holds.contains(&ticket_key);
+            let mut set_rejection_hold = false;
+            let mut clear_rejection_hold = false;
+            if let Some(ticket) = guard.tickets.get_mut(&ticket_key) {
+                if should_unblock
+                    && !has_other_pending_q
+                    && !has_other_pending_cards
+                    && !has_rejection_hold
+                    && ticket.workflow.stage() == TicketStage::Blocked
+                    && ticket.workflow.unblock().is_ok()
+                {
+                    ticket_unblocked = true;
+                    clear_rejection_hold = true;
+                } else if ticket.workflow.stage() != TicketStage::Blocked {
+                    clear_rejection_hold = true;
+                } else if !should_unblock {
+                    set_rejection_hold = true;
+                }
+                ticket.updated_at = now;
+            }
+            if clear_rejection_hold {
+                guard.ticket_rejection_holds.remove(&ticket_key);
+            } else if set_rejection_hold {
+                guard.ticket_rejection_holds.insert(ticket_key);
+            }
+        }
+
+        Ok(ResolveDecisionCardOutcome {
+            record: next_record,
+            answered_questions,
+            ticket_unblocked,
+        })
+    }
+
+    async fn list_artifacts_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ArtifactReference>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<ArtifactReference> = guard
+            .artifacts
+            .values()
+            .filter(|a| &a.org_id == org_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(out)
+    }
+
+    async fn list_goal_scopes_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<GoalId, GoalScope>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = HashMap::new();
+        for ((g_org, goal_id), scope) in &guard.goal_scopes {
+            if g_org == org_id {
+                out.insert(goal_id.clone(), scope.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_goal_guardrails_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<GoalId, GoalGuardrails>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = HashMap::new();
+        for ((g_org, goal_id), g) in &guard.goal_guardrails {
+            if g_org == org_id {
+                out.insert(goal_id.clone(), *g);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn create_goal_with_scope(
+        &self,
+        goal: &GoalRecord,
+        scope: Option<&GoalScope>,
+        guardrails: Option<GoalGuardrails>,
+    ) -> Result<(), OwnerError> {
+        let mut guard = self.inner.write().await;
+        let policy = guard
+            .project_policies
+            .get(&(goal.org_id.clone(), goal.project_id.clone()))
+            .cloned()
+            .ok_or(OwnerError::NotFound("project not found in organization"))?;
+
+        if let Some(goal_scope) = scope {
+            goal_scope
+                .validate_against_project(&policy)
+                .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
+        }
+        if let Some(g) = guardrails
+            && (g.max_active_secs() > policy.goal_guardrails.max_active_secs()
+                || g.max_attempts() > policy.goal_guardrails.max_attempts()
+                || g.max_review_rounds() > policy.goal_guardrails.max_review_rounds())
+        {
+            return Err(OwnerError::BadRequest(
+                "goal guardrails cannot exceed the parent project's guardrail ceilings",
+            ));
+        }
+
+        let key = (goal.org_id.clone(), goal.id.clone());
+        if guard.goals.contains_key(&key) {
+            return Err(OwnerError::Conflict("goal identifier already exists"));
+        }
+        guard.goals.insert(key.clone(), goal.clone());
+        if let Some(goal_scope) = scope {
+            guard.goal_scopes.insert(key.clone(), goal_scope.clone());
+        }
+        if let Some(g) = guardrails {
+            guard.goal_guardrails.insert(key, g);
+        }
+        Ok(())
+    }
+
+    async fn set_goal_stop(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+        control: &StopControl,
+    ) -> Result<u64, OwnerError> {
+        if control.scope() != StopScope::Goal {
+            return Err(OwnerError::BadRequest("expected goal stop scope"));
+        }
+        let mut guard = self.inner.write().await;
+        if !guard.goals.contains_key(&(org_id.clone(), goal_id.clone())) {
+            return Err(OwnerError::NotFound("goal not found"));
+        }
+        guard
+            .goal_stops
+            .insert((org_id.clone(), goal_id.clone()), control.clone());
+
+        let now = Utc::now();
+        let mut affected = 0u64;
+        for run in guard.executions.values_mut() {
+            if run.record.org_id() == org_id
+                && run.record.goal_id() == goal_id
+                && run.record.outcome().holds_ownership_lock()
+            {
+                let next_outcome = if run.record.outcome() == ExecutionOutcome::Running {
+                    ExecutionOutcome::Cancelling
+                } else {
+                    run.record.outcome()
+                };
+                run.record = ExecutionRecord::from_persisted(
+                    run.record.execution_id().clone(),
+                    run.record.org_id().clone(),
+                    run.record.goal_id().clone(),
+                    run.record.ticket_id().clone(),
+                    run.record.ancestor_ticket_ids().to_vec(),
+                    run.record.agent_id().clone(),
+                    run.record.host_id().cloned(),
+                    next_outcome,
+                    Some(StopScope::Goal),
+                    run.record.hold_reason().map(str::to_string),
+                    run.record.reconciliation_note().map(str::to_string),
+                )
+                .map_err(|_| OwnerError::Internal)?;
+                run.updated_at = now;
+                affected += 1;
+            }
+        }
+        Ok(affected)
+    }
+
+    async fn list_routines_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<RoutineRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<RoutineRecord> = guard
+            .routines
+            .values()
+            .filter(|r| &r.org_id == org_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(out)
+    }
+
+    async fn get_routine(
+        &self,
+        org_id: &OrgId,
+        routine_id: &str,
+    ) -> Result<Option<RoutineRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .routines
+            .get(&(org_id.clone(), routine_id.to_string()))
+            .cloned())
+    }
+
+    async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard
+            .project_policies
+            .contains_key(&(routine.org_id.clone(), routine.project_id.clone()))
+        {
+            return Err(OwnerError::NotFound("project not found in organization"));
+        }
+        if let Some(ref goal_id) = routine.goal_id {
+            let goal = guard
+                .goals
+                .get(&(routine.org_id.clone(), goal_id.clone()))
+                .ok_or(OwnerError::NotFound("goal not found in organization"))?;
+            if goal.project_id != routine.project_id {
+                return Err(OwnerError::BadRequest(
+                    "goal does not belong to the specified project",
+                ));
+            }
+            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+                return Err(OwnerError::Conflict(
+                    "cannot attach routine to a completed or cancelled goal",
+                ));
+            }
+        }
+        if let Some(ref agent_id) = routine.assigned_agent_id
+            && !guard
+                .agents
+                .contains_key(&(routine.org_id.clone(), agent_id.clone()))
+        {
+            return Err(OwnerError::BadRequest(
+                "assigned agent does not exist in organization",
+            ));
+        }
+        let key = (routine.org_id.clone(), routine.id.clone());
+        if guard.routines.contains_key(&key) {
+            return Err(OwnerError::Conflict("routine identifier already exists"));
+        }
+        guard.routines.insert(key, routine.clone());
+        Ok(())
+    }
+
+    async fn mutate_routine(
+        &self,
+        org_id: &OrgId,
+        routine_id: &str,
+        mutation: &RoutineMutation,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), routine_id.to_string());
+        let Some(existing_project_id) = guard.routines.get(&key).map(|r| r.project_id.clone())
+        else {
+            return Ok(false);
+        };
+
+        if let Some(Some(ref goal_id)) = mutation.goal_id {
+            let goal = guard
+                .goals
+                .get(&(org_id.clone(), goal_id.clone()))
+                .ok_or(OwnerError::NotFound("goal not found in organization"))?;
+            if goal.project_id != existing_project_id {
+                return Err(OwnerError::BadRequest(
+                    "goal does not belong to the routine's project",
+                ));
+            }
+            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+                return Err(OwnerError::Conflict(
+                    "cannot attach routine to a completed or cancelled goal",
+                ));
+            }
+        }
+        if let Some(Some(ref agent_id)) = mutation.assigned_agent_id
+            && !guard
+                .agents
+                .contains_key(&(org_id.clone(), agent_id.clone()))
+        {
+            return Err(OwnerError::BadRequest(
+                "assigned agent does not exist in organization",
+            ));
+        }
+
+        let routine = guard.routines.get_mut(&key).ok_or(OwnerError::Internal)?;
+        if let Some(ref name) = mutation.name {
+            routine.name = name.clone();
+        }
+        if let Some(ref cron) = mutation.schedule_cron {
+            routine.schedule_cron = cron.clone();
+        }
+        if let Some(ref prompt) = mutation.prompt_template {
+            routine.prompt_template = prompt.clone();
+        }
+        if let Some(enabled) = mutation.enabled {
+            routine.enabled = enabled;
+        }
+        if let Some(ref goal_opt) = mutation.goal_id {
+            routine.goal_id = goal_opt.clone();
+        }
+        if let Some(ref agent_opt) = mutation.assigned_agent_id {
+            routine.assigned_agent_id = agent_opt.clone();
+        }
+        routine.updated_at = Utc::now();
+        Ok(true)
+    }
+
+    async fn list_project_auto_merge_repos(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<ProjectId, Vec<String>>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = HashMap::new();
+        for ((p_org, project_id), repos) in &guard.project_auto_merge {
+            if p_org == org_id {
+                out.insert(project_id.clone(), repos.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn mutate_project_policy(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+        mutation: &ProjectPolicyMutation,
+    ) -> Result<Option<(ProjectPolicy, Vec<String>)>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), project_id.clone());
+        let Some(existing) = guard.project_policies.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let existing_auto_merge = guard
+            .project_auto_merge
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+
+        let (updated_policy, next_auto_merge) =
+            merge_locked_project_policy(existing, existing_auto_merge, mutation)?;
+
+        // Verify existing child goal scopes still narrow the updated project policy.
+        for ((g_org, _), goal_scope) in &guard.goal_scopes {
+            if g_org == org_id && goal_scope.project_id() == project_id {
+                goal_scope
+                    .validate_against_project(&updated_policy)
+                    .map_err(|_| {
+                        OwnerError::Conflict(
+                            "project policy update would invalidate an existing child goal scope",
+                        )
+                    })?;
+            }
+        }
+
+        guard
+            .project_policies
+            .insert(key.clone(), updated_policy.clone());
+        guard
+            .project_auto_merge
+            .insert(key, next_auto_merge.clone());
+        Ok(Some((updated_policy, next_auto_merge)))
+    }
+
+    async fn list_linear_mappings_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<LinearTeamStatusMapping>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = Vec::new();
+        for ((m_org, _), list) in &guard.linear_mappings {
+            if m_org == org_id {
+                out.extend(list.iter().cloned());
+            }
+        }
+        out.sort_by(|a, b| {
+            (a.team_id.as_str(), a.stage.as_str()).cmp(&(b.team_id.as_str(), b.stage.as_str()))
+        });
+        Ok(out)
+    }
+
+    async fn replace_linear_mappings_for_team(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        mappings: &[LinearTeamStatusMapping],
+    ) -> Result<(), OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), team_id.clone());
+        if !guard.teams.contains_key(&key) {
+            return Err(OwnerError::NotFound("team not found in organization"));
+        }
+        guard.linear_mappings.insert(key, mappings.to_vec());
+        Ok(())
     }
 }
