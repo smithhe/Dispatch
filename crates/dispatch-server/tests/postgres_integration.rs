@@ -4311,6 +4311,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
         Some(json!({
             "runtime_kind": "antigravity",
+            "host_id": "pg-worker-hold",
             "availability": "paused",
             "model": "pg-model-v1",
             "profile": "reviewer"
@@ -4467,15 +4468,24 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         .await
         .unwrap();
 
-    // Non-host agent edit succeeds even while agent holds an active execution lock with same host.
+    // Non-host agent edit succeeds even while agent holds an active execution lock with same host,
+    // while an actual host_id change still returns 409 Conflict.
     let (status, pg_busy_patch) = send(
         Method::PATCH,
         format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
-        Some(json!({ "model": "codex-pg-busy-ok" })),
+        Some(json!({ "host_id": "pg-worker-hold", "model": "codex-pg-busy-ok" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(pg_busy_patch["model"], "codex-pg-busy-ok");
+
+    let (status, _) = send(
+        Method::PATCH,
+        format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
+        Some(json!({ "host_id": "pg-worker-other" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 
     // `ask_question` keeps the hold card pending.
     let (status, pg_asked) = send(
