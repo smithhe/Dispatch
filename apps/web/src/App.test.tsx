@@ -934,9 +934,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     const goals = screen.getByRole("region", { name: "Active Goals" });
     expect(within(goals).getByText("Ship Kanban Workspace")).toBeInTheDocument();
-    expect(within(goals).getByText("1h 30m / 4h")).toBeInTheDocument();
-    expect(within(goals).getByText("5 / 15")).toBeInTheDocument();
-    expect(within(goals).getByText("1 / 3")).toBeInTheDocument();
+    expect(within(goals).getByText("0/2")).toBeInTheDocument();
+    expect(within(goals).getByText("1 blocked")).toBeInTheDocument();
 
     // AI drawer renders cleanly formatted fractional guardrail minutes (90s -> 1m 30s)
     // and resizer has aria-controls & aria-valuetext
@@ -1975,43 +1974,73 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
   });
 
-  it("reads serverMeta.goal_guardrails dynamically on DashboardView", async () => {
+  it("consolidates overlapping linked attention items into single actionable rows on DashboardView", async () => {
+    const user = userEvent.setup();
     const { client } = createMockClient();
-    vi.mocked(client.getMeta).mockResolvedValueOnce({
-      service: "dispatch-server",
-      version: "0.1.0",
-      stages: [
-        "backlog",
-        "ready",
-        "in_progress",
-        "blocked",
-        "in_review",
-        "done",
-      ],
-      runtimes: ["codex", "cursor_cloud", "antigravity"],
-      oidc_configured: true,
-      object_store_backend: "s3",
-      log_retention_days: 30,
-      execution_guardrails: {
-        stall_timeout_secs: 600,
-        soft_checkpoint_secs: 2700,
-        hard_ceiling_secs: 5400,
-      },
-      goal_guardrails: {
-        max_active_secs: 7200,
-        max_attempts: 9,
-        max_review_rounds: 2,
+    const baseDashboard = await client.getDashboard();
+    vi.mocked(client.getDashboard).mockResolvedValueOnce({
+      ...baseDashboard,
+      attention: {
+        ...baseDashboard.attention,
+        total_attention_count: 3,
+        blocked_tickets: 1,
+        pending_decisions: 1,
+        pending_questions: 1,
+        items: [
+          {
+            id: "blocked:tkt_auth",
+            kind: "blocked_ticket",
+            severity: "high",
+            title: "Enable OIDC redirects",
+            summary:
+              "Awaiting owner decision — Owner: owner · Next: Answer in Inbox",
+            project_id: "proj_core",
+            goal_id: "goal_1",
+            ticket_id: "tkt_auth",
+          },
+          {
+            id: "decision:card_oidc",
+            kind: "pending_decision",
+            severity: "high",
+            title: "Confirm OIDC callback policy",
+            summary: "Pending owner decision card in Inbox.",
+            project_id: "proj_core",
+            goal_id: "goal_1",
+            ticket_id: "tkt_auth",
+            decision_card_id: "card_oidc",
+          },
+          {
+            id: "question:q_oidc",
+            kind: "pending_question",
+            severity: "medium",
+            title: "Allow preview wildcard origins?",
+            summary: "Clarification requested by agent_agy",
+            project_id: "proj_core",
+            goal_id: "goal_1",
+            ticket_id: "tkt_auth",
+            decision_card_id: "card_oidc",
+          },
+        ],
       },
     });
     const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
 
     render(<App apiClient={client} history={history} />);
 
+    const attention = await screen.findByRole("region", {
+      name: "Attention Required",
+    });
+    const rows = within(attention).getAllByRole("listitem");
+    expect(rows).toHaveLength(1);
+    const firstRow = rows[0]!;
     expect(
-      await screen.findByText(
-        "Default ceiling: 2h / 9 attempts / 2 review rounds",
-      ),
+      within(firstRow).getByText("Confirm OIDC callback policy"),
     ).toBeInTheDocument();
+    expect(within(firstRow).getByText("Blocks ticket")).toBeInTheDocument();
+
+    // Clicking a decision-backed attention row routes straight to Inbox
+    await user.click(firstRow);
+    expect(history.location.pathname).toBe("/inbox");
   });
 
   it("enforces Round-1 UI safeguards: explicit hold outcome, Roster hidden-field omission, Routine project switch & errors, and dirty-state preservation", async () => {
