@@ -191,23 +191,22 @@ impl OwnerService {
                     "terminal_outcome is required to reconcile an unknown-outcome hold",
                 ));
             };
-            let runs = self
-                .backend
-                .list_active_execution_runs_for_org(&org_id)
-                .await?;
-            // Only invoke the supervisor when the execution is still active in `UnknownHold`.
-            // If it is already terminal (e.g., after a prior partial retry or background
-            // auto-reconciliation) or in another state, fall through to
-            // `resolve_decision_card_atomic` so it can atomically verify the stored outcome
-            // against `terminal_outcome` (making retries idempotent) or return 409 on mismatch.
-            if let Some(run) = runs.iter().find(|r| {
-                r.record.execution_id() == exec_id
-                    && r.record.outcome() == dispatch_core::ExecutionOutcome::UnknownHold
-            }) {
+            // Query the supervisor's live in-memory state directly (rather than durable active
+            // rows) so both self-healing paths in `reconcile_unknown_hold_manually` remain
+            // reachable: (1) durable storage still at Running/Cancelling after a transient
+            // hold-write failure while the supervisor holds UnknownHold, and (2) durable storage
+            // already terminal while the supervisor still holds stale live locks/adapter slots.
+            // When the supervisor holds no live UnknownHold for `(org_id, exec_id)`, fall through
+            // to `resolve_decision_card_atomic` so already-terminal retries remain idempotent and
+            // mismatched outcomes return 409 Conflict.
+            if let Some(sup_record) = supervisor.execution_record(exec_id).await
+                && sup_record.org_id() == &org_id
+                && sup_record.outcome() == dispatch_core::ExecutionOutcome::UnknownHold
+            {
                 let agents = self.backend.list_agents_for_org(&org_id).await?;
                 let runtime = agents
                     .iter()
-                    .find(|a| a.id() == run.record.agent_id())
+                    .find(|a| a.id() == sup_record.agent_id())
                     .map(|a| a.runtime())
                     .ok_or(OwnerError::Conflict(
                         "agent for linked unknown-outcome hold execution was not found",

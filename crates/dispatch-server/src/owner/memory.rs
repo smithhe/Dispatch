@@ -453,10 +453,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if let Some(ref assign) = mutation.assign_agent {
             ticket.assigned_agent_id = assign.clone();
         }
+        let prev_stage = ticket.workflow.stage();
         let next_stage = next_workflow.stage();
         ticket.workflow = next_workflow;
         ticket.updated_at = Utc::now();
-        if next_stage != TicketStage::Blocked {
+        if prev_stage != TicketStage::Blocked || next_stage != TicketStage::Blocked {
             guard
                 .ticket_rejection_holds
                 .remove(&(org_id.clone(), ticket_id.clone()));
@@ -1038,7 +1039,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 {
                     ticket_unblocked = true;
                     clear_rejection_hold = true;
-                } else if !should_unblock && ticket.workflow.stage() == TicketStage::Blocked {
+                } else if ticket.workflow.stage() != TicketStage::Blocked {
+                    clear_rejection_hold = true;
+                } else if !should_unblock {
                     set_rejection_hold = true;
                 }
                 ticket.updated_at = now;

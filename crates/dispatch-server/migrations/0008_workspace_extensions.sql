@@ -29,4 +29,6 @@ ALTER TABLE goals
     );
 
 ALTER TABLE tickets
-    ADD COLUMN decision_rejection_hold BOOLEAN NOT NULL DEFAULT FALSE;
+    ADD COLUMN decision_rejection_hold BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD CONSTRAINT tickets_decision_rejection_hold_requires_blocked
+        CHECK (stage = 'blocked' OR NOT decision_rejection_hold);

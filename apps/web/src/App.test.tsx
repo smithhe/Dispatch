@@ -2189,6 +2189,39 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
     ).toBeChecked();
+
+    // Edits made while a Save Policy PATCH is in flight must not be overwritten on resolution.
+    let resolveInFlightPolicy!: (updated: OwnerProjectDetail) => void;
+    const savedBase = (await client.listProjects()).projects[0]!;
+    vi.mocked(client.updateProjectPolicy).mockImplementationOnce(
+      () =>
+        new Promise<OwnerProjectDetail>((resolve) => {
+          resolveInFlightPolicy = resolve;
+        }),
+    );
+    await user.click(screen.getByRole("button", { name: "Save Policy" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Save Policy" })).toBeDisabled();
+    });
+    // Uncheck auto-merge while the earlier save (with auto-merge checked) is still in flight.
+    await user.click(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    );
+    expect(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    ).not.toBeChecked();
+    resolveInFlightPolicy({
+      ...savedBase,
+      auto_merge_repositories: ["acme/dispatch"],
+    });
+    expect(
+      await screen.findByText(
+        "Saved previous policy — unsaved edits remain.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    ).not.toBeChecked();
     projRender.unmount();
 
     const settingsHistory = createMemoryHistory({

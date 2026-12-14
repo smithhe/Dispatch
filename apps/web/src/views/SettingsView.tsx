@@ -43,8 +43,14 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
     buildDraftFromTeam(team),
   );
   const isDirtyRef = useRef(false);
+  const editVersionRef = useRef(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+
+  function markDirty() {
+    isDirtyRef.current = true;
+    editVersionRef.current += 1;
+  }
 
   useEffect(() => {
     if (!isDirtyRef.current) {
@@ -53,11 +59,11 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   }, [team]);
 
   const updateMutation = useMutation({
-    mutationFn: (mappings: LinearStageMappingEntry[]) =>
-      api.updateLinearMappings(team.team_id, { mappings }),
-    onSuccess: (updated) => {
-      isDirtyRef.current = false;
-      setDraft(buildDraftFromTeam(updated));
+    mutationFn: (payload: {
+      submittedVersion: number;
+      mappings: LinearStageMappingEntry[];
+    }) => api.updateLinearMappings(team.team_id, { mappings: payload.mappings }),
+    onSuccess: (updated, variables) => {
       queryClient.setQueryData<OwnerSettingsResponse>(["settings"], (prev) =>
         prev
           ? {
@@ -69,7 +75,15 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
           : prev,
       );
       setSaveError(null);
-      setSaveSuccess(`Saved Linear status mappings for ${team.team_name}.`);
+      if (editVersionRef.current === variables.submittedVersion) {
+        isDirtyRef.current = false;
+        setDraft(buildDraftFromTeam(updated));
+        setSaveSuccess(`Saved Linear status mappings for ${team.team_name}.`);
+      } else {
+        setSaveSuccess(
+          `Saved previous mappings for ${team.team_name} — unsaved edits remain.`,
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
     },
     onError: (err) => {
@@ -107,7 +121,10 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
         linear_state_type: type,
       });
     }
-    updateMutation.mutate(entries);
+    updateMutation.mutate({
+      submittedVersion: editVersionRef.current,
+      mappings: entries,
+    });
   }
 
   return (
@@ -156,7 +173,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               placeholder="state-uuid"
               value={draft[col.id].linear_state_id}
               onChange={(e) => {
-                isDirtyRef.current = true;
+                markDirty();
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: { ...prev[col.id], linear_state_id: e.target.value },
@@ -169,7 +186,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               placeholder={col.label}
               value={draft[col.id].linear_state_name}
               onChange={(e) => {
-                isDirtyRef.current = true;
+                markDirty();
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: {
@@ -185,7 +202,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               placeholder="started / unstarted / completed"
               value={draft[col.id].linear_state_type}
               onChange={(e) => {
-                isDirtyRef.current = true;
+                markDirty();
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: {

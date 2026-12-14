@@ -4626,6 +4626,64 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(pg_blk_after["ticket"]["stage"], "blocked");
 
+    // Leaving `blocked` via non-owner WorkRepository (used by Linear sync) MUST clear
+    // `tickets.decision_rejection_hold` so a fresh block cycle can auto-unblock cleanly.
+    repos
+        .work()
+        .update_ticket_workflow(
+            &org_id,
+            &blk_tkt_id,
+            &TicketWorkflow::new_with_kind(TicketStage::Ready, TicketKind::Code).unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .work()
+        .update_ticket_workflow(
+            &org_id,
+            &blk_tkt_id,
+            &TicketWorkflow::new_blocked_with_kind(
+                dispatch_core::BlockerState {
+                    reason: "Fresh block cycle".into(),
+                    owner: "owner".into(),
+                    next_action: "Confirm".into(),
+                    prior_stage: TicketStage::Ready,
+                },
+                TicketKind::Code,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pg_card_c = DecisionCardId::new("card_pg_r3_c").unwrap();
+    repos
+        .decisions()
+        .create_decision_card(
+            &DecisionCard::new(
+                pg_card_c.clone(),
+                org_id.clone(),
+                project_id.clone(),
+                "PG Fresh Cycle Clarification",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Proceed now?".into(),
+                    options: vec!["Proceed".into()],
+                },
+            )
+            .unwrap()
+            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, pg_fresh_acc) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{pg_card_c}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_fresh_acc["ticket_unblocked"], true);
+
     let (status, stopped_goal) = send(
         Method::POST,
         format!("/api/v1/goals/{new_goal_id}/stop?org_id={org_id}"),
