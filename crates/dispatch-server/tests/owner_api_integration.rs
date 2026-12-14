@@ -2937,8 +2937,8 @@ async fn product_review_audit_hardening_checks() {
 
     // 4. Cross-org AI grounding isolation for goal_id, project_id, and decision_card_id, plus
     //    automatic redaction of ServerConfig secrets (database_url / object_store secrets).
-    let org_b_proj = ProjectId::new("proj_org_b").unwrap();
-    let org_b_goal = GoalId::new("goal_org_b").unwrap();
+    let org_b_proj = ProjectId::new("proj_beta").unwrap();
+    let org_b_goal = GoalId::new("goal_beta_1").unwrap();
     let org_b_card = DecisionCardId::new("card_org_b_secret").unwrap();
     h.backend
         .seed_decision_card(
@@ -2993,11 +2993,12 @@ async fn product_review_audit_hardening_checks() {
             "Org B decision card must not leak into Org A context"
         );
         assert!(
-            !req.workspace_context.contains("proj_org_b"),
+            !req.workspace_context.contains("proj_beta"),
             "Org B project must not leak into Org A context"
         );
         assert!(
-            !req.workspace_context.contains("goal_org_b"),
+            !req.workspace_context.contains("goal_beta_1")
+                && !req.workspace_context.contains("Beta Private Goal"),
             "Org B goal must not leak into Org A context"
         );
         Ok(WorkspaceAiPromptResponse {
@@ -3010,15 +3011,15 @@ async fn product_review_audit_hardening_checks() {
     }));
 
     // 5. ExecutionSupervisor propagation for stop_ticket, stop_goal, pre-lock hold validation, and
-    //    ticket-scoped (execution_id: None) unknown-outcome hold reconciliation.
+    //    live unknown-outcome hold reconciliation (`execution_id: Some(...)`).
     let runtime_store = Arc::new(InMemoryExecutionRuntimeStore::new());
     let sup_exec_ticket = ExecutionId::new("exec_sup_tkt_stop").unwrap();
     let sup_exec_goal = ExecutionId::new("exec_sup_goal_stop").unwrap();
     let sup_exec_hold_ticket_scoped = ExecutionId::new("exec_sup_hold_tkt_scoped").unwrap();
 
     // Seed an active run for ticket_code (stopped via stop_ticket), an active run on a fresh
-    // ticket in goal_a (stopped via stop_goal), and an UnknownHold run reconciled via a
-    // ticket-scoped (execution_id: None) EscalationHoldResolution card.
+    // ticket in goal_a (stopped via stop_goal), and an UnknownHold run reconciled via an
+    // execution-scoped (`execution_id: Some(...)`) EscalationHoldResolution card.
     let goal_stop_ticket = TicketId::new("tkt_goal_stop_target").unwrap();
     h.backend
         .seed_ticket(TicketRecord {

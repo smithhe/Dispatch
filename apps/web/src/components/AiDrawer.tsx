@@ -297,6 +297,7 @@ export function AiDrawer({
                 className="btn btn-sm btn-ghost"
                 onClick={() => {
                   chatSessionRef.current += 1;
+                  chatMutation.reset();
                   setMessages([]);
                   setChatError(null);
                 }}

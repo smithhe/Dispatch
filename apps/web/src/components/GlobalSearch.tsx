@@ -128,6 +128,7 @@ export function GlobalSearch() {
           className="search-popover"
           role="region"
           aria-label="Search results"
+          onMouseDown={(event) => event.preventDefault()}
         >
           {searchQuery.isLoading ? (
             <div className="search-empty">Searching workspace...</div>
