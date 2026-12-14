@@ -4540,18 +4540,26 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             "project_id": project_id.as_str(),
             "goal_id": goal_id.as_str(),
             "title": "PG Multi-Card Blocked Ticket",
-            "stage": "blocked",
-            "blocker": {
-                "reason": "Awaiting two cards",
-                "owner": "owner",
-                "next_action": "Resolve both",
-                "prior_stage": "ready"
-            }
+            "stage": "ready"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let blk_tkt_id = TicketId::new(blk_tkt["id"].as_str().unwrap()).unwrap();
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/tickets/{blk_tkt_id}/stage?org_id={org_id}"),
+        Some(json!({
+            "target_stage": "blocked",
+            "blocker": {
+                "reason": "Awaiting two cards",
+                "owner": "owner",
+                "next_action": "Resolve both"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let pg_card_a = DecisionCardId::new("card_pg_r2_a").unwrap();
     let pg_card_b = DecisionCardId::new("card_pg_r2_b").unwrap();
     repos
