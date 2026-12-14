@@ -33,7 +33,10 @@ use utoipa::ToSchema;
 
 use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
-use crate::owner::{InMemoryOwnerBackend, OwnerBackend, OwnerService, PostgresOwnerBackend};
+use crate::owner::{
+    InMemoryOwnerBackend, OwnerBackend, OwnerService, PostgresOwnerBackend, WorkspaceAiHarness,
+    WorkspaceAiService,
+};
 use crate::storage::{ArtifactStore, Redactor};
 use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
 use crate::writing::{AcpWritingHarness, WritingPipeline, WritingPipelineConfig};
@@ -46,6 +49,7 @@ pub struct AppState {
     pub worker: WorkerService,
     pub owner: OwnerService,
     pub writing_pipeline: Option<Arc<WritingPipeline>>,
+    pub ai_chat: WorkspaceAiService,
 }
 
 /// Builds an optional shared [`WritingPipeline`] from environment key/value pairs using fail-open
@@ -132,6 +136,7 @@ impl AppState {
             worker = worker.with_writing_pipeline(Arc::clone(pipeline));
         }
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
+        let ai_chat = WorkspaceAiService::from_env();
         Self {
             config,
             auth,
@@ -139,6 +144,7 @@ impl AppState {
             worker,
             owner,
             writing_pipeline,
+            ai_chat,
         }
     }
 
@@ -150,6 +156,7 @@ impl AppState {
             worker = worker.with_writing_pipeline(Arc::clone(pipeline));
         }
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
+        let ai_chat = WorkspaceAiService::from_env();
         Self {
             config,
             auth,
@@ -157,6 +164,7 @@ impl AppState {
             worker,
             owner,
             writing_pipeline,
+            ai_chat,
         }
     }
 
@@ -185,6 +193,7 @@ impl AppState {
             Arc::new(PostgresOwnerBackend::new(repos.clone())),
             Arc::clone(&config),
         );
+        let ai_chat = WorkspaceAiService::from_env();
         Self {
             config,
             auth,
@@ -192,6 +201,7 @@ impl AppState {
             worker,
             owner,
             writing_pipeline,
+            ai_chat,
         }
     }
 
@@ -232,6 +242,22 @@ impl AppState {
     pub fn with_writing_pipeline(mut self, pipeline: Arc<WritingPipeline>) -> Self {
         self.worker = self.worker.with_writing_pipeline(Arc::clone(&pipeline));
         self.writing_pipeline = Some(pipeline);
+        self
+    }
+
+    /// Replaces the workspace AI chat harness backing `POST /api/v1/ai/chat`.
+    pub fn with_ai_harness(mut self, harness: Arc<dyn WorkspaceAiHarness>) -> Self {
+        self.ai_chat = WorkspaceAiService::new(
+            harness,
+            crate::owner::ai::DEFAULT_AI_CHAT_MAX_CONCURRENT,
+            crate::owner::ai::DEFAULT_AI_CHAT_TIMEOUT,
+        );
+        self
+    }
+
+    /// Replaces the full [`WorkspaceAiService`] backing `POST /api/v1/ai/chat`.
+    pub fn with_ai_service(mut self, service: WorkspaceAiService) -> Self {
+        self.ai_chat = service;
         self
     }
 }
@@ -341,6 +367,59 @@ define_api_routes!(
         "/api/v1/saved-views/{view_id}",
         owner::handlers::delete_saved_view
     ),
+    (get, "/api/v1/inbox", owner::handlers::list_inbox),
+    (
+        post,
+        "/api/v1/inbox/{card_id}/resolve",
+        owner::handlers::resolve_inbox_card
+    ),
+    (
+        get,
+        "/api/v1/agents",
+        owner::handlers::list_agents_and_teams
+    ),
+    (
+        patch,
+        "/api/v1/agents/{agent_id}",
+        owner::handlers::update_agent_config
+    ),
+    (
+        post,
+        "/api/v1/agents/{agent_id}/tokens/rotate",
+        owner::handlers::rotate_agent_token
+    ),
+    (
+        post,
+        "/api/v1/agents/roster-requests",
+        owner::handlers::create_roster_request
+    ),
+    (get, "/api/v1/goals", owner::handlers::list_goals),
+    (post, "/api/v1/goals", owner::handlers::create_goal),
+    (
+        post,
+        "/api/v1/goals/{goal_id}/stop",
+        owner::handlers::stop_goal
+    ),
+    (get, "/api/v1/routines", owner::handlers::list_routines),
+    (post, "/api/v1/routines", owner::handlers::create_routine),
+    (
+        patch,
+        "/api/v1/routines/{routine_id}",
+        owner::handlers::update_routine
+    ),
+    (get, "/api/v1/projects", owner::handlers::list_projects),
+    (
+        patch,
+        "/api/v1/projects/{project_id}/policy",
+        owner::handlers::update_project_policy
+    ),
+    (get, "/api/v1/settings", owner::handlers::get_settings),
+    (
+        patch,
+        "/api/v1/settings/linear-mappings/{team_id}",
+        owner::handlers::update_linear_mappings
+    ),
+    (post, "/api/v1/ai/chat", owner::handlers::workspace_ai_chat),
     (get, "/api/v1/worker/me", auth::handlers::worker_me),
     (
         get,

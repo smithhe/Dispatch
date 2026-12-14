@@ -21,6 +21,9 @@ export function GlobalSearch() {
     return () => window.clearTimeout(timer);
   }, [query]);
 
+  const openRef = useRef(open);
+  openRef.current = open;
+
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const hasModal = Boolean(
@@ -34,23 +37,21 @@ export function GlobalSearch() {
         inputRef.current?.focus();
         inputRef.current?.select();
         setOpen(true);
-      } else if (event.key === "Escape" && open) {
+      } else if (
+        event.key === "Escape" &&
+        (openRef.current || document.activeElement === inputRef.current)
+      ) {
         if (hasModal || event.defaultPrevented) {
           return;
         }
-        if (
-          debouncedQuery.length > 0 ||
-          document.activeElement === inputRef.current
-        ) {
-          event.preventDefault();
-        }
+        event.preventDefault();
         setOpen(false);
         inputRef.current?.blur();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, debouncedQuery]);
+  }, []);
 
   useEffect(() => {
     function onPointerDown(event: MouseEvent) {

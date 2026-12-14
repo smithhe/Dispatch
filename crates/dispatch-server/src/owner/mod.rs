@@ -3,12 +3,14 @@
 //! Covers Dashboard summaries, Kanban board ticket CRUD & stage transitions, stop controls,
 //! global workspace search, and persisted saved board views.
 
+pub mod ai;
 pub mod backend;
 pub mod handlers;
 pub mod memory;
 pub mod postgres;
 pub mod service;
 pub mod types;
+pub mod workspace_ops;
 
 use axum::Json;
 use axum::http::header::{CACHE_CONTROL, PRAGMA};
@@ -18,6 +20,11 @@ use thiserror::Error;
 
 use crate::auth::ErrorResponse;
 
+pub use ai::{
+    AcpWorkspaceAiHarness, MockWorkspaceAiHarness, UnconfiguredWorkspaceAiHarness,
+    WorkspaceAiHarness, WorkspaceAiHarnessError, WorkspaceAiPromptRequest,
+    WorkspaceAiPromptResponse, WorkspaceAiService,
+};
 pub use backend::OwnerBackend;
 pub use memory::InMemoryOwnerBackend;
 pub use postgres::PostgresOwnerBackend;

@@ -44,6 +44,103 @@ export type WorkspaceSearchResponse =
   components["schemas"]["WorkspaceSearchResponse"];
 export type OwnerMeResponse = components["schemas"]["OwnerMeResponse"];
 
+export type ActionType = components["schemas"]["ActionType"];
+export type EnvironmentTier = components["schemas"]["EnvironmentTier"];
+export type TargetEnvironment = components["schemas"]["TargetEnvironment"];
+export type TerminalOutcome = components["schemas"]["TerminalOutcome"];
+
+export type InboxStatusFilter = components["schemas"]["InboxStatusFilter"];
+export type InboxCardStatus = components["schemas"]["InboxCardStatus"];
+export type OwnerDecisionCardKind =
+  components["schemas"]["OwnerDecisionCardKind"];
+export type InboxResolutionAction =
+  components["schemas"]["InboxResolutionAction"];
+export type InboxEvidenceItem = components["schemas"]["InboxEvidenceItem"];
+export type InboxResolutionSummary =
+  components["schemas"]["InboxResolutionSummary"];
+export type InboxCardItem = components["schemas"]["InboxCardItem"];
+export type InboxListResponse = components["schemas"]["InboxListResponse"];
+export type ResolveInboxCardRequest =
+  components["schemas"]["ResolveInboxCardRequest"];
+export type ResolveInboxCardResponse =
+  components["schemas"]["ResolveInboxCardResponse"];
+
+export type OwnerAgentStatus = components["schemas"]["OwnerAgentStatus"];
+export type AgentWorkerTokenMetadata =
+  components["schemas"]["AgentWorkerTokenMetadata"];
+export type OwnerTeamItem = components["schemas"]["OwnerTeamItem"];
+export type OwnerAgentDetail = components["schemas"]["OwnerAgentDetail"];
+export type AgentsTeamsResponse = components["schemas"]["AgentsTeamsResponse"];
+export type UpdateAgentConfigRequest =
+  components["schemas"]["UpdateAgentConfigRequest"];
+export type RotateAgentTokenRequest =
+  components["schemas"]["RotateAgentTokenRequest"];
+export type RotateAgentTokenResponse =
+  components["schemas"]["RotateAgentTokenResponse"];
+export type RosterChangeAction = components["schemas"]["RosterChangeAction"];
+export type CreateRosterRequest = components["schemas"]["CreateRosterRequest"];
+export type CreateRosterRequestResponse =
+  components["schemas"]["CreateRosterRequestResponse"];
+
+export type OwnerGoalStatus = components["schemas"]["OwnerGoalStatus"];
+export type PolicyScopeSummary = components["schemas"]["PolicyScopeSummary"];
+export type OwnerGoalDetail = components["schemas"]["OwnerGoalDetail"];
+export type GoalListResponse = components["schemas"]["GoalListResponse"];
+export type CreateGoalRequest = components["schemas"]["CreateGoalRequest"];
+export type StopGoalRequest = components["schemas"]["StopGoalRequest"];
+export type StopGoalResponse = components["schemas"]["StopGoalResponse"];
+export type OwnerRoutineItem = components["schemas"]["OwnerRoutineItem"];
+export type RoutineListResponse = components["schemas"]["RoutineListResponse"];
+export type CreateRoutineRequest =
+  components["schemas"]["CreateRoutineRequest"];
+export type UpdateRoutineRequest =
+  components["schemas"]["UpdateRoutineRequest"];
+
+export type OwnerProjectDetail = components["schemas"]["OwnerProjectDetail"];
+export type ProjectListResponse = components["schemas"]["ProjectListResponse"];
+export type UpdateProjectPolicyRequest =
+  components["schemas"]["UpdateProjectPolicyRequest"];
+export type LinearStageMappingEntry =
+  components["schemas"]["LinearStageMappingEntry"];
+export type TeamLinearMappingsItem =
+  components["schemas"]["TeamLinearMappingsItem"];
+export type OwnerSettingsResponse =
+  components["schemas"]["OwnerSettingsResponse"];
+export type UpdateLinearMappingsRequest =
+  components["schemas"]["UpdateLinearMappingsRequest"];
+
+export type AiChatRole = components["schemas"]["AiChatRole"];
+export type WorkspaceAiHistoryTurn =
+  components["schemas"]["WorkspaceAiHistoryTurn"];
+export type WorkspaceAiContextHint =
+  components["schemas"]["WorkspaceAiContextHint"];
+export type WorkspaceAiChatRequest =
+  components["schemas"]["WorkspaceAiChatRequest"];
+export type WorkspaceAiChatStatus =
+  components["schemas"]["WorkspaceAiChatStatus"];
+export type WorkspaceAiChatResponse =
+  components["schemas"]["WorkspaceAiChatResponse"];
+
+export const ALL_ACTION_TYPES: readonly ActionType[] = [
+  "read_repo",
+  "create_branch",
+  "push_code",
+  "open_pull_request",
+  "comment_pull_request",
+  "merge_pull_request",
+  "run_tests",
+  "deploy_staging",
+  "deploy_production",
+  "modify_infrastructure",
+  "manage_tickets",
+];
+
+export const ALL_RUNTIMES: readonly RuntimeKind[] = [
+  "antigravity",
+  "codex",
+  "cursor_cloud",
+];
+
 /**
  * Forward-compatible string union preserving autocomplete for known OpenAPI enum
  * variants while allowing additive values from newer servers without breaking older clients.

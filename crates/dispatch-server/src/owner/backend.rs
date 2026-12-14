@@ -1,18 +1,24 @@
 //! Persistence boundary and shared atomic workflow-transition planner for owner workspace endpoints.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, BlockerState, DecisionCard, GoalId, OrgId, Organization, ProjectId,
-    ProjectPolicy, ReviewGate, StopControl, TicketId, TicketKind, TicketStage, TicketWorkflow,
-    WorkflowError,
+    Agent, AgentId, AgentStatus, BlockerState, DecisionCard, DecisionCardId, DecisionCardKind,
+    DecisionError, GoalId, GoalScope, HostId, OrgId, Organization, ProjectId, ProjectPolicy,
+    ReviewGate, RuntimeKind, StopControl, Team, TeamId, TerminalOutcome, TicketId, TicketKind,
+    TicketStage, TicketWorkflow, WorkflowError,
 };
+use serde_json::{Value, json};
 
 use crate::db::{
-    ExecutionRunRecord, GoalRecord, PendingQuestionRecord, PersistedStopControls, SavedViewRecord,
-    TicketRecord,
+    ArtifactReference, ExecutionRunRecord, GoalRecord, LinearTeamStatusMapping,
+    PendingQuestionRecord, PersistedStopControls, RoutineRecord, SavedViewRecord, TicketRecord,
 };
 
 use super::OwnerError;
+use super::types::InboxResolutionAction;
 
 /// Validated blocker fields passed into atomic ticket mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,4 +440,457 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         project_id: &ProjectId,
     ) -> Result<Option<ProjectPolicy>, OwnerError>;
+
+    async fn list_teams_for_org(&self, org_id: &OrgId) -> Result<Vec<Team>, OwnerError>;
+
+    async fn list_agent_metadata_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<AgentId, AgentMetadata>, OwnerError>;
+
+    async fn mutate_agent_config(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        mutation: &AgentConfigMutation,
+    ) -> Result<bool, OwnerError>;
+
+    async fn list_decision_cards_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError>;
+
+    async fn get_decision_card_record(
+        &self,
+        org_id: &OrgId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<DecisionCardRecord>, OwnerError>;
+
+    async fn create_decision_card_with_metadata(
+        &self,
+        card: &DecisionCard,
+        inbox_metadata: &Value,
+    ) -> Result<(), OwnerError>;
+
+    async fn resolve_decision_card_atomic(
+        &self,
+        org_id: &OrgId,
+        card_id: &DecisionCardId,
+        input: &ResolveDecisionCardInput,
+    ) -> Result<ResolveDecisionCardOutcome, OwnerError>;
+
+    async fn list_artifacts_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ArtifactReference>, OwnerError>;
+
+    async fn list_goal_scopes_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<GoalId, GoalScope>, OwnerError>;
+
+    async fn create_goal_with_scope(
+        &self,
+        goal: &GoalRecord,
+        scope: Option<&GoalScope>,
+    ) -> Result<(), OwnerError>;
+
+    async fn set_goal_stop(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+        control: &StopControl,
+    ) -> Result<u64, OwnerError>;
+
+    async fn list_routines_for_org(&self, org_id: &OrgId)
+    -> Result<Vec<RoutineRecord>, OwnerError>;
+
+    async fn get_routine(
+        &self,
+        org_id: &OrgId,
+        routine_id: &str,
+    ) -> Result<Option<RoutineRecord>, OwnerError>;
+
+    async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), OwnerError>;
+
+    async fn mutate_routine(
+        &self,
+        org_id: &OrgId,
+        routine_id: &str,
+        mutation: &RoutineMutation,
+    ) -> Result<bool, OwnerError>;
+
+    async fn list_project_auto_merge_repos(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<ProjectId, Vec<String>>, OwnerError>;
+
+    async fn update_project_policy(
+        &self,
+        policy: &ProjectPolicy,
+        auto_merge_repos: &[String],
+    ) -> Result<(), OwnerError>;
+
+    async fn list_linear_mappings_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<LinearTeamStatusMapping>, OwnerError>;
+
+    async fn replace_linear_mappings_for_team(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        mappings: &[LinearTeamStatusMapping],
+    ) -> Result<(), OwnerError>;
+}
+
+/// Optional runtime metadata persisted alongside an agent row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentMetadata {
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Atomic agent runtime/configuration update evaluated under row/table lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentConfigMutation {
+    pub runtime_kind: Option<RuntimeKind>,
+    /// `None` leaves `host_id` unchanged; `Some(None)` clears; `Some(Some(id))` sets.
+    pub host_id: Option<Option<HostId>>,
+    pub status: Option<AgentStatus>,
+    /// `None` leaves `model` unchanged; `Some(None)` clears; `Some(Some(m))` sets.
+    pub model: Option<Option<String>>,
+    /// `None` leaves `profile` unchanged; `Some(None)` clears; `Some(Some(p))` sets.
+    pub profile: Option<Option<String>>,
+}
+
+/// Decision card paired with its persisted structured inbox metadata and timestamps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionCardRecord {
+    pub card: DecisionCard,
+    pub inbox_metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Validated owner resolution input passed to atomic decision-card resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveDecisionCardInput {
+    pub action: InboxResolutionAction,
+    pub selected_option: Option<String>,
+    pub note: Option<String>,
+    pub terminal_outcome: Option<TerminalOutcome>,
+    pub operator_id: String,
+}
+
+/// Result returned by [`OwnerBackend::resolve_decision_card_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveDecisionCardOutcome {
+    pub record: DecisionCardRecord,
+    pub answered_questions: u64,
+    pub ticket_unblocked: bool,
+}
+
+/// Atomic routine update evaluated under row/table lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutineMutation {
+    pub name: Option<String>,
+    pub schedule_cron: Option<String>,
+    pub prompt_template: Option<String>,
+    pub enabled: Option<bool>,
+    pub goal_id: Option<Option<GoalId>>,
+    pub assigned_agent_id: Option<Option<AgentId>>,
+}
+
+/// Extracted available decision options from a [`DecisionCard`] and its `inbox_metadata`.
+pub fn extract_card_options(card: &DecisionCard, inbox_metadata: &Value) -> Vec<String> {
+    if let DecisionCardKind::ClarificationQuestion { options, .. } = card.kind()
+        && !options.is_empty()
+    {
+        return options.clone();
+    }
+    if let Some(arr) = inbox_metadata.get("options").and_then(Value::as_array) {
+        let parsed: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
+/// Applies `input` to a locked pending [`DecisionCard`], validating options/notes and returning
+/// `(updated_card, updated_inbox_metadata, answer_text_for_linked_questions, should_unblock_ticket)`.
+pub fn resolve_locked_decision_card(
+    card: &DecisionCard,
+    inbox_metadata: &Value,
+    input: &ResolveDecisionCardInput,
+) -> Result<(DecisionCard, Value, String, bool), OwnerError> {
+    if !card.is_pending() {
+        return Err(OwnerError::Conflict("decision card is already resolved"));
+    }
+
+    let mut next_card = card.clone();
+    let available_options = extract_card_options(card, inbox_metadata);
+    let note_trimmed = input
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (answer_text, chosen_option, should_unblock) = match input.action {
+        InboxResolutionAction::Accept => {
+            let note = note_trimmed.clone();
+            match card.kind() {
+                DecisionCardKind::ClarificationQuestion { options, .. } => {
+                    let answer = note
+                        .clone()
+                        .or_else(|| options.first().cloned())
+                        .unwrap_or_else(|| "Accepted recommendation".to_string());
+                    next_card
+                        .answer_clarification(answer.clone(), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                    (answer, options.first().cloned(), true)
+                }
+                DecisionCardKind::PlanActionApproval { .. } => {
+                    next_card
+                        .approve_plan_action(note.clone(), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                    (
+                        note.unwrap_or_else(|| "Approved by owner".to_string()),
+                        None,
+                        true,
+                    )
+                }
+                DecisionCardKind::InfraExactPlanApproval { plan_sha256, .. } => {
+                    next_card
+                        .approve_infra_exact_plan(
+                            plan_sha256.clone(),
+                            note.clone(),
+                            &input.operator_id,
+                        )
+                        .map_err(map_decision_err)?;
+                    (
+                        note.unwrap_or_else(|| "Exact infrastructure plan approved".to_string()),
+                        None,
+                        true,
+                    )
+                }
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold,
+                    ..
+                } => {
+                    let resolution_note = note.unwrap_or_else(|| {
+                        if *is_unknown_outcome_hold {
+                            "Reconciled hold as completed".to_string()
+                        } else {
+                            "Escalation accepted by owner".to_string()
+                        }
+                    });
+                    if *is_unknown_outcome_hold {
+                        next_card
+                            .reconcile_unknown_hold(
+                                input.terminal_outcome.unwrap_or(TerminalOutcome::Completed),
+                                resolution_note.clone(),
+                                &input.operator_id,
+                            )
+                            .map_err(map_decision_err)?;
+                    } else {
+                        next_card
+                            .resolve_escalation(resolution_note.clone(), &input.operator_id)
+                            .map_err(map_decision_err)?;
+                    }
+                    (resolution_note, None, true)
+                }
+            }
+        }
+        InboxResolutionAction::ChooseAlternative => {
+            let Some(raw_option) = input
+                .selected_option
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(OwnerError::BadRequest(
+                    "selected_option is required when choosing an alternative",
+                ));
+            };
+            if available_options.is_empty() {
+                return Err(OwnerError::BadRequest(
+                    "this decision card does not define selectable alternative options",
+                ));
+            }
+            let matched = available_options
+                .iter()
+                .find(|opt| opt.as_str() == raw_option)
+                .cloned()
+                .ok_or(OwnerError::BadRequest(
+                    "selected_option must match one of the decision card's options",
+                ))?;
+            let summary = match &note_trimmed {
+                Some(n) => format!("{matched} — {n}"),
+                None => matched.clone(),
+            };
+            match card.kind() {
+                DecisionCardKind::ClarificationQuestion { .. } => {
+                    next_card
+                        .answer_clarification(summary.clone(), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                }
+                DecisionCardKind::PlanActionApproval { .. } => {
+                    next_card
+                        .approve_plan_action(Some(summary.clone()), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                }
+                DecisionCardKind::InfraExactPlanApproval { .. } => {
+                    next_card
+                        .reject(
+                            format!("Alternative selected: {summary}"),
+                            &input.operator_id,
+                        )
+                        .map_err(map_decision_err)?;
+                }
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold,
+                    ..
+                } => {
+                    if *is_unknown_outcome_hold {
+                        next_card
+                            .reconcile_unknown_hold(
+                                input.terminal_outcome.unwrap_or(TerminalOutcome::Cancelled),
+                                summary.clone(),
+                                &input.operator_id,
+                            )
+                            .map_err(map_decision_err)?;
+                    } else {
+                        next_card
+                            .resolve_escalation(summary.clone(), &input.operator_id)
+                            .map_err(map_decision_err)?;
+                    }
+                }
+            }
+            (summary, Some(matched), true)
+        }
+        InboxResolutionAction::RequestChanges => {
+            let Some(note) = note_trimmed.clone() else {
+                return Err(OwnerError::BadRequest(
+                    "note is required when requesting changes",
+                ));
+            };
+            let formatted = format!("Changes requested: {note}");
+            match card.kind() {
+                DecisionCardKind::ClarificationQuestion { .. } => {
+                    next_card
+                        .answer_clarification(formatted.clone(), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                }
+                DecisionCardKind::PlanActionApproval { .. }
+                | DecisionCardKind::InfraExactPlanApproval { .. } => {
+                    next_card
+                        .reject(formatted.clone(), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                }
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold,
+                    ..
+                } => {
+                    if *is_unknown_outcome_hold {
+                        next_card
+                            .reconcile_unknown_hold(
+                                input.terminal_outcome.unwrap_or(TerminalOutcome::Failed),
+                                formatted.clone(),
+                                &input.operator_id,
+                            )
+                            .map_err(map_decision_err)?;
+                    } else {
+                        next_card
+                            .reject(formatted.clone(), &input.operator_id)
+                            .map_err(map_decision_err)?;
+                    }
+                }
+            }
+            (formatted, None, false)
+        }
+        InboxResolutionAction::AskQuestion => {
+            let Some(note) = note_trimmed.clone() else {
+                return Err(OwnerError::BadRequest(
+                    "note is required when asking a follow-up question",
+                ));
+            };
+            let formatted = format!("Follow-up question: {note}");
+            match card.kind() {
+                DecisionCardKind::ClarificationQuestion { .. } => {
+                    next_card
+                        .answer_clarification(formatted.clone(), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                }
+                DecisionCardKind::PlanActionApproval { .. }
+                | DecisionCardKind::InfraExactPlanApproval { .. } => {
+                    next_card
+                        .reject(formatted.clone(), &input.operator_id)
+                        .map_err(map_decision_err)?;
+                }
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold,
+                    ..
+                } => {
+                    if *is_unknown_outcome_hold {
+                        next_card
+                            .reconcile_unknown_hold(
+                                input.terminal_outcome.unwrap_or(TerminalOutcome::Cancelled),
+                                formatted.clone(),
+                                &input.operator_id,
+                            )
+                            .map_err(map_decision_err)?;
+                    } else {
+                        next_card
+                            .resolve_escalation(formatted.clone(), &input.operator_id)
+                            .map_err(map_decision_err)?;
+                    }
+                }
+            }
+            (formatted, None, false)
+        }
+    };
+
+    let mut next_meta = inbox_metadata.as_object().cloned().unwrap_or_default();
+    next_meta.insert("resolution_action".to_string(), json!(input.action));
+    if let Some(ref opt) = chosen_option {
+        next_meta.insert("resolution_selected_option".to_string(), json!(opt));
+    }
+    if let Some(ref note) = note_trimmed {
+        next_meta.insert("resolution_note".to_string(), json!(note));
+    }
+
+    Ok((
+        next_card,
+        Value::Object(next_meta),
+        answer_text,
+        should_unblock,
+    ))
+}
+
+fn map_decision_err(err: DecisionError) -> OwnerError {
+    match err {
+        DecisionError::AlreadyResolved(_) => {
+            OwnerError::Conflict("decision card is already resolved")
+        }
+        DecisionError::SelfResolutionForbidden { .. } => {
+            OwnerError::Conflict("requester cannot self-resolve decision card")
+        }
+        DecisionError::EmptyField { .. }
+        | DecisionError::InvalidOperatorId
+        | DecisionError::IncompatibleResolution
+        | DecisionError::PlanShaMismatch { .. } => {
+            OwnerError::BadRequest("invalid decision card resolution payload")
+        }
+        _ => OwnerError::Conflict("decision card resolution rejected"),
+    }
 }

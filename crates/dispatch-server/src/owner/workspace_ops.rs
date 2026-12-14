@@ -1,0 +1,2310 @@
+//! Extended owner workspace business logic: Decision Inbox, Agents & Teams,
+//! Goals & Routines, Projects & Settings, and grounded Workspace AI Chat.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use chrono::Utc;
+use dispatch_core::{
+    ActionType, AgentId, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
+    DecisionResolution, GoalId, GoalScope, GoalUsage, OperatorId, OrgId, PolicyScope, ProjectId,
+    ProjectPolicy, RepoIdentifier, RuntimeKind, StopControl, StopScope, TeamId, TicketStage,
+};
+use serde_json::{Value, json};
+
+use crate::auth::{AuthError, AuthService, OwnerPrincipal};
+use crate::db::{
+    ArtifactReference, GoalRecord, GoalStatus, LinearTeamStatusMapping, RoutineRecord, TicketRecord,
+};
+use crate::storage::Redactor;
+use crate::writing::WritingPipeline;
+
+use super::OwnerError;
+use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
+use super::backend::{
+    AgentConfigMutation, DecisionCardRecord, ResolveDecisionCardInput, RoutineMutation,
+    extract_card_options,
+};
+use super::service::{
+    OwnerService, generate_random_hex_id, parse_optional_goal_id, parse_optional_project_id,
+    validate_non_empty_bounded,
+};
+use super::types::{
+    ActiveExecutionSummary, AgentPresenceState, AgentWorkerTokenMetadata, AgentsTeamsResponse,
+    AiChatRole, CreateGoalRequest, CreateRosterRequest, CreateRosterRequestResponse,
+    CreateRoutineRequest, GoalListQuery, GoalListResponse, GuardrailDefaultsSummary, InboxCardItem,
+    InboxCardStatus, InboxEvidenceItem, InboxListQuery, InboxListResponse, InboxResolutionAction,
+    InboxResolutionSummary, InboxStatusFilter, LinearStageMappingEntry, OidcSettingsSummary,
+    OwnerAgentDetail, OwnerDecisionCardKind, OwnerGoalDetail, OwnerProjectDetail, OwnerRoutineItem,
+    OwnerSettingsResponse, OwnerTeamItem, PolicyScopeSummary, ProjectListResponse,
+    ResolveInboxCardRequest, ResolveInboxCardResponse, RosterChangeAction, RotateAgentTokenRequest,
+    RotateAgentTokenResponse, RoutineListResponse, StopGoalRequest, StopGoalResponse,
+    TeamLinearMappingsItem, UpdateAgentConfigRequest, UpdateLinearMappingsRequest,
+    UpdateProjectPolicyRequest, UpdateRoutineRequest, WorkspaceAiChatRequest,
+    WorkspaceAiChatResponse, WorkspaceAiChatStatus, WritingPipelineStatusSummary,
+};
+
+const MAX_SHORT_LABEL_LEN: usize = 128;
+const MAX_NOTE_LEN: usize = 4096;
+const MAX_TITLE_LEN: usize = 256;
+const MAX_DESCRIPTION_LEN: usize = 16_384;
+const MAX_CRON_LEN: usize = 120;
+const MAX_PROMPT_TEMPLATE_LEN: usize = 16_384;
+const MAX_STOP_REASON_LEN: usize = 512;
+const MAX_AI_MESSAGE_LEN: usize = 4096;
+const MAX_AI_HISTORY_TURNS: usize = 10;
+const MAX_AI_HISTORY_TURN_LEN: usize = 4096;
+const MAX_LINEAR_FIELD_LEN: usize = 128;
+const MAX_ROUTINE_ID_LEN: usize = 128;
+
+impl OwnerService {
+    // -----------------------------------------------------------------------
+    // 1. Decision Inbox (`/api/v1/inbox/*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/inbox`
+    pub async fn list_inbox(&self, query: InboxListQuery) -> Result<InboxListResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(query.org_id.as_deref()).await? else {
+            return Ok(InboxListResponse {
+                org_id: None,
+                cards: Vec::new(),
+                pending_count: 0,
+                resolved_count: 0,
+                total: 0,
+            });
+        };
+
+        let project_filter = parse_optional_project_id(query.project_id.as_deref())?;
+        let goal_filter = parse_optional_goal_id(query.goal_id.as_deref())?;
+        let status_filter = query.status.unwrap_or_default();
+
+        let records = self.backend.list_decision_cards_for_org(&org_id).await?;
+        let ctx = self.load_inbox_enrichment(&org_id).await?;
+
+        let mut pending_count = 0u64;
+        let mut resolved_count = 0u64;
+        let mut cards = Vec::new();
+
+        for rec in &records {
+            let is_pending = rec.card.is_pending();
+            if is_pending {
+                pending_count += 1;
+            } else {
+                resolved_count += 1;
+            }
+
+            let status_matches = match status_filter {
+                InboxStatusFilter::Pending => is_pending,
+                InboxStatusFilter::Resolved => !is_pending,
+                InboxStatusFilter::All => true,
+            };
+            if !status_matches {
+                continue;
+            }
+            if let Some(kind_filter) = query.kind
+                && map_card_kind(rec.card.kind()) != kind_filter
+            {
+                continue;
+            }
+            if let Some(ref project_id) = project_filter
+                && rec.card.project_id() != project_id
+            {
+                continue;
+            }
+            if let Some(ref goal_id) = goal_filter
+                && rec.card.goal_id() != Some(goal_id)
+            {
+                continue;
+            }
+
+            cards.push(ctx.format_card(rec));
+        }
+
+        // Pending cards oldest-first for FIFO triage; resolved cards newest-first.
+        cards.sort_by(|a, b| match (a.status, b.status) {
+            (InboxCardStatus::Pending, InboxCardStatus::Resolved) => std::cmp::Ordering::Less,
+            (InboxCardStatus::Resolved, InboxCardStatus::Pending) => std::cmp::Ordering::Greater,
+            (InboxCardStatus::Pending, InboxCardStatus::Pending) => {
+                (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str()))
+            }
+            (InboxCardStatus::Resolved, InboxCardStatus::Resolved) => b
+                .resolved_at
+                .cmp(&a.resolved_at)
+                .then_with(|| a.id.cmp(&b.id)),
+        });
+
+        let total = cards.len() as u64;
+        Ok(InboxListResponse {
+            org_id: Some(org_id),
+            cards,
+            pending_count,
+            resolved_count,
+            total,
+        })
+    }
+
+    /// `POST /api/v1/inbox/{card_id}/resolve`
+    pub async fn resolve_inbox_card(
+        &self,
+        owner: &OwnerPrincipal,
+        requested_org_id: Option<&str>,
+        card_id: &DecisionCardId,
+        req: ResolveInboxCardRequest,
+    ) -> Result<ResolveInboxCardResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("decision card not found"));
+        };
+
+        if let Some(ref note) = req.note
+            && note.len() > MAX_NOTE_LEN
+        {
+            return Err(OwnerError::BadRequest(
+                "resolution note exceeds maximum length",
+            ));
+        }
+        if let Some(ref opt) = req.selected_option
+            && opt.len() > MAX_NOTE_LEN
+        {
+            return Err(OwnerError::BadRequest(
+                "selected_option exceeds maximum length",
+            ));
+        }
+
+        let operator_id = derive_operator_id(owner);
+        let input = ResolveDecisionCardInput {
+            action: req.action,
+            selected_option: req.selected_option,
+            note: req.note,
+            terminal_outcome: req.terminal_outcome,
+            operator_id,
+        };
+
+        let outcome = self
+            .backend
+            .resolve_decision_card_atomic(&org_id, card_id, &input)
+            .await?;
+
+        let ctx = self.load_inbox_enrichment(&org_id).await?;
+        let card = ctx.format_card(&outcome.record);
+
+        Ok(ResolveInboxCardResponse {
+            card,
+            answered_questions: outcome.answered_questions,
+            ticket_unblocked: outcome.ticket_unblocked,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Agents & Teams (`/api/v1/agents*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/agents`
+    pub async fn list_agents_and_teams(
+        &self,
+        auth: &AuthService,
+        requested_org_id: Option<&str>,
+    ) -> Result<AgentsTeamsResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Ok(AgentsTeamsResponse {
+                org_id: None,
+                teams: Vec::new(),
+                agents: Vec::new(),
+            });
+        };
+
+        let teams_raw = self.backend.list_teams_for_org(&org_id).await?;
+        let agents_raw = self.backend.list_agents_for_org(&org_id).await?;
+        let meta_map = self.backend.list_agent_metadata_for_org(&org_id).await?;
+        let executions = self
+            .backend
+            .list_active_execution_runs_for_org(&org_id)
+            .await?;
+        let tickets = self.backend.list_tickets_for_org(&org_id).await?;
+
+        let team_name_by_id: HashMap<&TeamId, &str> =
+            teams_raw.iter().map(|t| (t.id(), t.name())).collect();
+        let ticket_title_by_id: HashMap<&dispatch_core::TicketId, &str> =
+            tickets.iter().map(|t| (&t.id, t.title.as_str())).collect();
+
+        let mut agent_count_by_team: HashMap<&TeamId, u64> = HashMap::new();
+        let mut direct_reports_by_manager: HashMap<&AgentId, Vec<AgentId>> = HashMap::new();
+        for agent in &agents_raw {
+            *agent_count_by_team.entry(agent.team_id()).or_default() += 1;
+            if let Some(manager_id) = agent.reports_to() {
+                direct_reports_by_manager
+                    .entry(manager_id)
+                    .or_default()
+                    .push(agent.id().clone());
+            }
+        }
+        for reports in direct_reports_by_manager.values_mut() {
+            reports.sort();
+        }
+
+        let mut active_run_by_agent: HashMap<&AgentId, &crate::db::ExecutionRunRecord> =
+            HashMap::new();
+        for run in &executions {
+            if run.record.outcome().holds_ownership_lock() {
+                active_run_by_agent
+                    .entry(run.record.agent_id())
+                    .or_insert(run);
+            }
+        }
+
+        let now = Utc::now();
+        let mut agents = Vec::with_capacity(agents_raw.len());
+        for agent in &agents_raw {
+            let active_run = active_run_by_agent.get(agent.id()).copied();
+            let presence = match (agent.status(), active_run) {
+                (_, Some(_)) => AgentPresenceState::Busy,
+                (AgentStatus::Active, None) => AgentPresenceState::Idle,
+                (AgentStatus::Paused | AgentStatus::Disabled, None) => AgentPresenceState::Offline,
+            };
+            let active_execution = active_run.map(|run| ActiveExecutionSummary {
+                execution_id: run.record.execution_id().clone(),
+                ticket_id: run.record.ticket_id().clone(),
+                ticket_title: ticket_title_by_id
+                    .get(run.record.ticket_id())
+                    .copied()
+                    .unwrap_or_else(|| run.record.ticket_id().as_str())
+                    .to_string(),
+                goal_id: run.record.goal_id().clone(),
+                agent_id: agent.id().clone(),
+                agent_name: agent.name().to_string(),
+                runtime: agent.runtime(),
+                outcome: run.record.outcome(),
+                stop_requested: run.record.stop_requested(),
+                hold_reason: run.record.hold_reason().map(str::to_string),
+                started_at: run.started_at,
+            });
+            let meta = meta_map.get(agent.id());
+            let last_heartbeat_at = active_run
+                .map(|r| r.updated_at)
+                .or_else(|| meta.and_then(|m| m.updated_at));
+
+            let token_records = auth
+                .list_worker_tokens_for_agent(&org_id, agent.id())
+                .await
+                .map_err(|_| OwnerError::Internal)?;
+            let tokens: Vec<AgentWorkerTokenMetadata> = token_records
+                .into_iter()
+                .map(|tok| {
+                    let active = tok.is_active_at(now);
+                    AgentWorkerTokenMetadata {
+                        token_id: tok.token_id,
+                        label: tok.label,
+                        created_at: tok.created_at,
+                        expires_at: tok.expires_at,
+                        revoked_at: tok.revoked_at,
+                        active,
+                    }
+                })
+                .collect();
+
+            agents.push(OwnerAgentDetail {
+                id: agent.id().clone(),
+                org_id: agent.org_id().clone(),
+                team_id: agent.team_id().clone(),
+                team_name: team_name_by_id
+                    .get(agent.team_id())
+                    .copied()
+                    .unwrap_or_else(|| agent.team_id().as_str())
+                    .to_string(),
+                name: agent.name().to_string(),
+                role: agent.role().to_string(),
+                runtime: agent.runtime(),
+                host_id: agent.host_id().cloned(),
+                reports_to: agent.reports_to().cloned(),
+                direct_report_ids: direct_reports_by_manager
+                    .get(agent.id())
+                    .cloned()
+                    .unwrap_or_default(),
+                status: agent.status().into(),
+                presence,
+                model: meta.and_then(|m| m.model.clone()),
+                profile: meta.and_then(|m| m.profile.clone()),
+                active_execution,
+                last_heartbeat_at,
+                credential_grants: agent.credential_grants().iter().cloned().collect(),
+                execution_permissions: agent.execution_permissions().iter().copied().collect(),
+                tokens,
+            });
+        }
+
+        let teams: Vec<OwnerTeamItem> = teams_raw
+            .iter()
+            .map(|t| OwnerTeamItem {
+                id: t.id().clone(),
+                org_id: t.org_id().clone(),
+                name: t.name().to_string(),
+                key: t.key().to_string(),
+                agent_count: agent_count_by_team.get(t.id()).copied().unwrap_or(0),
+            })
+            .collect();
+
+        Ok(AgentsTeamsResponse {
+            org_id: Some(org_id),
+            teams,
+            agents,
+        })
+    }
+
+    /// `PATCH /api/v1/agents/{agent_id}`
+    pub async fn update_agent_config(
+        &self,
+        auth: &AuthService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+        req: UpdateAgentConfigRequest,
+    ) -> Result<OwnerAgentDetail, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("agent not found"));
+        };
+
+        if req.clear_host_id && req.host_id.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both host_id and clear_host_id",
+            ));
+        }
+        if req.clear_model && req.model.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both model and clear_model",
+            ));
+        }
+        if req.clear_profile && req.profile.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both profile and clear_profile",
+            ));
+        }
+
+        let model_update = if req.clear_model {
+            Some(None)
+        } else if let Some(raw) = req.model {
+            let trimmed = validate_non_empty_bounded(
+                &raw,
+                MAX_SHORT_LABEL_LEN,
+                "model must not be empty",
+                "model exceeds maximum length",
+            )?;
+            if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(OwnerError::BadRequest(
+                    "model must not contain control characters",
+                ));
+            }
+            Some(Some(trimmed))
+        } else {
+            None
+        };
+
+        let profile_update = if req.clear_profile {
+            Some(None)
+        } else if let Some(raw) = req.profile {
+            let trimmed = validate_non_empty_bounded(
+                &raw,
+                MAX_SHORT_LABEL_LEN,
+                "profile must not be empty",
+                "profile exceeds maximum length",
+            )?;
+            if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(OwnerError::BadRequest(
+                    "profile must not contain control characters",
+                ));
+            }
+            Some(Some(trimmed))
+        } else {
+            None
+        };
+
+        let host_update = if req.clear_host_id {
+            Some(None)
+        } else {
+            req.host_id.map(Some)
+        };
+
+        let mutation = AgentConfigMutation {
+            runtime_kind: req.runtime_kind,
+            host_id: host_update,
+            status: req.availability.map(Into::into),
+            model: model_update,
+            profile: profile_update,
+        };
+
+        let updated = self
+            .backend
+            .mutate_agent_config(&org_id, agent_id, &mutation)
+            .await?;
+        if !updated {
+            return Err(OwnerError::NotFound("agent not found"));
+        }
+
+        let full = self
+            .list_agents_and_teams(auth, Some(org_id.as_str()))
+            .await?;
+        full.agents
+            .into_iter()
+            .find(|a| &a.id == agent_id)
+            .ok_or(OwnerError::NotFound("agent not found"))
+    }
+
+    /// `POST /api/v1/agents/{agent_id}/tokens/rotate`
+    pub async fn rotate_agent_token(
+        &self,
+        auth: &AuthService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+        req: RotateAgentTokenRequest,
+    ) -> Result<RotateAgentTokenResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("agent not found"));
+        };
+
+        let Some(_agent) = self.backend.get_agent(&org_id, agent_id).await? else {
+            return Err(OwnerError::NotFound("agent not found"));
+        };
+
+        let (revoked_count, issued) = auth
+            .rotate_worker_token_for_agent(
+                org_id.clone(),
+                agent_id.clone(),
+                req.label,
+                req.ttl_secs,
+            )
+            .await
+            .map_err(|err| match err {
+                AuthError::BadRequest => {
+                    OwnerError::BadRequest("invalid worker token rotation parameters")
+                }
+                _ => OwnerError::Internal,
+            })?;
+
+        Ok(RotateAgentTokenResponse {
+            org_id,
+            agent_id: agent_id.clone(),
+            revoked_count,
+            token_id: issued.record.token_id,
+            label: issued.record.label,
+            bearer_token: issued.bearer_token.expose().to_string(),
+            token_type: "Bearer".to_string(),
+            created_at: issued.record.created_at,
+            expires_at: issued.record.expires_at,
+        })
+    }
+
+    /// `POST /api/v1/agents/roster-requests`
+    pub async fn create_roster_request(
+        &self,
+        req: CreateRosterRequest,
+    ) -> Result<CreateRosterRequestResponse, OwnerError> {
+        let org_id = self.resolve_required_org(req.org_id.as_ref()).await?;
+
+        let justification = validate_non_empty_bounded(
+            &req.justification,
+            MAX_NOTE_LEN,
+            "justification must not be empty",
+            "justification exceeds maximum length",
+        )?;
+
+        let project_id =
+            match req.project_id {
+                Some(pid) => {
+                    if self
+                        .backend
+                        .get_project_policy(&org_id, &pid)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(OwnerError::NotFound("project not found in organization"));
+                    }
+                    pid
+                }
+                None => {
+                    let policies = self.backend.list_project_policies_for_org(&org_id).await?;
+                    policies.into_iter().next().map(|p| p.project_id).ok_or(
+                        OwnerError::NotFound(
+                            "no project configured in organization for decision card routing",
+                        ),
+                    )?
+                }
+            };
+
+        let target_agent = match req.target_agent_id {
+            Some(ref agent_id) => {
+                let agent = self.backend.get_agent(&org_id, agent_id).await?.ok_or(
+                    OwnerError::NotFound("target agent not found in organization"),
+                )?;
+                Some(agent)
+            }
+            None => None,
+        };
+
+        let target_team =
+            match req.target_team_id {
+                Some(ref team_id) => {
+                    let teams = self.backend.list_teams_for_org(&org_id).await?;
+                    let team = teams.into_iter().find(|t| t.id() == team_id).ok_or(
+                        OwnerError::NotFound("target team not found in organization"),
+                    )?;
+                    Some(team)
+                }
+                None => None,
+            };
+
+        let proposed_name = match req.proposed_name.as_deref() {
+            Some(raw) => Some(validate_non_empty_bounded(
+                raw,
+                MAX_SHORT_LABEL_LEN,
+                "proposed_name must not be empty",
+                "proposed_name exceeds maximum length",
+            )?),
+            None => None,
+        };
+        let proposed_role = match req.proposed_role.as_deref() {
+            Some(raw) => Some(validate_non_empty_bounded(
+                raw,
+                MAX_SHORT_LABEL_LEN,
+                "proposed_role must not be empty",
+                "proposed_role exceeds maximum length",
+            )?),
+            None => None,
+        };
+
+        let (title, summary, recommendation, impact, after_answer) = match req.action {
+            RosterChangeAction::Hire => {
+                let name = proposed_name.as_deref().ok_or(OwnerError::BadRequest(
+                    "proposed_name is required for a hire roster request",
+                ))?;
+                let role = proposed_role.as_deref().ok_or(OwnerError::BadRequest(
+                    "proposed_role is required for a hire roster request",
+                ))?;
+                let runtime_str = req
+                    .proposed_runtime
+                    .map(runtime_display_name)
+                    .unwrap_or("Codex");
+                let team_str = target_team
+                    .as_ref()
+                    .map(|t| t.name())
+                    .unwrap_or("default team");
+                (
+                    format!("Roster Request: Hire {name} ({role})"),
+                    format!(
+                        "Hire new agent `{name}` as `{role}` on {team_str} running {runtime_str}. Justification: {justification}"
+                    ),
+                    format!(
+                        "Approve onboarding `{name}` on {runtime_str} with explicit least-privilege credentials."
+                    ),
+                    format!(
+                        "Adds a persistent `{runtime_str}` agent slot to {team_str}; credentials remain isolated until granted."
+                    ),
+                    "Approving authorizes provisioning the new agent identity and worker token."
+                        .to_string(),
+                )
+            }
+            RosterChangeAction::Promote => {
+                let agent = target_agent.as_ref().ok_or(OwnerError::BadRequest(
+                    "target_agent_id is required for a promote roster request",
+                ))?;
+                let role = proposed_role.as_deref().ok_or(OwnerError::BadRequest(
+                    "proposed_role is required for a promote roster request",
+                ))?;
+                (
+                    format!("Roster Request: Promote {} to {role}", agent.name()),
+                    format!(
+                        "Promote agent `{}` ({}) from `{}` to `{role}`. Justification: {justification}",
+                        agent.name(),
+                        agent.id(),
+                        agent.role()
+                    ),
+                    format!("Approve promoting `{}` to `{role}`.", agent.name()),
+                    "Updates organizational reporting scope; credential grants are never inherited automatically."
+                        .to_string(),
+                    "Approving confirms the updated role and oversight responsibility.".to_string(),
+                )
+            }
+            RosterChangeAction::Reassign => {
+                let agent = target_agent.as_ref().ok_or(OwnerError::BadRequest(
+                    "target_agent_id is required for a reassign roster request",
+                ))?;
+                let dest = target_team
+                    .as_ref()
+                    .map(|t| format!("team `{}`", t.name()))
+                    .or_else(|| {
+                        req.proposed_runtime
+                            .map(|rt| format!("runtime `{}`", runtime_display_name(rt)))
+                    })
+                    .unwrap_or_else(|| "updated assignment".to_string());
+                (
+                    format!("Roster Request: Reassign {}", agent.name()),
+                    format!(
+                        "Reassign agent `{}` ({}) to {dest}. Justification: {justification}",
+                        agent.name(),
+                        agent.id()
+                    ),
+                    format!("Approve reassigning `{}` to {dest}.", agent.name()),
+                    "Changes team or runtime binding after active executions drain cleanly."
+                        .to_string(),
+                    "Approving schedules the reassignment once active execution locks release."
+                        .to_string(),
+                )
+            }
+            RosterChangeAction::Retire => {
+                let agent = target_agent.as_ref().ok_or(OwnerError::BadRequest(
+                    "target_agent_id is required for a retire roster request",
+                ))?;
+                (
+                    format!("Roster Request: Retire {}", agent.name()),
+                    format!(
+                        "Retire agent `{}` ({}) from active roster. Justification: {justification}",
+                        agent.name(),
+                        agent.id()
+                    ),
+                    format!(
+                        "Approve disabling `{}` and revoking its active worker tokens.",
+                        agent.name()
+                    ),
+                    "Prevents new ticket assignments and revokes worker credentials without losing audit history."
+                        .to_string(),
+                    "Approving disables the agent and revokes outstanding worker tokens."
+                        .to_string(),
+                )
+            }
+        };
+
+        let card_id = DecisionCardId::new(generate_random_hex_id("card_")?)
+            .map_err(|_| OwnerError::Internal)?;
+        let card = DecisionCard::new(
+            card_id.clone(),
+            org_id.clone(),
+            project_id,
+            title,
+            DecisionCardKind::PlanActionApproval {
+                summary: summary.clone(),
+                action: ActionType::ManageTickets,
+                target_environment: None,
+                repository: None,
+            },
+        )
+        .map_err(|_| OwnerError::Internal)?;
+
+        let mut evidence = vec![json!({
+            "label": "Roster Change Justification",
+            "kind": "roster_request",
+            "reference": redact_text_for_inbox(&justification),
+        })];
+        if let Some(ref agent) = target_agent {
+            evidence.push(json!({
+                "label": "Target Agent",
+                "kind": "agent",
+                "reference": format!("{} ({})", agent.name(), agent.id()),
+            }));
+        }
+        if let Some(ref team) = target_team {
+            evidence.push(json!({
+                "label": "Target Team",
+                "kind": "team",
+                "reference": format!("{} ({})", team.name(), team.key()),
+            }));
+        }
+
+        let inbox_metadata = json!({
+            "why_you": "Roster changes alter persistent agent capacity, reporting oversight, and credential boundaries, requiring explicit owner approval.",
+            "recommendation": recommendation,
+            "evidence": evidence,
+            "impact": impact,
+            "after_your_answer": after_answer,
+            "options": [
+                "Approve roster change",
+                "Defer until next cycle",
+                "Reject request"
+            ],
+            "roster_change": {
+                "action": req.action,
+                "target_agent_id": target_agent.as_ref().map(|a| a.id().as_str()),
+                "proposed_name": proposed_name,
+                "proposed_role": proposed_role,
+                "target_team_id": target_team.as_ref().map(|t| t.id().as_str()),
+                "proposed_runtime": req.proposed_runtime,
+            }
+        });
+
+        self.backend
+            .create_decision_card_with_metadata(&card, &inbox_metadata)
+            .await?;
+
+        let record = self
+            .backend
+            .get_decision_card_record(&org_id, &card_id)
+            .await?
+            .ok_or(OwnerError::Internal)?;
+        let ctx = self.load_inbox_enrichment(&org_id).await?;
+        Ok(CreateRosterRequestResponse {
+            decision_card: ctx.format_card(&record),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Goals & Schedules (`/api/v1/goals*`, `/api/v1/routines*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/goals`
+    pub async fn list_goals(&self, query: GoalListQuery) -> Result<GoalListResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(query.org_id.as_deref()).await? else {
+            return Ok(GoalListResponse {
+                org_id: None,
+                goals: Vec::new(),
+            });
+        };
+
+        let project_filter = parse_optional_project_id(query.project_id.as_deref())?;
+        let goals = self.backend.list_goals_for_org(&org_id).await?;
+        let policies = self.backend.list_project_policies_for_org(&org_id).await?;
+        let goal_scopes = self.backend.list_goal_scopes_for_org(&org_id).await?;
+        let tickets = self.backend.list_tickets_for_org(&org_id).await?;
+        let stops = self.backend.list_stop_controls(&org_id).await?;
+
+        let policy_by_project: HashMap<&ProjectId, &ProjectPolicy> =
+            policies.iter().map(|p| (&p.project_id, p)).collect();
+        let stop_by_goal: HashMap<&GoalId, &StopControl> =
+            stops.goals.iter().map(|(id, ctrl)| (id, ctrl)).collect();
+
+        let mut ticket_stats: HashMap<&GoalId, (u64, u64, u64, u64)> = HashMap::new();
+        for t in &tickets {
+            let entry = ticket_stats.entry(&t.goal_id).or_default();
+            entry.0 += 1;
+            match t.workflow.stage() {
+                TicketStage::Done => entry.1 += 1,
+                TicketStage::Blocked => entry.2 += 1,
+                TicketStage::InProgress => entry.3 += 1,
+                TicketStage::Backlog | TicketStage::Ready | TicketStage::InReview => {}
+            }
+        }
+
+        let mut out = Vec::new();
+        for goal in &goals {
+            if let Some(ref pid) = project_filter
+                && &goal.project_id != pid
+            {
+                continue;
+            }
+            let status: super::types::OwnerGoalStatus = goal.status.into();
+            if let Some(status_filter) = query.status
+                && status != status_filter
+            {
+                continue;
+            }
+
+            let project_policy = policy_by_project.get(&goal.project_id).copied();
+            let guardrails = project_policy
+                .map(|p| p.goal_guardrails)
+                .unwrap_or(self.config.goal_guardrails);
+            let guardrail_status = guardrails
+                .evaluate(goal.usage)
+                .map_err(|_| OwnerError::Internal)?;
+
+            let scope = match goal_scopes.get(&goal.id) {
+                Some(gs) => scope_to_summary(gs.scope(), false),
+                None => match project_policy {
+                    Some(pp) => scope_to_summary(&pp.scope, true),
+                    None => PolicyScopeSummary {
+                        allowed_repositories: Vec::new(),
+                        allowed_environments: Vec::new(),
+                        allowed_actions: Vec::new(),
+                        inherited_from_project: true,
+                    },
+                },
+            };
+
+            let (total_tickets, done_tickets, blocked_tickets, in_progress_tickets) =
+                ticket_stats.get(&goal.id).copied().unwrap_or_default();
+            let stop = stop_by_goal.get(&goal.id).copied();
+
+            out.push(OwnerGoalDetail {
+                id: goal.id.clone(),
+                org_id: goal.org_id.clone(),
+                project_id: goal.project_id.clone(),
+                title: goal.title.clone(),
+                description: goal.description.clone(),
+                status,
+                scope,
+                usage: goal.usage,
+                guardrails,
+                guardrail_status,
+                total_tickets,
+                done_tickets,
+                blocked_tickets,
+                in_progress_tickets,
+                stopped: stop.is_some(),
+                stop_reason: stop.map(|s| s.reason().to_string()),
+                created_at: goal.created_at,
+                updated_at: goal.updated_at,
+            });
+        }
+
+        Ok(GoalListResponse {
+            org_id: Some(org_id),
+            goals: out,
+        })
+    }
+
+    /// `POST /api/v1/goals`
+    pub async fn create_goal(&self, req: CreateGoalRequest) -> Result<OwnerGoalDetail, OwnerError> {
+        let org_id = self.resolve_required_org(req.org_id.as_ref()).await?;
+
+        let title = validate_non_empty_bounded(
+            &req.title,
+            MAX_TITLE_LEN,
+            "goal title must not be empty",
+            "goal title exceeds maximum length",
+        )?;
+        let description = match req.description {
+            Some(raw) => {
+                if raw.len() > MAX_DESCRIPTION_LEN {
+                    return Err(OwnerError::BadRequest(
+                        "goal description exceeds maximum length",
+                    ));
+                }
+                raw
+            }
+            None => String::new(),
+        };
+
+        let project = self
+            .backend
+            .get_project_policy(&org_id, &req.project_id)
+            .await?
+            .ok_or(OwnerError::NotFound("project not found in organization"))?;
+
+        if let Some(custom_guardrails) = req.guardrails
+            && (custom_guardrails.max_active_secs() > project.goal_guardrails.max_active_secs()
+                || custom_guardrails.max_attempts() > project.goal_guardrails.max_attempts()
+                || custom_guardrails.max_review_rounds()
+                    > project.goal_guardrails.max_review_rounds())
+        {
+            return Err(OwnerError::BadRequest(
+                "goal guardrails cannot exceed the parent project's guardrail ceilings",
+            ));
+        }
+
+        let goal_id =
+            GoalId::new(generate_random_hex_id("goal_")?).map_err(|_| OwnerError::Internal)?;
+
+        let has_explicit_scope = req.allowed_repositories.is_some()
+            || req.allowed_environments.is_some()
+            || req.allowed_actions.is_some();
+
+        let goal_scope = if has_explicit_scope {
+            let repos: Vec<RepoIdentifier> = match req.allowed_repositories {
+                Some(raw_repos) => {
+                    let mut parsed = Vec::with_capacity(raw_repos.len());
+                    for raw in raw_repos {
+                        let repo = RepoIdentifier::parse(raw.trim()).map_err(|_| {
+                            OwnerError::BadRequest("invalid repository identifier in goal scope")
+                        })?;
+                        parsed.push(repo);
+                    }
+                    parsed
+                }
+                None => project.scope.repositories().iter().cloned().collect(),
+            };
+            let envs = req
+                .allowed_environments
+                .unwrap_or_else(|| project.scope.environments().iter().cloned().collect());
+            let actions = req
+                .allowed_actions
+                .unwrap_or_else(|| project.scope.actions().iter().copied().collect());
+
+            let requested_scope = PolicyScope::new(repos, envs, actions)
+                .map_err(|_| OwnerError::BadRequest("invalid goal policy scope"))?;
+            let derived = GoalScope::derive(goal_id.clone(), &project, requested_scope)
+                .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
+            Some(derived)
+        } else {
+            None
+        };
+
+        let now = Utc::now();
+        let goal_record = GoalRecord {
+            id: goal_id.clone(),
+            org_id: org_id.clone(),
+            project_id: req.project_id.clone(),
+            title,
+            description,
+            status: GoalStatus::Active,
+            usage: GoalUsage::default(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.backend
+            .create_goal_with_scope(&goal_record, goal_scope.as_ref())
+            .await?;
+
+        let guardrails = req.guardrails.unwrap_or(project.goal_guardrails);
+        let guardrail_status = guardrails
+            .evaluate(goal_record.usage)
+            .map_err(|_| OwnerError::Internal)?;
+        let scope = match goal_scope {
+            Some(ref gs) => scope_to_summary(gs.scope(), false),
+            None => scope_to_summary(&project.scope, true),
+        };
+
+        Ok(OwnerGoalDetail {
+            id: goal_record.id,
+            org_id: goal_record.org_id,
+            project_id: goal_record.project_id,
+            title: goal_record.title,
+            description: goal_record.description,
+            status: goal_record.status.into(),
+            scope,
+            usage: goal_record.usage,
+            guardrails,
+            guardrail_status,
+            total_tickets: 0,
+            done_tickets: 0,
+            blocked_tickets: 0,
+            in_progress_tickets: 0,
+            stopped: false,
+            stop_reason: None,
+            created_at: goal_record.created_at,
+            updated_at: goal_record.updated_at,
+        })
+    }
+
+    /// `POST /api/v1/goals/{goal_id}/stop`
+    pub async fn stop_goal(
+        &self,
+        requested_org_id: Option<&str>,
+        goal_id: &GoalId,
+        req: StopGoalRequest,
+    ) -> Result<StopGoalResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("goal not found"));
+        };
+
+        let reason = match req.reason.as_deref() {
+            Some(raw) => validate_non_empty_bounded(
+                raw,
+                MAX_STOP_REASON_LEN,
+                "stop reason must not be empty",
+                "stop reason exceeds maximum length",
+            )?,
+            None => "Stopped by workspace owner".to_string(),
+        };
+
+        let control = StopControl::new(StopScope::Goal, reason.clone())
+            .map_err(|_| OwnerError::BadRequest("invalid stop reason"))?;
+        let affected_executions = self
+            .backend
+            .set_goal_stop(&org_id, goal_id, &control)
+            .await?;
+
+        Ok(StopGoalResponse {
+            goal_id: goal_id.clone(),
+            scope: StopScope::Goal,
+            reason,
+            affected_executions,
+            stopped_at: Utc::now(),
+        })
+    }
+
+    /// `GET /api/v1/routines`
+    pub async fn list_routines(
+        &self,
+        requested_org_id: Option<&str>,
+    ) -> Result<RoutineListResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Ok(RoutineListResponse {
+                org_id: None,
+                routines: Vec::new(),
+            });
+        };
+
+        let routines = self.backend.list_routines_for_org(&org_id).await?;
+        let agents = self.backend.list_agents_for_org(&org_id).await?;
+        let agent_names: HashMap<AgentId, String> = agents
+            .into_iter()
+            .map(|a| (a.id().clone(), a.name().to_string()))
+            .collect();
+
+        let items = routines
+            .into_iter()
+            .map(|r| routine_to_item(r, &agent_names))
+            .collect();
+
+        Ok(RoutineListResponse {
+            org_id: Some(org_id),
+            routines: items,
+        })
+    }
+
+    /// `POST /api/v1/routines`
+    pub async fn create_routine(
+        &self,
+        req: CreateRoutineRequest,
+    ) -> Result<OwnerRoutineItem, OwnerError> {
+        let org_id = self.resolve_required_org(req.org_id.as_ref()).await?;
+
+        let name = validate_non_empty_bounded(
+            &req.name,
+            MAX_TITLE_LEN,
+            "routine name must not be empty",
+            "routine name exceeds maximum length",
+        )?;
+        let schedule_cron = validate_cron_expression(&req.schedule_cron)?;
+        let prompt_template = validate_non_empty_bounded(
+            &req.prompt_template,
+            MAX_PROMPT_TEMPLATE_LEN,
+            "prompt_template must not be empty",
+            "prompt_template exceeds maximum length",
+        )?;
+
+        if self
+            .backend
+            .get_project_policy(&org_id, &req.project_id)
+            .await?
+            .is_none()
+        {
+            return Err(OwnerError::NotFound("project not found in organization"));
+        }
+
+        if let Some(ref goal_id) = req.goal_id {
+            let goal = self
+                .backend
+                .get_goal(&org_id, goal_id)
+                .await?
+                .ok_or(OwnerError::NotFound("goal not found in organization"))?;
+            if goal.project_id != req.project_id {
+                return Err(OwnerError::BadRequest(
+                    "goal does not belong to the specified project",
+                ));
+            }
+            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+                return Err(OwnerError::Conflict(
+                    "cannot attach routine to a completed or cancelled goal",
+                ));
+            }
+        }
+
+        let mut agent_names = HashMap::new();
+        if let Some(ref agent_id) = req.assigned_agent_id {
+            let agent =
+                self.backend
+                    .get_agent(&org_id, agent_id)
+                    .await?
+                    .ok_or(OwnerError::BadRequest(
+                        "assigned agent does not exist in organization",
+                    ))?;
+            agent_names.insert(agent.id().clone(), agent.name().to_string());
+        }
+
+        let now = Utc::now();
+        let record = RoutineRecord {
+            id: generate_random_hex_id("rtn_")?,
+            org_id,
+            project_id: req.project_id,
+            goal_id: req.goal_id,
+            assigned_agent_id: req.assigned_agent_id,
+            name,
+            schedule_cron,
+            prompt_template,
+            enabled: req.enabled.unwrap_or(true),
+            last_run_at: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.backend.create_routine(&record).await?;
+        Ok(routine_to_item(record, &agent_names))
+    }
+
+    /// `PATCH /api/v1/routines/{routine_id}`
+    pub async fn update_routine(
+        &self,
+        requested_org_id: Option<&str>,
+        routine_id: &str,
+        req: UpdateRoutineRequest,
+    ) -> Result<OwnerRoutineItem, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("routine not found"));
+        };
+        validate_routine_id(routine_id)?;
+
+        if req.clear_goal_id && req.goal_id.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both goal_id and clear_goal_id",
+            ));
+        }
+        if req.clear_assigned_agent_id && req.assigned_agent_id.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both assigned_agent_id and clear_assigned_agent_id",
+            ));
+        }
+
+        let name = match req.name.as_deref() {
+            Some(raw) => Some(validate_non_empty_bounded(
+                raw,
+                MAX_TITLE_LEN,
+                "routine name must not be empty",
+                "routine name exceeds maximum length",
+            )?),
+            None => None,
+        };
+        let schedule_cron = match req.schedule_cron.as_deref() {
+            Some(raw) => Some(validate_cron_expression(raw)?),
+            None => None,
+        };
+        let prompt_template = match req.prompt_template.as_deref() {
+            Some(raw) => Some(validate_non_empty_bounded(
+                raw,
+                MAX_PROMPT_TEMPLATE_LEN,
+                "prompt_template must not be empty",
+                "prompt_template exceeds maximum length",
+            )?),
+            None => None,
+        };
+
+        let mutation = RoutineMutation {
+            name,
+            schedule_cron,
+            prompt_template,
+            enabled: req.enabled,
+            goal_id: if req.clear_goal_id {
+                Some(None)
+            } else {
+                req.goal_id.map(Some)
+            },
+            assigned_agent_id: if req.clear_assigned_agent_id {
+                Some(None)
+            } else {
+                req.assigned_agent_id.map(Some)
+            },
+        };
+
+        let updated = self
+            .backend
+            .mutate_routine(&org_id, routine_id, &mutation)
+            .await?;
+        if !updated {
+            return Err(OwnerError::NotFound("routine not found"));
+        }
+
+        let record = self
+            .backend
+            .get_routine(&org_id, routine_id)
+            .await?
+            .ok_or(OwnerError::NotFound("routine not found"))?;
+        let agents = self.backend.list_agents_for_org(&org_id).await?;
+        let agent_names: HashMap<AgentId, String> = agents
+            .into_iter()
+            .map(|a| (a.id().clone(), a.name().to_string()))
+            .collect();
+        Ok(routine_to_item(record, &agent_names))
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Projects & Settings (`/api/v1/projects*`, `/api/v1/settings*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/projects`
+    pub async fn list_projects(
+        &self,
+        requested_org_id: Option<&str>,
+    ) -> Result<ProjectListResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Ok(ProjectListResponse {
+                org_id: None,
+                projects: Vec::new(),
+            });
+        };
+
+        let policies = self.backend.list_project_policies_for_org(&org_id).await?;
+        let auto_merge_map = self.backend.list_project_auto_merge_repos(&org_id).await?;
+        let goals = self.backend.list_goals_for_org(&org_id).await?;
+        let tickets = self.backend.list_tickets_for_org(&org_id).await?;
+
+        let mut goal_counts: HashMap<&ProjectId, u64> = HashMap::new();
+        for g in &goals {
+            *goal_counts.entry(&g.project_id).or_default() += 1;
+        }
+        let mut ticket_counts: HashMap<&ProjectId, u64> = HashMap::new();
+        for t in &tickets {
+            *ticket_counts.entry(&t.project_id).or_default() += 1;
+        }
+
+        let projects = policies
+            .iter()
+            .map(|p| {
+                let allowed_set: HashSet<&str> =
+                    p.scope.repositories().iter().map(|r| r.as_str()).collect();
+                let mut auto_merge: Vec<String> = auto_merge_map
+                    .get(&p.project_id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| allowed_set.contains(r.as_str()))
+                    .collect();
+                auto_merge.sort();
+                auto_merge.dedup();
+                OwnerProjectDetail {
+                    project_id: p.project_id.clone(),
+                    org_id: p.org_id.clone(),
+                    allowed_repositories: p
+                        .scope
+                        .repositories()
+                        .iter()
+                        .map(|r| r.as_str().to_string())
+                        .collect(),
+                    auto_merge_repositories: auto_merge,
+                    allowed_environments: p.scope.environments().iter().cloned().collect(),
+                    allowed_actions: p.scope.actions().iter().copied().collect(),
+                    execution_guardrails: p.execution_guardrails,
+                    goal_guardrails: p.goal_guardrails,
+                    goal_count: goal_counts.get(&p.project_id).copied().unwrap_or(0),
+                    ticket_count: ticket_counts.get(&p.project_id).copied().unwrap_or(0),
+                }
+            })
+            .collect();
+
+        Ok(ProjectListResponse {
+            org_id: Some(org_id),
+            projects,
+        })
+    }
+
+    /// `PATCH /api/v1/projects/{project_id}/policy`
+    pub async fn update_project_policy(
+        &self,
+        requested_org_id: Option<&str>,
+        project_id: &ProjectId,
+        req: UpdateProjectPolicyRequest,
+    ) -> Result<OwnerProjectDetail, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("project not found"));
+        };
+
+        let existing = self
+            .backend
+            .get_project_policy(&org_id, project_id)
+            .await?
+            .ok_or(OwnerError::NotFound("project not found in organization"))?;
+        let existing_auto_merge = self
+            .backend
+            .list_project_auto_merge_repos(&org_id)
+            .await?
+            .remove(project_id)
+            .unwrap_or_default();
+
+        let next_repos: BTreeSet<RepoIdentifier> = match req.allowed_repositories {
+            Some(raw_list) => {
+                let mut set = BTreeSet::new();
+                for raw in raw_list {
+                    let parsed = RepoIdentifier::parse(raw.trim()).map_err(|_| {
+                        OwnerError::BadRequest(
+                            "allowed_repositories must use canonical `<owner>/<repo>` format",
+                        )
+                    })?;
+                    set.insert(parsed);
+                }
+                set
+            }
+            None => existing.scope.repositories().clone(),
+        };
+
+        let next_envs = req
+            .allowed_environments
+            .unwrap_or_else(|| existing.scope.environments().iter().cloned().collect());
+        let next_actions = req
+            .allowed_actions
+            .unwrap_or_else(|| existing.scope.actions().iter().copied().collect());
+
+        let next_scope = PolicyScope::new(next_repos.clone(), next_envs, next_actions)
+            .map_err(|_| OwnerError::BadRequest("invalid project policy scope"))?;
+
+        let next_auto_merge: Vec<String> = match req.auto_merge_repositories {
+            Some(raw_list) => {
+                let mut set = BTreeSet::new();
+                for raw in raw_list {
+                    let parsed = RepoIdentifier::parse(raw.trim()).map_err(|_| {
+                        OwnerError::BadRequest(
+                            "auto_merge_repositories must use canonical `<owner>/<repo>` format",
+                        )
+                    })?;
+                    if !next_repos.contains(&parsed) {
+                        return Err(OwnerError::BadRequest(
+                            "auto_merge_repositories must be a subset of allowed_repositories",
+                        ));
+                    }
+                    set.insert(parsed.as_str().to_string());
+                }
+                set.into_iter().collect()
+            }
+            None => {
+                let mut filtered: Vec<String> = existing_auto_merge
+                    .into_iter()
+                    .filter(|r| {
+                        RepoIdentifier::parse(r)
+                            .map(|id| next_repos.contains(&id))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                filtered.sort();
+                filtered.dedup();
+                filtered
+            }
+        };
+
+        let updated_policy = ProjectPolicy {
+            org_id: existing.org_id,
+            project_id: existing.project_id,
+            scope: next_scope,
+            execution_guardrails: req
+                .execution_guardrails
+                .unwrap_or(existing.execution_guardrails),
+            goal_guardrails: req.goal_guardrails.unwrap_or(existing.goal_guardrails),
+        };
+
+        self.backend
+            .update_project_policy(&updated_policy, &next_auto_merge)
+            .await?;
+
+        let list = self.list_projects(Some(org_id.as_str())).await?;
+        list.projects
+            .into_iter()
+            .find(|p| &p.project_id == project_id)
+            .ok_or(OwnerError::NotFound("project not found"))
+    }
+
+    /// `GET /api/v1/settings`
+    pub async fn get_settings(
+        &self,
+        writing_pipeline: Option<&WritingPipeline>,
+        requested_org_id: Option<&str>,
+    ) -> Result<OwnerSettingsResponse, OwnerError> {
+        let org = self.resolve_org(requested_org_id).await?;
+        let oidc = OidcSettingsSummary {
+            configured: self.config.oidc.is_configured(),
+            issuer_configured: self
+                .config
+                .oidc
+                .issuer_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            desktop_redirect_configured: !self.config.oidc.desktop_redirect_uri.trim().is_empty(),
+            allowed_web_origins: self.config.web_origins.clone(),
+        };
+        let guardrail_defaults = GuardrailDefaultsSummary {
+            execution_guardrails: self.config.execution_guardrails,
+            goal_guardrails: self.config.goal_guardrails,
+            object_store_backend: self.config.object_store.backend,
+            log_retention_days: self.config.object_store.log_retention_days,
+        };
+        let writing_status = match writing_pipeline {
+            Some(pipeline) => WritingPipelineStatusSummary {
+                enabled: pipeline.config().enabled,
+                configured: pipeline.config().enabled
+                    && pipeline.init_error().is_none()
+                    && !pipeline.stage_names().is_empty(),
+                stages: pipeline
+                    .stage_names()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                fallback_tag: pipeline.config().fallback_tag.clone(),
+                degraded_reason: pipeline.init_error().map(str::to_string),
+            },
+            None => WritingPipelineStatusSummary {
+                enabled: false,
+                configured: false,
+                stages: Vec::new(),
+                fallback_tag: crate::writing::config::DEFAULT_FALLBACK_TAG.to_string(),
+                degraded_reason: None,
+            },
+        };
+
+        let Some((org_id, org_name)) = org else {
+            return Ok(OwnerSettingsResponse {
+                org_id: None,
+                org_name: None,
+                oidc,
+                guardrail_defaults,
+                writing_pipeline: writing_status,
+                linear_team_mappings: Vec::new(),
+            });
+        };
+
+        let teams = self.backend.list_teams_for_org(&org_id).await?;
+        let mappings = self.backend.list_linear_mappings_for_org(&org_id).await?;
+        let mut by_team: HashMap<TeamId, Vec<LinearStageMappingEntry>> = HashMap::new();
+        for m in mappings {
+            by_team
+                .entry(m.team_id)
+                .or_default()
+                .push(LinearStageMappingEntry {
+                    stage: m.stage,
+                    linear_state_id: m.linear_state_id,
+                    linear_state_name: m.linear_state_name,
+                    linear_state_type: m.linear_state_type,
+                });
+        }
+        for entries in by_team.values_mut() {
+            entries.sort_by_key(|e| stage_sort_rank(e.stage));
+        }
+
+        let linear_team_mappings = teams
+            .into_iter()
+            .map(|team| {
+                let team_id = team.id().clone();
+                TeamLinearMappingsItem {
+                    team_name: team.name().to_string(),
+                    team_key: team.key().to_string(),
+                    mappings: by_team.remove(&team_id).unwrap_or_default(),
+                    team_id,
+                }
+            })
+            .collect();
+
+        Ok(OwnerSettingsResponse {
+            org_id: Some(org_id),
+            org_name: Some(org_name),
+            oidc,
+            guardrail_defaults,
+            writing_pipeline: writing_status,
+            linear_team_mappings,
+        })
+    }
+
+    /// `PATCH /api/v1/settings/linear-mappings/{team_id}`
+    pub async fn update_linear_mappings(
+        &self,
+        requested_org_id: Option<&str>,
+        team_id: &TeamId,
+        req: UpdateLinearMappingsRequest,
+    ) -> Result<TeamLinearMappingsItem, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("team not found"));
+        };
+
+        let teams = self.backend.list_teams_for_org(&org_id).await?;
+        let team = teams
+            .into_iter()
+            .find(|t| t.id() == team_id)
+            .ok_or(OwnerError::NotFound("team not found in organization"))?;
+
+        let mut seen_stages = HashSet::new();
+        let mut seen_state_ids = HashSet::new();
+        let mut validated = Vec::with_capacity(req.mappings.len());
+
+        for entry in req.mappings {
+            if !seen_stages.insert(entry.stage) {
+                return Err(OwnerError::BadRequest(
+                    "duplicate canonical stage in linear mappings",
+                ));
+            }
+            let state_id = validate_non_empty_bounded(
+                &entry.linear_state_id,
+                MAX_LINEAR_FIELD_LEN,
+                "linear_state_id must not be empty",
+                "linear_state_id exceeds maximum length",
+            )?;
+            let state_name = validate_non_empty_bounded(
+                &entry.linear_state_name,
+                MAX_LINEAR_FIELD_LEN,
+                "linear_state_name must not be empty",
+                "linear_state_name exceeds maximum length",
+            )?;
+            let state_type = validate_non_empty_bounded(
+                &entry.linear_state_type,
+                MAX_LINEAR_FIELD_LEN,
+                "linear_state_type must not be empty",
+                "linear_state_type exceeds maximum length",
+            )?;
+            if !seen_state_ids.insert(state_id.clone()) {
+                return Err(OwnerError::BadRequest(
+                    "duplicate linear_state_id in linear mappings",
+                ));
+            }
+            validated.push(LinearTeamStatusMapping {
+                org_id: org_id.clone(),
+                team_id: team_id.clone(),
+                stage: entry.stage,
+                linear_state_id: state_id,
+                linear_state_name: state_name,
+                linear_state_type: state_type,
+            });
+        }
+
+        validated.sort_by_key(|m| stage_sort_rank(m.stage));
+        self.backend
+            .replace_linear_mappings_for_team(&org_id, team_id, &validated)
+            .await?;
+
+        Ok(TeamLinearMappingsItem {
+            team_id: team_id.clone(),
+            team_name: team.name().to_string(),
+            team_key: team.key().to_string(),
+            mappings: validated
+                .into_iter()
+                .map(|m| LinearStageMappingEntry {
+                    stage: m.stage,
+                    linear_state_id: m.linear_state_id,
+                    linear_state_name: m.linear_state_name,
+                    linear_state_type: m.linear_state_type,
+                })
+                .collect(),
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Workspace AI Assistant (`POST /api/v1/ai/chat`)
+    // -----------------------------------------------------------------------
+
+    /// `POST /api/v1/ai/chat`
+    pub async fn workspace_ai_chat(
+        &self,
+        ai_service: &WorkspaceAiService,
+        req: WorkspaceAiChatRequest,
+    ) -> Result<WorkspaceAiChatResponse, OwnerError> {
+        let message = validate_non_empty_bounded(
+            &req.message,
+            MAX_AI_MESSAGE_LEN,
+            "message must not be empty",
+            "message exceeds maximum length",
+        )?;
+
+        if req.history.len() > MAX_AI_HISTORY_TURNS {
+            return Err(OwnerError::BadRequest(
+                "conversation history exceeds maximum turn limit",
+            ));
+        }
+        let mut history = Vec::with_capacity(req.history.len());
+        for turn in req.history {
+            let content = validate_non_empty_bounded(
+                &turn.content,
+                MAX_AI_HISTORY_TURN_LEN,
+                "history turn content must not be empty",
+                "history turn content exceeds maximum length",
+            )?;
+            let role_label = match turn.role {
+                AiChatRole::User => "owner",
+                AiChatRole::Assistant => "assistant",
+            };
+            history.push((role_label.to_string(), content));
+        }
+
+        let org = self
+            .resolve_org(req.org_id.as_ref().map(OrgId::as_str))
+            .await?;
+        let Some((org_id, org_name)) = org else {
+            return Ok(WorkspaceAiChatResponse {
+                status: WorkspaceAiChatStatus::Unconfigured,
+                reply: "No organization is configured in Dispatch yet.".to_string(),
+                model: None,
+                grounded_entities: Vec::new(),
+                redaction_applied: false,
+            });
+        };
+
+        let ctx_hint = req.context.unwrap_or_default();
+        let route = ctx_hint
+            .route
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_string);
+
+        // Assemble strictly org-scoped workspace grounding summary.
+        let mut grounded_entities = Vec::new();
+        let mut context_lines = Vec::new();
+        context_lines.push(format!("Organization: {org_name} ({})", org_id.as_str()));
+
+        let tickets = self.backend.list_tickets_for_org(&org_id).await?;
+        let goals = self.backend.list_goals_for_org(&org_id).await?;
+        let agents = self.backend.list_agents_for_org(&org_id).await?;
+        let pending_cards = self.backend.list_pending_decision_cards(&org_id).await?;
+        let blocked_count = tickets
+            .iter()
+            .filter(|t| t.workflow.stage() == TicketStage::Blocked)
+            .count();
+
+        context_lines.push(format!(
+            "Workspace summary: {} tickets ({} blocked), {} goals, {} agents, {} pending inbox decisions.",
+            tickets.len(),
+            blocked_count,
+            goals.len(),
+            agents.len(),
+            pending_cards.len()
+        ));
+
+        if let Some(ref ticket_id) = ctx_hint.ticket_id
+            && let Some(ticket) = self.backend.get_ticket(&org_id, ticket_id).await?
+        {
+            grounded_entities.push(format!("ticket:{}", ticket.id.as_str()));
+            context_lines.push(format!(
+                "Selected Ticket {}: '{}' (stage: {}, kind: {:?}, goal: {}, project: {})",
+                ticket.id,
+                ticket.title,
+                ticket.workflow.stage().as_str(),
+                ticket.workflow.kind(),
+                ticket.goal_id,
+                ticket.project_id
+            ));
+            if let Some(blocker) = ticket.workflow.blocker() {
+                context_lines.push(format!(
+                    "Ticket Blocker: reason='{}', owner='{}', next_action='{}', prior_stage='{}'",
+                    blocker.reason,
+                    blocker.owner,
+                    blocker.next_action,
+                    blocker.prior_stage.as_str()
+                ));
+            }
+            if !ticket.description.trim().is_empty() {
+                let snippet: String = ticket.description.chars().take(600).collect();
+                context_lines.push(format!("Ticket Description: {snippet}"));
+            }
+        }
+
+        if let Some(ref goal_id) = ctx_hint.goal_id
+            && let Some(goal) = self.backend.get_goal(&org_id, goal_id).await?
+        {
+            grounded_entities.push(format!("goal:{}", goal.id.as_str()));
+            context_lines.push(format!(
+                "Selected Goal {}: '{}' (status: {:?}, active_secs: {}, attempts: {}, review_rounds: {})",
+                goal.id,
+                goal.title,
+                goal.status,
+                goal.usage.active_secs,
+                goal.usage.attempts,
+                goal.usage.review_rounds
+            ));
+        }
+
+        if let Some(ref project_id) = ctx_hint.project_id
+            && let Some(policy) = self.backend.get_project_policy(&org_id, project_id).await?
+        {
+            grounded_entities.push(format!("project:{}", policy.project_id.as_str()));
+            let repos: Vec<&str> = policy
+                .scope
+                .repositories()
+                .iter()
+                .map(|r| r.as_str())
+                .collect();
+            context_lines.push(format!(
+                "Selected Project {}: allowed_repositories=[{}]",
+                policy.project_id,
+                repos.join(", ")
+            ));
+        }
+
+        if let Some(ref card_id) = ctx_hint.decision_card_id
+            && let Some(card_rec) = self
+                .backend
+                .get_decision_card_record(&org_id, card_id)
+                .await?
+        {
+            grounded_entities.push(format!("decision_card:{}", card_rec.card.id().as_str()));
+            context_lines.push(format!(
+                "Selected Decision Card {}: '{}' (pending: {})",
+                card_rec.card.id(),
+                card_rec.card.title(),
+                card_rec.card.is_pending()
+            ));
+        }
+
+        let workspace_context = context_lines.join("\n");
+        let (result, redaction_applied) = ai_service
+            .ask(
+                org_id.as_str().to_string(),
+                route,
+                workspace_context,
+                history,
+                message,
+            )
+            .await;
+
+        match result {
+            Ok(resp) => Ok(WorkspaceAiChatResponse {
+                status: WorkspaceAiChatStatus::Answered,
+                reply: resp.reply,
+                model: resp.model,
+                grounded_entities,
+                redaction_applied,
+            }),
+            Err(WorkspaceAiHarnessError::Unconfigured) => Ok(WorkspaceAiChatResponse {
+                status: WorkspaceAiChatStatus::Unconfigured,
+                reply: "The workspace AI assistant is not configured on this server. Set DISPATCH_AI_CHAT_ENABLED=true with a local ACP binary to enable interactive answers.".to_string(),
+                model: None,
+                grounded_entities,
+                redaction_applied,
+            }),
+            Err(WorkspaceAiHarnessError::Timeout) => Ok(WorkspaceAiChatResponse {
+                status: WorkspaceAiChatStatus::Unavailable,
+                reply: "The workspace AI assistant timed out before completing a reply. Please try again with a shorter question.".to_string(),
+                model: None,
+                grounded_entities,
+                redaction_applied,
+            }),
+            Err(WorkspaceAiHarnessError::Saturated) => Ok(WorkspaceAiChatResponse {
+                status: WorkspaceAiChatStatus::Unavailable,
+                reply: "The workspace AI assistant is busy handling other requests. Please retry shortly.".to_string(),
+                model: None,
+                grounded_entities,
+                redaction_applied,
+            }),
+            Err(WorkspaceAiHarnessError::Unavailable { .. }) => Ok(WorkspaceAiChatResponse {
+                status: WorkspaceAiChatStatus::Unavailable,
+                reply: "The workspace AI assistant is temporarily unavailable. Check server ACP harness configuration and logs.".to_string(),
+                model: None,
+                grounded_entities,
+                redaction_applied,
+            }),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Private enrichment helpers
+    // -----------------------------------------------------------------------
+
+    async fn load_inbox_enrichment(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<InboxEnrichmentContext, OwnerError> {
+        let goals = self.backend.list_goals_for_org(org_id).await?;
+        let tickets = self.backend.list_tickets_for_org(org_id).await?;
+        let agents = self.backend.list_agents_for_org(org_id).await?;
+        let artifacts = self.backend.list_artifacts_for_org(org_id).await?;
+
+        let goal_title_by_id: HashMap<GoalId, String> =
+            goals.into_iter().map(|g| (g.id, g.title)).collect();
+        let ticket_by_id: HashMap<dispatch_core::TicketId, TicketRecord> =
+            tickets.into_iter().map(|t| (t.id.clone(), t)).collect();
+        let agent_name_by_id: HashMap<AgentId, String> = agents
+            .into_iter()
+            .map(|a| (a.id().clone(), a.name().to_string()))
+            .collect();
+        let mut artifacts_by_ticket: HashMap<dispatch_core::TicketId, Vec<ArtifactReference>> =
+            HashMap::new();
+        for art in artifacts {
+            if let Some(ref tid) = art.ticket_id {
+                artifacts_by_ticket
+                    .entry(tid.clone())
+                    .or_default()
+                    .push(art);
+            }
+        }
+
+        Ok(InboxEnrichmentContext {
+            goal_title_by_id,
+            ticket_by_id,
+            agent_name_by_id,
+            artifacts_by_ticket,
+        })
+    }
+}
+
+struct InboxEnrichmentContext {
+    goal_title_by_id: HashMap<GoalId, String>,
+    ticket_by_id: HashMap<dispatch_core::TicketId, TicketRecord>,
+    agent_name_by_id: HashMap<AgentId, String>,
+    artifacts_by_ticket: HashMap<dispatch_core::TicketId, Vec<ArtifactReference>>,
+}
+
+impl InboxEnrichmentContext {
+    fn format_card(&self, rec: &DecisionCardRecord) -> InboxCardItem {
+        let card = &rec.card;
+        let meta = &rec.inbox_metadata;
+        let kind = map_card_kind(card.kind());
+        let status = if card.is_pending() {
+            InboxCardStatus::Pending
+        } else {
+            InboxCardStatus::Resolved
+        };
+
+        let ticket = card.ticket_id().and_then(|id| self.ticket_by_id.get(id));
+        let goal_title = card
+            .goal_id()
+            .and_then(|id| self.goal_title_by_id.get(id).cloned());
+        let requested_by_name = card
+            .requested_by()
+            .and_then(|id| self.agent_name_by_id.get(id).cloned());
+
+        let (
+            default_why_you,
+            default_rec,
+            default_impact,
+            default_after,
+            target_environment,
+            repository,
+            plan_sha256,
+            execution_id,
+            is_unknown_outcome_hold,
+            mut evidence,
+        ) = match card.kind() {
+            DecisionCardKind::ClarificationQuestion { question, options } => {
+                let rec_text = options
+                    .first()
+                    .map(|opt| format!("Recommended option: {opt}"))
+                    .unwrap_or_else(|| {
+                        "Provide a clear answer so the assigned agent can continue.".to_string()
+                    });
+                (
+                    format!("Agent requested owner clarification: {question}"),
+                    rec_text,
+                    "Keeps linked ticket paused until requirements are unambiguous.".to_string(),
+                    "Your answer records the decision on the linked ticket and unblocks work."
+                        .to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    vec![InboxEvidenceItem {
+                        label: "Clarification Question".to_string(),
+                        kind: "question".to_string(),
+                        reference: redact_text_for_inbox(question),
+                    }],
+                )
+            }
+            DecisionCardKind::PlanActionApproval {
+                summary,
+                action,
+                target_environment,
+                repository,
+            } => (
+                format!("Guarded action `{action:?}` requires explicit human owner approval."),
+                redact_text_for_inbox(summary),
+                "Authorizes the proposed guarded action within project policy boundaries."
+                    .to_string(),
+                "Approving unlocks execution of this plan; requesting changes pauses execution."
+                    .to_string(),
+                target_environment.clone(),
+                repository.as_ref().map(|r| r.as_str().to_string()),
+                None,
+                None,
+                false,
+                vec![InboxEvidenceItem {
+                    label: "Proposed Plan".to_string(),
+                    kind: "plan".to_string(),
+                    reference: redact_text_for_inbox(summary),
+                }],
+            ),
+            DecisionCardKind::InfraExactPlanApproval {
+                summary,
+                target_environment,
+                plan_sha256,
+                artifact_ref,
+            } => {
+                let mut ev = vec![InboxEvidenceItem {
+                    label: "Exact Plan SHA-256".to_string(),
+                    kind: "sha256".to_string(),
+                    reference: plan_sha256.as_str().to_string(),
+                }];
+                if let Some(art_ref) = artifact_ref {
+                    ev.push(InboxEvidenceItem {
+                        label: "Plan Artifact".to_string(),
+                        kind: "artifact".to_string(),
+                        reference: redact_text_for_inbox(art_ref),
+                    });
+                }
+                (
+                    format!(
+                        "Infrastructure mutation targeting `{}` ({:?}) requires exact-plan SHA approval.",
+                        target_environment.name(),
+                        target_environment.tier()
+                    ),
+                    redact_text_for_inbox(summary),
+                    "Applies infrastructure changes bound strictly to the reviewed plan digest."
+                        .to_string(),
+                    "Approving binds approval to this exact SHA-256; any drift invalidates approval."
+                        .to_string(),
+                    Some(target_environment.clone()),
+                    None,
+                    Some(plan_sha256.clone()),
+                    None,
+                    false,
+                    ev,
+                )
+            }
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id,
+                reason,
+                is_unknown_outcome_hold,
+            } => (
+                if *is_unknown_outcome_hold {
+                    "Execution entered an unknown-outcome hold and retains ownership locks until reconciled by the owner."
+                        .to_string()
+                } else {
+                    "Guardrail or workflow escalation requires owner decision before proceeding."
+                        .to_string()
+                },
+                if *is_unknown_outcome_hold {
+                    "Verify external side effects and confirm the true terminal outcome before releasing locks."
+                        .to_string()
+                } else {
+                    "Review escalation details and approve continuation or request changes."
+                        .to_string()
+                },
+                if *is_unknown_outcome_hold {
+                    "Agent and ticket ownership locks remain held until explicitly reconciled."
+                        .to_string()
+                } else {
+                    "Affects goal budget and continuation policy for linked tickets.".to_string()
+                },
+                if *is_unknown_outcome_hold {
+                    "Reconciling records the confirmed outcome and allows safe lock release."
+                        .to_string()
+                } else {
+                    "Resolving updates the escalation status and resumes or halts linked work."
+                        .to_string()
+                },
+                None,
+                None,
+                None,
+                execution_id.clone(),
+                *is_unknown_outcome_hold,
+                vec![InboxEvidenceItem {
+                    label: "Escalation Reason".to_string(),
+                    kind: "escalation".to_string(),
+                    reference: redact_text_for_inbox(reason),
+                }],
+            ),
+        };
+
+        // Append metadata evidence if explicitly stored.
+        if let Some(meta_evidence) = meta.get("evidence").and_then(Value::as_array) {
+            let parsed: Vec<InboxEvidenceItem> = meta_evidence
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let label = obj.get("label")?.as_str()?.trim();
+                    let kind = obj.get("kind")?.as_str()?.trim();
+                    let reference = obj.get("reference")?.as_str()?.trim();
+                    if label.is_empty() || reference.is_empty() {
+                        return None;
+                    }
+                    Some(InboxEvidenceItem {
+                        label: label.to_string(),
+                        kind: kind.to_string(),
+                        reference: redact_text_for_inbox(reference),
+                    })
+                })
+                .collect();
+            if !parsed.is_empty() {
+                evidence = parsed;
+            }
+        }
+
+        // Attach redacted artifact references linked to the card's ticket.
+        if let Some(tid) = card.ticket_id()
+            && let Some(ticket_artifacts) = self.artifacts_by_ticket.get(tid)
+        {
+            for art in ticket_artifacts.iter().take(5) {
+                evidence.push(InboxEvidenceItem {
+                    label: format!("Artifact ({})", art.kind),
+                    kind: "artifact".to_string(),
+                    reference: format!("{} (sha256: {})", art.object_key, art.sha256),
+                });
+            }
+        }
+
+        let why_you = meta_string(meta, "why_you").unwrap_or(default_why_you);
+        let recommendation = meta_string(meta, "recommendation").unwrap_or(default_rec);
+        let impact = meta_string(meta, "impact").unwrap_or(default_impact);
+        let after_your_answer = meta_string(meta, "after_your_answer").unwrap_or(default_after);
+        let options = extract_card_options(card, meta);
+
+        let resolution = card.resolution().map(|res_rec| {
+            let inferred_action = meta
+                .get("resolution_action")
+                .and_then(|v| serde_json::from_value::<InboxResolutionAction>(v.clone()).ok())
+                .unwrap_or_else(|| infer_resolution_action(&res_rec.resolution));
+            let selected_option = meta_string(meta, "resolution_selected_option");
+            let note = meta_string(meta, "resolution_note");
+            InboxResolutionSummary {
+                action: inferred_action,
+                summary: summarize_resolution(&res_rec.resolution),
+                selected_option,
+                note,
+                resolved_by: res_rec.resolved_by.as_ref().map(|a| a.as_str().to_string()),
+                resolved_at: rec.resolved_at,
+            }
+        });
+
+        InboxCardItem {
+            id: card.id().clone(),
+            org_id: card.org_id().clone(),
+            project_id: card.project_id().clone(),
+            goal_id: card.goal_id().cloned(),
+            goal_title,
+            ticket_id: card.ticket_id().cloned(),
+            ticket_title: ticket.map(|t| t.title.clone()),
+            ticket_stage: ticket.map(|t| t.workflow.stage()),
+            requested_by: card.requested_by().cloned(),
+            requested_by_name,
+            title: card.title().to_string(),
+            kind,
+            status,
+            why_you,
+            recommendation,
+            evidence,
+            impact,
+            after_your_answer,
+            options,
+            target_environment,
+            repository,
+            plan_sha256,
+            execution_id,
+            is_unknown_outcome_hold,
+            resolution,
+            created_at: rec.created_at,
+            resolved_at: rec.resolved_at,
+        }
+    }
+}
+
+fn meta_string(meta: &Value, key: &str) -> Option<String> {
+    meta.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_text_for_inbox)
+}
+
+fn redact_text_for_inbox(input: &str) -> String {
+    let res = Redactor::new().redact_str(input);
+    res.redacted_str()
+        .map(str::to_string)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&res.redacted_bytes).into_owned())
+}
+
+const fn map_card_kind(kind: &DecisionCardKind) -> OwnerDecisionCardKind {
+    match kind {
+        DecisionCardKind::ClarificationQuestion { .. } => {
+            OwnerDecisionCardKind::ClarificationQuestion
+        }
+        DecisionCardKind::PlanActionApproval { .. } => OwnerDecisionCardKind::PlanActionApproval,
+        DecisionCardKind::InfraExactPlanApproval { .. } => {
+            OwnerDecisionCardKind::InfraExactPlanApproval
+        }
+        DecisionCardKind::EscalationHoldResolution { .. } => {
+            OwnerDecisionCardKind::EscalationHoldResolution
+        }
+    }
+}
+
+const fn infer_resolution_action(resolution: &DecisionResolution) -> InboxResolutionAction {
+    match resolution {
+        DecisionResolution::Answered { .. }
+        | DecisionResolution::Approved { .. }
+        | DecisionResolution::ExactPlanApproved { .. }
+        | DecisionResolution::HoldReconciled { .. }
+        | DecisionResolution::EscalationResolved { .. } => InboxResolutionAction::Accept,
+        DecisionResolution::Rejected { .. }
+        | DecisionResolution::Superseded { .. }
+        | DecisionResolution::Expired => InboxResolutionAction::RequestChanges,
+    }
+}
+
+fn summarize_resolution(resolution: &DecisionResolution) -> String {
+    match resolution {
+        DecisionResolution::Answered { answer } => answer.clone(),
+        DecisionResolution::Approved { note } => note
+            .clone()
+            .unwrap_or_else(|| "Approved by owner".to_string()),
+        DecisionResolution::ExactPlanApproved {
+            approved_plan_sha256,
+            note,
+        } => match note {
+            Some(n) => format!("Approved plan {approved_plan_sha256}: {n}"),
+            None => format!("Approved exact plan {approved_plan_sha256}"),
+        },
+        DecisionResolution::HoldReconciled { outcome, note } => {
+            format!("Reconciled as {outcome:?}: {note}")
+        }
+        DecisionResolution::EscalationResolved { note } => note.clone(),
+        DecisionResolution::Rejected { reason } => reason.clone(),
+        DecisionResolution::Superseded { reason } => format!("Superseded: {reason}"),
+        DecisionResolution::Expired => "Expired".to_string(),
+    }
+}
+
+fn derive_operator_id(owner: &OwnerPrincipal) -> String {
+    let raw = owner.subject.trim();
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| if ch.is_ascii_graphic() { ch } else { '_' })
+        .take(96)
+        .collect();
+    if let Ok(op) = OperatorId::new(sanitized) {
+        op.as_str().to_string()
+    } else {
+        "owner".to_string()
+    }
+}
+
+fn scope_to_summary(scope: &PolicyScope, inherited: bool) -> PolicyScopeSummary {
+    PolicyScopeSummary {
+        allowed_repositories: scope
+            .repositories()
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .collect(),
+        allowed_environments: scope.environments().iter().cloned().collect(),
+        allowed_actions: scope.actions().iter().copied().collect(),
+        inherited_from_project: inherited,
+    }
+}
+
+fn routine_to_item(
+    record: RoutineRecord,
+    agent_names: &HashMap<AgentId, String>,
+) -> OwnerRoutineItem {
+    let assigned_agent_name = record
+        .assigned_agent_id
+        .as_ref()
+        .and_then(|id| agent_names.get(id).cloned());
+    OwnerRoutineItem {
+        id: record.id,
+        org_id: record.org_id,
+        project_id: record.project_id,
+        goal_id: record.goal_id,
+        assigned_agent_id: record.assigned_agent_id,
+        assigned_agent_name,
+        name: record.name,
+        schedule_cron: record.schedule_cron,
+        prompt_template: record.prompt_template,
+        enabled: record.enabled,
+        last_run_at: record.last_run_at,
+        next_run_at: record.next_run_at,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+    }
+}
+
+const fn runtime_display_name(rt: RuntimeKind) -> &'static str {
+    match rt {
+        RuntimeKind::Codex => "Codex",
+        RuntimeKind::CursorCloud => "CursorCloud",
+        RuntimeKind::Antigravity => "Antigravity",
+    }
+}
+
+const fn stage_sort_rank(stage: TicketStage) -> u8 {
+    match stage {
+        TicketStage::Backlog => 0,
+        TicketStage::Ready => 1,
+        TicketStage::InProgress => 2,
+        TicketStage::Blocked => 3,
+        TicketStage::InReview => 4,
+        TicketStage::Done => 5,
+    }
+}
+
+fn validate_routine_id(raw: &str) -> Result<(), OwnerError> {
+    if raw.is_empty()
+        || raw.len() > MAX_ROUTINE_ID_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(OwnerError::BadRequest("invalid routine identifier"));
+    }
+    Ok(())
+}
+
+/// Validates a standard 5-field cron expression (`min hour dom month dow`).
+pub(crate) fn validate_cron_expression(raw: &str) -> Result<String, OwnerError> {
+    let trimmed = validate_non_empty_bounded(
+        raw,
+        MAX_CRON_LEN,
+        "schedule_cron must not be empty",
+        "schedule_cron exceeds maximum length",
+    )?;
+    if !trimmed.is_ascii() {
+        return Err(OwnerError::BadRequest(
+            "schedule_cron must be a valid 5-field ASCII cron expression",
+        ));
+    }
+    let fields: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(OwnerError::BadRequest(
+            "schedule_cron must have exactly 5 fields (minute hour day-of-month month day-of-week)",
+        ));
+    }
+
+    const BOUNDS: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+    for (field, (min, max)) in fields.iter().zip(BOUNDS.iter()) {
+        for part in field.split(',') {
+            if part.is_empty() {
+                return Err(OwnerError::BadRequest("invalid cron expression field"));
+            }
+            let (range_part, step_part) = match part.split_once('/') {
+                Some((r, s)) => (r, Some(s)),
+                None => (part, None),
+            };
+            if let Some(step_raw) = step_part {
+                let step: u32 = step_raw
+                    .parse()
+                    .map_err(|_| OwnerError::BadRequest("invalid cron step value"))?;
+                if step == 0 || step > *max {
+                    return Err(OwnerError::BadRequest("cron step value out of range"));
+                }
+            }
+            if range_part == "*" {
+                continue;
+            }
+            if let Some((start_raw, end_raw)) = range_part.split_once('-') {
+                let start: u32 = start_raw
+                    .parse()
+                    .map_err(|_| OwnerError::BadRequest("invalid cron range start"))?;
+                let end: u32 = end_raw
+                    .parse()
+                    .map_err(|_| OwnerError::BadRequest("invalid cron range end"))?;
+                if start < *min || end > *max || start > end {
+                    return Err(OwnerError::BadRequest("cron range out of bounds"));
+                }
+            } else {
+                let value: u32 = range_part
+                    .parse()
+                    .map_err(|_| OwnerError::BadRequest("invalid cron numeric value"))?;
+                if value < *min || value > *max {
+                    return Err(OwnerError::BadRequest("cron value out of bounds"));
+                }
+            }
+        }
+    }
+
+    Ok(fields.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cron_expression;
+
+    #[test]
+    fn cron_validator_accepts_valid_5_field_expressions_and_rejects_malformed() {
+        assert_eq!(
+            validate_cron_expression("  0 9 * * 1-5 ").unwrap(),
+            "0 9 * * 1-5"
+        );
+        assert_eq!(
+            validate_cron_expression("*/15 0-23 1,15 * 0").unwrap(),
+            "*/15 0-23 1,15 * 0"
+        );
+
+        for invalid in [
+            "",
+            "* * * *",
+            "* * * * * *",
+            "60 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "*/0 * * * *",
+            "5-2 * * * *",
+            "foo * * * *",
+        ] {
+            assert!(
+                validate_cron_expression(invalid).is_err(),
+                "expected invalid cron `{invalid}` to fail"
+            );
+        }
+    }
+}

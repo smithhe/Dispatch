@@ -587,13 +587,34 @@ fn run_acp_stage_blocking(
     req: &StageRefineRequest,
     abort_flag: &AtomicBool,
 ) -> Result<StageRefineResponse, WritingHarnessError> {
+    let assembled_prompt = build_stage_prompt(req);
+    run_acp_prompt_blocking(
+        config,
+        "dispatch-writing-pipeline",
+        &assembled_prompt,
+        req.timeout,
+        abort_flag,
+    )
+}
+
+/// Runs a single-shot prompt through a sandboxed local ACP v1 stdio subprocess with an ephemeral
+/// `0700` temp directory, cleared environment, disabled FS/terminal capabilities, empty
+/// `mcpServers`, fail-closed permission rejection, bounded stdout capture, and idempotent
+/// process-group teardown.
+pub(crate) fn run_acp_prompt_blocking(
+    config: &AcpHarnessConfig,
+    client_name: &str,
+    assembled_prompt: &str,
+    timeout: Duration,
+    abort_flag: &AtomicBool,
+) -> Result<StageRefineResponse, WritingHarnessError> {
     let started = Instant::now();
     if abort_flag.load(Ordering::SeqCst) {
         return Err(WritingHarnessError::Cancelled);
     }
     let total_deadline =
         started
-            .checked_add(req.timeout)
+            .checked_add(timeout)
             .ok_or_else(|| WritingHarnessError::Transport {
                 message: "stage timeout exceeded monotonic clock range".to_string(),
                 retryable: false,
@@ -714,7 +735,7 @@ fn run_acp_stage_blocking(
         "params": {
             "protocolVersion": 1,
             "clientInfo": {
-                "name": "dispatch-writing-pipeline",
+                "name": client_name,
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "clientCapabilities": {
@@ -796,8 +817,7 @@ fn run_acp_stage_blocking(
     };
     proc.session_id = Some(session_id.clone());
 
-    // 3. ACP `session/prompt` (id = 3) with nonce-delimited writing prompt.
-    let assembled_prompt = build_stage_prompt(req);
+    // 3. ACP `session/prompt` (id = 3) with nonce-delimited prompt.
     let prompt_msg = json!({
         "jsonrpc": "2.0",
         "id": ACP_SESSION_PROMPT_RPC_ID,

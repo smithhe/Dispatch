@@ -1,10 +1,14 @@
 import {
+  type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   useEffect,
   useRef,
   useState,
 } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { ApiError } from "../api/client";
+import { useWorkspaceApi } from "../api/workspace";
 import {
   AI_OVERLAY_BREAKPOINT,
   AI_RESIZE_KEY_FAST_STEP,
@@ -15,13 +19,28 @@ import {
   computeMaxAiWidth,
 } from "../lib/layout";
 import { formatGuardrailDuration } from "../lib/meta";
-import type { DashboardResponse, ServerMeta } from "../types";
+import type {
+  DashboardResponse,
+  ServerMeta,
+  WorkspaceAiChatStatus,
+  WorkspaceAiContextHint,
+} from "../types";
 
 export interface AiDrawerProps {
   open: boolean;
   onClose: () => void;
   serverMeta: ServerMeta | null;
   dashboard?: DashboardResponse;
+  workspaceContext?: WorkspaceAiContextHint;
+}
+
+interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  status?: WorkspaceAiChatStatus;
+  groundedEntities?: string[];
+  model?: string;
 }
 
 export function AiDrawer({
@@ -29,7 +48,9 @@ export function AiDrawer({
   onClose,
   serverMeta,
   dashboard,
+  workspaceContext,
 }: AiDrawerProps) {
+  const api = useWorkspaceApi();
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window === "undefined" ? 1280 : window.innerWidth,
   );
@@ -39,12 +60,53 @@ export function AiDrawer({
       typeof window === "undefined" ? 1280 : window.innerWidth,
     ),
   );
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [chatError, setChatError] = useState<string | null>(null);
 
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
     startWidth: number;
   } | null>(null);
+  const seqRef = useRef(0);
+
+  const chatMutation = useMutation({
+    mutationFn: (payload: {
+      message: string;
+      history: { role: "user" | "assistant"; content: string }[];
+    }) =>
+      api.sendAiChat({
+        org_id: dashboard?.org_id,
+        message: payload.message,
+        context: workspaceContext,
+        history: payload.history,
+      }),
+    onSuccess: (res) => {
+      setChatError(null);
+      seqRef.current += 1;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `msg-${seqRef.current}`,
+          role: "assistant",
+          content: res.reply,
+          status: res.status,
+          groundedEntities: res.grounded_entities,
+          model: res.model,
+        },
+      ]);
+    },
+    onError: (err) => {
+      setChatError(
+        err instanceof ApiError
+          ? err.status === 401
+            ? "Owner sign-in is required to use the workspace AI assistant."
+            : err.message
+          : "Unable to reach dispatch-server for AI chat.",
+      );
+    },
+  });
 
   useEffect(() => {
     function onResize() {
@@ -69,6 +131,7 @@ export function AiDrawer({
       if (
         document.querySelector('[role="dialog"][aria-modal="true"]') ||
         document.getElementById("global-search-results") ||
+        document.activeElement?.classList.contains("search-input") ||
         document.querySelector(".detail-pane")
       ) {
         return;
@@ -137,6 +200,38 @@ export function AiDrawer({
     }
   }
 
+  function handleSend(event: FormEvent) {
+    event.preventDefault();
+    const trimmed = draft.trim();
+    if (!trimmed || chatMutation.isPending) {
+      return;
+    }
+    setChatError(null);
+    const priorHistory = messages.slice(-8).map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+    seqRef.current += 1;
+    setMessages((prev) => [
+      ...prev,
+      { id: `msg-${seqRef.current}`, role: "user", content: trimmed },
+    ]);
+    setDraft("");
+    chatMutation.mutate({ message: trimmed, history: priorHistory });
+  }
+
+  const contextTags: string[] = [];
+  if (workspaceContext?.route) contextTags.push(workspaceContext.route);
+  if (workspaceContext?.ticket_id) {
+    contextTags.push(`ticket:${workspaceContext.ticket_id}`);
+  }
+  if (workspaceContext?.goal_id) {
+    contextTags.push(`goal:${workspaceContext.goal_id}`);
+  }
+  if (workspaceContext?.project_id) {
+    contextTags.push(`project:${workspaceContext.project_id}`);
+  }
+
   return (
     <>
       <div
@@ -171,9 +266,23 @@ export function AiDrawer({
       >
         <div className="ai-drawer-head">
           <span>AI Assistant</span>
-          <button type="button" className="btn btn-sm" onClick={onClose}>
-            Close
-          </button>
+          <div className="pill-group">
+            {messages.length > 0 ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => {
+                  setMessages([]);
+                  setChatError(null);
+                }}
+              >
+                Clear
+              </button>
+            ) : null}
+            <button type="button" className="btn btn-sm" onClick={onClose}>
+              Close
+            </button>
+          </div>
         </div>
 
         <div className="ai-note">
@@ -222,14 +331,95 @@ export function AiDrawer({
           </div>
         ) : null}
 
-        <div className="ai-note">
-          <strong>Triage Tips</strong>
-          <span>
-            Press <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> to jump to any ticket, goal,
-            project, or agent. Move stalled cards to Blocked with explicit
-            reason, owner, and next action to preserve prior-stage memory.
-          </span>
+        <div
+          className="ai-chat-thread"
+          role="log"
+          aria-label="AI Assistant conversation"
+        >
+          {contextTags.length > 0 ? (
+            <div className="pill-group">
+              {contextTags.map((tag) => (
+                <span key={tag} className="pill">
+                  {tag}
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {messages.length === 0 ? (
+            <div className="ai-note">
+              <strong>Ask Workspace AI</strong>
+              <span>
+                Ask about blocked tickets, goal guardrail usage, pending
+                decisions, or press <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> to jump
+                directly to any entity.
+              </span>
+            </div>
+          ) : (
+            messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`ai-chat-msg ${msg.role === "user" ? "ai-chat-user" : "ai-chat-assistant"}`}
+              >
+                <div className="ai-chat-msg-head">
+                  <strong>{msg.role === "user" ? "You" : "Dispatch AI"}</strong>
+                  {msg.status && msg.status !== "answered" ? (
+                    <span className="pill pill-blocked">{msg.status}</span>
+                  ) : null}
+                  {msg.model ? (
+                    <span className="ticket-id">{msg.model}</span>
+                  ) : null}
+                </div>
+                <p className="ai-chat-msg-body">{msg.content}</p>
+                {msg.groundedEntities && msg.groundedEntities.length > 0 ? (
+                  <div className="pill-group">
+                    {msg.groundedEntities.map((entity) => (
+                      <span key={entity} className="pill">
+                        {entity}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ))
+          )}
+
+          {chatMutation.isPending ? (
+            <div className="ai-note" role="status">
+              <span>Thinking with workspace context...</span>
+            </div>
+          ) : null}
+
+          {chatError ? (
+            <div className="form-error" role="alert">
+              {chatError}
+            </div>
+          ) : null}
         </div>
+
+        <form className="ai-chat-composer" onSubmit={handleSend}>
+          <textarea
+            className="field-textarea"
+            aria-label="Ask Workspace AI"
+            rows={2}
+            placeholder="Ask about this view, ticket, or goal..."
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSend(e);
+              }
+            }}
+          />
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={chatMutation.isPending || draft.trim().length === 0}
+          >
+            {chatMutation.isPending ? "Sending..." : "Send"}
+          </button>
+        </form>
       </aside>
     </>
   );

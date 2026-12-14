@@ -30,7 +30,9 @@ use dispatch_server::db::{
     ExecutionRunRecord, GoalRecord, GoalStatus, PendingQuestionRecord, PendingQuestionStatus,
     TicketRecord,
 };
-use dispatch_server::owner::InMemoryOwnerBackend;
+use dispatch_server::owner::{
+    InMemoryOwnerBackend, MockWorkspaceAiHarness, WorkspaceAiPromptResponse,
+};
 use dispatch_server::{AppState, build_router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -1364,4 +1366,706 @@ async fn blocker_metadata_rejected_for_non_blocked_transitions() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn new_owner_workspace_endpoints_enforce_auth_csrf_and_no_store() {
+    let h = setup_harness().await;
+
+    // Unauthenticated & worker tokens rejected across all new owner GET & mutation endpoints.
+    for (method, path) in [
+        (Method::GET, "/api/v1/inbox"),
+        (Method::POST, "/api/v1/inbox/card_1/resolve"),
+        (Method::GET, "/api/v1/agents"),
+        (Method::PATCH, "/api/v1/agents/agent_codex"),
+        (Method::POST, "/api/v1/agents/agent_codex/tokens/rotate"),
+        (Method::POST, "/api/v1/agents/roster-requests"),
+        (Method::GET, "/api/v1/goals"),
+        (Method::POST, "/api/v1/goals"),
+        (Method::POST, "/api/v1/goals/goal_alpha_1/stop"),
+        (Method::GET, "/api/v1/routines"),
+        (Method::POST, "/api/v1/routines"),
+        (Method::PATCH, "/api/v1/routines/rtn_1"),
+        (Method::GET, "/api/v1/projects"),
+        (Method::PATCH, "/api/v1/projects/proj_dispatch/policy"),
+        (Method::GET, "/api/v1/settings"),
+        (Method::PATCH, "/api/v1/settings/linear-mappings/team_core"),
+        (Method::POST, "/api/v1/ai/chat"),
+    ] {
+        let (unauth_status, _) = send_json(&h.app, method.clone(), path, None, None).await;
+        assert_eq!(
+            unauth_status,
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated {method} {path} must fail with 401"
+        );
+        let (worker_status, _) =
+            send_json(&h.app, method.clone(), path, Some(&h.worker_bearer), None).await;
+        assert_eq!(
+            worker_status,
+            StatusCode::UNAUTHORIZED,
+            "worker token on {method} {path} must fail with 401"
+        );
+    }
+
+    // Cookie-authenticated mutation without CSRF must fail with 403.
+    let no_csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/ai/chat")
+        .header(
+            header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}={}", h.web_cookie),
+        )
+        .header(header::ORIGIN, WEB_ORIGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "message": "Hello" }).to_string()))
+        .unwrap();
+    let no_csrf_resp = h.app.clone().oneshot(no_csrf_req).await.unwrap();
+    assert_eq!(no_csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    // Same cookie mutation WITH valid CSRF succeeds and sets Cache-Control: no-store.
+    let valid_csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/ai/chat")
+        .header(
+            header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}={}", h.web_cookie),
+        )
+        .header(header::ORIGIN, WEB_ORIGIN)
+        .header(CSRF_HEADER_NAME, &h.csrf_token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "message": "Hello" }).to_string()))
+        .unwrap();
+    let valid_resp = h.app.clone().oneshot(valid_csrf_req).await.unwrap();
+    assert_eq!(valid_resp.status(), StatusCode::OK);
+    assert_eq!(
+        valid_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+#[tokio::test]
+async fn decision_inbox_lists_resolves_atomically_and_rejects_invalid_or_duplicate_actions() {
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // Seed a clarification decision card linked to the blocked ticket + a pending question.
+    let card_id = DecisionCardId::new("card_inbox_1").unwrap();
+    let card = DecisionCard::new(
+        card_id.clone(),
+        h.org_a.clone(),
+        h.project_a.clone(),
+        "Confirm OIDC callback origin allowlist",
+        DecisionCardKind::ClarificationQuestion {
+            question: "Which callback origin should be added first?".into(),
+            options: vec![
+                "https://app.example.com".into(),
+                "https://staging.example.com".into(),
+            ],
+        },
+    )
+    .unwrap()
+    .with_context(
+        Some(h.goal_a.clone()),
+        Some(h.ticket_blocked.clone()),
+        Some(h.agent_cursor.clone()),
+    )
+    .unwrap();
+    h.backend.seed_decision_card(card).await;
+
+    h.backend
+        .seed_pending_question(PendingQuestionRecord {
+            id: "pq_inbox_1".into(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: Some(h.goal_a.clone()),
+            ticket_id: Some(h.ticket_blocked.clone()),
+            execution_id: None,
+            decision_card_id: Some(card_id.clone()),
+            asked_by: Some(h.agent_cursor.clone()),
+            question: "Which callback origin should be added first?".into(),
+            options: vec![
+                "https://app.example.com".into(),
+                "https://staging.example.com".into(),
+            ],
+            status: PendingQuestionStatus::Pending,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    // Seed a card in org_b to verify strict org isolation.
+    let card_b = DecisionCard::new(
+        DecisionCardId::new("card_org_b").unwrap(),
+        h.org_b.clone(),
+        ProjectId::new("proj_beta").unwrap(),
+        "Private Beta Decision",
+        DecisionCardKind::ClarificationQuestion {
+            question: "Beta secret question?".into(),
+            options: vec!["Opt 1".into()],
+        },
+    )
+    .unwrap();
+    h.backend.seed_decision_card(card_b).await;
+
+    // List inbox for org_alpha -> only org_alpha cards returned with structured fields.
+    let (status, list) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/inbox?org_id={}&status=pending", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cards = list["cards"].as_array().unwrap();
+    assert!(cards.iter().all(|c| c["org_id"] == h.org_a.as_str()));
+    assert!(!cards.iter().any(|c| c["id"] == "card_org_b"));
+    let target = cards
+        .iter()
+        .find(|c| c["id"] == card_id.as_str())
+        .expect("seeded card present");
+    assert!(!target["why_you"].as_str().unwrap().is_empty());
+    assert!(!target["recommendation"].as_str().unwrap().is_empty());
+    assert!(!target["impact"].as_str().unwrap().is_empty());
+    assert!(!target["after_your_answer"].as_str().unwrap().is_empty());
+    assert_eq!(target["options"].as_array().unwrap().len(), 2);
+
+    // Cross-org resolve returns 404.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/card_org_b/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Invalid alternative option rejected with 400.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "action": "choose_alternative",
+            "selected_option": "https://not-an-option.example"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // request_changes without note rejected with 400.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "request_changes", "note": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Choose valid alternative -> resolves card, answers linked pending question, and unblocks ticket.
+    let (status, resolved) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "action": "choose_alternative",
+            "selected_option": "https://staging.example.com",
+            "note": "Start with staging first"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved["card"]["status"], "resolved");
+    assert_eq!(
+        resolved["card"]["resolution"]["action"],
+        "choose_alternative"
+    );
+    assert_eq!(
+        resolved["card"]["resolution"]["selected_option"],
+        "https://staging.example.com"
+    );
+    assert_eq!(resolved["answered_questions"], 1);
+    assert_eq!(resolved["ticket_unblocked"], true);
+
+    // Verify linked blocked ticket was restored to its prior_stage (`ready`).
+    let (status, ticket_detail) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/tickets/{}?org_id={}", h.ticket_blocked, h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ticket_detail["ticket"]["stage"], "ready");
+
+    // Second resolve on the same card must return 409 Conflict.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
+    let h = setup_harness().await;
+
+    // 1. GET /api/v1/agents returns teams & 3-runtime agents without leaking raw token secrets.
+    let (status, roster) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(roster["teams"].as_array().unwrap().len(), 1);
+    assert_eq!(roster["agents"].as_array().unwrap().len(), 3);
+    assert!(!roster.to_string().contains(&h.worker_bearer));
+
+    // 2. PATCH /api/v1/agents/{agent_id} rejects unsupported runtime kinds (strictly 3 runtimes).
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "runtime_kind": "unsupported_runtime" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Valid runtime + host + model + profile + availability update on idle/paused agent succeeds.
+    let (status, updated) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "runtime_kind": "codex",
+            "host_id": "runner-01",
+            "availability": "active",
+            "model": "codex-default",
+            "profile": "builder"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["runtime"], "codex");
+    assert_eq!(updated["host_id"], "runner-01");
+    assert_eq!(updated["status"], "active");
+    assert_eq!(updated["model"], "codex-default");
+    assert_eq!(updated["profile"], "builder");
+
+    // 3. Changing runtime_kind while agent owns an active execution returns 409 Conflict.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_codex, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "runtime_kind": "cursor_cloud" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 4. Rotate worker token: revokes previous active token and issues a working replacement once.
+    let (status, me_before) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/worker/me",
+        Some(&h.worker_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me_before["agent_id"], h.agent_codex.as_str());
+
+    let (status, rotated) = send_json(
+        &h.app,
+        Method::POST,
+        &format!(
+            "/api/v1/agents/{}/tokens/rotate?org_id={}",
+            h.agent_codex, h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "label": "rotated-primary", "ttl_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(rotated["revoked_count"].as_u64().unwrap() >= 1);
+    let new_token = rotated["bearer_token"].as_str().unwrap().to_string();
+    assert_ne!(new_token, h.worker_bearer);
+
+    // Old worker token immediately rejected with 401; new token authenticates cleanly.
+    let (old_status, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/worker/me",
+        Some(&h.worker_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(old_status, StatusCode::UNAUTHORIZED);
+
+    let (new_status, me_after) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/worker/me",
+        Some(&new_token),
+        None,
+    )
+    .await;
+    assert_eq!(new_status, StatusCode::OK);
+    assert_eq!(me_after["agent_id"], h.agent_codex.as_str());
+
+    // 5. Submit roster change request -> appears cleanly in GET /api/v1/inbox.
+    let (status, roster_req) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents/roster-requests",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "action": "hire",
+            "proposed_name": "Release Verifier",
+            "proposed_role": "qa-engineer",
+            "target_team_id": "team_core",
+            "proposed_runtime": "antigravity",
+            "justification": "Dedicated verification coverage for release candidates."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created_card_id = roster_req["decision_card"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, inbox) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/inbox?org_id={}&status=pending", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        inbox["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == created_card_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
+    let h = setup_harness().await;
+
+    // 1. POST /api/v1/goals rejects widening repository outside project policy.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/goals",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "project_id": h.project_a.as_str(),
+            "title": "Unauthorized Repo Goal",
+            "allowed_repositories": ["evil/other-repo"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Narrowing repository & actions succeeds.
+    let (status, created_goal) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/goals",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "project_id": h.project_a.as_str(),
+            "title": "Read-only Audit Goal",
+            "description": "Audit repo without opening PRs",
+            "allowed_repositories": ["acme/dispatch"],
+            "allowed_actions": ["read_repo"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created_goal["scope"]["inherited_from_project"], false);
+    assert_eq!(
+        created_goal["scope"]["allowed_actions"],
+        json!(["read_repo"])
+    );
+
+    // 2. POST /api/v1/goals/{goal_id}/stop propagates cancellation across goal's active execution.
+    let (status, stopped) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/goals/{}/stop?org_id={}", h.goal_a, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "Halt goal for review" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped["scope"], "goal");
+    assert_eq!(stopped["affected_executions"], 1);
+
+    let (status, goals_list) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/goals?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stopped_goal = goals_list["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == h.goal_a.as_str())
+        .unwrap();
+    assert_eq!(stopped_goal["stopped"], true);
+
+    // 3. Routines CRUD & cron validation.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/routines",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "project_id": h.project_a.as_str(),
+            "name": "Bad Cron",
+            "schedule_cron": "not a cron",
+            "prompt_template": "Run check"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, routine) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/routines",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "project_id": h.project_a.as_str(),
+            "goal_id": h.goal_a.as_str(),
+            "assigned_agent_id": h.agent_codex.as_str(),
+            "name": "Weekday Audit",
+            "schedule_cron": "0 9 * * 1-5",
+            "prompt_template": "Verify open PR checks"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let routine_id = routine["id"].as_str().unwrap().to_string();
+    assert_eq!(routine["enabled"], true);
+
+    let (status, toggled) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/routines/{routine_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(toggled["enabled"], false);
+
+    // 4. Projects policy update with generic per-repo auto_merge_opt_in.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{}/policy?org_id={}", h.project_a, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "auto_merge_repositories": ["acme/not-allowed"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, updated_proj) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{}/policy?org_id={}", h.project_a, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "allowed_repositories": ["acme/dispatch", "acme/docs"],
+            "auto_merge_repositories": ["acme/docs"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        updated_proj["auto_merge_repositories"],
+        json!(["acme/docs"])
+    );
+
+    // 5. Settings & per-Linear-team 6-stage mappings.
+    let (status, updated_map) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/settings/linear-mappings/team_core?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "mappings": [
+                { "stage": "backlog", "linear_state_id": "st_1", "linear_state_name": "Backlog", "linear_state_type": "backlog" },
+                { "stage": "ready", "linear_state_id": "st_2", "linear_state_name": "Todo", "linear_state_type": "unstarted" },
+                { "stage": "in_progress", "linear_state_id": "st_3", "linear_state_name": "In Progress", "linear_state_type": "started" },
+                { "stage": "blocked", "linear_state_id": "st_4", "linear_state_name": "Blocked", "linear_state_type": "started" },
+                { "stage": "in_review", "linear_state_id": "st_5", "linear_state_name": "In Review", "linear_state_type": "started" },
+                { "stage": "done", "linear_state_id": "st_6", "linear_state_name": "Done", "linear_state_type": "completed" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated_map["mappings"].as_array().unwrap().len(), 6);
+
+    let (status, settings) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/settings?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        settings["linear_team_mappings"][0]["mappings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn workspace_ai_chat_handles_unconfigured_mock_grounded_redaction_and_org_isolation() {
+    let h = setup_harness().await;
+
+    // 1. Default harness is unconfigured -> honest `unconfigured` status.
+    let (status, unconf) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/ai/chat",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "message": "Summarize current blockers",
+            "context": { "route": "/board", "ticket_id": h.ticket_blocked.as_str() }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unconf["status"], "unconfigured");
+    assert!(
+        unconf["grounded_entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &format!("ticket:{}", h.ticket_blocked))
+    );
+
+    // 2. Wire deterministic MockWorkspaceAiHarness to verify grounding, redaction, and org isolation.
+    let secret = "ghp_1234567890abcdef1234567890abcdef1234";
+    let mock = Arc::new(MockWorkspaceAiHarness::new(move |req| {
+        assert!(!req.user_message.contains(secret));
+        assert!(
+            !req.workspace_context.contains("Confidential Beta Ticket"),
+            "cross-org ticket must never enter prompt context"
+        );
+        Ok(WorkspaceAiPromptResponse {
+            reply: format!("Grounded answer for {}: route={:?}", req.org_id, req.route),
+            model: Some("mock-assistant".into()),
+        })
+    }));
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    session_store
+        .create(OwnerSession::new(
+            "sess_ai_1".into(),
+            hash_native_owner_token(&h.owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-subject-1".into(),
+            None,
+            None,
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(h.backend.clone())
+        .with_ai_harness(mock.clone());
+    let ai_app = build_router(state).unwrap();
+
+    // Pass org_b's ticket_id while querying org_a + include a secret token in message.
+    let (status, answered) = send_json(
+        &ai_app,
+        Method::POST,
+        "/api/v1/ai/chat",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "message": format!("Check secret {secret} on this ticket"),
+            "context": {
+                "route": "/board",
+                "ticket_id": h.ticket_org_b.as_str(),
+                "goal_id": h.goal_a.as_str()
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answered["status"], "answered");
+    assert_eq!(answered["model"], "mock-assistant");
+    assert_eq!(answered["redaction_applied"], true);
+    assert!(
+        !answered["grounded_entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &format!("ticket:{}", h.ticket_org_b))
+    );
+    assert_eq!(mock.calls().len(), 1);
 }

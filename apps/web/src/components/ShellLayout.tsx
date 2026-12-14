@@ -35,6 +35,9 @@ export function ShellLayout() {
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   });
+  const locationSearch = useRouterState({
+    select: (state) => state.location.search as Record<string, unknown>,
+  });
 
   const [aiOpen, setAiOpen] = useState(() =>
     initialAiDrawerOpen(
@@ -152,6 +155,21 @@ export function ShellLayout() {
           onClose={() => setAiOpen(false)}
           serverMeta={serverMeta}
           dashboard={dashboard}
+          workspaceContext={{
+            route: pathname,
+            ticket_id:
+              typeof locationSearch?.ticket === "string"
+                ? locationSearch.ticket
+                : undefined,
+            goal_id:
+              typeof locationSearch?.goalId === "string"
+                ? locationSearch.goalId
+                : undefined,
+            project_id:
+              typeof locationSearch?.projectId === "string"
+                ? locationSearch.projectId
+                : undefined,
+          }}
         />
       </div>
 

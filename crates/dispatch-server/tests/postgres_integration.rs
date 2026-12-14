@@ -4299,5 +4299,198 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["deleted"], true);
 
+    // Extended owner workspace API parity backed by 0008_workspace_extensions.sql:
+    // 1. Agents & Teams update (model/profile/runtime) + worker token rotation + roster request.
+    let (status, agents_resp) =
+        send(Method::GET, format!("/api/v1/agents?org_id={org_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(agents_resp["agents"].as_array().unwrap().len(), 1);
+
+    let (status, updated_agent) = send(
+        Method::PATCH,
+        format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
+        Some(json!({
+            "runtime_kind": "antigravity",
+            "availability": "paused",
+            "model": "pg-model-v1",
+            "profile": "reviewer"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated_agent["runtime"], "antigravity");
+    assert_eq!(updated_agent["model"], "pg-model-v1");
+    assert_eq!(updated_agent["profile"], "reviewer");
+
+    let (status, rotated_tok) = send(
+        Method::POST,
+        format!("/api/v1/agents/{agent_id}/tokens/rotate?org_id={org_id}"),
+        Some(json!({ "label": "pg-rotated", "ttl_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        rotated_tok["bearer_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("dsp_wrk_")
+    );
+
+    let (status, roster_req) = send(
+        Method::POST,
+        "/api/v1/agents/roster-requests".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "action": "hire",
+            "proposed_name": "PG QA Agent",
+            "proposed_role": "qa",
+            "target_team_id": team_id.as_str(),
+            "proposed_runtime": "codex",
+            "justification": "Expand verification capacity"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let card_id = roster_req["decision_card"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Decision Inbox list + resolve + 409 double-resolve.
+    let (status, inbox) = send(
+        Method::GET,
+        format!("/api/v1/inbox?org_id={org_id}&status=pending"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        inbox["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == card_id.as_str())
+    );
+
+    let (status, resolved) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept", "note": "Approved in PG test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved["card"]["status"], "resolved");
+
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 3. Goals create (with scope narrowing) + Stop Goal + Routines.
+    let (status, new_goal) = send(
+        Method::POST,
+        "/api/v1/goals".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "project_id": project_id.as_str(),
+            "title": "PG Narrowed Goal",
+            "allowed_actions": ["read_repo"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let new_goal_id = new_goal["id"].as_str().unwrap().to_string();
+
+    let (status, stopped_goal) = send(
+        Method::POST,
+        format!("/api/v1/goals/{new_goal_id}/stop?org_id={org_id}"),
+        Some(json!({ "reason": "PG stop goal verification" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped_goal["scope"], "goal");
+
+    let (status, routine) = send(
+        Method::POST,
+        "/api/v1/routines".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "project_id": project_id.as_str(),
+            "name": "PG Nightly Check",
+            "schedule_cron": "0 3 * * *",
+            "prompt_template": "Verify nightly builds"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let routine_id = routine["id"].as_str().unwrap().to_string();
+
+    let (status, paused_routine) = send(
+        Method::PATCH,
+        format!("/api/v1/routines/{routine_id}?org_id={org_id}"),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused_routine["enabled"], false);
+
+    // 4. Projects policy update (generic auto_merge_repositories) + Settings + Linear mappings + AI chat.
+    let (status, proj) = send(
+        Method::PATCH,
+        format!("/api/v1/projects/{project_id}/policy?org_id={org_id}"),
+        Some(json!({
+            "allowed_repositories": ["acme/dispatch"],
+            "auto_merge_repositories": ["acme/dispatch"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(proj["auto_merge_repositories"], json!(["acme/dispatch"]));
+
+    let (status, lm) = send(
+        Method::PATCH,
+        format!("/api/v1/settings/linear-mappings/{team_id}?org_id={org_id}"),
+        Some(json!({
+            "mappings": [
+                { "stage": "backlog", "linear_state_id": "pg_st_1", "linear_state_name": "Backlog", "linear_state_type": "backlog" },
+                { "stage": "done", "linear_state_id": "pg_st_6", "linear_state_name": "Done", "linear_state_type": "completed" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lm["mappings"].as_array().unwrap().len(), 2);
+
+    let (status, settings) = send(
+        Method::GET,
+        format!("/api/v1/settings?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        settings["linear_team_mappings"][0]["mappings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (status, ai_resp) = send(
+        Method::POST,
+        "/api/v1/ai/chat".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "message": "Summarize PG workspace status",
+            "context": { "route": "/goals", "goal_id": new_goal_id }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ai_resp["status"], "unconfigured");
+
     db.cleanup().await;
 }

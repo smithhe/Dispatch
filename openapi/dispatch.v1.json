@@ -137,6 +137,72 @@
         ],
         "type": "object"
       },
+      "AgentWorkerTokenMetadata": {
+        "description": "Non-secret metadata for an agent's worker bearer token.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "token_id": {
+            "$ref": "#/components/schemas/CredentialId"
+          }
+        },
+        "required": [
+          "token_id",
+          "created_at",
+          "expires_at",
+          "active"
+        ],
+        "type": "object"
+      },
+      "AgentsTeamsResponse": {
+        "description": "Response returned by `GET /api/v1/agents`.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerAgentDetail"
+            },
+            "type": "array"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "teams": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerTeamItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "teams",
+          "agents"
+        ],
+        "type": "object"
+      },
+      "AiChatRole": {
+        "description": "Role of a prior conversation message supplied to `POST /api/v1/ai/chat`.",
+        "enum": [
+          "user",
+          "assistant"
+        ],
+        "type": "string"
+      },
       "AttentionItem": {
         "description": "Individual attention item surfaced in `GET /api/v1/dashboard`.",
         "properties": {
@@ -251,6 +317,229 @@
           "list"
         ],
         "type": "string"
+      },
+      "CreateGoalRequest": {
+        "description": "Request body for `POST /api/v1/goals`.",
+        "properties": {
+          "allowed_actions": {
+            "description": "Optional action subset narrowing the project's `allowed_actions`.",
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed_environments": {
+            "description": "Optional environment subset narrowing the project's `allowed_environments`.",
+            "items": {
+              "$ref": "#/components/schemas/TargetEnvironment"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed_repositories": {
+            "description": "Optional repository subset narrowing the project's `allowed_repositories`.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "guardrails": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoalGuardrails",
+                "description": "Optional guardrail ceiling (must not exceed the project's configured goal guardrails)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "title"
+        ],
+        "type": "object"
+      },
+      "CreateRosterRequest": {
+        "description": "Request body for `POST /api/v1/agents/roster-requests`.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RosterChangeAction"
+          },
+          "justification": {
+            "type": "string"
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proposed_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proposed_role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proposed_runtime": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_agent_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_team_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "justification"
+        ],
+        "type": "object"
+      },
+      "CreateRosterRequestResponse": {
+        "description": "Response returned by `POST /api/v1/agents/roster-requests`.",
+        "properties": {
+          "decision_card": {
+            "$ref": "#/components/schemas/InboxCardItem"
+          }
+        },
+        "required": [
+          "decision_card"
+        ],
+        "type": "object"
+      },
+      "CreateRoutineRequest": {
+        "description": "Request body for `POST /api/v1/routines`.",
+        "properties": {
+          "assigned_agent_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "goal_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "prompt_template": {
+            "type": "string"
+          },
+          "schedule_cron": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "name",
+          "schedule_cron",
+          "prompt_template"
+        ],
+        "type": "object"
       },
       "CreateSavedViewRequest": {
         "description": "Request body for `POST /api/v1/saved-views`.",
@@ -831,6 +1120,24 @@
         ],
         "type": "string"
       },
+      "GoalListResponse": {
+        "description": "Response returned by `GET /api/v1/goals`.",
+        "properties": {
+          "goals": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerGoalDetail"
+            },
+            "type": "array"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          }
+        },
+        "required": [
+          "goals"
+        ],
+        "type": "object"
+      },
       "GoalScope": {
         "additionalProperties": false,
         "description": "Policy scope derived for a goal under a [`ProjectPolicy`].\n\nInvariant: a goal's scope must always belong to the same organization and project and be a\nsubset of (or equal to) its parent project's scope.",
@@ -879,6 +1186,32 @@
         ],
         "type": "object"
       },
+      "GuardrailDefaultsSummary": {
+        "description": "Default execution & goal guardrails plus artifact retention summary.",
+        "properties": {
+          "execution_guardrails": {
+            "$ref": "#/components/schemas/ExecutionGuardrails"
+          },
+          "goal_guardrails": {
+            "$ref": "#/components/schemas/GoalGuardrails"
+          },
+          "log_retention_days": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "object_store_backend": {
+            "$ref": "#/components/schemas/ObjectStoreBackend"
+          }
+        },
+        "required": [
+          "execution_guardrails",
+          "goal_guardrails",
+          "object_store_backend",
+          "log_retention_days"
+        ],
+        "type": "object"
+      },
       "HealthResponse": {
         "description": "Liveness health check response payload.",
         "properties": {
@@ -898,6 +1231,236 @@
           "version"
         ],
         "type": "object"
+      },
+      "HostId": {
+        "description": "Strongly typed execution host identifier (e.g. a dedicated host bound to an agent).",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "InboxCardItem": {
+        "description": "Human-action-only Decision Inbox card with structured decision context.",
+        "properties": {
+          "after_your_answer": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/InboxEvidenceItem"
+            },
+            "type": "array"
+          },
+          "execution_id": {
+            "$ref": "#/components/schemas/ExecutionId"
+          },
+          "goal_id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "goal_title": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "impact": {
+            "type": "string"
+          },
+          "is_unknown_outcome_hold": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OwnerDecisionCardKind"
+          },
+          "options": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "plan_sha256": {
+            "$ref": "#/components/schemas/Sha256Digest"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "recommendation": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "requested_by": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "requested_by_name": {
+            "type": "string"
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/InboxResolutionSummary"
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InboxCardStatus"
+          },
+          "target_environment": {
+            "$ref": "#/components/schemas/TargetEnvironment"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          },
+          "ticket_stage": {
+            "$ref": "#/components/schemas/TicketStage"
+          },
+          "ticket_title": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "why_you": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "project_id",
+          "title",
+          "kind",
+          "status",
+          "why_you",
+          "recommendation",
+          "evidence",
+          "impact",
+          "after_your_answer",
+          "options",
+          "is_unknown_outcome_hold",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "InboxCardStatus": {
+        "description": "Lifecycle status of an individual Decision Inbox card.",
+        "enum": [
+          "pending",
+          "resolved"
+        ],
+        "type": "string"
+      },
+      "InboxEvidenceItem": {
+        "description": "Secret-free evidence or artifact reference rendered on a Decision Inbox card.",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "kind",
+          "reference"
+        ],
+        "type": "object"
+      },
+      "InboxListResponse": {
+        "description": "Response returned by `GET /api/v1/inbox`.",
+        "properties": {
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/InboxCardItem"
+            },
+            "type": "array"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "pending_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resolved_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cards",
+          "pending_count",
+          "resolved_count",
+          "total"
+        ],
+        "type": "object"
+      },
+      "InboxResolutionAction": {
+        "description": "Explicit human owner action accepted by `POST /api/v1/inbox/{card_id}/resolve`.",
+        "enum": [
+          "accept",
+          "choose_alternative",
+          "request_changes",
+          "ask_question"
+        ],
+        "type": "string"
+      },
+      "InboxResolutionSummary": {
+        "description": "Recorded human resolution summary for a resolved Decision Inbox card.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/InboxResolutionAction"
+          },
+          "note": {
+            "type": "string"
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "resolved_by": {
+            "type": "string"
+          },
+          "selected_option": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "InboxStatusFilter": {
+        "description": "Status filter accepted by `GET /api/v1/inbox`.",
+        "enum": [
+          "pending",
+          "resolved",
+          "all"
+        ],
+        "type": "string"
       },
       "IssueWorkerTokenRequest": {
         "description": "Request payload to issue a revocable worker bearer token bound to an organization and agent.",
@@ -967,6 +1530,30 @@
           "token_type",
           "created_at",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "LinearStageMappingEntry": {
+        "description": "Single canonical-stage to Linear workflow-state mapping entry.",
+        "properties": {
+          "linear_state_id": {
+            "type": "string"
+          },
+          "linear_state_name": {
+            "type": "string"
+          },
+          "linear_state_type": {
+            "type": "string"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/TicketStage"
+          }
+        },
+        "required": [
+          "stage",
+          "linear_state_id",
+          "linear_state_name",
+          "linear_state_type"
         ],
         "type": "object"
       },
@@ -1043,12 +1630,130 @@
         ],
         "type": "string"
       },
+      "OidcSettingsSummary": {
+        "description": "Secret-free OIDC authentication status summary returned by `GET /api/v1/settings`.",
+        "properties": {
+          "allowed_web_origins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "desktop_redirect_configured": {
+            "type": "boolean"
+          },
+          "issuer_configured": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "configured",
+          "issuer_configured",
+          "desktop_redirect_configured",
+          "allowed_web_origins"
+        ],
+        "type": "object"
+      },
       "OrgId": {
         "description": "Strongly typed organization identifier.",
         "maxLength": 128,
         "minLength": 1,
         "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
+      },
+      "OwnerAgentDetail": {
+        "description": "Detailed persistent agent roster entry returned by `GET /api/v1/agents` and `PATCH /api/v1/agents/{agent_id}`.",
+        "properties": {
+          "active_execution": {
+            "$ref": "#/components/schemas/ActiveExecutionSummary"
+          },
+          "credential_grants": {
+            "items": {
+              "$ref": "#/components/schemas/CredentialId"
+            },
+            "type": "array"
+          },
+          "direct_report_ids": {
+            "items": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "type": "array"
+          },
+          "execution_permissions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": "array"
+          },
+          "host_id": {
+            "$ref": "#/components/schemas/HostId"
+          },
+          "id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "last_heartbeat_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "presence": {
+            "$ref": "#/components/schemas/AgentPresenceState"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "reports_to": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "role": {
+            "type": "string"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OwnerAgentStatus"
+          },
+          "team_id": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "team_name": {
+            "type": "string"
+          },
+          "tokens": {
+            "items": {
+              "$ref": "#/components/schemas/AgentWorkerTokenMetadata"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "team_id",
+          "team_name",
+          "name",
+          "role",
+          "runtime",
+          "direct_report_ids",
+          "status",
+          "presence",
+          "credential_grants",
+          "execution_permissions",
+          "tokens"
+        ],
+        "type": "object"
       },
       "OwnerAgentStatus": {
         "description": "Agent roster lifecycle status exposed in owner workspace API payloads.",
@@ -1094,6 +1799,105 @@
         ],
         "type": "object"
       },
+      "OwnerDecisionCardKind": {
+        "description": "Canonical Decision Inbox card categories exposed by the owner API.",
+        "enum": [
+          "clarification_question",
+          "plan_action_approval",
+          "infra_exact_plan_approval",
+          "escalation_hold_resolution"
+        ],
+        "type": "string"
+      },
+      "OwnerGoalDetail": {
+        "description": "Goal detail entry returned by `GET /api/v1/goals` and `POST /api/v1/goals`.",
+        "properties": {
+          "blocked_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "done_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "guardrail_status": {
+            "$ref": "#/components/schemas/GoalGuardrailStatus"
+          },
+          "guardrails": {
+            "$ref": "#/components/schemas/GoalGuardrails"
+          },
+          "id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "in_progress_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PolicyScopeSummary"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OwnerGoalStatus"
+          },
+          "stop_reason": {
+            "type": "string"
+          },
+          "stopped": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "total_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/GoalUsage"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "project_id",
+          "title",
+          "description",
+          "status",
+          "scope",
+          "usage",
+          "guardrails",
+          "guardrail_status",
+          "total_tickets",
+          "done_tickets",
+          "blocked_tickets",
+          "in_progress_tickets",
+          "stopped",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "OwnerGoalStatus": {
         "description": "Goal lifecycle status exposed in owner workspace API payloads.",
         "enum": [
@@ -1132,6 +1936,71 @@
           "session_id",
           "auth_method",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "OwnerProjectDetail": {
+        "description": "Detailed project policy returned by `GET /api/v1/projects` and `PATCH /api/v1/projects/{project_id}/policy`.",
+        "properties": {
+          "allowed_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": "array"
+          },
+          "allowed_environments": {
+            "items": {
+              "$ref": "#/components/schemas/TargetEnvironment"
+            },
+            "type": "array"
+          },
+          "allowed_repositories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "auto_merge_repositories": {
+            "description": "Subset of `allowed_repositories` with explicit opt-in auto-merge enabled.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "execution_guardrails": {
+            "$ref": "#/components/schemas/ExecutionGuardrails"
+          },
+          "goal_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "goal_guardrails": {
+            "$ref": "#/components/schemas/GoalGuardrails"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "ticket_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "org_id",
+          "allowed_repositories",
+          "auto_merge_repositories",
+          "allowed_environments",
+          "allowed_actions",
+          "execution_guardrails",
+          "goal_guardrails",
+          "goal_count",
+          "ticket_count"
         ],
         "type": "object"
       },
@@ -1183,6 +2052,132 @@
           "expired"
         ],
         "type": "string"
+      },
+      "OwnerRoutineItem": {
+        "description": "Recurring schedule routine entry returned by `/api/v1/routines*`.",
+        "properties": {
+          "assigned_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "assigned_agent_name": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "goal_id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_run_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_run_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "prompt_template": {
+            "type": "string"
+          },
+          "schedule_cron": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "project_id",
+          "name",
+          "schedule_cron",
+          "prompt_template",
+          "enabled",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "OwnerSettingsResponse": {
+        "description": "Response returned by `GET /api/v1/settings`.",
+        "properties": {
+          "guardrail_defaults": {
+            "$ref": "#/components/schemas/GuardrailDefaultsSummary"
+          },
+          "linear_team_mappings": {
+            "items": {
+              "$ref": "#/components/schemas/TeamLinearMappingsItem"
+            },
+            "type": "array"
+          },
+          "oidc": {
+            "$ref": "#/components/schemas/OidcSettingsSummary"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "org_name": {
+            "type": "string"
+          },
+          "writing_pipeline": {
+            "$ref": "#/components/schemas/WritingPipelineStatusSummary"
+          }
+        },
+        "required": [
+          "oidc",
+          "guardrail_defaults",
+          "writing_pipeline",
+          "linear_team_mappings"
+        ],
+        "type": "object"
+      },
+      "OwnerTeamItem": {
+        "description": "Team summary returned by `GET /api/v1/agents`.",
+        "properties": {
+          "agent_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "name",
+          "key",
+          "agent_count"
+        ],
+        "type": "object"
       },
       "OwnerTicketDetailResponse": {
         "description": "Full ticket detail response returned by `GET /api/v1/tickets/{ticket_id}`.",
@@ -1353,6 +2348,39 @@
         ],
         "type": "object"
       },
+      "PolicyScopeSummary": {
+        "description": "Effective policy scope summary rendered on Goals and Projects.",
+        "properties": {
+          "allowed_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": "array"
+          },
+          "allowed_environments": {
+            "items": {
+              "$ref": "#/components/schemas/TargetEnvironment"
+            },
+            "type": "array"
+          },
+          "allowed_repositories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "inherited_from_project": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed_repositories",
+          "allowed_environments",
+          "allowed_actions",
+          "inherited_from_project"
+        ],
+        "type": "object"
+      },
       "ProjectId": {
         "description": "Strongly typed project identifier.",
         "maxLength": 128,
@@ -1360,11 +2388,88 @@
         "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
       },
+      "ProjectListResponse": {
+        "description": "Response returned by `GET /api/v1/projects`.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerProjectDetail"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "projects"
+        ],
+        "type": "object"
+      },
       "RepoIdentifier": {
         "description": "Canonical lowercase `<owner>/<repo>` repository identifier.",
         "maxLength": 140,
         "minLength": 3,
         "type": "string"
+      },
+      "ResolveInboxCardRequest": {
+        "description": "Request body for `POST /api/v1/inbox/{card_id}/resolve`.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/InboxResolutionAction"
+          },
+          "note": {
+            "description": "Required when `action` is `request_changes` or `ask_question`; optional otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selected_option": {
+            "description": "Required when `action == choose_alternative`; must match one of the card's `options`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_outcome": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TerminalOutcome",
+                "description": "Optional explicit confirmed terminal outcome when reconciling an unknown-outcome hold card."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "ResolveInboxCardResponse": {
+        "description": "Response returned by `POST /api/v1/inbox/{card_id}/resolve`.",
+        "properties": {
+          "answered_questions": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "card": {
+            "$ref": "#/components/schemas/InboxCardItem"
+          },
+          "ticket_unblocked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "card",
+          "answered_questions",
+          "ticket_unblocked"
+        ],
+        "type": "object"
       },
       "ReviewGateStatusKind": {
         "description": "Evaluated status of a pull-request review gate.",
@@ -1388,6 +2493,101 @@
         "required": [
           "token_id",
           "revoked"
+        ],
+        "type": "object"
+      },
+      "RosterChangeAction": {
+        "description": "Roster change action submitted via `POST /api/v1/agents/roster-requests`.",
+        "enum": [
+          "hire",
+          "promote",
+          "reassign",
+          "retire"
+        ],
+        "type": "string"
+      },
+      "RotateAgentTokenRequest": {
+        "description": "Request body for `POST /api/v1/agents/{agent_id}/tokens/rotate`.",
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ttl_secs": {
+            "format": "int64",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RotateAgentTokenResponse": {
+        "description": "One-time response returned by `POST /api/v1/agents/{agent_id}/tokens/rotate`.\n\nThe raw `bearer_token` is returned once with `Cache-Control: no-store` and never stored or logged.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "bearer_token": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "revoked_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "token_id": {
+            "$ref": "#/components/schemas/CredentialId"
+          },
+          "token_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "org_id",
+          "agent_id",
+          "revoked_count",
+          "token_id",
+          "bearer_token",
+          "token_type",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "RoutineListResponse": {
+        "description": "Response returned by `GET /api/v1/routines`.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "routines": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerRoutineItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "routines"
         ],
         "type": "object"
       },
@@ -1660,6 +2860,49 @@
         ],
         "type": "object"
       },
+      "StopGoalRequest": {
+        "description": "Request body for `POST /api/v1/goals/{goal_id}/stop`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "StopGoalResponse": {
+        "description": "Response returned by `POST /api/v1/goals/{goal_id}/stop`.",
+        "properties": {
+          "affected_executions": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "goal_id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/StopScope"
+          },
+          "stopped_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "goal_id",
+          "scope",
+          "reason",
+          "affected_executions",
+          "stopped_at"
+        ],
+        "type": "object"
+      },
       "StopScope": {
         "description": "Scope of an operator stop request.",
         "enum": [
@@ -1762,6 +3005,49 @@
           "tier"
         ],
         "type": "object"
+      },
+      "TeamId": {
+        "description": "Strongly typed team identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "TeamLinearMappingsItem": {
+        "description": "Per-Linear-team 6-stage status mapping bundle.",
+        "properties": {
+          "mappings": {
+            "items": {
+              "$ref": "#/components/schemas/LinearStageMappingEntry"
+            },
+            "type": "array"
+          },
+          "team_id": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "team_key": {
+            "type": "string"
+          },
+          "team_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "team_id",
+          "team_name",
+          "team_key",
+          "mappings"
+        ],
+        "type": "object"
+      },
+      "TerminalOutcome": {
+        "description": "Confirmed terminal execution outcomes that safely release ownership locks.",
+        "enum": [
+          "completed",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
       },
       "TicketExecutionItem": {
         "description": "Execution run entry displayed in `GET /api/v1/tickets/{ticket_id}`.",
@@ -2021,6 +3307,205 @@
             "description": "Verification confirmation required when transitioning to `done`.",
             "type": [
               "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateAgentConfigRequest": {
+        "description": "Request body for `PATCH /api/v1/agents/{agent_id}`.",
+        "properties": {
+          "availability": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OwnerAgentStatus",
+                "description": "Updated roster availability status (`active`, `paused`, or `disabled`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clear_host_id": {
+            "description": "Set `true` to remove the agent's host binding.",
+            "type": "boolean"
+          },
+          "clear_model": {
+            "description": "Set `true` to clear the agent's configured model metadata.",
+            "type": "boolean"
+          },
+          "clear_profile": {
+            "description": "Set `true` to clear the agent's configured profile metadata.",
+            "type": "boolean"
+          },
+          "host_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostId",
+                "description": "Optional host binding identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "description": "Optional model identifier metadata.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "description": "Optional profile metadata.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeKind",
+                "description": "Updated execution runtime (`codex`, `cursor_cloud`, or `antigravity`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateLinearMappingsRequest": {
+        "description": "Request body for `PATCH /api/v1/settings/linear-mappings/{team_id}`.",
+        "properties": {
+          "mappings": {
+            "items": {
+              "$ref": "#/components/schemas/LinearStageMappingEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "mappings"
+        ],
+        "type": "object"
+      },
+      "UpdateProjectPolicyRequest": {
+        "description": "Request body for `PATCH /api/v1/projects/{project_id}/policy`.",
+        "properties": {
+          "allowed_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed_environments": {
+            "items": {
+              "$ref": "#/components/schemas/TargetEnvironment"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed_repositories": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "auto_merge_repositories": {
+            "description": "Generic per-repository auto-merge opt-in list (must be a subset of `allowed_repositories`).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "execution_guardrails": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionGuardrails"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "goal_guardrails": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoalGuardrails"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateRoutineRequest": {
+        "description": "Request body for `PATCH /api/v1/routines/{routine_id}`.",
+        "properties": {
+          "assigned_agent_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clear_assigned_agent_id": {
+            "type": "boolean"
+          },
+          "clear_goal_id": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "goal_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt_template": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_cron": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -2898,6 +4383,151 @@
         ],
         "type": "object"
       },
+      "WorkspaceAiChatRequest": {
+        "description": "Request body for `POST /api/v1/ai/chat`.",
+        "properties": {
+          "context": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceAiContextHint"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceAiHistoryTurn"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "WorkspaceAiChatResponse": {
+        "description": "Secret-free response returned by `POST /api/v1/ai/chat`.",
+        "properties": {
+          "grounded_entities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "model": {
+            "type": "string"
+          },
+          "redaction_applied": {
+            "type": "boolean"
+          },
+          "reply": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkspaceAiChatStatus"
+          }
+        },
+        "required": [
+          "status",
+          "reply",
+          "grounded_entities",
+          "redaction_applied"
+        ],
+        "type": "object"
+      },
+      "WorkspaceAiChatStatus": {
+        "description": "Honest outcome status returned by `POST /api/v1/ai/chat`.",
+        "enum": [
+          "answered",
+          "unconfigured",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "WorkspaceAiContextHint": {
+        "description": "Optional workspace context hint grounding `POST /api/v1/ai/chat` within the owner's `org_id`.",
+        "properties": {
+          "decision_card_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DecisionCardId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "goal_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "route": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TicketId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "WorkspaceAiHistoryTurn": {
+        "description": "Single conversation history turn passed to `POST /api/v1/ai/chat`.",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/AiChatRole"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "type": "object"
+      },
       "WorkspaceSearchResponse": {
         "description": "Response returned by `GET /api/v1/search`.",
         "properties": {
@@ -2940,6 +4570,36 @@
           "agents"
         ],
         "type": "object"
+      },
+      "WritingPipelineStatusSummary": {
+        "description": "Secret-free status summary for the central human-facing writing pipeline.",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "degraded_reason": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fallback_tag": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled",
+          "configured",
+          "stages",
+          "fallback_tag"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -2979,6 +4639,446 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/agents": {
+      "get": {
+        "operationId": "list_agents_and_teams",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentsTeamsResponse"
+                }
+              }
+            },
+            "description": "Organization teams and persistent agent roster"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid organization query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/agents` — returns org team hierarchy, persistent agent roster across the three\nsupported runtimes, active execution pulse, and non-secret worker token metadata.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/agents/roster-requests": {
+      "post": {
+        "operationId": "create_roster_request",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRosterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateRosterRequestResponse"
+                }
+              }
+            },
+            "description": "Roster change Decision Card created in Inbox"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid roster change request payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization, project, team, or target agent not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/agents/roster-requests` — submits a roster change request (hire/promote/reassign/\nretire) that surfaces as a human-action Decision Card in the Decision Inbox.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}": {
+      "patch": {
+        "operationId": "update_agent_config",
+        "parameters": [
+          {
+            "description": "Agent identifier to update",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAgentConfigRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerAgentDetail"
+                }
+              }
+            },
+            "description": "Updated agent roster record"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid agent configuration payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cannot change runtime or host while agent holds an active execution"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/agents/{agent_id}` — updates an agent's runtime kind (`codex`, `cursor_cloud`,\nor `antigravity`), optional host binding, availability status, and model/profile metadata.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/tokens/rotate": {
+      "post": {
+        "operationId": "rotate_agent_token",
+        "parameters": [
+          {
+            "description": "Agent identifier whose worker token will be rotated",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateAgentTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotateAgentTokenResponse"
+                }
+              }
+            },
+            "description": "Fresh worker bearer token issued once after revoking active tokens"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid token rotation parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent or organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/agents/{agent_id}/tokens/rotate` — revokes active worker tokens for the agent\nand issues a fresh short-lived worker bearer token returned once with `Cache-Control: no-store`.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/ai/chat": {
+      "post": {
+        "operationId": "workspace_ai_chat",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceAiChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceAiChatResponse"
+                }
+              }
+            },
+            "description": "Grounded secret-free AI assistant response or honest unconfigured/unavailable status"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid chat message or history payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/ai/chat` — owner-authenticated contextual workspace assistant backed by a\nsandboxed pluggable harness with secret redaction and honest fail-open status.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/auth/callback": {
       "get": {
         "operationId": "web_callback",
@@ -3591,6 +5691,485 @@
         ]
       }
     },
+    "/api/v1/goals": {
+      "get": {
+        "operationId": "list_goals",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/OwnerGoalStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoalListResponse"
+                }
+              }
+            },
+            "description": "Organization goals with scope inheritance and guardrail usage"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid goal filter parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/goals` — lists goals with scope inheritance, guardrail usage, ticket counts,\nand active stop controls.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "create_goal",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateGoalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerGoalDetail"
+                }
+              }
+            },
+            "description": "Goal created with validated policy scope"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid goal payload or scope widening rejected"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization or project not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/goals` — creates a manual goal validating scope narrowing and guardrail ceilings\nagainst the parent project policy.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/goals/{goal_id}/stop": {
+      "post": {
+        "operationId": "stop_goal",
+        "parameters": [
+          {
+            "description": "Goal identifier to stop",
+            "in": "path",
+            "name": "goal_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/GoalId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopGoalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StopGoalResponse"
+                }
+              }
+            },
+            "description": "Goal stop control recorded and propagated"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid goal identifier or stop reason"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Goal or organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/goals/{goal_id}/stop` — triggers `Stop Goal` (`StopScope::Goal`), propagating\ncancellation atomically across all active executions under the goal.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/inbox": {
+      "get": {
+        "operationId": "list_inbox",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by card status (`pending`, `resolved`, or `all`; defaults to `pending`).",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/InboxStatusFilter"
+            }
+          },
+          {
+            "description": "Filter by decision card kind.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/OwnerDecisionCardKind"
+            }
+          },
+          {
+            "description": "Filter by project identifier.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by goal identifier.",
+            "in": "query",
+            "name": "goal_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxListResponse"
+                }
+              }
+            },
+            "description": "Filtered Decision Inbox cards"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid inbox filter parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/inbox` — lists human-action-only Decision Cards with structured metadata.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/inbox/{card_id}/resolve": {
+      "post": {
+        "operationId": "resolve_inbox_card",
+        "parameters": [
+          {
+            "description": "Decision card identifier to resolve",
+            "in": "path",
+            "name": "card_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecisionCardId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveInboxCardRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveInboxCardResponse"
+                }
+              }
+            },
+            "description": "Decision card resolved atomically"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid resolution payload or unselected alternative option"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Decision card or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Decision card is already resolved"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/inbox/{card_id}/resolve` — resolves a pending Decision Card atomically with\nlinked pending questions and blocked tickets (`409` if already resolved).",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/meta": {
       "get": {
         "operationId": "meta",
@@ -3609,6 +6188,444 @@
         "summary": "`GET /api/v1/meta` — returns secret-free server metadata, supported stages/runtimes, and guardrail defaults.",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/v1/projects": {
+      "get": {
+        "operationId": "list_projects",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectListResponse"
+                }
+              }
+            },
+            "description": "Organization project policies"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid organization query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/projects` — lists project scope policies and per-repo auto-merge opt-in settings.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/policy": {
+      "patch": {
+        "operationId": "update_project_policy",
+        "parameters": [
+          {
+            "description": "Project identifier whose policy will be updated",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ProjectId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerProjectDetail"
+                }
+              }
+            },
+            "description": "Updated project scope policy"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid policy repositories, environments, or auto-merge subset"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Project or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Policy narrowing would invalidate existing child goal scopes"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/projects/{project_id}/policy` — updates a project's scope policy, guardrails,\nand generic per-repo auto-merge opt-in flags without stranding child goal scopes.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/routines": {
+      "get": {
+        "operationId": "list_routines",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineListResponse"
+                }
+              }
+            },
+            "description": "Recurring schedule routines"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid organization query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/routines` — lists recurring schedule routines for the organization.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "create_routine",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRoutineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerRoutineItem"
+                }
+              }
+            },
+            "description": "Recurring routine created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid cron expression or routine payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization, project, or goal not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target goal is completed or cancelled"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/routines` — creates a recurring schedule routine validating cron expression and\norganization-scoped references.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/routines/{routine_id}": {
+      "patch": {
+        "operationId": "update_routine",
+        "parameters": [
+          {
+            "description": "Routine identifier to update",
+            "in": "path",
+            "name": "routine_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRoutineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerRoutineItem"
+                }
+              }
+            },
+            "description": "Updated routine"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid cron expression or update payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Routine, goal, or organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/routines/{routine_id}` — updates or pauses/resumes a recurring routine.",
+        "tags": [
+          "owner"
         ]
       }
     },
@@ -3935,6 +6952,176 @@
           }
         ],
         "summary": "`GET /api/v1/search` — searches tickets, goals, projects, and agents within the organization.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/settings": {
+      "get": {
+        "operationId": "get_settings",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerSettingsResponse"
+                }
+              }
+            },
+            "description": "Owner workspace settings and Linear status mappings"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid organization query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/settings` — returns secret-free OIDC status, default guardrails, writing pipeline\nstatus, and per-Linear-team 6-stage mappings.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/settings/linear-mappings/{team_id}": {
+      "patch": {
+        "operationId": "update_linear_mappings",
+        "parameters": [
+          {
+            "description": "Team identifier whose Linear status mappings will be updated",
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TeamId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLinearMappingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamLinearMappingsItem"
+                }
+              }
+            },
+            "description": "Updated team Linear workflow state mappings"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or duplicate Linear status mappings"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Team or organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/settings/linear-mappings/{team_id}` — atomically replaces a team's canonical\n6-stage Linear workflow state mappings.",
         "tags": [
           "owner"
         ]

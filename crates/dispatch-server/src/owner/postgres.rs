@@ -1,21 +1,31 @@
 //! PostgreSQL/SQLx [`OwnerBackend`] implementation backed by [`crate::db::Repositories`].
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, DecisionCard, GoalId, OrgId, Organization, ProjectId, ProjectPolicy,
-    ReviewGate, StopControl, TicketId, WorkflowError,
+    Agent, AgentId, DecisionCard, DecisionCardId, DecisionCardKind, GoalId, GoalScope, HostId,
+    OrgId, Organization, ProjectId, ProjectPolicy, ReviewGate, StopControl, Team, TeamId, TicketId,
+    TicketStage, WorkflowError,
 };
+use serde_json::{Value, json};
 
 use crate::db::review::load_gates_for_ticket_in_tx;
 use crate::db::work::{insert_ticket_in_tx, map_ticket_row, split_blocker};
 use crate::db::{
-    DbError, ExecutionRunRecord, GoalRecord, PendingQuestionRecord, PersistedStopControls,
-    Repositories, SavedViewRecord, TicketRecord, map_write_error,
+    ArtifactReference, DbError, ExecutionRunRecord, GoalRecord, LinearTeamStatusMapping,
+    PendingQuestionRecord, PersistedStopControls, Repositories, RoutineRecord, SavedViewRecord,
+    TicketRecord, agent_status_to_str, map_write_error, runtime_kind_to_str,
 };
 use sqlx::Row;
 
 use super::OwnerError;
-use super::backend::{OwnerBackend, TicketMutation, resolve_locked_workflow};
+use super::backend::{
+    AgentConfigMutation, AgentMetadata, DecisionCardRecord, OwnerBackend, ResolveDecisionCardInput,
+    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, resolve_locked_decision_card,
+    resolve_locked_workflow,
+};
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
 #[derive(Debug, Clone)]
@@ -33,10 +43,13 @@ fn map_db_err(err: DbError) -> OwnerError {
     match err {
         DbError::NotFound { entity, .. } => match entity {
             "organization" => OwnerError::NotFound("organization not found"),
+            "team" => OwnerError::NotFound("team not found"),
+            "project_policy" => OwnerError::NotFound("project not found"),
             "goal" => OwnerError::NotFound("goal not found"),
             "ticket" => OwnerError::NotFound("ticket not found"),
             _ => OwnerError::NotFound("resource not found"),
         },
+        DbError::Policy(_) => OwnerError::Conflict("policy scope constraint rejected"),
         DbError::Conflict(_) => OwnerError::Conflict("database constraint conflict"),
         DbError::Retryable(_) => OwnerError::Conflict("transient database conflict, please retry"),
         DbError::Workflow(wf_err) => match wf_err {
@@ -472,4 +485,941 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(map_db_err)
     }
+
+    async fn list_teams_for_org(&self, org_id: &OrgId) -> Result<Vec<Team>, OwnerError> {
+        self.repos
+            .roster()
+            .list_teams_for_org(org_id)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn list_agent_metadata_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<AgentId, AgentMetadata>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, model, profile, updated_at
+            FROM agents
+            WHERE org_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id = AgentId::new(
+                row.try_get::<String, _>("id")
+                    .map_err(|e| map_db_err(e.into()))?,
+            )
+            .map_err(|e| map_db_err(e.into()))?;
+            out.insert(
+                id,
+                AgentMetadata {
+                    model: row.try_get("model").map_err(|e| map_db_err(e.into()))?,
+                    profile: row.try_get("profile").map_err(|e| map_db_err(e.into()))?,
+                    updated_at: row
+                        .try_get("updated_at")
+                        .map_err(|e| map_db_err(e.into()))?,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    async fn mutate_agent_config(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        mutation: &AgentConfigMutation,
+    ) -> Result<bool, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            r#"
+            SELECT runtime_kind, host_id, status, model, profile
+            FROM agents
+            WHERE org_id = $1 AND id = $2
+            FOR NO KEY UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(agent_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+
+        let current_runtime: String = existing
+            .try_get("runtime_kind")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_host: Option<String> = existing
+            .try_get("host_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_status: String = existing
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_model: Option<String> = existing
+            .try_get("model")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_profile: Option<String> = existing
+            .try_get("profile")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let next_runtime_str = mutation
+            .runtime_kind
+            .map(runtime_kind_to_str)
+            .unwrap_or(current_runtime.as_str());
+        let host_changes = mutation.host_id.is_some();
+        let runtime_changes = next_runtime_str != current_runtime.as_str();
+
+        if host_changes || runtime_changes {
+            let has_active_run = sqlx::query(
+                r#"
+                SELECT 1
+                FROM execution_runs
+                WHERE org_id = $1
+                  AND agent_id = $2
+                  AND outcome IN ('running', 'cancelling', 'unknown_hold')
+                LIMIT 1
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(agent_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if has_active_run.is_some() {
+                return Err(OwnerError::Conflict(
+                    "cannot change runtime or host binding while agent holds an active execution",
+                ));
+            }
+        }
+
+        let next_host: Option<&str> = match &mutation.host_id {
+            Some(opt) => opt.as_ref().map(HostId::as_str),
+            None => current_host.as_deref(),
+        };
+        let next_status_str = mutation
+            .status
+            .map(agent_status_to_str)
+            .unwrap_or(current_status.as_str());
+        let next_model: Option<&str> = match &mutation.model {
+            Some(opt) => opt.as_deref(),
+            None => current_model.as_deref(),
+        };
+        let next_profile: Option<&str> = match &mutation.profile {
+            Some(opt) => opt.as_deref(),
+            None => current_profile.as_deref(),
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE agents
+            SET
+                runtime_kind = $3,
+                host_id = $4,
+                status = $5,
+                model = $6,
+                profile = $7,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(agent_id.as_str())
+        .bind(next_runtime_str)
+        .bind(next_host)
+        .bind(next_status_str)
+        .bind(next_model)
+        .bind(next_profile)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(true)
+    }
+
+    async fn list_decision_cards_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                title, payload, resolution, inbox_metadata, created_at, resolved_at
+            FROM decision_cards
+            WHERE org_id = $1
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_decision_card_record_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_decision_card_record(
+        &self,
+        org_id: &OrgId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<DecisionCardRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                title, payload, resolution, inbox_metadata, created_at, resolved_at
+            FROM decision_cards
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(card_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_decision_card_record_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn create_decision_card_with_metadata(
+        &self,
+        card: &DecisionCard,
+        inbox_metadata: &Value,
+    ) -> Result<(), OwnerError> {
+        let payload = serde_json::to_value(card.kind()).map_err(|_| OwnerError::Internal)?;
+        let resolution = card
+            .resolution()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| OwnerError::Internal)?;
+        let resolved_at: Option<DateTime<Utc>> = resolution.as_ref().map(|_| Utc::now());
+
+        sqlx::query(
+            r#"
+            INSERT INTO decision_cards (
+                id,
+                org_id,
+                project_id,
+                goal_id,
+                ticket_id,
+                requested_by,
+                title,
+                card_kind,
+                payload,
+                resolution,
+                resolved_at,
+                inbox_metadata
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            "#,
+        )
+        .bind(card.id().as_str())
+        .bind(card.org_id().as_str())
+        .bind(card.project_id().as_str())
+        .bind(card.goal_id().map(GoalId::as_str))
+        .bind(card.ticket_id().map(TicketId::as_str))
+        .bind(card.requested_by().map(AgentId::as_str))
+        .bind(card.title())
+        .bind(card_kind_str(card.kind()))
+        .bind(sqlx::types::Json(payload))
+        .bind(resolution.map(sqlx::types::Json))
+        .bind(resolved_at)
+        .bind(sqlx::types::Json(inbox_metadata))
+        .execute(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        Ok(())
+    }
+
+    async fn resolve_decision_card_atomic(
+        &self,
+        org_id: &OrgId,
+        card_id: &DecisionCardId,
+        input: &ResolveDecisionCardInput,
+    ) -> Result<ResolveDecisionCardOutcome, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                title, payload, resolution, inbox_metadata, created_at, resolved_at
+            FROM decision_cards
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(card_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing_row) = existing_row else {
+            return Err(OwnerError::NotFound("decision card not found"));
+        };
+        let existing = map_decision_card_record_row(&existing_row).map_err(map_db_err)?;
+
+        let (updated_card, updated_meta, answer_text, should_unblock) =
+            resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input)?;
+
+        let resolution_json =
+            serde_json::to_value(updated_card.resolution().ok_or(OwnerError::Internal)?)
+                .map_err(|_| OwnerError::Internal)?;
+        let now = Utc::now();
+
+        let update_res = sqlx::query(
+            r#"
+            UPDATE decision_cards
+            SET
+                resolution = $3,
+                resolved_at = $4,
+                inbox_metadata = $5,
+                updated_at = NOW()
+            WHERE org_id = $1
+              AND id = $2
+              AND resolution IS NULL
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(card_id.as_str())
+        .bind(sqlx::types::Json(resolution_json))
+        .bind(now)
+        .bind(sqlx::types::Json(&updated_meta))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        if update_res.rows_affected() == 0 {
+            return Err(OwnerError::Conflict("decision card is already resolved"));
+        }
+
+        // Atomically answer any linked pending clarification questions.
+        let q_res = sqlx::query(
+            r#"
+            UPDATE pending_questions
+            SET
+                status = 'answered',
+                answer = $3,
+                answered_by = $4,
+                answered_at = $5,
+                updated_at = NOW()
+            WHERE org_id = $1
+              AND decision_card_id = $2
+              AND status = 'pending'
+              AND (asked_by IS NULL OR lower(asked_by) <> lower($4))
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(card_id.as_str())
+        .bind(&answer_text)
+        .bind(&input.operator_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+        let answered_questions = q_res.rows_affected();
+
+        // Atomically unblock linked ticket if it is in `blocked` stage and owner approved /
+        // selected an alternative with no remaining pending questions on the ticket.
+        let mut ticket_unblocked = false;
+        if let Some(ticket_id) = updated_card.ticket_id() {
+            let ticket_row = sqlx::query(
+                r#"
+                SELECT
+                    id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                    linear_issue_id, title, description, kind, stage,
+                    blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                    created_at, updated_at
+                FROM tickets
+                WHERE org_id = $1 AND id = $2
+                FOR UPDATE
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(ticket_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+            if let Some(ticket_row) = ticket_row {
+                let mut ticket = map_ticket_row(&ticket_row).map_err(map_db_err)?;
+                let remaining_pending = sqlx::query(
+                    r#"
+                    SELECT 1
+                    FROM pending_questions
+                    WHERE org_id = $1 AND ticket_id = $2 AND status = 'pending'
+                    LIMIT 1
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(ticket_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?
+                .is_some();
+
+                if should_unblock
+                    && !remaining_pending
+                    && ticket.workflow.stage() == TicketStage::Blocked
+                    && ticket.workflow.unblock().is_ok()
+                {
+                    let (b_reason, b_owner, b_next, b_prior) =
+                        split_blocker(ticket.workflow.blocker());
+                    sqlx::query(
+                        r#"
+                        UPDATE tickets
+                        SET
+                            stage = $3,
+                            blocker_reason = $4,
+                            blocker_owner = $5,
+                            blocker_next_action = $6,
+                            blocker_prior_stage = $7,
+                            updated_at = NOW()
+                        WHERE org_id = $1 AND id = $2
+                        "#,
+                    )
+                    .bind(org_id.as_str())
+                    .bind(ticket_id.as_str())
+                    .bind(ticket.workflow.stage().as_str())
+                    .bind(b_reason)
+                    .bind(b_owner)
+                    .bind(b_next)
+                    .bind(b_prior)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(map_write_error(e)))?;
+                    ticket_unblocked = true;
+                } else {
+                    sqlx::query(
+                        r#"
+                        UPDATE tickets
+                        SET updated_at = NOW()
+                        WHERE org_id = $1 AND id = $2
+                        "#,
+                    )
+                    .bind(org_id.as_str())
+                    .bind(ticket_id.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(map_write_error(e)))?;
+                }
+            }
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+
+        Ok(ResolveDecisionCardOutcome {
+            record: DecisionCardRecord {
+                card: updated_card,
+                inbox_metadata: updated_meta,
+                created_at: existing.created_at,
+                resolved_at: Some(now),
+            },
+            answered_questions,
+            ticket_unblocked,
+        })
+    }
+
+    async fn list_artifacts_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ArtifactReference>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                kind, object_key, content_type, size_bytes, sha256, metadata,
+                created_at, expires_at
+            FROM artifact_references
+            WHERE org_id = $1
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let meta: sqlx::types::Json<Value> =
+                row.try_get("metadata").map_err(|e| map_db_err(e.into()))?;
+            out.push(ArtifactReference {
+                id: row.try_get("id").map_err(|e| map_db_err(e.into()))?,
+                org_id: OrgId::new(
+                    row.try_get::<String, _>("org_id")
+                        .map_err(|e| map_db_err(e.into()))?,
+                )
+                .map_err(|e| map_db_err(e.into()))?,
+                project_id: row
+                    .try_get::<Option<String>, _>("project_id")
+                    .map_err(|e| map_db_err(e.into()))?
+                    .map(ProjectId::new)
+                    .transpose()
+                    .map_err(|e| map_db_err(e.into()))?,
+                goal_id: row
+                    .try_get::<Option<String>, _>("goal_id")
+                    .map_err(|e| map_db_err(e.into()))?
+                    .map(GoalId::new)
+                    .transpose()
+                    .map_err(|e| map_db_err(e.into()))?,
+                ticket_id: row
+                    .try_get::<Option<String>, _>("ticket_id")
+                    .map_err(|e| map_db_err(e.into()))?
+                    .map(TicketId::new)
+                    .transpose()
+                    .map_err(|e| map_db_err(e.into()))?,
+                execution_id: row
+                    .try_get::<Option<String>, _>("execution_id")
+                    .map_err(|e| map_db_err(e.into()))?
+                    .map(dispatch_core::ExecutionId::new)
+                    .transpose()
+                    .map_err(|e| map_db_err(e.into()))?,
+                kind: row.try_get("kind").map_err(|e| map_db_err(e.into()))?,
+                object_key: row
+                    .try_get("object_key")
+                    .map_err(|e| map_db_err(e.into()))?,
+                content_type: row
+                    .try_get("content_type")
+                    .map_err(|e| map_db_err(e.into()))?,
+                size_bytes: row
+                    .try_get("size_bytes")
+                    .map_err(|e| map_db_err(e.into()))?,
+                sha256: dispatch_core::Sha256Digest::parse(
+                    row.try_get::<String, _>("sha256")
+                        .map_err(|e| map_db_err(e.into()))?,
+                )
+                .map_err(|e| map_db_err(e.into()))?,
+                metadata: meta.0,
+                created_at: row
+                    .try_get("created_at")
+                    .map_err(|e| map_db_err(e.into()))?,
+                expires_at: row
+                    .try_get("expires_at")
+                    .map_err(|e| map_db_err(e.into()))?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn list_goal_scopes_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<GoalId, GoalScope>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT goal_id
+            FROM goal_scopes
+            WHERE org_id = $1
+            ORDER BY goal_id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        let policy_repo = self.repos.policy();
+        for row in rows {
+            let goal_id = GoalId::new(
+                row.try_get::<String, _>("goal_id")
+                    .map_err(|e| map_db_err(e.into()))?,
+            )
+            .map_err(|e| map_db_err(e.into()))?;
+            if let Some(scope) = policy_repo
+                .get_goal_scope(org_id, &goal_id)
+                .await
+                .map_err(map_db_err)?
+            {
+                out.insert(goal_id, scope);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn create_goal_with_scope(
+        &self,
+        goal: &GoalRecord,
+        scope: Option<&GoalScope>,
+    ) -> Result<(), OwnerError> {
+        // Validate project policy & create goal + optional narrowed scope.
+        let Some(policy) = self
+            .repos
+            .policy()
+            .get_project_policy(&goal.org_id, &goal.project_id)
+            .await
+            .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("project not found in organization"));
+        };
+        if let Some(goal_scope) = scope {
+            goal_scope
+                .validate_against_project(&policy)
+                .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
+        }
+        self.repos
+            .work()
+            .create_goal(goal)
+            .await
+            .map_err(map_db_err)?;
+        if let Some(goal_scope) = scope {
+            self.repos
+                .policy()
+                .upsert_goal_scope(goal_scope)
+                .await
+                .map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+
+    async fn set_goal_stop(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+        control: &StopControl,
+    ) -> Result<u64, OwnerError> {
+        self.repos
+            .work()
+            .set_goal_stop(org_id, goal_id, control)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn list_routines_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<RoutineRecord>, OwnerError> {
+        self.repos
+            .work()
+            .list_routines_for_org(org_id)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn get_routine(
+        &self,
+        org_id: &OrgId,
+        routine_id: &str,
+    ) -> Result<Option<RoutineRecord>, OwnerError> {
+        self.repos
+            .work()
+            .get_routine(org_id, routine_id)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), OwnerError> {
+        self.repos
+            .work()
+            .create_routine(routine)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn mutate_routine(
+        &self,
+        org_id: &OrgId,
+        routine_id: &str,
+        mutation: &RoutineMutation,
+    ) -> Result<bool, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            r#"
+            SELECT project_id, goal_id, assigned_agent_id, name, schedule_cron, prompt_template, enabled
+            FROM routines
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(routine_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+
+        let project_id: String = existing
+            .try_get("project_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_goal_id: Option<String> = existing
+            .try_get("goal_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_agent_id: Option<String> = existing
+            .try_get("assigned_agent_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_name: String = existing.try_get("name").map_err(|e| map_db_err(e.into()))?;
+        let current_cron: String = existing
+            .try_get("schedule_cron")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_prompt: String = existing
+            .try_get("prompt_template")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_enabled: bool = existing
+            .try_get("enabled")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        if let Some(Some(ref goal_id)) = mutation.goal_id {
+            let goal_row =
+                sqlx::query("SELECT project_id FROM goals WHERE org_id = $1 AND id = $2 FOR SHARE")
+                    .bind(org_id.as_str())
+                    .bind(goal_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+            let Some(goal_row) = goal_row else {
+                return Err(OwnerError::NotFound("goal not found in organization"));
+            };
+            let g_proj: String = goal_row
+                .try_get("project_id")
+                .map_err(|e| map_db_err(e.into()))?;
+            if g_proj != project_id {
+                return Err(OwnerError::BadRequest(
+                    "goal does not belong to the routine's project",
+                ));
+            }
+        }
+        if let Some(Some(ref agent_id)) = mutation.assigned_agent_id {
+            let agent_exists =
+                sqlx::query("SELECT 1 FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                    .bind(org_id.as_str())
+                    .bind(agent_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+            if agent_exists.is_none() {
+                return Err(OwnerError::BadRequest(
+                    "assigned agent does not exist in organization",
+                ));
+            }
+        }
+
+        let next_goal: Option<&str> = match &mutation.goal_id {
+            Some(opt) => opt.as_ref().map(GoalId::as_str),
+            None => current_goal_id.as_deref(),
+        };
+        let next_agent: Option<&str> = match &mutation.assigned_agent_id {
+            Some(opt) => opt.as_ref().map(AgentId::as_str),
+            None => current_agent_id.as_deref(),
+        };
+        let next_name = mutation.name.as_deref().unwrap_or(current_name.as_str());
+        let next_cron = mutation
+            .schedule_cron
+            .as_deref()
+            .unwrap_or(current_cron.as_str());
+        let next_prompt = mutation
+            .prompt_template
+            .as_deref()
+            .unwrap_or(current_prompt.as_str());
+        let next_enabled = mutation.enabled.unwrap_or(current_enabled);
+
+        sqlx::query(
+            r#"
+            UPDATE routines
+            SET
+                goal_id = $3,
+                assigned_agent_id = $4,
+                name = $5,
+                schedule_cron = $6,
+                prompt_template = $7,
+                enabled = $8,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(routine_id)
+        .bind(next_goal)
+        .bind(next_agent)
+        .bind(next_name)
+        .bind(next_cron)
+        .bind(next_prompt)
+        .bind(next_enabled)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(true)
+    }
+
+    async fn list_project_auto_merge_repos(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<ProjectId, Vec<String>>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT project_id, auto_merge_repositories
+            FROM project_policies
+            WHERE org_id = $1
+            ORDER BY project_id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let project_id = ProjectId::new(
+                row.try_get::<String, _>("project_id")
+                    .map_err(|e| map_db_err(e.into()))?,
+            )
+            .map_err(|e| map_db_err(e.into()))?;
+            let repos: Vec<String> = row
+                .try_get("auto_merge_repositories")
+                .map_err(|e| map_db_err(e.into()))?;
+            out.insert(project_id, repos);
+        }
+        Ok(out)
+    }
+
+    async fn update_project_policy(
+        &self,
+        policy: &ProjectPolicy,
+        auto_merge_repos: &[String],
+    ) -> Result<(), OwnerError> {
+        self.repos
+            .policy()
+            .upsert_project_policy(policy)
+            .await
+            .map_err(map_db_err)?;
+
+        sqlx::query(
+            r#"
+            UPDATE project_policies
+            SET auto_merge_repositories = $3, updated_at = NOW()
+            WHERE org_id = $1 AND project_id = $2
+            "#,
+        )
+        .bind(policy.org_id.as_str())
+        .bind(policy.project_id.as_str())
+        .bind(auto_merge_repos)
+        .execute(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        Ok(())
+    }
+
+    async fn list_linear_mappings_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<LinearTeamStatusMapping>, OwnerError> {
+        let teams = self
+            .repos
+            .roster()
+            .list_teams_for_org(org_id)
+            .await
+            .map_err(map_db_err)?;
+        let repo = self.repos.linear_status_mappings();
+        let mut out = Vec::new();
+        for team in &teams {
+            let mappings = repo
+                .list_for_team(org_id, team.id())
+                .await
+                .map_err(map_db_err)?;
+            out.extend(mappings);
+        }
+        Ok(out)
+    }
+
+    async fn replace_linear_mappings_for_team(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        mappings: &[LinearTeamStatusMapping],
+    ) -> Result<(), OwnerError> {
+        self.repos
+            .linear_status_mappings()
+            .replace_team_mappings(org_id, team_id, mappings)
+            .await
+            .map_err(map_db_err)
+    }
+}
+
+const fn card_kind_str(kind: &DecisionCardKind) -> &'static str {
+    match kind {
+        DecisionCardKind::ClarificationQuestion { .. } => "clarification_question",
+        DecisionCardKind::PlanActionApproval { .. } => "plan_action_approval",
+        DecisionCardKind::InfraExactPlanApproval { .. } => "infra_exact_plan_approval",
+        DecisionCardKind::EscalationHoldResolution { .. } => "escalation_hold_resolution",
+    }
+}
+
+fn map_decision_card_record_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<DecisionCardRecord, DbError> {
+    let id: String = row.try_get("id")?;
+    let org_id: String = row.try_get("org_id")?;
+    let project_id: String = row.try_get("project_id")?;
+    let goal_id: Option<String> = row.try_get("goal_id")?;
+    let ticket_id: Option<String> = row.try_get("ticket_id")?;
+    let requested_by: Option<String> = row.try_get("requested_by")?;
+    let title: String = row.try_get("title")?;
+    let payload: sqlx::types::Json<Value> = row.try_get("payload")?;
+    let resolution: Option<sqlx::types::Json<Value>> = row.try_get("resolution")?;
+    let inbox_metadata: sqlx::types::Json<Value> = row.try_get("inbox_metadata")?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let resolved_at: Option<DateTime<Utc>> = row.try_get("resolved_at")?;
+
+    let value = json!({
+        "id": id,
+        "org_id": org_id,
+        "project_id": project_id,
+        "goal_id": goal_id,
+        "ticket_id": ticket_id,
+        "requested_by": requested_by,
+        "title": title,
+        "kind": payload.0,
+        "resolution": resolution.map(|r| r.0),
+    });
+    let card: DecisionCard = serde_json::from_value(value)?;
+    Ok(DecisionCardRecord {
+        card,
+        inbox_metadata: inbox_metadata.0,
+        created_at,
+        resolved_at,
+    })
 }

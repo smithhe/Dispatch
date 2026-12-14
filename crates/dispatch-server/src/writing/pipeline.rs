@@ -332,6 +332,12 @@ impl WritingPipeline {
         self.stages.iter().map(|s| s.name.as_str()).collect()
     }
 
+    /// Returns the sanitized initialization error if the pipeline entered fail-open fallback mode
+    /// during startup, or `None` when healthy.
+    pub fn init_error(&self) -> Option<&str> {
+        self.init_error.as_deref()
+    }
+
     /// Processes a writing request according to strict audience routing, secret redaction,
     /// ordered stage chaining, structural validation, bounded concurrency & retries, and
     /// fail-open fallback.

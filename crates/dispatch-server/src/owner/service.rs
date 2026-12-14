@@ -47,8 +47,8 @@ const MAX_DASHBOARD_ATTENTION_ITEMS: usize = 25;
 /// Coordinates authenticated owner workspace operations over an [`OwnerBackend`].
 #[derive(Clone)]
 pub struct OwnerService {
-    backend: Arc<dyn OwnerBackend>,
-    config: Arc<ServerConfig>,
+    pub(super) backend: Arc<dyn OwnerBackend>,
+    pub(super) config: Arc<ServerConfig>,
 }
 
 impl OwnerService {
@@ -65,7 +65,7 @@ impl OwnerService {
     /// When `requested` is `Some`, validates its format and verifies the organization exists
     /// (failing closed with `404` when absent). When `None`, deterministically selects the first
     /// organization by sorted ID, or `Ok(None)` when the workspace has no organizations yet.
-    async fn resolve_org(
+    pub(super) async fn resolve_org(
         &self,
         requested: Option<&str>,
     ) -> Result<Option<(OrgId, String)>, OwnerError> {
@@ -91,7 +91,10 @@ impl OwnerService {
             .map(|o| (o.id().clone(), o.name().to_string())))
     }
 
-    async fn resolve_required_org(&self, requested: Option<&OrgId>) -> Result<OrgId, OwnerError> {
+    pub(super) async fn resolve_required_org(
+        &self,
+        requested: Option<&OrgId>,
+    ) -> Result<OrgId, OwnerError> {
         if let Some(org_id) = requested {
             let exists = self.backend.get_organization(org_id).await?.is_some();
             if !exists {
@@ -1442,7 +1445,7 @@ fn saved_view_to_item(record: SavedViewRecord) -> SavedViewItem {
     }
 }
 
-fn validate_non_empty_bounded(
+pub(super) fn validate_non_empty_bounded(
     raw: &str,
     max_len: usize,
     empty_msg: &'static str,
@@ -1484,7 +1487,9 @@ fn validate_blocker_input(input: &BlockerInput) -> Result<ValidatedBlocker, Owne
     })
 }
 
-fn parse_optional_project_id(raw: Option<&str>) -> Result<Option<ProjectId>, OwnerError> {
+pub(super) fn parse_optional_project_id(
+    raw: Option<&str>,
+) -> Result<Option<ProjectId>, OwnerError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => ProjectId::new(s)
             .map(Some)
@@ -1493,7 +1498,7 @@ fn parse_optional_project_id(raw: Option<&str>) -> Result<Option<ProjectId>, Own
     }
 }
 
-fn parse_optional_goal_id(raw: Option<&str>) -> Result<Option<GoalId>, OwnerError> {
+pub(super) fn parse_optional_goal_id(raw: Option<&str>) -> Result<Option<GoalId>, OwnerError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => GoalId::new(s)
             .map(Some)
@@ -1562,7 +1567,7 @@ const fn runtime_label(runtime: RuntimeKind) -> &'static str {
     }
 }
 
-fn generate_random_hex_id(prefix: &str) -> Result<String, OwnerError> {
+pub(super) fn generate_random_hex_id(prefix: &str) -> Result<String, OwnerError> {
     let mut bytes = [0u8; 8];
     OsRng
         .try_fill_bytes(&mut bytes)
