@@ -1074,13 +1074,23 @@ impl OwnerBackend for PostgresOwnerBackend {
         goal: &GoalRecord,
         scope: Option<&GoalScope>,
     ) -> Result<(), OwnerError> {
-        // Validate project policy & create goal + optional narrowed scope.
-        let Some(policy) = self
+        let mut tx = self
             .repos
-            .policy()
-            .get_project_policy(&goal.org_id, &goal.project_id)
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_err)?
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock the parent project policy FOR SHARE inside the same transaction so concurrent
+        // project policy narrowing cannot race with goal + scope insertion.
+        let Some(policy) = crate::db::policy::get_project_policy_in_tx(
+            &mut tx,
+            Some(&goal.org_id),
+            &goal.project_id,
+            true,
+        )
+        .await
+        .map_err(map_db_err)?
         else {
             return Err(OwnerError::NotFound("project not found in organization"));
         };
@@ -1089,18 +1099,47 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .validate_against_project(&policy)
                 .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
         }
-        self.repos
-            .work()
-            .create_goal(goal)
-            .await
-            .map_err(map_db_err)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO goals (
+                id,
+                org_id,
+                project_id,
+                title,
+                description,
+                status,
+                active_secs,
+                attempts,
+                review_rounds,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "#,
+        )
+        .bind(goal.id.as_str())
+        .bind(goal.org_id.as_str())
+        .bind(goal.project_id.as_str())
+        .bind(&goal.title)
+        .bind(&goal.description)
+        .bind(goal.status.as_str())
+        .bind(goal.usage.active_secs)
+        .bind(goal.usage.attempts)
+        .bind(goal.usage.review_rounds)
+        .bind(goal.created_at)
+        .bind(goal.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
         if let Some(goal_scope) = scope {
-            self.repos
-                .policy()
-                .upsert_goal_scope(goal_scope)
+            crate::db::policy::upsert_goal_scope_in_tx(&mut tx, goal_scope)
                 .await
                 .map_err(map_db_err)?;
         }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(())
     }
 
@@ -1322,25 +1361,9 @@ impl OwnerBackend for PostgresOwnerBackend {
     ) -> Result<(), OwnerError> {
         self.repos
             .policy()
-            .upsert_project_policy(policy)
+            .upsert_project_policy_with_auto_merge(policy, Some(auto_merge_repos))
             .await
-            .map_err(map_db_err)?;
-
-        sqlx::query(
-            r#"
-            UPDATE project_policies
-            SET auto_merge_repositories = $3, updated_at = NOW()
-            WHERE org_id = $1 AND project_id = $2
-            "#,
-        )
-        .bind(policy.org_id.as_str())
-        .bind(policy.project_id.as_str())
-        .bind(auto_merge_repos)
-        .execute(self.repos.pool())
-        .await
-        .map_err(|e| map_db_err(map_write_error(e)))?;
-
-        Ok(())
+            .map_err(map_db_err)
     }
 
     async fn list_linear_mappings_for_org(

@@ -4437,8 +4437,8 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(paused_routine["enabled"], false);
 
-    // 4. Projects policy update (generic auto_merge_repositories) + Settings + Linear mappings + AI chat.
-    let (status, proj) = send(
+    // 4. Projects policy update (scope narrowing conflict + generic auto_merge_repositories) + Settings + Linear mappings + AI chat.
+    let (status, _) = send(
         Method::PATCH,
         format!("/api/v1/projects/{project_id}/policy?org_id={org_id}"),
         Some(json!({
@@ -4447,8 +4447,19 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         })),
     )
     .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, proj) = send(
+        Method::PATCH,
+        format!("/api/v1/projects/{project_id}/policy?org_id={org_id}"),
+        Some(json!({
+            "allowed_repositories": ["acme/pg-dispatch", "acme/dispatch"],
+            "auto_merge_repositories": ["acme/pg-dispatch"]
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(proj["auto_merge_repositories"], json!(["acme/dispatch"]));
+    assert_eq!(proj["auto_merge_repositories"], json!(["acme/pg-dispatch"]));
 
     let (status, lm) = send(
         Method::PATCH,
