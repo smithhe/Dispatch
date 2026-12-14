@@ -70,9 +70,18 @@ export function AiDrawer({
     startWidth: number;
   } | null>(null);
   const seqRef = useRef(0);
+  const chatSessionRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      chatSessionRef.current += 1;
+    };
+  }, []);
 
   const chatMutation = useMutation({
     mutationFn: (payload: {
+      sessionId: number;
+      messageId: string;
       message: string;
       history: { role: "user" | "assistant"; content: string }[];
     }) =>
@@ -82,7 +91,10 @@ export function AiDrawer({
         context: workspaceContext,
         history: payload.history,
       }),
-    onSuccess: (res) => {
+    onSuccess: (res, variables) => {
+      if (chatSessionRef.current !== variables.sessionId) {
+        return;
+      }
       setChatError(null);
       seqRef.current += 1;
       setMessages((prev) => [
@@ -97,7 +109,12 @@ export function AiDrawer({
         },
       ]);
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (chatSessionRef.current !== variables.sessionId) {
+        return;
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== variables.messageId));
+      setDraft((prev) => (prev.trim().length === 0 ? variables.message : prev));
       setChatError(
         err instanceof ApiError
           ? err.status === 401
@@ -212,12 +229,19 @@ export function AiDrawer({
       content: m.content,
     }));
     seqRef.current += 1;
+    const messageId = `msg-${seqRef.current}`;
+    const sessionId = chatSessionRef.current;
     setMessages((prev) => [
       ...prev,
-      { id: `msg-${seqRef.current}`, role: "user", content: trimmed },
+      { id: messageId, role: "user", content: trimmed },
     ]);
     setDraft("");
-    chatMutation.mutate({ message: trimmed, history: priorHistory });
+    chatMutation.mutate({
+      sessionId,
+      messageId,
+      message: trimmed,
+      history: priorHistory,
+    });
   }
 
   const contextTags: string[] = [];
@@ -272,6 +296,7 @@ export function AiDrawer({
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={() => {
+                  chatSessionRef.current += 1;
                   setMessages([]);
                   setChatError(null);
                 }}

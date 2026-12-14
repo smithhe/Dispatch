@@ -21,8 +21,9 @@ use crate::writing::WritingPipeline;
 use super::OwnerError;
 use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
-    AgentConfigMutation, DecisionCardRecord, ProjectPolicyMutation, ResolveDecisionCardInput,
-    RoutineMutation, effective_goal_guardrails, extract_card_options,
+    AgentConfigMutation, DecisionCardRecord, DecisionCardResolutionPlan, ProjectPolicyMutation,
+    ResolveDecisionCardInput, RoutineMutation, effective_goal_guardrails, extract_card_options,
+    resolve_locked_decision_card,
 };
 use super::service::{
     OwnerService, generate_random_hex_id, parse_optional_goal_id, parse_optional_project_id,
@@ -53,6 +54,8 @@ const MAX_PROMPT_TEMPLATE_LEN: usize = 16_384;
 const MAX_STOP_REASON_LEN: usize = 512;
 const MAX_AI_MESSAGE_LEN: usize = 4096;
 const MAX_AI_HISTORY_TURNS: usize = 10;
+const MAX_AI_CONTEXT_REPOS: usize = 25;
+const MAX_AI_CONTEXT_BYTES: usize = 8192;
 const MAX_AI_HISTORY_TURN_LEN: usize = 4096;
 const MAX_LINEAR_FIELD_LEN: usize = 128;
 const MAX_ROUTINE_ID_LEN: usize = 128;
@@ -170,75 +173,6 @@ impl OwnerService {
             ));
         }
 
-        // If an ExecutionSupervisor is attached and the owner is confirming an unknown-outcome hold
-        // reconciliation, reconcile via the supervisor BEFORE resolving the card so live in-memory
-        // locks and adapter slots are released first (leaving the card pending if reconciliation fails).
-        if req.action == InboxResolutionAction::Accept
-            && let Some(ref supervisor) = self.supervisor
-            && let Some(existing) = self
-                .backend
-                .get_decision_card_record(&org_id, card_id)
-                .await?
-            && existing.card.is_pending()
-            && let DecisionCardKind::EscalationHoldResolution {
-                execution_id: Some(exec_id),
-                is_unknown_outcome_hold: true,
-                ..
-            } = existing.card.kind()
-        {
-            let Some(terminal_outcome) = req.terminal_outcome else {
-                return Err(OwnerError::BadRequest(
-                    "terminal_outcome is required to reconcile an unknown-outcome hold",
-                ));
-            };
-            // Query the supervisor's live in-memory state directly (rather than durable active
-            // rows) so both self-healing paths in `reconcile_unknown_hold_manually` remain
-            // reachable: (1) durable storage still at Running/Cancelling after a transient
-            // hold-write failure while the supervisor holds UnknownHold, and (2) durable storage
-            // already terminal while the supervisor still holds stale live locks/adapter slots.
-            // When the supervisor holds no live UnknownHold for `(org_id, exec_id)`, fall through
-            // to `resolve_decision_card_atomic` so already-terminal retries remain idempotent and
-            // mismatched outcomes return 409 Conflict.
-            if let Some(sup_record) = supervisor.execution_record(exec_id).await
-                && sup_record.org_id() == &org_id
-                && sup_record.outcome() == dispatch_core::ExecutionOutcome::UnknownHold
-            {
-                let agents = self.backend.list_agents_for_org(&org_id).await?;
-                let runtime = agents
-                    .iter()
-                    .find(|a| a.id() == sup_record.agent_id())
-                    .map(|a| a.runtime())
-                    .ok_or(OwnerError::Conflict(
-                        "agent for linked unknown-outcome hold execution was not found",
-                    ))?;
-                let resolution_note = req
-                    .note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "Owner manually reconciled unknown-outcome hold as {}",
-                            super::backend::terminal_outcome_str(terminal_outcome)
-                        )
-                    });
-                supervisor
-                    .reconcile_unknown_hold_manually(
-                        exec_id,
-                        runtime,
-                        terminal_outcome,
-                        resolution_note,
-                    )
-                    .await
-                    .map_err(|_| {
-                        OwnerError::Conflict(
-                            "failed to reconcile unknown-outcome hold execution; decision card remains pending",
-                        )
-                    })?;
-            }
-        }
-
         let operator_id = derive_operator_id(owner);
         let input = ResolveDecisionCardInput {
             action: req.action,
@@ -247,6 +181,89 @@ impl OwnerService {
             terminal_outcome: req.terminal_outcome,
             operator_id,
         };
+
+        // If an ExecutionSupervisor is attached, pre-validate resolution eligibility against the
+        // current card BEFORE touching the supervisor so invalid payloads (already resolved,
+        // self-resolution, unexpected selected_option/terminal_outcome, etc.) never prematurely
+        // release live holds. When the validated plan reconciles an unknown-outcome hold, reconcile
+        // matching live supervisor execution(s) — both execution-scoped and ticket-scoped — before
+        // committing the card resolution (leaving the card pending if reconciliation fails).
+        if let Some(ref supervisor) = self.supervisor
+            && let Some(existing) = self
+                .backend
+                .get_decision_card_record(&org_id, card_id)
+                .await?
+        {
+            let pre_plan = resolve_locked_decision_card(
+                &existing.card,
+                &existing.inbox_metadata,
+                &input,
+                Utc::now(),
+            )?;
+            if let DecisionCardResolutionPlan::Resolved {
+                hold_reconciliation: Some(target),
+                ..
+            } = pre_plan
+            {
+                let mut live_holds = Vec::new();
+                if let Some(ref exec_id) = target.execution_id {
+                    if let Some(sup_record) = supervisor.execution_record(exec_id).await
+                        && sup_record.org_id() == &org_id
+                        && sup_record.outcome() == dispatch_core::ExecutionOutcome::UnknownHold
+                    {
+                        live_holds.push(sup_record);
+                    }
+                } else if let Some(ticket_id) = existing.card.ticket_id() {
+                    for exec_id in supervisor.unknown_hold_executions().await {
+                        if let Some(sup_record) = supervisor.execution_record(&exec_id).await
+                            && sup_record.org_id() == &org_id
+                            && sup_record.ticket_id() == ticket_id
+                            && sup_record.outcome() == dispatch_core::ExecutionOutcome::UnknownHold
+                        {
+                            live_holds.push(sup_record);
+                        }
+                    }
+                }
+
+                if !live_holds.is_empty() {
+                    let agents = self.backend.list_agents_for_org(&org_id).await?;
+                    let resolution_note = input
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Owner manually reconciled unknown-outcome hold as {}",
+                                super::backend::terminal_outcome_str(target.terminal_outcome)
+                            )
+                        });
+                    for sup_record in live_holds {
+                        let runtime = agents
+                            .iter()
+                            .find(|a| a.id() == sup_record.agent_id())
+                            .map(|a| a.runtime())
+                            .ok_or(OwnerError::Conflict(
+                                "agent for linked unknown-outcome hold execution was not found",
+                            ))?;
+                        supervisor
+                            .reconcile_unknown_hold_manually(
+                                sup_record.execution_id(),
+                                runtime,
+                                target.terminal_outcome,
+                                resolution_note.clone(),
+                            )
+                            .await
+                            .map_err(|_| {
+                                OwnerError::Conflict(
+                                    "failed to reconcile unknown-outcome hold execution; decision card remains pending",
+                                )
+                            })?;
+                    }
+                }
+            }
+        }
 
         let outcome = self
             .backend
@@ -1071,10 +1088,30 @@ impl OwnerService {
 
         let control = StopControl::new(StopScope::Goal, reason.clone())
             .map_err(|_| OwnerError::BadRequest("invalid stop reason"))?;
-        let affected_executions = self
+        let mut affected_executions = self
             .backend
             .set_goal_stop(&org_id, goal_id, &control)
             .await?;
+
+        if let Some(ref supervisor) = self.supervisor {
+            match supervisor.stop_goal(&org_id, goal_id, reason.clone()).await {
+                Ok(outcome) => {
+                    let sup_affected = (outcome.confirmed_cancelled.len()
+                        + outcome.entered_unknown_hold.len()
+                        + outcome.already_held_unknown.len())
+                        as u64;
+                    affected_executions = affected_executions.max(sup_affected);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        goal_id = %goal_id,
+                        error = %err,
+                        "ExecutionSupervisor::stop_goal failed after durable stop persistence"
+                    );
+                }
+            }
+        }
 
         Ok(StopGoalResponse {
             goal_id: goal_id.clone(),
@@ -1545,6 +1582,14 @@ impl OwnerService {
                 "linear_state_type must not be empty",
                 "linear_state_type exceeds maximum length",
             )?;
+            if state_id.bytes().any(|b| b.is_ascii_control())
+                || state_name.bytes().any(|b| b.is_ascii_control())
+                || state_type.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(OwnerError::BadRequest(
+                    "linear mapping fields must not contain ASCII control characters",
+                ));
+            }
             if !seen_state_ids.insert(state_id.clone()) {
                 return Err(OwnerError::BadRequest(
                     "duplicate linear_state_id in linear mappings",
@@ -1725,12 +1770,18 @@ impl OwnerService {
             && let Some(policy) = self.backend.get_project_policy(&org_id, project_id).await?
         {
             grounded_entities.push(format!("project:{}", policy.project_id.as_str()));
-            let repos: Vec<&str> = policy
-                .scope
-                .repositories()
+            let all_repos = policy.scope.repositories();
+            let mut repos: Vec<String> = all_repos
                 .iter()
-                .map(|r| r.as_str())
+                .take(MAX_AI_CONTEXT_REPOS)
+                .map(|r| r.as_str().to_string())
                 .collect();
+            if all_repos.len() > MAX_AI_CONTEXT_REPOS {
+                repos.push(format!(
+                    "... (+{} more)",
+                    all_repos.len() - MAX_AI_CONTEXT_REPOS
+                ));
+            }
             context_lines.push(format!(
                 "Selected Project {}: allowed_repositories=[{}]",
                 policy.project_id,
@@ -1753,7 +1804,8 @@ impl OwnerService {
             ));
         }
 
-        let workspace_context = context_lines.join("\n");
+        let workspace_context =
+            truncate_utf8_bytes(&context_lines.join("\n"), MAX_AI_CONTEXT_BYTES);
         let (result, redaction_applied) = ai_service
             .ask(
                 org_id.as_str().to_string(),
@@ -1793,13 +1845,20 @@ impl OwnerService {
                 grounded_entities,
                 redaction_applied,
             }),
-            Err(WorkspaceAiHarnessError::Unavailable { .. }) => Ok(WorkspaceAiChatResponse {
-                status: WorkspaceAiChatStatus::Unavailable,
-                reply: "The workspace AI assistant is temporarily unavailable. Check server ACP harness configuration and logs.".to_string(),
-                model: None,
-                grounded_entities,
-                redaction_applied,
-            }),
+            Err(WorkspaceAiHarnessError::Unavailable { reason }) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    reason = %reason,
+                    "workspace AI assistant unavailable"
+                );
+                Ok(WorkspaceAiChatResponse {
+                    status: WorkspaceAiChatStatus::Unavailable,
+                    reply: "The workspace AI assistant is temporarily unavailable. Check server ACP harness configuration and logs.".to_string(),
+                    model: None,
+                    grounded_entities,
+                    redaction_applied,
+                })
+            }
         }
     }
 
@@ -2313,9 +2372,7 @@ pub(crate) fn validate_cron_expression(raw: &str) -> Result<String, OwnerError> 
                 None => (part, None),
             };
             if let Some(step_raw) = step_part {
-                let step: u32 = step_raw
-                    .parse()
-                    .map_err(|_| OwnerError::BadRequest("invalid cron step value"))?;
+                let step = parse_cron_uint(step_raw, "invalid cron step value")?;
                 if step == 0 || step > *max {
                     return Err(OwnerError::BadRequest("cron step value out of range"));
                 }
@@ -2324,19 +2381,13 @@ pub(crate) fn validate_cron_expression(raw: &str) -> Result<String, OwnerError> 
                 continue;
             }
             if let Some((start_raw, end_raw)) = range_part.split_once('-') {
-                let start: u32 = start_raw
-                    .parse()
-                    .map_err(|_| OwnerError::BadRequest("invalid cron range start"))?;
-                let end: u32 = end_raw
-                    .parse()
-                    .map_err(|_| OwnerError::BadRequest("invalid cron range end"))?;
+                let start = parse_cron_uint(start_raw, "invalid cron range start")?;
+                let end = parse_cron_uint(end_raw, "invalid cron range end")?;
                 if start < *min || end > *max || start > end {
                     return Err(OwnerError::BadRequest("cron range out of bounds"));
                 }
             } else {
-                let value: u32 = range_part
-                    .parse()
-                    .map_err(|_| OwnerError::BadRequest("invalid cron numeric value"))?;
+                let value = parse_cron_uint(range_part, "invalid cron numeric value")?;
                 if value < *min || value > *max {
                     return Err(OwnerError::BadRequest("cron value out of bounds"));
                 }
@@ -2345,6 +2396,30 @@ pub(crate) fn validate_cron_expression(raw: &str) -> Result<String, OwnerError> 
     }
 
     Ok(fields.join(" "))
+}
+
+fn parse_cron_uint(raw: &str, err_msg: &'static str) -> Result<u32, OwnerError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(OwnerError::BadRequest(err_msg));
+    }
+    raw.parse::<u32>()
+        .map_err(|_| OwnerError::BadRequest(err_msg))
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    const SUFFIX: &str = "…";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&input[..end]);
+    out.push_str(SUFFIX);
+    out
 }
 
 #[cfg(test)]
@@ -2372,6 +2447,9 @@ mod tests {
             "*/0 * * * *",
             "5-2 * * * *",
             "foo * * * *",
+            "+5 * * * *",
+            "*/+5 * * * *",
+            "1-+5 * * * *",
         ] {
             assert!(
                 validate_cron_expression(invalid).is_err(),

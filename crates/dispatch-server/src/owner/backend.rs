@@ -781,6 +781,29 @@ pub fn resolve_locked_decision_card(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    if input.action != InboxResolutionAction::ChooseAlternative
+        && input
+            .selected_option
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(OwnerError::BadRequest(
+            "selected_option is only valid when action is choose_alternative",
+        ));
+    }
+    let is_unknown_hold = matches!(
+        card.kind(),
+        DecisionCardKind::EscalationHoldResolution {
+            is_unknown_outcome_hold: true,
+            ..
+        }
+    );
+    if !is_unknown_hold && input.terminal_outcome.is_some() {
+        return Err(OwnerError::BadRequest(
+            "terminal_outcome is only valid when reconciling an unknown-outcome hold",
+        ));
+    }
+
     // `ask_question` is strictly non-terminal: it appends the owner's follow-up question to
     // `inbox_metadata` while keeping the card pending (preserving linked holds and blocked state).
     if input.action == InboxResolutionAction::AskQuestion {

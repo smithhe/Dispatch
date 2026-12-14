@@ -936,10 +936,33 @@ impl OwnerService {
 
         let control = StopControl::new(StopScope::Ticket, reason.clone())
             .map_err(|_| OwnerError::BadRequest("invalid stop reason"))?;
-        let affected_executions = self
+        let mut affected_executions = self
             .backend
             .set_ticket_stop(&org_id, ticket_id, &control)
             .await?;
+
+        if let Some(ref supervisor) = self.supervisor {
+            match supervisor
+                .stop_ticket(&org_id, ticket_id, reason.clone())
+                .await
+            {
+                Ok(outcome) => {
+                    let sup_affected = (outcome.confirmed_cancelled.len()
+                        + outcome.entered_unknown_hold.len()
+                        + outcome.already_held_unknown.len())
+                        as u64;
+                    affected_executions = affected_executions.max(sup_affected);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        ticket_id = %ticket_id,
+                        error = %err,
+                        "ExecutionSupervisor::stop_ticket failed after durable stop persistence"
+                    );
+                }
+            }
+        }
 
         Ok(StopTicketResponse {
             ticket_id: ticket_id.clone(),

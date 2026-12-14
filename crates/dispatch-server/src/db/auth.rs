@@ -449,13 +449,14 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
     ) -> Result<u64, AuthStoreError> {
         let mut tx = self.pool.begin().await.map_err(storage_err)?;
 
-        // Serialize concurrent rotations for the same agent under an explicit row lock.
+        // Serialize concurrent rotations for the same agent under an explicit row lock while
+        // allowing concurrent foreign-key checks (`FOR NO KEY UPDATE`).
         let agent_exists = sqlx::query(
             r#"
             SELECT 1
             FROM agents
             WHERE org_id = $1 AND id = $2
-            FOR UPDATE
+            FOR NO KEY UPDATE
             "#,
         )
         .bind(org_id.as_str())
@@ -474,6 +475,7 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
             WHERE org_id = $1
               AND agent_id = $2
               AND revoked_at IS NULL
+              AND expires_at > $3
             "#,
         )
         .bind(org_id.as_str())

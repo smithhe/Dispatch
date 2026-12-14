@@ -851,6 +851,31 @@ impl OwnerBackend for PostgresOwnerBackend {
                 ),
             };
 
+        // Preserve global top-down lock order (`tickets` -> `execution_runs`) before locking or
+        // updating `execution_runs` so concurrent `set_ticket_stop` transactions cannot deadlock
+        // (40P01). Use `FOR NO KEY UPDATE` to allow concurrent foreign-key checks.
+        let locked_ticket_row = if let Some(ticket_id) = updated_card.ticket_id() {
+            sqlx::query(
+                r#"
+                SELECT
+                    id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                    linear_issue_id, title, description, kind, stage,
+                    blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                    decision_rejection_hold, created_at, updated_at
+                FROM tickets
+                WHERE org_id = $1 AND id = $2
+                FOR NO KEY UPDATE
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(ticket_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+        } else {
+            None
+        };
+
         // Reconcile linked unknown-outcome hold execution run atomically inside this transaction
         // so `idx_execution_runs_active_agent` and `idx_execution_runs_active_ticket` are released
         // before the card leaves the pending inbox.
@@ -990,113 +1015,94 @@ impl OwnerBackend for PostgresOwnerBackend {
         // Atomically unblock linked ticket if it is in `blocked` stage and owner approved /
         // selected an alternative with no remaining pending questions or unresolved decision cards.
         let mut ticket_unblocked = false;
-        if let Some(ticket_id) = updated_card.ticket_id() {
-            let ticket_row = sqlx::query(
+        if let Some(ticket_id) = updated_card.ticket_id()
+            && let Some(ticket_row) = locked_ticket_row
+        {
+            let mut ticket = map_ticket_row(&ticket_row).map_err(map_db_err)?;
+            let decision_rejection_hold: bool = ticket_row
+                .try_get("decision_rejection_hold")
+                .map_err(|e| map_db_err(e.into()))?;
+            let remaining_pending = sqlx::query(
                 r#"
-                SELECT
-                    id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
-                    linear_issue_id, title, description, kind, stage,
-                    blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
-                    decision_rejection_hold, created_at, updated_at
-                FROM tickets
-                WHERE org_id = $1 AND id = $2
-                FOR UPDATE
+                SELECT 1
+                FROM pending_questions
+                WHERE org_id = $1 AND ticket_id = $2 AND status = 'pending'
+                LIMIT 1
                 "#,
             )
             .bind(org_id.as_str())
             .bind(ticket_id.as_str())
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| map_db_err(e.into()))?;
+            .map_err(|e| map_db_err(e.into()))?
+            .is_some();
 
-            if let Some(ticket_row) = ticket_row {
-                let mut ticket = map_ticket_row(&ticket_row).map_err(map_db_err)?;
-                let decision_rejection_hold: bool = ticket_row
-                    .try_get("decision_rejection_hold")
-                    .map_err(|e| map_db_err(e.into()))?;
-                let remaining_pending = sqlx::query(
+            let remaining_pending_cards = sqlx::query(
+                r#"
+                SELECT 1
+                FROM decision_cards
+                WHERE org_id = $1 AND ticket_id = $2 AND resolution IS NULL
+                LIMIT 1
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(ticket_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+            .is_some();
+
+            if should_unblock
+                && !remaining_pending
+                && !remaining_pending_cards
+                && !decision_rejection_hold
+                && ticket.workflow.stage() == TicketStage::Blocked
+                && ticket.workflow.unblock().is_ok()
+            {
+                let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
+                sqlx::query(
                     r#"
-                    SELECT 1
-                    FROM pending_questions
-                    WHERE org_id = $1 AND ticket_id = $2 AND status = 'pending'
-                    LIMIT 1
+                    UPDATE tickets
+                    SET
+                        stage = $3,
+                        blocker_reason = $4,
+                        blocker_owner = $5,
+                        blocker_next_action = $6,
+                        blocker_prior_stage = $7,
+                        decision_rejection_hold = FALSE,
+                        updated_at = NOW()
+                    WHERE org_id = $1 AND id = $2
                     "#,
                 )
                 .bind(org_id.as_str())
                 .bind(ticket_id.as_str())
-                .fetch_optional(&mut *tx)
+                .bind(ticket.workflow.stage().as_str())
+                .bind(b_reason)
+                .bind(b_owner)
+                .bind(b_next)
+                .bind(b_prior)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| map_db_err(e.into()))?
-                .is_some();
-
-                let remaining_pending_cards = sqlx::query(
+                .map_err(|e| map_db_err(map_write_error(e)))?;
+                ticket_unblocked = true;
+            } else {
+                let next_rejection_hold = ticket.workflow.stage() == TicketStage::Blocked
+                    && (decision_rejection_hold || !should_unblock);
+                sqlx::query(
                     r#"
-                    SELECT 1
-                    FROM decision_cards
-                    WHERE org_id = $1 AND ticket_id = $2 AND resolution IS NULL
-                    LIMIT 1
+                    UPDATE tickets
+                    SET
+                        decision_rejection_hold = $3,
+                        updated_at = NOW()
+                    WHERE org_id = $1 AND id = $2
                     "#,
                 )
                 .bind(org_id.as_str())
                 .bind(ticket_id.as_str())
-                .fetch_optional(&mut *tx)
+                .bind(next_rejection_hold)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| map_db_err(e.into()))?
-                .is_some();
-
-                if should_unblock
-                    && !remaining_pending
-                    && !remaining_pending_cards
-                    && !decision_rejection_hold
-                    && ticket.workflow.stage() == TicketStage::Blocked
-                    && ticket.workflow.unblock().is_ok()
-                {
-                    let (b_reason, b_owner, b_next, b_prior) =
-                        split_blocker(ticket.workflow.blocker());
-                    sqlx::query(
-                        r#"
-                        UPDATE tickets
-                        SET
-                            stage = $3,
-                            blocker_reason = $4,
-                            blocker_owner = $5,
-                            blocker_next_action = $6,
-                            blocker_prior_stage = $7,
-                            decision_rejection_hold = FALSE,
-                            updated_at = NOW()
-                        WHERE org_id = $1 AND id = $2
-                        "#,
-                    )
-                    .bind(org_id.as_str())
-                    .bind(ticket_id.as_str())
-                    .bind(ticket.workflow.stage().as_str())
-                    .bind(b_reason)
-                    .bind(b_owner)
-                    .bind(b_next)
-                    .bind(b_prior)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| map_db_err(map_write_error(e)))?;
-                    ticket_unblocked = true;
-                } else {
-                    let next_rejection_hold = ticket.workflow.stage() == TicketStage::Blocked
-                        && (decision_rejection_hold || !should_unblock);
-                    sqlx::query(
-                        r#"
-                        UPDATE tickets
-                        SET
-                            decision_rejection_hold = $3,
-                            updated_at = NOW()
-                        WHERE org_id = $1 AND id = $2
-                        "#,
-                    )
-                    .bind(org_id.as_str())
-                    .bind(ticket_id.as_str())
-                    .bind(next_rejection_hold)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| map_db_err(map_write_error(e)))?;
-                }
+                .map_err(|e| map_db_err(map_write_error(e)))?;
             }
         }
 
@@ -1401,11 +1407,109 @@ impl OwnerBackend for PostgresOwnerBackend {
     }
 
     async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), OwnerError> {
-        self.repos
-            .work()
-            .create_routine(routine)
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_err)
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let project_exists = sqlx::query(
+            "SELECT 1 FROM project_policies WHERE org_id = $1 AND project_id = $2 FOR SHARE",
+        )
+        .bind(routine.org_id.as_str())
+        .bind(routine.project_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        if project_exists.is_none() {
+            return Err(OwnerError::NotFound("project not found in organization"));
+        }
+
+        if let Some(ref goal_id) = routine.goal_id {
+            let goal_row = sqlx::query(
+                "SELECT project_id, status FROM goals WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(routine.org_id.as_str())
+            .bind(goal_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            let Some(goal_row) = goal_row else {
+                return Err(OwnerError::NotFound("goal not found in organization"));
+            };
+            let g_proj: String = goal_row
+                .try_get("project_id")
+                .map_err(|e| map_db_err(e.into()))?;
+            if g_proj != routine.project_id.as_str() {
+                return Err(OwnerError::BadRequest(
+                    "goal does not belong to the specified project",
+                ));
+            }
+            let g_status: String = goal_row
+                .try_get("status")
+                .map_err(|e| map_db_err(e.into()))?;
+            if matches!(g_status.as_str(), "completed" | "cancelled") {
+                return Err(OwnerError::Conflict(
+                    "cannot attach routine to a completed or cancelled goal",
+                ));
+            }
+        }
+
+        if let Some(ref agent_id) = routine.assigned_agent_id {
+            let agent_exists =
+                sqlx::query("SELECT 1 FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                    .bind(routine.org_id.as_str())
+                    .bind(agent_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+            if agent_exists.is_none() {
+                return Err(OwnerError::BadRequest(
+                    "assigned agent does not exist in organization",
+                ));
+            }
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO routines (
+                id,
+                org_id,
+                project_id,
+                goal_id,
+                assigned_agent_id,
+                name,
+                schedule_cron,
+                prompt_template,
+                enabled,
+                last_run_at,
+                next_run_at,
+                created_at,
+                updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            "#,
+        )
+        .bind(&routine.id)
+        .bind(routine.org_id.as_str())
+        .bind(routine.project_id.as_str())
+        .bind(routine.goal_id.as_ref().map(GoalId::as_str))
+        .bind(routine.assigned_agent_id.as_ref().map(AgentId::as_str))
+        .bind(&routine.name)
+        .bind(&routine.schedule_cron)
+        .bind(&routine.prompt_template)
+        .bind(routine.enabled)
+        .bind(routine.last_run_at)
+        .bind(routine.next_run_at)
+        .bind(routine.created_at)
+        .bind(routine.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(())
     }
 
     async fn mutate_routine(

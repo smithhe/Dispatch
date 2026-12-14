@@ -21,9 +21,6 @@ export function GlobalSearch() {
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const openRef = useRef(open);
-  openRef.current = open;
-
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const hasModal = Boolean(
@@ -37,10 +34,16 @@ export function GlobalSearch() {
         inputRef.current?.focus();
         inputRef.current?.select();
         setOpen(true);
-      } else if (
-        event.key === "Escape" &&
-        (openRef.current || document.activeElement === inputRef.current)
-      ) {
+      } else if (event.key === "Escape") {
+        const searchFocused = Boolean(
+          containerRef.current?.contains(document.activeElement),
+        );
+        const resultsMounted = Boolean(
+          document.getElementById("global-search-results"),
+        );
+        if (!searchFocused && !resultsMounted) {
+          return;
+        }
         if (hasModal || event.defaultPrevented) {
           return;
         }
@@ -88,7 +91,15 @@ export function GlobalSearch() {
   }
 
   return (
-    <div className="search-container" ref={containerRef}>
+    <div
+      className="search-container"
+      ref={containerRef}
+      onBlur={(event) => {
+        if (!containerRef.current?.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
       <div className="search-input-wrap">
         <input
           ref={inputRef}

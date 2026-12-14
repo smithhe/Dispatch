@@ -125,6 +125,20 @@ fn init_artifact_store(config: &ServerConfig) -> Option<Arc<ArtifactStore>> {
     }
 }
 
+fn collect_ai_extra_secrets(config: &ServerConfig) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if let Some(ref db_url) = config.database_url {
+        secrets.push(db_url.clone());
+    }
+    if let Some(ref access_key_id) = config.object_store.access_key_id {
+        secrets.push(access_key_id.clone());
+    }
+    if let Some(ref secret_access_key) = config.object_store.secret_access_key {
+        secrets.push(secret_access_key.clone());
+    }
+    secrets
+}
+
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         let config = Arc::new(config);
@@ -136,7 +150,8 @@ impl AppState {
             worker = worker.with_writing_pipeline(Arc::clone(pipeline));
         }
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
-        let ai_chat = WorkspaceAiService::from_env();
+        let ai_chat =
+            WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
         Self {
             config,
             auth,
@@ -156,7 +171,8 @@ impl AppState {
             worker = worker.with_writing_pipeline(Arc::clone(pipeline));
         }
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
-        let ai_chat = WorkspaceAiService::from_env();
+        let ai_chat =
+            WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
         Self {
             config,
             auth,
@@ -193,7 +209,8 @@ impl AppState {
             Arc::new(PostgresOwnerBackend::new(repos.clone())),
             Arc::clone(&config),
         );
-        let ai_chat = WorkspaceAiService::from_env();
+        let ai_chat =
+            WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
         Self {
             config,
             auth,
@@ -263,13 +280,14 @@ impl AppState {
             harness,
             crate::owner::ai::DEFAULT_AI_CHAT_MAX_CONCURRENT,
             crate::owner::ai::DEFAULT_AI_CHAT_TIMEOUT,
-        );
+        )
+        .with_extra_secrets(collect_ai_extra_secrets(&self.config));
         self
     }
 
     /// Replaces the full [`WorkspaceAiService`] backing `POST /api/v1/ai/chat`.
     pub fn with_ai_service(mut self, service: WorkspaceAiService) -> Self {
-        self.ai_chat = service;
+        self.ai_chat = service.with_extra_secrets(collect_ai_extra_secrets(&self.config));
         self
     }
 }

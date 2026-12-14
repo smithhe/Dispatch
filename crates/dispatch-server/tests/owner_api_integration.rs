@@ -2823,3 +2823,453 @@ async fn council_round_2_hardening_regression_checks() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retried["card"]["status"], "resolved");
 }
+
+#[tokio::test]
+async fn product_review_audit_hardening_checks() {
+    use dispatch_server::owner::RotateAgentTokenResponse;
+    use dispatch_server::runtime::{
+        ExecutionRuntimeStore, ExecutionSupervisor, InMemoryExecutionRuntimeStore, RuntimeRegistry,
+        SupervisorConfig,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // 1. RotateAgentTokenResponse Debug output strictly redacts bearer_token.
+    let token_resp = RotateAgentTokenResponse {
+        org_id: h.org_a.clone(),
+        agent_id: h.agent_codex.clone(),
+        revoked_count: 1,
+        token_id: dispatch_core::CredentialId::new("wtok_dbg_1").unwrap(),
+        label: Some("primary".into()),
+        bearer_token: "dsp_wrk_super_secret_token_value".into(),
+        token_type: "Bearer".into(),
+        created_at: now,
+        expires_at: now + ChronoDuration::hours(24),
+    };
+    let debug_text = format!("{token_resp:?}");
+    assert!(
+        !debug_text.contains("dsp_wrk_super_secret_token_value"),
+        "Debug impl must not expose bearer_token"
+    );
+    assert!(debug_text.contains("[REDACTED]"));
+
+    // 2. Strict Inbox parameter validation: unexpected selected_option and terminal_outcome -> 400.
+    let card_clarify = DecisionCardId::new("card_pr_strict_1").unwrap();
+    h.backend
+        .seed_decision_card(
+            DecisionCard::new(
+                card_clarify.clone(),
+                h.org_a.clone(),
+                h.project_a.clone(),
+                "Strict validation clarification",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Which cache?".into(),
+                    options: vec!["Redis".into(), "InMemory".into()],
+                },
+            )
+            .unwrap(),
+        )
+        .await;
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_clarify}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "action": "accept",
+            "selected_option": "Redis"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_clarify}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "action": "accept",
+            "terminal_outcome": "cancelled"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Linear mappings reject ASCII control characters; cron rejects leading `+`.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!(
+            "/api/v1/settings/linear-mappings/team_core?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "mappings": [{
+                "stage": "ready",
+                "linear_state_id": "st_1\nINJECT",
+                "linear_state_name": "Ready",
+                "linear_state_type": "unstarted"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/routines",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "project_id": h.project_a.as_str(),
+            "name": "Plus Sign Cron",
+            "schedule_cron": "+5 * * * *",
+            "prompt_template": "Audit"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. Cross-org AI grounding isolation for goal_id, project_id, and decision_card_id, plus
+    //    automatic redaction of ServerConfig secrets (database_url / object_store secrets).
+    let org_b_proj = ProjectId::new("proj_org_b").unwrap();
+    let org_b_goal = GoalId::new("goal_org_b").unwrap();
+    let org_b_card = DecisionCardId::new("card_org_b_secret").unwrap();
+    h.backend
+        .seed_decision_card(
+            DecisionCard::new(
+                org_b_card.clone(),
+                h.org_b.clone(),
+                org_b_proj.clone(),
+                "Top Secret Org B Card",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Org B secret question?".into(),
+                    options: vec!["Yes".into()],
+                },
+            )
+            .unwrap(),
+        )
+        .await;
+
+    let mut secret_env = HashMap::new();
+    secret_env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    secret_env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    secret_env.insert(
+        "DATABASE_URL".into(),
+        "postgres://dispatch:cfg_secret_db_pw_999@127.0.0.1:5432/dispatch".into(),
+    );
+    let secret_cfg = Arc::new(ServerConfig::from_map(&secret_env).unwrap());
+    let sess_store = Arc::new(InMemorySessionStore::new());
+    sess_store
+        .create(OwnerSession::new(
+            "sess_audit_1".into(),
+            hash_native_owner_token(&h.owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-subject-1".into(),
+            None,
+            None,
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&secret_cfg),
+        sess_store,
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let ai_mock = Arc::new(MockWorkspaceAiHarness::new(|req| {
+        assert!(
+            !req.workspace_context.contains("Top Secret Org B Card"),
+            "Org B decision card must not leak into Org A context"
+        );
+        assert!(
+            !req.workspace_context.contains("proj_org_b"),
+            "Org B project must not leak into Org A context"
+        );
+        assert!(
+            !req.workspace_context.contains("goal_org_b"),
+            "Org B goal must not leak into Org A context"
+        );
+        Ok(WorkspaceAiPromptResponse {
+            reply: "Reply echoing postgres://dispatch:cfg_secret_db_pw_999@127.0.0.1:5432/dispatch"
+                .into(),
+            model: Some(
+                "model-postgres://dispatch:cfg_secret_db_pw_999@127.0.0.1:5432/dispatch".into(),
+            ),
+        })
+    }));
+
+    // 5. ExecutionSupervisor propagation for stop_ticket, stop_goal, pre-lock hold validation, and
+    //    ticket-scoped (execution_id: None) unknown-outcome hold reconciliation.
+    let runtime_store = Arc::new(InMemoryExecutionRuntimeStore::new());
+    let sup_exec_ticket = ExecutionId::new("exec_sup_tkt_stop").unwrap();
+    let sup_exec_goal = ExecutionId::new("exec_sup_goal_stop").unwrap();
+    let sup_exec_hold_ticket_scoped = ExecutionId::new("exec_sup_hold_tkt_scoped").unwrap();
+
+    // Seed an active run for ticket_code (stopped via stop_ticket), an active run on a fresh
+    // ticket in goal_a (stopped via stop_goal), and an UnknownHold run reconciled via a
+    // ticket-scoped (execution_id: None) EscalationHoldResolution card.
+    let goal_stop_ticket = TicketId::new("tkt_goal_stop_target").unwrap();
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: goal_stop_ticket.clone(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: h.goal_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.agent_cursor.clone()),
+            linear_issue_id: None,
+            title: "Ticket stopped by goal stop".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::NonCode)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    let hold_ticket = TicketId::new("tkt_scoped_hold_target").unwrap();
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: hold_ticket.clone(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: h.goal_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.agent_antigravity.clone()),
+            linear_issue_id: None,
+            title: "Ticket with ticket-scoped hold card".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::NonCode)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    for rec in [
+        ExecutionRecord::from_persisted(
+            sup_exec_ticket.clone(),
+            h.org_a.clone(),
+            h.goal_a.clone(),
+            h.ticket_code.clone(),
+            Vec::new(),
+            h.agent_codex.clone(),
+            None,
+            ExecutionOutcome::Running,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+        ExecutionRecord::from_persisted(
+            sup_exec_goal.clone(),
+            h.org_a.clone(),
+            h.goal_a.clone(),
+            goal_stop_ticket.clone(),
+            Vec::new(),
+            h.agent_cursor.clone(),
+            None,
+            ExecutionOutcome::Running,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+        ExecutionRecord::from_persisted(
+            sup_exec_hold_ticket_scoped.clone(),
+            h.org_a.clone(),
+            h.goal_a.clone(),
+            hold_ticket.clone(),
+            Vec::new(),
+            h.agent_antigravity.clone(),
+            None,
+            ExecutionOutcome::UnknownHold,
+            None,
+            Some("lost worker transport".into()),
+            None,
+        )
+        .unwrap(),
+    ] {
+        runtime_store.insert_execution_run(&rec).await.unwrap();
+        h.backend
+            .seed_execution(ExecutionRunRecord {
+                record: rec,
+                started_at: now,
+                updated_at: now,
+                finished_at: None,
+            })
+            .await;
+    }
+
+    let supervisor = Arc::new(
+        ExecutionSupervisor::with_tokio_clock(
+            Arc::new(RuntimeRegistry::new()),
+            runtime_store,
+            SupervisorConfig::default(),
+        )
+        .unwrap(),
+    );
+    supervisor.rehydrate_from_store(false).await.unwrap();
+
+    let state = AppState::with_auth(secret_cfg, auth)
+        .with_owner_backend(h.backend.clone())
+        .with_execution_supervisor(Arc::clone(&supervisor))
+        .with_ai_harness(ai_mock);
+    let app = build_router(state).unwrap();
+
+    // Cross-org AI chat test + ServerConfig secret redaction test
+    let (status, ai_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/ai/chat",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "message": "Check cross-org entities",
+            "context": {
+                "route": "/inbox",
+                "goal_id": org_b_goal.as_str(),
+                "project_id": org_b_proj.as_str(),
+                "decision_card_id": org_b_card.as_str()
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ai_body["grounded_entities"], json!([]));
+    assert_eq!(ai_body["redaction_applied"], true);
+    assert!(
+        !ai_body["reply"]
+            .as_str()
+            .unwrap()
+            .contains("cfg_secret_db_pw_999")
+    );
+    assert!(
+        !ai_body["model"]
+            .as_str()
+            .unwrap()
+            .contains("cfg_secret_db_pw_999")
+    );
+
+    // Live supervisor UnknownHold card (tests pre-lock validation + live reconciliation)
+    let hold_card_id = DecisionCardId::new("card_live_sup_hold").unwrap();
+    h.backend
+        .seed_decision_card(
+            DecisionCard::new(
+                hold_card_id.clone(),
+                h.org_a.clone(),
+                h.project_a.clone(),
+                "Live supervisor unknown hold",
+                DecisionCardKind::EscalationHoldResolution {
+                    execution_id: Some(sup_exec_hold_ticket_scoped.clone()),
+                    reason: "Lost transport".into(),
+                    is_unknown_outcome_hold: true,
+                },
+            )
+            .unwrap()
+            .with_context(Some(h.goal_a.clone()), Some(hold_ticket.clone()), None)
+            .unwrap(),
+        )
+        .await;
+
+    // Invalid payload (unexpected selected_option) must NOT touch supervisor hold!
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "action": "accept",
+            "selected_option": "bogus",
+            "terminal_outcome": "cancelled"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        supervisor
+            .execution_record(&sup_exec_hold_ticket_scoped)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::UnknownHold,
+        "invalid resolve payload must not release live supervisor hold"
+    );
+
+    // Valid accept reconciles the ticket-scoped UnknownHold execution in BOTH supervisor and backend!
+    let (status, resolved_hold) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "action": "accept",
+            "terminal_outcome": "cancelled",
+            "note": "Verified process exited"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resolved_hold["card"]["status"], "resolved");
+    assert_eq!(
+        supervisor
+            .execution_record(&sup_exec_hold_ticket_scoped)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Cancelled
+    );
+
+    // stop_ticket propagates into ExecutionSupervisor
+    let (status, stop_tkt_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/tickets/{}/stop?org_id={}", h.ticket_code, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "Halt ticket run" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stop_tkt_resp["affected_executions"].as_u64().unwrap() >= 1);
+    assert_ne!(
+        supervisor
+            .execution_record(&sup_exec_ticket)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Running,
+        "stop_ticket must propagate cancellation/hold to ExecutionSupervisor"
+    );
+
+    // stop_goal propagates into ExecutionSupervisor
+    let (status, stop_goal_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/goals/{}/stop?org_id={}", h.goal_a, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "Halt goal runs" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stop_goal_resp["affected_executions"].as_u64().unwrap() >= 1);
+    assert_ne!(
+        supervisor
+            .execution_record(&sup_exec_goal)
+            .await
+            .unwrap()
+            .outcome(),
+        ExecutionOutcome::Running,
+        "stop_goal must propagate cancellation/hold to ExecutionSupervisor"
+    );
+}

@@ -250,6 +250,22 @@ export function SettingsView() {
         </button>
       </div>
 
+      {settingsQuery.isError && data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            Unable to refresh workspace settings from dispatch-server. Showing
+            last loaded data.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void settingsQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+
       {settingsQuery.isLoading && !data ? (
         <section className="placeholder-card">
           <p>Loading workspace settings...</p>

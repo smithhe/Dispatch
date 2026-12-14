@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -45,6 +45,8 @@ export function AgentsTeamsView() {
   const [editModel, setEditModel] = useState<string>("");
   const [editProfile, setEditProfile] = useState<string>("");
   const [editError, setEditError] = useState<string | null>(null);
+  const editingAgentIdRef = useRef<string | null>(null);
+  const editingSessionRef = useRef(0);
 
   // Rotate Worker Token one-time secret modal state (explicitly cleared on close & unmount!)
   const [rotateTarget, setRotateTarget] = useState<OwnerAgentDetail | null>(
@@ -55,7 +57,10 @@ export function AgentsTeamsView() {
   const [rotatedToken, setRotatedToken] =
     useState<RotateAgentTokenResponse | null>(null);
   const [copied, setCopied] = useState(false);
+  const [clipboardError, setClipboardError] = useState<string | null>(null);
   const [rotateError, setRotateError] = useState<string | null>(null);
+  const rotateSessionRef = useRef(0);
+  const rotateTargetAgentIdRef = useRef<string | null>(null);
 
   // Roster Change Request modal state
   const [rosterModalOpen, setRosterModalOpen] = useState(false);
@@ -71,24 +76,43 @@ export function AgentsTeamsView() {
     cardId: string;
     title: string;
   } | null>(null);
+  const rosterSessionRef = useRef(0);
 
-  // Ensure any raw rotated bearer token is scrubbed from React state on unmount.
-  useEffect(() => {
-    return () => {
-      setRotatedToken(null);
-    };
-  }, []);
+  function openRotateModal(agent: OwnerAgentDetail) {
+    rotateSessionRef.current += 1;
+    rotateTargetAgentIdRef.current = agent.id;
+    rotateTokenMutation.reset();
+    setRotateTarget(agent);
+    setRotatedToken(null);
+    setRotateError(null);
+    setClipboardError(null);
+    setRotateLabel("");
+    setRotateTtlHours("24");
+    setCopied(false);
+  }
 
   function closeRotateModal() {
+    rotateSessionRef.current += 1;
+    rotateTargetAgentIdRef.current = null;
+    rotateTokenMutation.reset();
     setRotateTarget(null);
     setRotatedToken(null);
     setRotateLabel("");
     setRotateTtlHours("24");
     setRotateError(null);
+    setClipboardError(null);
     setCopied(false);
   }
 
+  function closeRosterModal() {
+    rosterSessionRef.current += 1;
+    setRosterModalOpen(false);
+    setRosterError(null);
+  }
+
   function startEditing(agent: OwnerAgentDetail) {
+    editingSessionRef.current += 1;
+    editingAgentIdRef.current = agent.id;
     setEditingAgentId(agent.id);
     setEditRuntime(agent.runtime);
     setEditHostId(agent.host_id ?? "");
@@ -98,32 +122,55 @@ export function AgentsTeamsView() {
     setEditError(null);
   }
 
+  function cancelEditing() {
+    editingSessionRef.current += 1;
+    editingAgentIdRef.current = null;
+    setEditingAgentId(null);
+    setEditError(null);
+  }
+
   const updateAgentMutation = useMutation({
-    mutationFn: (agent: OwnerAgentDetail) => {
-      const trimmedHost = editHostId.trim();
-      const trimmedModel = editModel.trim();
-      const trimmedProfile = editProfile.trim();
-      return api.updateAgentConfig(agent.id, {
-        runtime_kind: editRuntime,
-        host_id: trimmedHost.length > 0 ? trimmedHost : undefined,
-        clear_host_id:
-          trimmedHost.length === 0 && Boolean(agent.host_id) ? true : false,
-        availability: editAvailability,
-        model: trimmedModel.length > 0 ? trimmedModel : undefined,
-        clear_model:
-          trimmedModel.length === 0 && Boolean(agent.model) ? true : false,
-        profile: trimmedProfile.length > 0 ? trimmedProfile : undefined,
-        clear_profile:
-          trimmedProfile.length === 0 && Boolean(agent.profile) ? true : false,
-      });
-    },
-    onSuccess: () => {
-      setEditingAgentId(null);
-      setEditError(null);
+    mutationFn: (payload: {
+      agent: OwnerAgentDetail;
+      sessionId: number;
+      runtime_kind: RuntimeKind;
+      host_id?: string;
+      clear_host_id: boolean;
+      availability: OwnerAgentStatus;
+      model?: string;
+      clear_model: boolean;
+      profile?: string;
+      clear_profile: boolean;
+    }) =>
+      api.updateAgentConfig(payload.agent.id, {
+        runtime_kind: payload.runtime_kind,
+        host_id: payload.host_id,
+        clear_host_id: payload.clear_host_id,
+        availability: payload.availability,
+        model: payload.model,
+        clear_model: payload.clear_model,
+        profile: payload.profile,
+        clear_profile: payload.clear_profile,
+      }),
+    onSuccess: (_res, variables) => {
+      if (
+        editingSessionRef.current === variables.sessionId &&
+        editingAgentIdRef.current === variables.agent.id
+      ) {
+        editingAgentIdRef.current = null;
+        setEditingAgentId(null);
+        setEditError(null);
+      }
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (
+        editingSessionRef.current !== variables.sessionId ||
+        editingAgentIdRef.current !== variables.agent.id
+      ) {
+        return;
+      }
       setEditError(
         err instanceof ApiError
           ? err.message
@@ -133,22 +180,37 @@ export function AgentsTeamsView() {
   });
 
   const rotateTokenMutation = useMutation({
-    mutationFn: (agent: OwnerAgentDetail) => {
-      const hours = Number(rotateTtlHours);
-      const ttlSecs =
-        Number.isFinite(hours) && hours > 0 ? Math.round(hours * 3600) : 86_400;
-      return api.rotateAgentToken(agent.id, {
-        label: rotateLabel.trim() || undefined,
-        ttl_secs: ttlSecs,
-      });
-    },
-    onSuccess: (res) => {
+    gcTime: 0,
+    mutationFn: (payload: {
+      agent: OwnerAgentDetail;
+      sessionId: number;
+      label?: string;
+      ttlSecs: number;
+    }) =>
+      api.rotateAgentToken(payload.agent.id, {
+        label: payload.label,
+        ttl_secs: payload.ttlSecs,
+      }),
+    onSuccess: (res, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
+      if (
+        rotateSessionRef.current !== variables.sessionId ||
+        rotateTargetAgentIdRef.current !== variables.agent.id
+      ) {
+        return;
+      }
       setRotateError(null);
+      setClipboardError(null);
       setRotatedToken(res);
       setCopied(false);
-      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (
+        rotateSessionRef.current !== variables.sessionId ||
+        rotateTargetAgentIdRef.current !== variables.agent.id
+      ) {
+        return;
+      }
       setRotateError(
         err instanceof ApiError
           ? err.message
@@ -157,35 +219,52 @@ export function AgentsTeamsView() {
     },
   });
 
+  const rotateResetRef = useRef(rotateTokenMutation.reset);
+  rotateResetRef.current = rotateTokenMutation.reset;
+
+  // Ensure any raw rotated bearer token and in-flight modal session are scrubbed on unmount.
+  useEffect(() => {
+    return () => {
+      rotateSessionRef.current += 1;
+      rotateTargetAgentIdRef.current = null;
+      editingSessionRef.current += 1;
+      editingAgentIdRef.current = null;
+      rosterSessionRef.current += 1;
+      rotateResetRef.current();
+    };
+  }, []);
+
+  // Allow Escape key to dismiss active modals cleanly (clearing one-time token secrets).
+  useEffect(() => {
+    if (!rotateTarget && !rosterModalOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) {
+        return;
+      }
+      event.preventDefault();
+      if (rotateTarget) {
+        closeRotateModal();
+      } else if (rosterModalOpen) {
+        closeRosterModal();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [rotateTarget, rosterModalOpen]);
+
   const rosterMutation = useMutation({
-    mutationFn: () =>
-      api.createRosterRequest({
-        org_id: agentsQuery.data?.org_id,
-        action: rosterAction,
-        target_agent_id:
-          rosterAction !== "hire" && rosterTargetAgentId
-            ? rosterTargetAgentId
-            : undefined,
-        proposed_name:
-          rosterAction === "hire" ? rosterProposedName.trim() : undefined,
-        proposed_role:
-          rosterAction === "hire" || rosterAction === "promote"
-            ? rosterProposedRole.trim()
-            : undefined,
-        target_team_id:
-          (rosterAction === "hire" || rosterAction === "reassign") &&
-          rosterTargetTeamId
-            ? rosterTargetTeamId
-            : undefined,
-        proposed_runtime: rosterAction === "hire" ? rosterRuntime : undefined,
-        justification: rosterJustification.trim(),
-      }),
-    onSuccess: (res) => {
-      setRosterModalOpen(false);
-      setRosterError(null);
-      setRosterJustification("");
-      setRosterProposedName("");
-      setRosterProposedRole("");
+    mutationFn: (payload: {
+      sessionId: number;
+      body: Parameters<typeof api.createRosterRequest>[0];
+    }) => api.createRosterRequest(payload.body),
+    onSuccess: (res, variables) => {
+      if (rosterSessionRef.current === variables.sessionId) {
+        setRosterModalOpen(false);
+        setRosterError(null);
+        setRosterJustification("");
+        setRosterProposedName("");
+        setRosterProposedRole("");
+      }
       setRosterBanner({
         cardId: res.decision_card.id,
         title: res.decision_card.title,
@@ -193,7 +272,10 @@ export function AgentsTeamsView() {
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (rosterSessionRef.current !== variables.sessionId) {
+        return;
+      }
       setRosterError(
         err instanceof ApiError
           ? err.message
@@ -201,6 +283,29 @@ export function AgentsTeamsView() {
       );
     },
   });
+
+  function handleRotateSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!rotateTarget || rotateTokenMutation.isPending) return;
+    setRotateError(null);
+    const trimmedTtl = rotateTtlHours.trim();
+    const hours = Number(trimmedTtl);
+    if (
+      !trimmedTtl ||
+      !Number.isFinite(hours) ||
+      hours < 1 ||
+      hours > 720
+    ) {
+      setRotateError("TTL must be a number between 1 and 720 hours.");
+      return;
+    }
+    rotateTokenMutation.mutate({
+      agent: rotateTarget,
+      sessionId: rotateSessionRef.current,
+      label: rotateLabel.trim() || undefined,
+      ttlSecs: Math.round(hours * 3600),
+    });
+  }
 
   function handleRosterSubmit(event: FormEvent) {
     event.preventDefault();
@@ -224,16 +329,43 @@ export function AgentsTeamsView() {
       setRosterError("Select a target agent.");
       return;
     }
-    rosterMutation.mutate();
+    rosterMutation.mutate({
+      sessionId: rosterSessionRef.current,
+      body: {
+        org_id: agentsQuery.data?.org_id,
+        action: rosterAction,
+        target_agent_id:
+          rosterAction !== "hire" && rosterTargetAgentId
+            ? rosterTargetAgentId
+            : undefined,
+        proposed_name:
+          rosterAction === "hire" ? rosterProposedName.trim() : undefined,
+        proposed_role:
+          rosterAction === "hire" || rosterAction === "promote"
+            ? rosterProposedRole.trim()
+            : undefined,
+        target_team_id:
+          (rosterAction === "hire" || rosterAction === "reassign") &&
+          rosterTargetTeamId
+            ? rosterTargetTeamId
+            : undefined,
+        proposed_runtime: rosterAction === "hire" ? rosterRuntime : undefined,
+        justification: rosterJustification.trim(),
+      },
+    });
   }
 
   async function handleCopyToken() {
     if (!rotatedToken) return;
+    setClipboardError(null);
     try {
       await navigator.clipboard.writeText(rotatedToken.bearer_token);
       setCopied(true);
     } catch {
       setCopied(false);
+      setClipboardError(
+        "Unable to copy automatically. Select and copy the token from the field above.",
+      );
     }
   }
 
@@ -255,6 +387,7 @@ export function AgentsTeamsView() {
             type="button"
             className="btn btn-primary btn-sm"
             onClick={() => {
+              rosterSessionRef.current += 1;
               setRosterError(null);
               setRosterTargetTeamId(data?.teams[0]?.id ?? "");
               setRosterTargetAgentId(data?.agents[0]?.id ?? "");
@@ -272,6 +405,22 @@ export function AgentsTeamsView() {
           </button>
         </div>
       </div>
+
+      {agentsQuery.isError && data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            Unable to refresh agent roster from dispatch-server. Showing last
+            loaded data.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void agentsQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       {rosterBanner ? (
         <div className="success-banner" role="status">
@@ -541,19 +690,45 @@ export function AgentsTeamsView() {
                                   type="button"
                                   className="btn btn-primary btn-sm"
                                   disabled={updateAgentMutation.isPending}
-                                  onClick={() =>
-                                    updateAgentMutation.mutate(agent)
-                                  }
+                                  onClick={() => {
+                                    const trimmedHost = editHostId.trim();
+                                    const trimmedModel = editModel.trim();
+                                    const trimmedProfile = editProfile.trim();
+                                    updateAgentMutation.mutate({
+                                      agent,
+                                      sessionId: editingSessionRef.current,
+                                      runtime_kind: editRuntime,
+                                      host_id:
+                                        trimmedHost.length > 0
+                                          ? trimmedHost
+                                          : undefined,
+                                      clear_host_id:
+                                        trimmedHost.length === 0 &&
+                                        Boolean(agent.host_id),
+                                      availability: editAvailability,
+                                      model:
+                                        trimmedModel.length > 0
+                                          ? trimmedModel
+                                          : undefined,
+                                      clear_model:
+                                        trimmedModel.length === 0 &&
+                                        Boolean(agent.model),
+                                      profile:
+                                        trimmedProfile.length > 0
+                                          ? trimmedProfile
+                                          : undefined,
+                                      clear_profile:
+                                        trimmedProfile.length === 0 &&
+                                        Boolean(agent.profile),
+                                    });
+                                  }}
                                 >
                                   Save Config
                                 </button>
                                 <button
                                   type="button"
                                   className="btn btn-sm"
-                                  onClick={() => {
-                                    setEditingAgentId(null);
-                                    setEditError(null);
-                                  }}
+                                  onClick={cancelEditing}
                                 >
                                   Cancel
                                 </button>
@@ -571,14 +746,7 @@ export function AgentsTeamsView() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-warning"
-                                onClick={() => {
-                                  setRotateTarget(agent);
-                                  setRotatedToken(null);
-                                  setRotateError(null);
-                                  setRotateLabel("");
-                                  setRotateTtlHours("24");
-                                  setCopied(false);
-                                }}
+                                onClick={() => openRotateModal(agent)}
                               >
                                 Rotate Worker Token
                               </button>
@@ -597,13 +765,13 @@ export function AgentsTeamsView() {
 
       {/* Rotate Worker Token Modal (one-time copyable secret cleared on close!) */}
       {rotateTarget ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="rotate-token-title"
-        >
-          <div className="modal-dialog">
+        <div className="modal-backdrop" role="presentation">
+          <div
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rotate-token-title"
+          >
             <div className="modal-head">
               <h2 id="rotate-token-title" className="modal-title">
                 Rotate Worker Token — {rotateTarget.name}
@@ -616,9 +784,9 @@ export function AgentsTeamsView() {
                 Close
               </button>
             </div>
-            <div className="modal-body">
-              {rotatedToken ? (
-                <>
+            {rotatedToken ? (
+              <>
+                <div className="modal-body">
                   <div className="offline-banner" role="alert">
                     <span>
                       <strong>Copy this token now.</strong> For security, it is
@@ -642,9 +810,32 @@ export function AgentsTeamsView() {
                     Token ID: {rotatedToken.token_id} · Expires:{" "}
                     {new Date(rotatedToken.expires_at).toLocaleString()}
                   </div>
-                </>
-              ) : (
-                <>
+                  {clipboardError ? (
+                    <div className="form-error" role="alert">
+                      {clipboardError}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleCopyToken()}
+                  >
+                    {copied ? "Copied!" : "Copy Token"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={closeRotateModal}
+                  >
+                    Done
+                  </button>
+                </div>
+              </>
+            ) : (
+              <form noValidate onSubmit={handleRotateSubmit}>
+                <div className="modal-body">
                   <p className="view-subtitle">
                     Rotating revokes all currently active worker tokens for{" "}
                     <strong>{rotateTarget.id}</strong> and issues a single fresh
@@ -679,29 +870,8 @@ export function AgentsTeamsView() {
                       {rotateError}
                     </div>
                   ) : null}
-                </>
-              )}
-            </div>
-            <div className="modal-footer">
-              {rotatedToken ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void handleCopyToken()}
-                  >
-                    {copied ? "Copied!" : "Copy Token"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={closeRotateModal}
-                  >
-                    Done
-                  </button>
-                </>
-              ) : (
-                <>
+                </div>
+                <div className="modal-footer">
                   <button
                     type="button"
                     className="btn"
@@ -710,29 +880,29 @@ export function AgentsTeamsView() {
                     Cancel
                   </button>
                   <button
-                    type="button"
+                    type="submit"
                     className="btn btn-warning"
                     disabled={rotateTokenMutation.isPending}
-                    onClick={() => rotateTokenMutation.mutate(rotateTarget)}
                   >
                     Confirm Rotate
                   </button>
-                </>
-              )}
-            </div>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       ) : null}
 
       {/* Request Roster Change Modal */}
       {rosterModalOpen ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="roster-req-title"
-        >
-          <form className="modal-dialog" onSubmit={handleRosterSubmit}>
+        <div className="modal-backdrop" role="presentation">
+          <form
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="roster-req-title"
+            onSubmit={handleRosterSubmit}
+          >
             <div className="modal-head">
               <h2 id="roster-req-title" className="modal-title">
                 Request Roster Change
@@ -740,7 +910,7 @@ export function AgentsTeamsView() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => setRosterModalOpen(false)}
+                onClick={closeRosterModal}
               >
                 Close
               </button>
@@ -883,7 +1053,7 @@ export function AgentsTeamsView() {
               <button
                 type="button"
                 className="btn"
-                onClick={() => setRosterModalOpen(false)}
+                onClick={closeRosterModal}
               >
                 Cancel
               </button>

@@ -310,6 +310,12 @@ function ProjectPolicyEditorCard({
             placeholder="environment name (e.g. staging)"
             value={newEnvName}
             onChange={(e) => setNewEnvName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                handleAddEnv();
+              }
+            }}
           />
           <select
             className="field-select"
@@ -378,6 +384,22 @@ export function ProjectsView() {
           Refresh
         </button>
       </div>
+
+      {projectsQuery.isError && projectsQuery.data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            Unable to refresh project policies from dispatch-server. Showing
+            last loaded data.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void projectsQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       {projectsQuery.isLoading && !projectsQuery.data ? (
         <section className="placeholder-card">

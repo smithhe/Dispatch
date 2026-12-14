@@ -848,7 +848,8 @@ pub async fn create_routine(
         (status = 400, description = "Invalid cron expression or update payload", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Routine, goal, or organization not found", body = ErrorResponse)
+        (status = 404, description = "Routine, goal, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Routine references a completed or cancelled goal", body = ErrorResponse)
     )
 )]
 pub async fn update_routine(

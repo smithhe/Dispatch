@@ -6639,6 +6639,16 @@
               }
             },
             "description": "Routine, goal, or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Routine references a completed or cancelled goal"
           }
         },
         "security": [

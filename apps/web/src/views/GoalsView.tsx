@@ -1,11 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { formatRelativeTime } from "../lib/format";
 import { formatElapsedOverLimit, formatGuardrailDuration } from "../lib/meta";
-import type { ActionType, OwnerGoalDetail } from "../types";
+import type { OwnerGoalDetail } from "../types";
 
 function gaugeTone(ratio: number): "" | "warn" | "danger" {
   if (ratio >= 0.95) return "danger";
@@ -59,15 +59,16 @@ export function GoalsView() {
   const [goalTitle, setGoalTitle] = useState("");
   const [goalDescription, setGoalDescription] = useState("");
   const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
-  const [selectedActions, setSelectedActions] = useState<ActionType[]>([]);
   const [narrowScope, setNarrowScope] = useState(false);
   const [goalFormError, setGoalFormError] = useState<string | null>(null);
+  const goalModalSessionRef = useRef(0);
 
   // Stop Goal confirmation modal state
   const [stopTarget, setStopTarget] = useState<OwnerGoalDetail | null>(null);
   const [stopReason, setStopReason] = useState("");
   const [stopError, setStopError] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const stopModalSessionRef = useRef(0);
 
   // + New Routine modal state
   const [newRoutineOpen, setNewRoutineOpen] = useState(false);
@@ -78,16 +79,45 @@ export function GoalsView() {
   const [routineCron, setRoutineCron] = useState("0 9 * * 1-5");
   const [routinePrompt, setRoutinePrompt] = useState("");
   const [routineError, setRoutineError] = useState<string | null>(null);
+  const routineModalSessionRef = useRef(0);
+  const toggleRoutineSeqRef = useRef(0);
 
   const projects = projectsQuery.data?.projects ?? [];
   const selectedProject =
     projects.find((p) => p.project_id === goalProjectId) ?? projects[0] ?? null;
 
+  // Sync default project & inherited repositories when `projects` finishes loading while
+  // the `+ New Goal` modal is already open.
+  useEffect(() => {
+    const first = projects[0];
+    if (!newGoalOpen || !first) return;
+    if (
+      !goalProjectId ||
+      !projects.some((p) => p.project_id === goalProjectId)
+    ) {
+      setGoalProjectId(first.project_id);
+      setSelectedRepos(first.allowed_repositories);
+    }
+  }, [newGoalOpen, projects, goalProjectId]);
+
+  // Sync default project when `projects` finishes loading while `+ New Routine` is open.
+  useEffect(() => {
+    const first = projects[0];
+    if (!newRoutineOpen || !first) return;
+    if (
+      !routineProjectId ||
+      !projects.some((p) => p.project_id === routineProjectId)
+    ) {
+      setRoutineProjectId(first.project_id);
+      setRoutineGoalId("");
+    }
+  }, [newRoutineOpen, projects, routineProjectId]);
+
   function openNewGoalModal() {
+    goalModalSessionRef.current += 1;
     const first = projects[0];
     setGoalProjectId(first?.project_id ?? "");
     setSelectedRepos(first?.allowed_repositories ?? []);
-    setSelectedActions(first?.allowed_actions ?? []);
     setNarrowScope(false);
     setGoalTitle("");
     setGoalDescription("");
@@ -95,33 +125,90 @@ export function GoalsView() {
     setNewGoalOpen(true);
   }
 
+  function closeNewGoalModal() {
+    goalModalSessionRef.current += 1;
+    setNewGoalOpen(false);
+    setGoalFormError(null);
+  }
+
+  function openStopGoalModal(goal: OwnerGoalDetail) {
+    stopModalSessionRef.current += 1;
+    setStopTarget(goal);
+    setStopReason("");
+    setStopError(null);
+  }
+
+  function closeStopGoalModal() {
+    stopModalSessionRef.current += 1;
+    setStopTarget(null);
+    setStopReason("");
+    setStopError(null);
+  }
+
+  function openNewRoutineModal() {
+    routineModalSessionRef.current += 1;
+    setRoutineProjectId(projects[0]?.project_id ?? "");
+    setRoutineGoalId("");
+    setRoutineAgentId("");
+    setRoutineName("");
+    setRoutineCron("0 9 * * 1-5");
+    setRoutinePrompt("");
+    setRoutineError(null);
+    setNewRoutineOpen(true);
+  }
+
+  function closeNewRoutineModal() {
+    routineModalSessionRef.current += 1;
+    setNewRoutineOpen(false);
+    setRoutineError(null);
+  }
+
+  // Allow Escape key to dismiss whichever Goals modal is open.
+  useEffect(() => {
+    if (!newGoalOpen && !stopTarget && !newRoutineOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) {
+        return;
+      }
+      event.preventDefault();
+      if (stopTarget) {
+        closeStopGoalModal();
+      } else if (newGoalOpen) {
+        closeNewGoalModal();
+      } else if (newRoutineOpen) {
+        closeNewRoutineModal();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [newGoalOpen, stopTarget, newRoutineOpen]);
+
   function handleSelectGoalProject(projectId: string) {
     setGoalProjectId(projectId);
     const proj = projects.find((p) => p.project_id === projectId);
     if (proj) {
       setSelectedRepos(proj.allowed_repositories);
-      setSelectedActions(proj.allowed_actions);
     }
   }
 
   const createGoalMutation = useMutation({
-    mutationFn: () =>
-      api.createGoal({
-        org_id: goalsQuery.data?.org_id,
-        project_id: selectedProject?.project_id ?? goalProjectId,
-        title: goalTitle.trim(),
-        description: goalDescription.trim() || undefined,
-        allowed_repositories: narrowScope ? selectedRepos : undefined,
-        allowed_actions: narrowScope ? selectedActions : undefined,
-      }),
-    onSuccess: (created) => {
-      setNewGoalOpen(false);
-      setGoalFormError(null);
+    mutationFn: (payload: {
+      sessionId: number;
+      body: Parameters<typeof api.createGoal>[0];
+    }) => api.createGoal(payload.body),
+    onSuccess: (created, variables) => {
+      if (goalModalSessionRef.current === variables.sessionId) {
+        setNewGoalOpen(false);
+        setGoalFormError(null);
+      }
       setStatusBanner(`Created goal "${created.title}" (${created.id}).`);
       void queryClient.invalidateQueries({ queryKey: ["goals"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (goalModalSessionRef.current !== variables.sessionId) {
+        return;
+      }
       setGoalFormError(
         err instanceof ApiError ? err.message : "Failed to create goal.",
       );
@@ -129,14 +216,20 @@ export function GoalsView() {
   });
 
   const stopGoalMutation = useMutation({
-    mutationFn: (goal: OwnerGoalDetail) =>
-      api.stopGoal(goal.id, {
-        reason: stopReason.trim() || undefined,
+    mutationFn: (payload: {
+      goal: OwnerGoalDetail;
+      sessionId: number;
+      reason?: string;
+    }) =>
+      api.stopGoal(payload.goal.id, {
+        reason: payload.reason,
       }),
-    onSuccess: (res) => {
-      setStopTarget(null);
-      setStopReason("");
-      setStopError(null);
+    onSuccess: (res, variables) => {
+      if (stopModalSessionRef.current === variables.sessionId) {
+        setStopTarget(null);
+        setStopReason("");
+        setStopError(null);
+      }
       setStatusBanner(
         `Stop Goal recorded for ${res.goal_id} (${res.affected_executions} active execution(s) cancelling).`,
       );
@@ -144,7 +237,10 @@ export function GoalsView() {
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (stopModalSessionRef.current !== variables.sessionId) {
+        return;
+      }
       setStopError(
         err instanceof ApiError ? err.message : "Failed to stop goal.",
       );
@@ -152,26 +248,26 @@ export function GoalsView() {
   });
 
   const createRoutineMutation = useMutation({
-    mutationFn: () =>
-      api.createRoutine({
-        org_id: routinesQuery.data?.org_id,
-        project_id: routineProjectId || projects[0]?.project_id || "",
-        goal_id: routineGoalId || undefined,
-        assigned_agent_id: routineAgentId || undefined,
-        name: routineName.trim(),
-        schedule_cron: routineCron.trim(),
-        prompt_template: routinePrompt.trim(),
-        enabled: true,
-      }),
-    onSuccess: (created) => {
-      setNewRoutineOpen(false);
-      setRoutineError(null);
-      setRoutineName("");
-      setRoutinePrompt("");
-      setStatusBanner(`Scheduled routine "${created.name}" (${created.schedule_cron}).`);
+    mutationFn: (payload: {
+      sessionId: number;
+      body: Parameters<typeof api.createRoutine>[0];
+    }) => api.createRoutine(payload.body),
+    onSuccess: (created, variables) => {
+      if (routineModalSessionRef.current === variables.sessionId) {
+        setNewRoutineOpen(false);
+        setRoutineError(null);
+        setRoutineName("");
+        setRoutinePrompt("");
+      }
+      setStatusBanner(
+        `Scheduled routine "${created.name}" (${created.schedule_cron}).`,
+      );
       void queryClient.invalidateQueries({ queryKey: ["routines"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (routineModalSessionRef.current !== variables.sessionId) {
+        return;
+      }
       setRoutineError(
         err instanceof ApiError ? err.message : "Failed to create routine.",
       );
@@ -183,16 +279,24 @@ export function GoalsView() {
   );
 
   const toggleRoutineMutation = useMutation({
-    mutationFn: (payload: { routineId: string; enabled: boolean }) =>
-      api.updateRoutine(payload.routineId, { enabled: payload.enabled }),
+    mutationFn: (payload: {
+      routineId: string;
+      enabled: boolean;
+      seq: number;
+    }) => api.updateRoutine(payload.routineId, { enabled: payload.enabled }),
     onMutate: () => {
       setRoutineToggleError(null);
     },
-    onSuccess: () => {
-      setRoutineToggleError(null);
+    onSuccess: (_res, variables) => {
+      if (toggleRoutineSeqRef.current === variables.seq) {
+        setRoutineToggleError(null);
+      }
       void queryClient.invalidateQueries({ queryKey: ["routines"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (toggleRoutineSeqRef.current !== variables.seq) {
+        return;
+      }
       setRoutineToggleError(
         err instanceof ApiError
           ? err.message
@@ -208,21 +312,54 @@ export function GoalsView() {
       setGoalFormError("Goal title is required.");
       return;
     }
-    if (!selectedProject && !goalProjectId) {
+    const effectiveProjectId = selectedProject?.project_id ?? goalProjectId;
+    if (!effectiveProjectId) {
       setGoalFormError("Select a project first.");
       return;
     }
-    createGoalMutation.mutate();
+    if (narrowScope && selectedRepos.length === 0) {
+      setGoalFormError(
+        "Select at least one repository when narrowing goal scope.",
+      );
+      return;
+    }
+    createGoalMutation.mutate({
+      sessionId: goalModalSessionRef.current,
+      body: {
+        org_id: goalsQuery.data?.org_id,
+        project_id: effectiveProjectId,
+        title: goalTitle.trim(),
+        description: goalDescription.trim() || undefined,
+        allowed_repositories: narrowScope ? selectedRepos : undefined,
+      },
+    });
   }
 
   function handleRoutineSubmit(event: FormEvent) {
     event.preventDefault();
     setRoutineError(null);
+    const effectiveProjectId = routineProjectId || projects[0]?.project_id || "";
+    if (!effectiveProjectId) {
+      setRoutineError("Select a project first.");
+      return;
+    }
     if (!routineName.trim() || !routineCron.trim() || !routinePrompt.trim()) {
       setRoutineError("Name, 5-field cron schedule, and prompt are required.");
       return;
     }
-    createRoutineMutation.mutate();
+    createRoutineMutation.mutate({
+      sessionId: routineModalSessionRef.current,
+      body: {
+        org_id: routinesQuery.data?.org_id,
+        project_id: effectiveProjectId,
+        goal_id: routineGoalId || undefined,
+        assigned_agent_id: routineAgentId || undefined,
+        name: routineName.trim(),
+        schedule_cron: routineCron.trim(),
+        prompt_template: routinePrompt.trim(),
+        enabled: true,
+      },
+    });
   }
 
   const goals = goalsQuery.data?.goals ?? [];
@@ -249,16 +386,7 @@ export function GoalsView() {
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => {
-              setRoutineProjectId(projects[0]?.project_id ?? "");
-              setRoutineGoalId("");
-              setRoutineAgentId("");
-              setRoutineName("");
-              setRoutineCron("0 9 * * 1-5");
-              setRoutinePrompt("");
-              setRoutineError(null);
-              setNewRoutineOpen(true);
-            }}
+            onClick={openNewRoutineModal}
           >
             + New Routine
           </button>
@@ -287,6 +415,38 @@ export function GoalsView() {
           </button>
         </div>
       </div>
+
+      {activeTab === "goals" && goalsQuery.isError && goalsQuery.data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            Unable to refresh goals from dispatch-server. Showing last loaded
+            data.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void goalsQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {activeTab === "routines" && routinesQuery.isError && routinesQuery.data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            Unable to refresh recurring schedules from dispatch-server. Showing
+            last loaded data.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void routinesQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       {statusBanner ? (
         <div className="success-banner" role="status">
@@ -495,11 +655,7 @@ export function GoalsView() {
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
-                          onClick={() => {
-                            setStopTarget(goal);
-                            setStopReason("");
-                            setStopError(null);
-                          }}
+                          onClick={() => openStopGoalModal(goal)}
                         >
                           Stop Goal
                         </button>
@@ -575,12 +731,14 @@ export function GoalsView() {
                     type="button"
                     className="btn btn-sm"
                     disabled={toggleRoutineMutation.isPending}
-                    onClick={() =>
+                    onClick={() => {
+                      toggleRoutineSeqRef.current += 1;
                       toggleRoutineMutation.mutate({
                         routineId: routine.id,
                         enabled: !routine.enabled,
-                      })
-                    }
+                        seq: toggleRoutineSeqRef.current,
+                      });
+                    }}
                   >
                     {routine.enabled ? "Pause" : "Resume"}
                   </button>
@@ -596,13 +754,14 @@ export function GoalsView() {
 
       {/* + New Goal Modal */}
       {newGoalOpen ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="new-goal-title"
-        >
-          <form className="modal-dialog" onSubmit={handleGoalSubmit}>
+        <div className="modal-backdrop" role="presentation">
+          <form
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-goal-title"
+            onSubmit={handleGoalSubmit}
+          >
             <div className="modal-head">
               <h2 id="new-goal-title" className="modal-title">
                 New Manual Goal
@@ -610,7 +769,7 @@ export function GoalsView() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => setNewGoalOpen(false)}
+                onClick={closeNewGoalModal}
               >
                 Close
               </button>
@@ -721,7 +880,7 @@ export function GoalsView() {
               <button
                 type="button"
                 className="btn"
-                onClick={() => setNewGoalOpen(false)}
+                onClick={closeNewGoalModal}
               >
                 Cancel
               </button>
@@ -739,13 +898,13 @@ export function GoalsView() {
 
       {/* Stop Goal Confirmation Modal */}
       {stopTarget ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="stop-goal-title"
-        >
-          <div className="modal-dialog">
+        <div className="modal-backdrop" role="presentation">
+          <div
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="stop-goal-title"
+          >
             <div className="modal-head">
               <h2 id="stop-goal-title" className="modal-title">
                 Stop Goal — {stopTarget.title}
@@ -753,7 +912,7 @@ export function GoalsView() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => setStopTarget(null)}
+                onClick={closeStopGoalModal}
               >
                 Close
               </button>
@@ -784,7 +943,7 @@ export function GoalsView() {
               <button
                 type="button"
                 className="btn"
-                onClick={() => setStopTarget(null)}
+                onClick={closeStopGoalModal}
               >
                 Cancel
               </button>
@@ -792,7 +951,13 @@ export function GoalsView() {
                 type="button"
                 className="btn btn-danger"
                 disabled={stopGoalMutation.isPending}
-                onClick={() => stopGoalMutation.mutate(stopTarget)}
+                onClick={() =>
+                  stopGoalMutation.mutate({
+                    goal: stopTarget,
+                    sessionId: stopModalSessionRef.current,
+                    reason: stopReason.trim() || undefined,
+                  })
+                }
               >
                 Confirm Stop Goal
               </button>
@@ -803,13 +968,14 @@ export function GoalsView() {
 
       {/* + New Routine Modal */}
       {newRoutineOpen ? (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="new-routine-title"
-        >
-          <form className="modal-dialog" onSubmit={handleRoutineSubmit}>
+        <div className="modal-backdrop" role="presentation">
+          <form
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-routine-title"
+            onSubmit={handleRoutineSubmit}
+          >
             <div className="modal-head">
               <h2 id="new-routine-title" className="modal-title">
                 New Recurring Schedule
@@ -817,7 +983,7 @@ export function GoalsView() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => setNewRoutineOpen(false)}
+                onClick={closeNewRoutineModal}
               >
                 Close
               </button>
@@ -929,7 +1095,7 @@ export function GoalsView() {
               <button
                 type="button"
                 className="btn"
-                onClick={() => setNewRoutineOpen(false)}
+                onClick={closeNewRoutineModal}
               >
                 Cancel
               </button>

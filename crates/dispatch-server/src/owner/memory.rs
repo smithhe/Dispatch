@@ -995,12 +995,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
         };
         guard.decision_cards.insert(key, next_record.clone());
 
-        // Atomically answer linked pending questions.
+        // Atomically answer linked pending questions (mirroring Postgres self-answer guard).
         let mut answered_questions = 0u64;
         for q in guard.pending_questions.values_mut() {
             if &q.org_id == org_id
                 && q.decision_card_id.as_ref() == Some(card_id)
                 && q.status == PendingQuestionStatus::Pending
+                && q.asked_by
+                    .as_ref()
+                    .is_none_or(|a| !a.as_str().eq_ignore_ascii_case(&input.operator_id))
             {
                 q.status = PendingQuestionStatus::Answered;
                 q.answer = Some(answer_text.clone());
@@ -1229,6 +1232,31 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .contains_key(&(routine.org_id.clone(), routine.project_id.clone()))
         {
             return Err(OwnerError::NotFound("project not found in organization"));
+        }
+        if let Some(ref goal_id) = routine.goal_id {
+            let goal = guard
+                .goals
+                .get(&(routine.org_id.clone(), goal_id.clone()))
+                .ok_or(OwnerError::NotFound("goal not found in organization"))?;
+            if goal.project_id != routine.project_id {
+                return Err(OwnerError::BadRequest(
+                    "goal does not belong to the specified project",
+                ));
+            }
+            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+                return Err(OwnerError::Conflict(
+                    "cannot attach routine to a completed or cancelled goal",
+                ));
+            }
+        }
+        if let Some(ref agent_id) = routine.assigned_agent_id
+            && !guard
+                .agents
+                .contains_key(&(routine.org_id.clone(), agent_id.clone()))
+        {
+            return Err(OwnerError::BadRequest(
+                "assigned agent does not exist in organization",
+            ));
         }
         let key = (routine.org_id.clone(), routine.id.clone());
         if guard.routines.contains_key(&key) {

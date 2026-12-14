@@ -935,7 +935,7 @@ pub struct RotateAgentTokenRequest {
 /// One-time response returned by `POST /api/v1/agents/{agent_id}/tokens/rotate`.
 ///
 /// The raw `bearer_token` is returned once with `Cache-Control: no-store` and never stored or logged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RotateAgentTokenResponse {
     pub org_id: OrgId,
     pub agent_id: AgentId,
@@ -948,6 +948,22 @@ pub struct RotateAgentTokenResponse {
     pub token_type: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for RotateAgentTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotateAgentTokenResponse")
+            .field("org_id", &self.org_id)
+            .field("agent_id", &self.agent_id)
+            .field("revoked_count", &self.revoked_count)
+            .field("token_id", &self.token_id)
+            .field("label", &self.label)
+            .field("bearer_token", &"[REDACTED]")
+            .field("token_type", &self.token_type)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Roster change action submitted via `POST /api/v1/agents/roster-requests`.

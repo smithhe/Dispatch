@@ -23,7 +23,9 @@ import type {
   OwnerSettingsResponse,
   OwnerTicketDetailResponse,
   OwnerTicketSummary,
+  RotateAgentTokenResponse,
   SavedViewItem,
+  WorkspaceAiChatResponse,
 } from "./types";
 
 function createMockClient() {
@@ -2256,4 +2258,249 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toHaveValue("st_ready_2");
     settingsRender.unmount();
   });
+
+  it("enforces product-review UI safeguards: Goals scope sync, Rotate Token race/Escape/TTL, AiDrawer clear/retry, GlobalSearch blur-Escape, and Projects Enter", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const { ApiError } = await import("./api/client");
+
+    // 1. GoalsView: opening + New Goal while listProjects is still pending syncs project/repos
+    //    once loaded, never sends allowed_actions: [], validates narrowed repos, supports Escape,
+    //    creates routines, and surfaces routine toggle errors.
+    const defaultProjects = await client.listProjects();
+    let resolveProjects!: (val: typeof defaultProjects) => void;
+    vi.mocked(client.listProjects).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveProjects = resolve;
+        }),
+    );
+
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
+    const goalsRender = render(
+      <App apiClient={client} history={goalsHistory} />,
+    );
+    await user.click(await screen.findByRole("button", { name: "+ New Goal" }));
+    const goalDialog = await screen.findByRole("dialog", {
+      name: "New Manual Goal",
+    });
+
+    // Resolve projects AFTER modal is already open!
+    resolveProjects(defaultProjects);
+    await waitFor(() => {
+      expect(within(goalDialog).getByLabelText("Project")).toHaveValue(
+        "proj_core",
+      );
+    });
+
+    await user.type(within(goalDialog).getByLabelText("Title"), "Harden Auth");
+    await user.click(within(goalDialog).getByLabelText("Narrow scope"));
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Create Goal" }),
+    );
+    await waitFor(() => {
+      expect(client.createGoal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          project_id: "proj_core",
+          title: "Harden Auth",
+          allowed_repositories: ["acme/dispatch"],
+        }),
+      );
+    });
+    expect(
+      vi.mocked(client.createGoal).mock.calls[0]?.[0]?.allowed_actions,
+    ).toBeUndefined();
+
+    // Opening + New Routine and dismissing with Escape works cleanly.
+    await user.click(screen.getByRole("button", { name: "+ New Routine" }));
+    const routineDialog = await screen.findByRole("dialog", {
+      name: "New Recurring Schedule",
+    });
+    await user.type(
+      within(routineDialog).getByLabelText("Routine Name"),
+      "Nightly Audit",
+    );
+    await user.type(
+      within(routineDialog).getByLabelText("Prompt Template"),
+      "Check open PRs",
+    );
+    await user.click(
+      within(routineDialog).getByRole("button", { name: "Create Routine" }),
+    );
+    await waitFor(() => {
+      expect(client.createRoutine).toHaveBeenCalledWith(
+        expect.objectContaining({
+          project_id: "proj_core",
+          name: "Nightly Audit",
+          schedule_cron: "0 9 * * 1-5",
+          prompt_template: "Check open PRs",
+        }),
+      );
+    });
+
+    // Switch to Recurring Schedules and verify routine toggle error banner
+    await user.click(
+      screen.getByRole("tab", { name: /Recurring Schedules/i }),
+    );
+    vi.mocked(client.updateRoutine).mockRejectedValueOnce(
+      new ApiError(409, "conflict", "Goal is completed"),
+    );
+    const pauseButtons = await screen.findAllByRole("button", {
+      name: "Pause",
+    });
+    await user.click(pauseButtons[0]!);
+    expect(await screen.findByText("Goal is completed")).toBeInTheDocument();
+
+    // Open + New Goal again and dismiss with Escape
+    await user.click(screen.getByRole("button", { name: "+ New Goal" }));
+    expect(
+      await screen.findByRole("dialog", { name: "New Manual Goal" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    goalsRender.unmount();
+
+    // 2. AgentsTeamsView: Rotate Token form TTL validation, Escape dismissal, and cross-agent
+    //    stale response isolation.
+    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const agentsRender = render(
+      <App apiClient={client} history={agentsHistory} />,
+    );
+    const rotateButtons = await screen.findAllByRole("button", {
+      name: "Rotate Worker Token",
+    });
+    await user.click(rotateButtons[0]!);
+    const rotateDialog = await screen.findByRole("dialog");
+    const ttlInput = within(rotateDialog).getByLabelText("TTL (hours)");
+    await user.clear(ttlInput);
+    await user.type(ttlInput, "999");
+    await user.click(
+      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
+    );
+    expect(
+      await within(rotateDialog).findByText(
+        "TTL must be a number between 1 and 720 hours.",
+      ),
+    ).toBeInTheDocument();
+    expect(client.rotateAgentToken).not.toHaveBeenCalled();
+
+    // Valid rotate stays in flight while user presses Escape -> stale token must NEVER appear
+    let resolveRotate!: (val: RotateAgentTokenResponse) => void;
+    vi.mocked(client.rotateAgentToken).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRotate = resolve;
+        }),
+    );
+    await user.clear(ttlInput);
+    await user.type(ttlInput, "24");
+    await user.click(
+      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
+    );
+    await waitFor(() => {
+      expect(client.rotateAgentToken).toHaveBeenCalledTimes(1);
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    resolveRotate({
+      org_id: "org_demo",
+      agent_id: "agent_codex",
+      token_id: "wtok_stale",
+      token_type: "Bearer",
+      bearer_token: "dsp_wrk_stale_must_not_render",
+      created_at: "2026-12-13T18:00:00Z",
+      expires_at: "2026-12-14T18:00:00Z",
+      revoked_count: 1,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      screen.queryByDisplayValue("dsp_wrk_stale_must_not_render"),
+    ).not.toBeInTheDocument();
+    agentsRender.unmount();
+
+    // 3. AiDrawer: unconfigured status, API error restores draft without orphan user message,
+    //    and Clear discards stale in-flight replies.
+    vi.mocked(client.sendAiChat)
+      .mockResolvedValueOnce({
+        status: "unconfigured",
+        reply: "Workspace AI is not configured.",
+        grounded_entities: [],
+        redaction_applied: false,
+      })
+      .mockRejectedValueOnce(new ApiError(500, "internal_error", "AI boom"));
+
+    let resolveLateAi!: (val: WorkspaceAiChatResponse) => void;
+    vi.mocked(client.sendAiChat).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLateAi = resolve;
+        }),
+    );
+
+    const dashHistory = createMemoryHistory({ initialEntries: ["/dashboard"] });
+    const dashRender = render(<App apiClient={client} history={dashHistory} />);
+    const aiInput = await screen.findByLabelText("Ask Workspace AI");
+    await user.type(aiInput, "Status check");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(
+      await screen.findByText("Workspace AI is not configured."),
+    ).toBeInTheDocument();
+
+    // Second turn fails -> user message is removed and draft is restored so retrying won't duplicate
+    await user.type(aiInput, "Retryable question");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("AI boom")).toBeInTheDocument();
+    expect(aiInput).toHaveValue("Retryable question");
+
+    // Third turn stays in flight -> click Clear -> stale reply must be discarded!
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    resolveLateAi({
+      status: "answered",
+      reply: "Stale reply after Clear",
+      grounded_entities: [],
+      redaction_applied: false,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      screen.queryByText("Stale reply after Clear"),
+    ).not.toBeInTheDocument();
+    dashRender.unmount();
+
+    // 4. GlobalSearch Tab-blur does not hijack subsequent Escape meant for TicketDetailPane.
+    const boardHistory = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+    const boardRender = render(
+      <App apiClient={client} history={boardHistory} />,
+    );
+    expect(
+      await screen.findByRole("complementary", { name: "Ticket detail pane" }),
+    ).toBeInTheDocument();
+    const searchInput = screen.getByLabelText("Global search");
+    await user.click(searchInput);
+    // Tab out of search (no search query -> popover not mounted, blur closes open state)
+    await user.tab();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("complementary", { name: "Ticket detail pane" }),
+      ).not.toBeInTheDocument();
+    });
+    boardRender.unmount();
+
+    // 5. ProjectsView: pressing Enter in the new environment input adds the environment pill.
+    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projRender = render(<App apiClient={client} history={projHistory} />);
+    const envInput = await screen.findByLabelText(
+      "New environment name for proj_core",
+    );
+    await user.type(envInput, "qa{Enter}");
+    expect(await screen.findByText(/qa \(staging\)/)).toBeInTheDocument();
+    projRender.unmount();
+  }, 15_000);
 });

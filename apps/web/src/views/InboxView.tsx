@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -85,6 +85,8 @@ export function InboxView() {
   const cards = inboxQuery.data?.cards ?? [];
   const activeCard: InboxCardItem | null =
     cards.find((c) => c.id === selectedCardId) ?? cards[0] ?? null;
+  const activeCardIdRef = useRef<string | null>(null);
+  activeCardIdRef.current = activeCard?.id ?? null;
 
   useEffect(() => {
     if (activeCard) {
@@ -109,8 +111,12 @@ export function InboxView() {
         note: payload.note,
         terminal_outcome: payload.terminal_outcome,
       }),
-    onSuccess: (res) => {
-      setActionError(null);
+    onSuccess: (res, variables) => {
+      if (activeCardIdRef.current === variables.cardId) {
+        setActionError(null);
+        setNote("");
+        setTerminalOutcome("");
+      }
       if (res.card.status === "pending") {
         setActionSuccess(
           "Follow-up question recorded — card remains pending in your Decision Inbox.",
@@ -127,13 +133,14 @@ export function InboxView() {
           `Decision recorded (${formatResolutionActionLabel(res.card.resolution?.action ?? "accept")})${extras.length > 0 ? ` — ${extras.join(", ")}` : ""}.`,
         );
       }
-      setNote("");
-      setTerminalOutcome("");
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (activeCardIdRef.current !== variables.cardId) {
+        return;
+      }
       setActionSuccess(null);
       setActionError(
         err instanceof ApiError
@@ -285,6 +292,22 @@ export function InboxView() {
           </option>
         </select>
       </div>
+
+      {inboxQuery.isError && inboxQuery.data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            Unable to refresh Decision Inbox from dispatch-server. Showing last
+            loaded cards.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void inboxQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       {actionSuccess ? (
         <div className="success-banner" role="status">
