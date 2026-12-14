@@ -35,15 +35,18 @@ function ProjectPolicyEditorCard({
   const [newRepoInput, setNewRepoInput] = useState("");
   const [newEnvName, setNewEnvName] = useState("");
   const [newEnvTier, setNewEnvTier] = useState<EnvironmentTier>("staging");
+  const [isDirty, setIsDirty] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    setRepos(project.allowed_repositories);
-    setAutoMergeRepos(project.auto_merge_repositories);
-    setEnvs(project.allowed_environments);
-    setActions(project.allowed_actions);
-  }, [project]);
+    if (!isDirty) {
+      setRepos(project.allowed_repositories);
+      setAutoMergeRepos(project.auto_merge_repositories);
+      setEnvs(project.allowed_environments);
+      setActions(project.allowed_actions);
+    }
+  }, [project, isDirty]);
 
   const updatePolicyMutation = useMutation({
     mutationFn: () =>
@@ -55,7 +58,12 @@ function ProjectPolicyEditorCard({
         allowed_environments: envs,
         allowed_actions: actions,
       }),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      setIsDirty(false);
+      setRepos(updated.allowed_repositories);
+      setAutoMergeRepos(updated.auto_merge_repositories);
+      setEnvs(updated.allowed_environments);
+      setActions(updated.allowed_actions);
       setSaveError(null);
       setSaveSuccess("Project policy saved.");
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -76,17 +84,20 @@ function ProjectPolicyEditorCard({
     const cleaned = newRepoInput.trim().toLowerCase();
     if (!cleaned) return;
     if (!repos.includes(cleaned)) {
+      setIsDirty(true);
       setRepos((prev) => [...prev, cleaned]);
     }
     setNewRepoInput("");
   }
 
   function handleRemoveRepo(repo: string) {
+    setIsDirty(true);
     setRepos((prev) => prev.filter((r) => r !== repo));
     setAutoMergeRepos((prev) => prev.filter((r) => r !== repo));
   }
 
   function toggleAutoMerge(repo: string, enabled: boolean) {
+    setIsDirty(true);
     setAutoMergeRepos((prev) =>
       enabled
         ? prev.includes(repo)
@@ -99,6 +110,7 @@ function ProjectPolicyEditorCard({
   function handleAddEnv() {
     const cleaned = newEnvName.trim().toLowerCase();
     if (!cleaned) return;
+    setIsDirty(true);
     setEnvs((prev) => [
       ...prev.filter((e) => e.name !== cleaned),
       { name: cleaned, tier: newEnvTier },
@@ -107,6 +119,7 @@ function ProjectPolicyEditorCard({
   }
 
   function toggleAction(action: ActionType, enabled: boolean) {
+    setIsDirty(true);
     setActions((prev) =>
       enabled
         ? prev.includes(action)
@@ -245,9 +258,12 @@ function ProjectPolicyEditorCard({
                 type="button"
                 className="pill-remove-btn"
                 aria-label={`Remove environment ${env.name}`}
-                onClick={() =>
-                  setEnvs((prev) => prev.filter((item) => item.name !== env.name))
-                }
+                onClick={() => {
+                  setIsDirty(true);
+                  setEnvs((prev) =>
+                    prev.filter((item) => item.name !== env.name),
+                  );
+                }}
               >
                 ×
               </button>

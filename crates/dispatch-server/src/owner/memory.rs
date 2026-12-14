@@ -7,22 +7,24 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GoalId, GoalScope, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy, RepoIdentifier,
-    ReviewGate, RosterError, StopControl, StopScope, Team, TeamId, TicketId, TicketStage,
+    GoalGuardrails, GoalId, GoalScope, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy,
+    RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, Team, TeamId, TicketId,
+    TicketStage,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use crate::db::{
-    ArtifactReference, ExecutionRunRecord, GoalRecord, LinearTeamStatusMapping,
+    ArtifactReference, ExecutionRunRecord, GoalRecord, GoalStatus, LinearTeamStatusMapping,
     PendingQuestionRecord, PendingQuestionStatus, PersistedStopControls, RoutineRecord,
     SavedViewRecord, TicketRecord,
 };
 
 use super::OwnerError;
 use super::backend::{
-    AgentConfigMutation, AgentMetadata, DecisionCardRecord, OwnerBackend, ResolveDecisionCardInput,
-    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, resolve_locked_decision_card,
+    AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
+    OwnerBackend, ProjectPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, TicketMutation, merge_locked_project_policy, resolve_locked_decision_card,
     resolve_locked_workflow,
 };
 
@@ -37,6 +39,7 @@ struct MemoryOwnerState {
     project_auto_merge: HashMap<(OrgId, ProjectId), Vec<String>>,
     goals: HashMap<(OrgId, GoalId), GoalRecord>,
     goal_scopes: HashMap<(OrgId, GoalId), GoalScope>,
+    goal_guardrails: HashMap<(OrgId, GoalId), GoalGuardrails>,
     routines: HashMap<(OrgId, String), RoutineRecord>,
     tickets: HashMap<(OrgId, TicketId), TicketRecord>,
     executions: HashMap<(OrgId, ExecutionId), ExecutionRunRecord>,
@@ -748,10 +751,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Ok(false);
         };
 
-        let host_changes = mutation.host_id.is_some();
-        let runtime_changes = mutation
-            .runtime_kind
-            .is_some_and(|rt| rt != existing.runtime());
+        let next_runtime = mutation.runtime_kind.unwrap_or_else(|| existing.runtime());
+        let next_host = match &mutation.host_id {
+            Some(opt) => opt.clone(),
+            None => existing.host_id().cloned(),
+        };
+        let host_changes = next_host.as_ref() != existing.host_id();
+        let runtime_changes = next_runtime != existing.runtime();
         if host_changes || runtime_changes {
             let has_active = guard.executions.values().any(|run| {
                 run.record.org_id() == org_id
@@ -765,11 +771,6 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }
         }
 
-        let next_runtime = mutation.runtime_kind.unwrap_or_else(|| existing.runtime());
-        let next_host = match &mutation.host_id {
-            Some(opt) => opt.clone(),
-            None => existing.host_id().cloned(),
-        };
         let next_status = mutation.status.unwrap_or_else(|| existing.status());
 
         let mut rebuilt = match next_host {
@@ -880,10 +881,104 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Err(OwnerError::NotFound("decision card not found"));
         };
 
-        let (updated_card, updated_meta, answer_text, should_unblock) =
-            resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input)?;
-
         let now = Utc::now();
+        let plan =
+            resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input, now)?;
+
+        let (updated_card, updated_meta, answer_text, should_unblock, hold_reconciliation) =
+            match plan {
+                DecisionCardResolutionPlan::FollowUpPending {
+                    card,
+                    inbox_metadata,
+                } => {
+                    let next_record = DecisionCardRecord {
+                        card,
+                        inbox_metadata,
+                        created_at: existing.created_at,
+                        resolved_at: None,
+                    };
+                    guard.decision_cards.insert(key, next_record.clone());
+                    return Ok(ResolveDecisionCardOutcome {
+                        record: next_record,
+                        answered_questions: 0,
+                        ticket_unblocked: false,
+                    });
+                }
+                DecisionCardResolutionPlan::Resolved {
+                    card,
+                    inbox_metadata,
+                    answer_text,
+                    should_unblock,
+                    hold_reconciliation,
+                } => (
+                    card,
+                    inbox_metadata,
+                    answer_text,
+                    should_unblock,
+                    hold_reconciliation,
+                ),
+            };
+
+        // Reconcile linked unknown-outcome hold execution run atomically before committing card.
+        if let Some(ref target) = hold_reconciliation {
+            let target_outcome = ExecutionOutcome::from(target.terminal_outcome);
+            if let Some(ref exec_id) = target.execution_id {
+                let run_key = (org_id.clone(), exec_id.clone());
+                let Some(run) = guard.executions.get_mut(&run_key) else {
+                    return Err(OwnerError::Conflict(
+                        "linked unknown-outcome hold execution not found",
+                    ));
+                };
+                if run.record.outcome() == ExecutionOutcome::UnknownHold {
+                    let reconciled = ExecutionRecord::from_persisted(
+                        run.record.execution_id().clone(),
+                        run.record.org_id().clone(),
+                        run.record.goal_id().clone(),
+                        run.record.ticket_id().clone(),
+                        run.record.ancestor_ticket_ids().to_vec(),
+                        run.record.agent_id().clone(),
+                        run.record.host_id().cloned(),
+                        target_outcome,
+                        run.record.stop_requested(),
+                        run.record.hold_reason().map(str::to_string),
+                        Some(target.note.clone()),
+                    )
+                    .map_err(|_| OwnerError::Internal)?;
+                    run.record = reconciled;
+                    run.finished_at = Some(now);
+                    run.updated_at = now;
+                } else if run.record.outcome() != target_outcome {
+                    return Err(OwnerError::Conflict(
+                        "linked execution is not in unknown_hold and cannot be reconciled",
+                    ));
+                }
+            } else if let Some(ticket_id) = updated_card.ticket_id() {
+                for run in guard.executions.values_mut() {
+                    if run.record.org_id() == org_id
+                        && run.record.ticket_id() == ticket_id
+                        && run.record.outcome() == ExecutionOutcome::UnknownHold
+                        && let Ok(reconciled) = ExecutionRecord::from_persisted(
+                            run.record.execution_id().clone(),
+                            run.record.org_id().clone(),
+                            run.record.goal_id().clone(),
+                            run.record.ticket_id().clone(),
+                            run.record.ancestor_ticket_ids().to_vec(),
+                            run.record.agent_id().clone(),
+                            run.record.host_id().cloned(),
+                            target_outcome,
+                            run.record.stop_requested(),
+                            run.record.hold_reason().map(str::to_string),
+                            Some(target.note.clone()),
+                        )
+                    {
+                        run.record = reconciled;
+                        run.finished_at = Some(now);
+                        run.updated_at = now;
+                    }
+                }
+            }
+        }
+
         let next_record = DecisionCardRecord {
             card: updated_card.clone(),
             inbox_metadata: updated_meta,
@@ -909,7 +1004,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
 
         // Atomically unblock linked blocked ticket when owner accepted or selected an alternative
-        // and no other pending questions remain on the ticket.
+        // and no other pending questions or unresolved decision cards remain on the ticket.
         let mut ticket_unblocked = false;
         if let Some(ticket_id) = updated_card.ticket_id() {
             let has_other_pending_q = guard.pending_questions.values().any(|q| {
@@ -917,9 +1012,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     && q.ticket_id.as_ref() == Some(ticket_id)
                     && q.status == PendingQuestionStatus::Pending
             });
+            let has_other_pending_cards = guard.decision_cards.values().any(|rec| {
+                rec.card.org_id() == org_id
+                    && rec.card.ticket_id() == Some(ticket_id)
+                    && rec.card.is_pending()
+            });
             if let Some(ticket) = guard.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) {
                 if should_unblock
                     && !has_other_pending_q
+                    && !has_other_pending_cards
                     && ticket.workflow.stage() == TicketStage::Blocked
                     && ticket.workflow.unblock().is_ok()
                 {
@@ -965,10 +1066,25 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(out)
     }
 
+    async fn list_goal_guardrails_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<GoalId, GoalGuardrails>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = HashMap::new();
+        for ((g_org, goal_id), g) in &guard.goal_guardrails {
+            if g_org == org_id {
+                out.insert(goal_id.clone(), *g);
+            }
+        }
+        Ok(out)
+    }
+
     async fn create_goal_with_scope(
         &self,
         goal: &GoalRecord,
         scope: Option<&GoalScope>,
+        guardrails: Option<GoalGuardrails>,
     ) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
         let policy = guard
@@ -982,6 +1098,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 .validate_against_project(&policy)
                 .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
         }
+        if let Some(g) = guardrails
+            && (g.max_active_secs() > policy.goal_guardrails.max_active_secs()
+                || g.max_attempts() > policy.goal_guardrails.max_attempts()
+                || g.max_review_rounds() > policy.goal_guardrails.max_review_rounds())
+        {
+            return Err(OwnerError::BadRequest(
+                "goal guardrails cannot exceed the parent project's guardrail ceilings",
+            ));
+        }
 
         let key = (goal.org_id.clone(), goal.id.clone());
         if guard.goals.contains_key(&key) {
@@ -989,7 +1114,10 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
         guard.goals.insert(key.clone(), goal.clone());
         if let Some(goal_scope) = scope {
-            guard.goal_scopes.insert(key, goal_scope.clone());
+            guard.goal_scopes.insert(key.clone(), goal_scope.clone());
+        }
+        if let Some(g) = guardrails {
+            guard.goal_guardrails.insert(key, g);
         }
         Ok(())
     }
@@ -1110,6 +1238,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     "goal does not belong to the routine's project",
                 ));
             }
+            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+                return Err(OwnerError::Conflict(
+                    "cannot attach routine to a completed or cancelled goal",
+                ));
+            }
         }
         if let Some(Some(ref agent_id)) = mutation.assigned_agent_id
             && !guard
@@ -1158,33 +1291,46 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(out)
     }
 
-    async fn update_project_policy(
+    async fn mutate_project_policy(
         &self,
-        policy: &ProjectPolicy,
-        auto_merge_repos: &[String],
-    ) -> Result<(), OwnerError> {
+        org_id: &OrgId,
+        project_id: &ProjectId,
+        mutation: &ProjectPolicyMutation,
+    ) -> Result<Option<(ProjectPolicy, Vec<String>)>, OwnerError> {
         let mut guard = self.inner.write().await;
-        let key = (policy.org_id.clone(), policy.project_id.clone());
-        if !guard.project_policies.contains_key(&key) {
-            return Err(OwnerError::NotFound("project not found in organization"));
-        }
+        let key = (org_id.clone(), project_id.clone());
+        let Some(existing) = guard.project_policies.get(&key).cloned() else {
+            return Ok(None);
+        };
+        let existing_auto_merge = guard
+            .project_auto_merge
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+
+        let (updated_policy, next_auto_merge) =
+            merge_locked_project_policy(existing, existing_auto_merge, mutation)?;
 
         // Verify existing child goal scopes still narrow the updated project policy.
         for ((g_org, _), goal_scope) in &guard.goal_scopes {
-            if g_org == &policy.org_id && goal_scope.project_id() == &policy.project_id {
-                goal_scope.validate_against_project(policy).map_err(|_| {
-                    OwnerError::Conflict(
-                        "project policy update would invalidate an existing child goal scope",
-                    )
-                })?;
+            if g_org == org_id && goal_scope.project_id() == project_id {
+                goal_scope
+                    .validate_against_project(&updated_policy)
+                    .map_err(|_| {
+                        OwnerError::Conflict(
+                            "project policy update would invalidate an existing child goal scope",
+                        )
+                    })?;
             }
         }
 
-        guard.project_policies.insert(key.clone(), policy.clone());
+        guard
+            .project_policies
+            .insert(key.clone(), updated_policy.clone());
         guard
             .project_auto_merge
-            .insert(key, auto_merge_repos.to_vec());
-        Ok(())
+            .insert(key, next_auto_merge.clone());
+        Ok(Some((updated_policy, next_auto_merge)))
     }
 
     async fn list_linear_mappings_for_org(

@@ -824,16 +824,38 @@ impl AuthService {
         };
 
         let now = (self.clock)();
+        let expires_at = now + ChronoDuration::seconds(ttl);
+        let raw_id = generate_public_id("wtok_", 16).map_err(|_| AuthError::Internal)?;
+        let token_id = CredentialId::new(raw_id).map_err(|_| AuthError::Internal)?;
+        let bearer_token =
+            generate_secret_token(WORKER_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
+
+        let record = WorkerTokenRecord::new(
+            token_id,
+            hash_worker_token(bearer_token.expose()),
+            org_id.clone(),
+            agent_id.clone(),
+            normalized_label,
+            now,
+            expires_at,
+        );
+
         let revoked_count = self
             .worker_tokens
-            .revoke_for_agent(&org_id, &agent_id, now)
+            .rotate_for_agent(&org_id, &agent_id, record.clone(), now)
             .await
-            .map_err(|_| AuthError::Internal)?;
+            .map_err(|err| match err {
+                AuthStoreError::InvalidReference(_) => AuthError::BadRequest,
+                AuthStoreError::DuplicateId | AuthStoreError::Storage(_) => AuthError::Internal,
+            })?;
 
-        let issued = self
-            .issue_worker_token(org_id, agent_id, normalized_label, Some(ttl))
-            .await?;
-        Ok((revoked_count, issued))
+        Ok((
+            revoked_count,
+            IssuedWorkerToken {
+                record,
+                bearer_token,
+            },
+        ))
     }
 
     pub(crate) fn post_login_redirect_url(&self) -> Result<String, AuthError> {

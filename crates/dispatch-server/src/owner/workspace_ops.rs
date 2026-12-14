@@ -21,8 +21,8 @@ use crate::writing::WritingPipeline;
 use super::OwnerError;
 use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
-    AgentConfigMutation, DecisionCardRecord, ResolveDecisionCardInput, RoutineMutation,
-    extract_card_options,
+    AgentConfigMutation, DecisionCardRecord, ProjectPolicyMutation, ResolveDecisionCardInput,
+    RoutineMutation, effective_goal_guardrails, extract_card_options,
 };
 use super::service::{
     OwnerService, generate_random_hex_id, parse_optional_goal_id, parse_optional_project_id,
@@ -32,15 +32,16 @@ use super::types::{
     ActiveExecutionSummary, AgentPresenceState, AgentWorkerTokenMetadata, AgentsTeamsResponse,
     AiChatRole, CreateGoalRequest, CreateRosterRequest, CreateRosterRequestResponse,
     CreateRoutineRequest, GoalListQuery, GoalListResponse, GuardrailDefaultsSummary, InboxCardItem,
-    InboxCardStatus, InboxEvidenceItem, InboxListQuery, InboxListResponse, InboxResolutionAction,
-    InboxResolutionSummary, InboxStatusFilter, LinearStageMappingEntry, OidcSettingsSummary,
-    OwnerAgentDetail, OwnerDecisionCardKind, OwnerGoalDetail, OwnerProjectDetail, OwnerRoutineItem,
-    OwnerSettingsResponse, OwnerTeamItem, PolicyScopeSummary, ProjectListResponse,
-    ResolveInboxCardRequest, ResolveInboxCardResponse, RosterChangeAction, RotateAgentTokenRequest,
-    RotateAgentTokenResponse, RoutineListResponse, StopGoalRequest, StopGoalResponse,
-    TeamLinearMappingsItem, UpdateAgentConfigRequest, UpdateLinearMappingsRequest,
-    UpdateProjectPolicyRequest, UpdateRoutineRequest, WorkspaceAiChatRequest,
-    WorkspaceAiChatResponse, WorkspaceAiChatStatus, WritingPipelineStatusSummary,
+    InboxCardStatus, InboxEvidenceItem, InboxFollowUpQuestion, InboxListQuery, InboxListResponse,
+    InboxResolutionAction, InboxResolutionSummary, InboxStatusFilter, LinearStageMappingEntry,
+    OidcSettingsSummary, OwnerAgentDetail, OwnerDecisionCardKind, OwnerGoalDetail,
+    OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTeamItem, PolicyScopeSummary,
+    ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse, RosterChangeAction,
+    RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse, StopGoalRequest,
+    StopGoalResponse, TeamLinearMappingsItem, UpdateAgentConfigRequest,
+    UpdateLinearMappingsRequest, UpdateProjectPolicyRequest, UpdateRoutineRequest,
+    WorkspaceAiChatRequest, WorkspaceAiChatResponse, WorkspaceAiChatStatus,
+    WritingPipelineStatusSummary,
 };
 
 const MAX_SHORT_LABEL_LEN: usize = 128;
@@ -167,6 +168,72 @@ impl OwnerService {
             return Err(OwnerError::BadRequest(
                 "selected_option exceeds maximum length",
             ));
+        }
+
+        // If an ExecutionSupervisor is attached and the owner is confirming an unknown-outcome hold
+        // reconciliation, reconcile via the supervisor BEFORE resolving the card so live in-memory
+        // locks and adapter slots are released first (leaving the card pending if reconciliation fails).
+        if req.action == InboxResolutionAction::Accept
+            && let Some(ref supervisor) = self.supervisor
+            && let Some(existing) = self
+                .backend
+                .get_decision_card_record(&org_id, card_id)
+                .await?
+            && existing.card.is_pending()
+            && let DecisionCardKind::EscalationHoldResolution {
+                execution_id: Some(exec_id),
+                is_unknown_outcome_hold: true,
+                ..
+            } = existing.card.kind()
+        {
+            let Some(terminal_outcome) = req.terminal_outcome else {
+                return Err(OwnerError::BadRequest(
+                    "terminal_outcome is required to reconcile an unknown-outcome hold",
+                ));
+            };
+            let runs = self
+                .backend
+                .list_active_execution_runs_for_org(&org_id)
+                .await?;
+            let run = runs
+                .iter()
+                .find(|r| r.record.execution_id() == exec_id)
+                .ok_or(OwnerError::Conflict(
+                    "linked unknown-outcome hold execution is no longer active",
+                ))?;
+            let agents = self.backend.list_agents_for_org(&org_id).await?;
+            let runtime = agents
+                .iter()
+                .find(|a| a.id() == run.record.agent_id())
+                .map(|a| a.runtime())
+                .ok_or(OwnerError::Conflict(
+                    "agent for linked unknown-outcome hold execution was not found",
+                ))?;
+            let resolution_note = req
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Owner manually reconciled unknown-outcome hold as {}",
+                        super::backend::terminal_outcome_str(terminal_outcome)
+                    )
+                });
+            supervisor
+                .reconcile_unknown_hold_manually(
+                    exec_id,
+                    runtime,
+                    terminal_outcome,
+                    resolution_note,
+                )
+                .await
+                .map_err(|_| {
+                    OwnerError::Conflict(
+                        "failed to reconcile unknown-outcome hold execution; decision card remains pending",
+                    )
+                })?;
         }
 
         let operator_id = derive_operator_id(owner);
@@ -594,7 +661,7 @@ impl OwnerService {
                     format!(
                         "Adds a persistent `{runtime_str}` agent slot to {team_str}; credentials remain isolated until granted."
                     ),
-                    "Approving authorizes provisioning the new agent identity and worker token."
+                    "Approving records owner authorization in the decision audit trail for manual onboarding in Agents & Teams; no agent or token is provisioned automatically."
                         .to_string(),
                 )
             }
@@ -616,7 +683,7 @@ impl OwnerService {
                     format!("Approve promoting `{}` to `{role}`.", agent.name()),
                     "Updates organizational reporting scope; credential grants are never inherited automatically."
                         .to_string(),
-                    "Approving confirms the updated role and oversight responsibility.".to_string(),
+                    "Approving records owner authorization in the decision audit trail for follow-up role updates; no roster changes are applied automatically.".to_string(),
                 )
             }
             RosterChangeAction::Reassign => {
@@ -641,7 +708,7 @@ impl OwnerService {
                     format!("Approve reassigning `{}` to {dest}.", agent.name()),
                     "Changes team or runtime binding after active executions drain cleanly."
                         .to_string(),
-                    "Approving schedules the reassignment once active execution locks release."
+                    "Approving records owner authorization in the decision audit trail for follow-up reassignment in Agents & Teams; no runtime or team bindings change automatically."
                         .to_string(),
                 )
             }
@@ -662,7 +729,7 @@ impl OwnerService {
                     ),
                     "Prevents new ticket assignments and revokes worker credentials without losing audit history."
                         .to_string(),
-                    "Approving disables the agent and revokes outstanding worker tokens."
+                    "Approving records owner authorization in the decision audit trail for manual retirement in Agents & Teams; no agent status or worker tokens are modified automatically."
                         .to_string(),
                 )
             }
@@ -715,6 +782,11 @@ impl OwnerService {
                 "Defer until next cycle",
                 "Reject request"
             ],
+            "option_outcomes": {
+                "Approve roster change": "approve",
+                "Defer until next cycle": "reject",
+                "Reject request": "reject"
+            },
             "roster_change": {
                 "action": req.action,
                 "target_agent_id": target_agent.as_ref().map(|a| a.id().as_str()),
@@ -757,6 +829,7 @@ impl OwnerService {
         let goals = self.backend.list_goals_for_org(&org_id).await?;
         let policies = self.backend.list_project_policies_for_org(&org_id).await?;
         let goal_scopes = self.backend.list_goal_scopes_for_org(&org_id).await?;
+        let goal_guardrails_map = self.backend.list_goal_guardrails_for_org(&org_id).await?;
         let tickets = self.backend.list_tickets_for_org(&org_id).await?;
         let stops = self.backend.list_stop_controls(&org_id).await?;
 
@@ -792,9 +865,13 @@ impl OwnerService {
             }
 
             let project_policy = policy_by_project.get(&goal.project_id).copied();
-            let guardrails = project_policy
+            let project_ceiling = project_policy
                 .map(|p| p.goal_guardrails)
                 .unwrap_or(self.config.goal_guardrails);
+            let guardrails = effective_goal_guardrails(
+                goal_guardrails_map.get(&goal.id).copied(),
+                project_ceiling,
+            );
             let guardrail_status = guardrails
                 .evaluate(goal.usage)
                 .map_err(|_| OwnerError::Internal)?;
@@ -934,10 +1011,10 @@ impl OwnerService {
         };
 
         self.backend
-            .create_goal_with_scope(&goal_record, goal_scope.as_ref())
+            .create_goal_with_scope(&goal_record, goal_scope.as_ref(), req.guardrails)
             .await?;
 
-        let guardrails = req.guardrails.unwrap_or(project.goal_guardrails);
+        let guardrails = effective_goal_guardrails(req.guardrails, project.goal_guardrails);
         let guardrail_status = guardrails
             .evaluate(goal_record.usage)
             .map_err(|_| OwnerError::Internal)?;
@@ -1281,19 +1358,7 @@ impl OwnerService {
             return Err(OwnerError::NotFound("project not found"));
         };
 
-        let existing = self
-            .backend
-            .get_project_policy(&org_id, project_id)
-            .await?
-            .ok_or(OwnerError::NotFound("project not found in organization"))?;
-        let existing_auto_merge = self
-            .backend
-            .list_project_auto_merge_repos(&org_id)
-            .await?
-            .remove(project_id)
-            .unwrap_or_default();
-
-        let next_repos: BTreeSet<RepoIdentifier> = match req.allowed_repositories {
+        let allowed_repositories = match req.allowed_repositories {
             Some(raw_list) => {
                 let mut set = BTreeSet::new();
                 for raw in raw_list {
@@ -1304,67 +1369,27 @@ impl OwnerService {
                     })?;
                     set.insert(parsed);
                 }
-                set
+                Some(set)
             }
-            None => existing.scope.repositories().clone(),
+            None => None,
         };
 
-        let next_envs = req
-            .allowed_environments
-            .unwrap_or_else(|| existing.scope.environments().iter().cloned().collect());
-        let next_actions = req
-            .allowed_actions
-            .unwrap_or_else(|| existing.scope.actions().iter().copied().collect());
-
-        let next_scope = PolicyScope::new(next_repos.clone(), next_envs, next_actions)
-            .map_err(|_| OwnerError::BadRequest("invalid project policy scope"))?;
-
-        let next_auto_merge: Vec<String> = match req.auto_merge_repositories {
-            Some(raw_list) => {
-                let mut set = BTreeSet::new();
-                for raw in raw_list {
-                    let parsed = RepoIdentifier::parse(raw.trim()).map_err(|_| {
-                        OwnerError::BadRequest(
-                            "auto_merge_repositories must use canonical `<owner>/<repo>` format",
-                        )
-                    })?;
-                    if !next_repos.contains(&parsed) {
-                        return Err(OwnerError::BadRequest(
-                            "auto_merge_repositories must be a subset of allowed_repositories",
-                        ));
-                    }
-                    set.insert(parsed.as_str().to_string());
-                }
-                set.into_iter().collect()
-            }
-            None => {
-                let mut filtered: Vec<String> = existing_auto_merge
-                    .into_iter()
-                    .filter(|r| {
-                        RepoIdentifier::parse(r)
-                            .map(|id| next_repos.contains(&id))
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                filtered.sort();
-                filtered.dedup();
-                filtered
-            }
+        let mutation = ProjectPolicyMutation {
+            allowed_repositories,
+            allowed_environments: req.allowed_environments,
+            allowed_actions: req.allowed_actions,
+            auto_merge_repositories: req.auto_merge_repositories,
+            execution_guardrails: req.execution_guardrails,
+            goal_guardrails: req.goal_guardrails,
         };
 
-        let updated_policy = ProjectPolicy {
-            org_id: existing.org_id,
-            project_id: existing.project_id,
-            scope: next_scope,
-            execution_guardrails: req
-                .execution_guardrails
-                .unwrap_or(existing.execution_guardrails),
-            goal_guardrails: req.goal_guardrails.unwrap_or(existing.goal_guardrails),
+        let Some(_) = self
+            .backend
+            .mutate_project_policy(&org_id, project_id, &mutation)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("project not found in organization"));
         };
-
-        self.backend
-            .update_project_policy(&updated_policy, &next_auto_merge)
-            .await?;
 
         let list = self.list_projects(Some(org_id.as_str())).await?;
         list.projects
@@ -1604,12 +1629,28 @@ impl OwnerService {
         };
 
         let ctx_hint = req.context.unwrap_or_default();
-        let route = ctx_hint
+        let route = match ctx_hint
             .route
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .map(str::to_string);
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                if raw.len() > 128
+                    || !raw.starts_with('/')
+                    || !raw.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'?' | b'=' | b'&' | b':')
+                    })
+                {
+                    return Err(OwnerError::BadRequest(
+                        "context.route must be a single-line ASCII workspace path starting with `/`",
+                    ));
+                }
+                Some(raw.to_string())
+            }
+            None => None,
+        };
 
         // Assemble strictly org-scoped workspace grounding summary.
         let mut grounded_entities = Vec::new();
@@ -2028,6 +2069,33 @@ impl InboxEnrichmentContext {
             }
         });
 
+        let follow_up_questions: Vec<InboxFollowUpQuestion> = meta
+            .get("follow_up_questions")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let obj = item.as_object()?;
+                        let asked_by = obj.get("asked_by")?.as_str()?.trim();
+                        let question = obj.get("question")?.as_str()?.trim();
+                        let asked_at_raw = obj.get("asked_at")?.as_str()?.trim();
+                        let asked_at = chrono::DateTime::parse_from_rfc3339(asked_at_raw)
+                            .ok()?
+                            .with_timezone(&Utc);
+                        if asked_by.is_empty() || question.is_empty() {
+                            return None;
+                        }
+                        Some(InboxFollowUpQuestion {
+                            asked_by: asked_by.to_string(),
+                            question: redact_text_for_inbox(question),
+                            asked_at,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         InboxCardItem {
             id: card.id().clone(),
             org_id: card.org_id().clone(),
@@ -2053,6 +2121,7 @@ impl InboxEnrichmentContext {
             plan_sha256,
             execution_id,
             is_unknown_outcome_hold,
+            follow_up_questions,
             resolution,
             created_at: rec.created_at,
             resolved_at: rec.resolved_at,

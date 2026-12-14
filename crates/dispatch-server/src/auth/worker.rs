@@ -139,6 +139,17 @@ pub trait WorkerTokenStore: Send + Sync {
         revoked_at: DateTime<Utc>,
     ) -> Result<u64, AuthStoreError>;
 
+    /// Atomically revokes all active worker tokens for `(org_id, agent_id)` and inserts
+    /// `replacement` inside a single transaction or write lock so a failed insert never strands
+    /// the agent without credentials and concurrent rotations serialize cleanly.
+    async fn rotate_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        replacement: WorkerTokenRecord,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<u64, AuthStoreError>;
+
     async fn list_for_agent(
         &self,
         org_id: &OrgId,
@@ -279,6 +290,57 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
             guard.by_hash.remove(&hash);
         }
         Ok(count)
+    }
+
+    async fn rotate_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        replacement: WorkerTokenRecord,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<u64, AuthStoreError> {
+        let mut guard = self.inner.write().await;
+        if guard.by_id.contains_key(&replacement.token_id)
+            || guard.by_hash.contains_key(replacement.token_hash())
+        {
+            return Err(AuthStoreError::DuplicateId);
+        }
+
+        let now = replacement.created_at;
+        let mut expired_hashes = Vec::new();
+        guard.by_id.retain(|_, existing| {
+            let keep = existing.expires_at > now;
+            if !keep {
+                expired_hashes.push(*existing.token_hash());
+            }
+            keep
+        });
+        for hash in expired_hashes {
+            guard.by_hash.remove(&hash);
+        }
+
+        let mut hashes_to_remove = Vec::new();
+        for record in guard.by_id.values_mut() {
+            if &record.org_id == org_id
+                && &record.agent_id == agent_id
+                && record.revoked_at.is_none()
+            {
+                record.revoked_at = Some(revoked_at);
+                hashes_to_remove.push(*record.token_hash());
+            }
+        }
+        let revoked_count = hashes_to_remove.len() as u64;
+        for hash in hashes_to_remove {
+            guard.by_hash.remove(&hash);
+        }
+
+        guard
+            .by_hash
+            .insert(*replacement.token_hash(), replacement.token_id.clone());
+        guard
+            .by_id
+            .insert(replacement.token_id.clone(), replacement);
+        Ok(revoked_count)
     }
 
     async fn list_for_agent(

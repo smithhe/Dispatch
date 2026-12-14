@@ -696,6 +696,14 @@ pub struct InboxEvidenceItem {
     pub reference: String,
 }
 
+/// Recorded follow-up question added by the owner while keeping a Decision Card pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxFollowUpQuestion {
+    pub asked_by: String,
+    pub question: String,
+    pub asked_at: DateTime<Utc>,
+}
+
 /// Recorded human resolution summary for a resolved Decision Inbox card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InboxResolutionSummary {
@@ -764,6 +772,8 @@ pub struct InboxCardItem {
     #[schema(nullable = false)]
     pub execution_id: Option<ExecutionId>,
     pub is_unknown_outcome_hold: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_questions: Vec<InboxFollowUpQuestion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub resolution: Option<InboxResolutionSummary>,

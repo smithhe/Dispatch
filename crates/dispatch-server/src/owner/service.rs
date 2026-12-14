@@ -17,6 +17,7 @@ use crate::db::{
     ExecutionRunRecord, GoalStatus, PendingQuestionStatus, PersistedStopControls, SavedViewRecord,
     TicketRecord,
 };
+use crate::runtime::ExecutionSupervisor;
 
 use super::OwnerError;
 use super::backend::{OwnerBackend, TicketMutation, TicketWorkflowMutation, ValidatedBlocker};
@@ -49,11 +50,23 @@ const MAX_DASHBOARD_ATTENTION_ITEMS: usize = 25;
 pub struct OwnerService {
     pub(super) backend: Arc<dyn OwnerBackend>,
     pub(super) config: Arc<ServerConfig>,
+    pub(super) supervisor: Option<Arc<ExecutionSupervisor>>,
 }
 
 impl OwnerService {
     pub fn new(backend: Arc<dyn OwnerBackend>, config: Arc<ServerConfig>) -> Self {
-        Self { backend, config }
+        Self {
+            backend,
+            config,
+            supervisor: None,
+        }
+    }
+
+    /// Attaches an [`ExecutionSupervisor`] so owner unknown-outcome hold reconciliations also
+    /// release live in-memory supervisor locks and adapter slots.
+    pub fn with_execution_supervisor(mut self, supervisor: Arc<ExecutionSupervisor>) -> Self {
+        self.supervisor = Some(supervisor);
+        self
     }
 
     pub fn backend(&self) -> &Arc<dyn OwnerBackend> {
@@ -264,6 +277,7 @@ impl OwnerService {
             }
         }
 
+        let goal_guardrails_map = self.backend.list_goal_guardrails_for_org(&org_id).await?;
         let mut project_goal_counts: HashMap<&ProjectId, u64> = HashMap::new();
         let mut active_goals = Vec::new();
         for goal in &goals {
@@ -271,10 +285,14 @@ impl OwnerService {
             if goal.status != GoalStatus::Active && goal.status != GoalStatus::Paused {
                 continue;
             }
-            let guardrails: GoalGuardrails = policy_by_project
+            let project_ceiling: GoalGuardrails = policy_by_project
                 .get(&goal.project_id)
                 .map(|p| p.goal_guardrails)
                 .unwrap_or(self.config.goal_guardrails);
+            let guardrails = super::backend::effective_goal_guardrails(
+                goal_guardrails_map.get(&goal.id).copied(),
+                project_ceiling,
+            );
             let guardrail_status = guardrails
                 .evaluate(goal.usage)
                 .map_err(|_| OwnerError::Internal)?;

@@ -172,11 +172,12 @@ export function AgentsTeamsView() {
           rosterAction === "hire" || rosterAction === "promote"
             ? rosterProposedRole.trim()
             : undefined,
-        target_team_id: rosterTargetTeamId || undefined,
-        proposed_runtime:
-          rosterAction === "hire" || rosterAction === "reassign"
-            ? rosterRuntime
+        target_team_id:
+          (rosterAction === "hire" || rosterAction === "reassign") &&
+          rosterTargetTeamId
+            ? rosterTargetTeamId
             : undefined,
+        proposed_runtime: rosterAction === "hire" ? rosterRuntime : undefined,
         justification: rosterJustification.trim(),
       }),
     onSuccess: (res) => {

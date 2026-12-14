@@ -440,6 +440,88 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         Ok(result.rows_affected())
     }
 
+    async fn rotate_for_agent(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        replacement: WorkerTokenRecord,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<u64, AuthStoreError> {
+        let mut tx = self.pool.begin().await.map_err(storage_err)?;
+
+        // Serialize concurrent rotations for the same agent under an explicit row lock.
+        let agent_exists = sqlx::query(
+            r#"
+            SELECT 1
+            FROM agents
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(agent_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_err)?;
+        if agent_exists.is_none() {
+            return Err(AuthStoreError::InvalidReference("agent"));
+        }
+
+        let revoke_res = sqlx::query(
+            r#"
+            UPDATE worker_tokens
+            SET revoked_at = $3
+            WHERE org_id = $1
+              AND agent_id = $2
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(agent_id.as_str())
+        .bind(revoked_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_err)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO worker_tokens (
+                token_id,
+                token_hash,
+                org_id,
+                agent_id,
+                label,
+                created_at,
+                expires_at,
+                revoked_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "#,
+        )
+        .bind(replacement.token_id.as_str())
+        .bind(replacement.token_hash().as_slice())
+        .bind(replacement.org_id.as_str())
+        .bind(replacement.agent_id.as_str())
+        .bind(&replacement.label)
+        .bind(replacement.created_at)
+        .bind(replacement.expires_at)
+        .bind(replacement.revoked_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                AuthStoreError::DuplicateId
+            } else if is_foreign_key_violation(&err) {
+                AuthStoreError::InvalidReference("agent")
+            } else {
+                storage_err(err)
+            }
+        })?;
+
+        tx.commit().await.map_err(storage_err)?;
+        Ok(revoke_res.rows_affected())
+    }
+
     async fn list_for_agent(
         &self,
         org_id: &OrgId,

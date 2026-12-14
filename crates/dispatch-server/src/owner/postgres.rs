@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, DecisionCard, DecisionCardId, DecisionCardKind, GoalId, GoalScope, HostId,
-    OrgId, Organization, ProjectId, ProjectPolicy, ReviewGate, StopControl, Team, TeamId, TicketId,
-    TicketStage, WorkflowError,
+    Agent, AgentId, DecisionCard, DecisionCardId, DecisionCardKind, GoalGuardrails, GoalId,
+    GoalScope, HostId, OrgId, Organization, ProjectId, ProjectPolicy, ReviewGate, StopControl,
+    Team, TeamId, TicketId, TicketStage, WorkflowError,
 };
 use serde_json::{Value, json};
 
@@ -22,8 +22,9 @@ use sqlx::Row;
 
 use super::OwnerError;
 use super::backend::{
-    AgentConfigMutation, AgentMetadata, DecisionCardRecord, OwnerBackend, ResolveDecisionCardInput,
-    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, resolve_locked_decision_card,
+    AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
+    OwnerBackend, ProjectPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, TicketMutation, merge_locked_project_policy, resolve_locked_decision_card,
     resolve_locked_workflow,
 };
 
@@ -583,7 +584,11 @@ impl OwnerBackend for PostgresOwnerBackend {
             .runtime_kind
             .map(runtime_kind_to_str)
             .unwrap_or(current_runtime.as_str());
-        let host_changes = mutation.host_id.is_some();
+        let next_host: Option<&str> = match &mutation.host_id {
+            Some(opt) => opt.as_ref().map(HostId::as_str),
+            None => current_host.as_deref(),
+        };
+        let host_changes = next_host != current_host.as_deref();
         let runtime_changes = next_runtime_str != current_runtime.as_str();
 
         if host_changes || runtime_changes {
@@ -609,10 +614,6 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
-        let next_host: Option<&str> = match &mutation.host_id {
-            Some(opt) => opt.as_ref().map(HostId::as_str),
-            None => current_host.as_deref(),
-        };
         let next_status_str = mutation
             .status
             .map(agent_status_to_str)
@@ -790,13 +791,148 @@ impl OwnerBackend for PostgresOwnerBackend {
         };
         let existing = map_decision_card_record_row(&existing_row).map_err(map_db_err)?;
 
-        let (updated_card, updated_meta, answer_text, should_unblock) =
-            resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input)?;
+        let now = Utc::now();
+        let plan =
+            resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input, now)?;
+
+        let (updated_card, updated_meta, answer_text, should_unblock, hold_reconciliation) =
+            match plan {
+                DecisionCardResolutionPlan::FollowUpPending {
+                    card,
+                    inbox_metadata,
+                } => {
+                    let update_res = sqlx::query(
+                        r#"
+                        UPDATE decision_cards
+                        SET
+                            inbox_metadata = $3,
+                            updated_at = NOW()
+                        WHERE org_id = $1
+                          AND id = $2
+                          AND resolution IS NULL
+                        "#,
+                    )
+                    .bind(org_id.as_str())
+                    .bind(card_id.as_str())
+                    .bind(sqlx::types::Json(&inbox_metadata))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(map_write_error(e)))?;
+
+                    if update_res.rows_affected() == 0 {
+                        return Err(OwnerError::Conflict("decision card is already resolved"));
+                    }
+
+                    tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+                    return Ok(ResolveDecisionCardOutcome {
+                        record: DecisionCardRecord {
+                            card,
+                            inbox_metadata,
+                            created_at: existing.created_at,
+                            resolved_at: None,
+                        },
+                        answered_questions: 0,
+                        ticket_unblocked: false,
+                    });
+                }
+                DecisionCardResolutionPlan::Resolved {
+                    card,
+                    inbox_metadata,
+                    answer_text,
+                    should_unblock,
+                    hold_reconciliation,
+                } => (
+                    card,
+                    inbox_metadata,
+                    answer_text,
+                    should_unblock,
+                    hold_reconciliation,
+                ),
+            };
+
+        // Reconcile linked unknown-outcome hold execution run atomically inside this transaction
+        // so `idx_execution_runs_active_agent` and `idx_execution_runs_active_ticket` are released
+        // before the card leaves the pending inbox.
+        if let Some(ref target) = hold_reconciliation {
+            let target_outcome_str = super::backend::terminal_outcome_str(target.terminal_outcome);
+            if let Some(ref exec_id) = target.execution_id {
+                let run_row = sqlx::query(
+                    r#"
+                    SELECT outcome
+                    FROM execution_runs
+                    WHERE org_id = $1 AND id = $2
+                    FOR UPDATE
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(exec_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+
+                let Some(run_row) = run_row else {
+                    return Err(OwnerError::Conflict(
+                        "linked unknown-outcome hold execution not found",
+                    ));
+                };
+                let current_outcome: String = run_row
+                    .try_get("outcome")
+                    .map_err(|e| map_db_err(e.into()))?;
+                if current_outcome == "unknown_hold" {
+                    sqlx::query(
+                        r#"
+                        UPDATE execution_runs
+                        SET
+                            outcome = $3,
+                            reconciliation_note = $4,
+                            finished_at = $5,
+                            updated_at = $5
+                        WHERE org_id = $1
+                          AND id = $2
+                          AND outcome = 'unknown_hold'
+                        "#,
+                    )
+                    .bind(org_id.as_str())
+                    .bind(exec_id.as_str())
+                    .bind(target_outcome_str)
+                    .bind(&target.note)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(map_write_error(e)))?;
+                } else if current_outcome != target_outcome_str {
+                    return Err(OwnerError::Conflict(
+                        "linked execution is not in unknown_hold and cannot be reconciled",
+                    ));
+                }
+            } else if let Some(ticket_id) = updated_card.ticket_id() {
+                sqlx::query(
+                    r#"
+                    UPDATE execution_runs
+                    SET
+                        outcome = $3,
+                        reconciliation_note = $4,
+                        finished_at = $5,
+                        updated_at = $5
+                    WHERE org_id = $1
+                      AND ticket_id = $2
+                      AND outcome = 'unknown_hold'
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(ticket_id.as_str())
+                .bind(target_outcome_str)
+                .bind(&target.note)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(map_write_error(e)))?;
+            }
+        }
 
         let resolution_json =
             serde_json::to_value(updated_card.resolution().ok_or(OwnerError::Internal)?)
                 .map_err(|_| OwnerError::Internal)?;
-        let now = Utc::now();
 
         let update_res = sqlx::query(
             r#"
@@ -851,7 +987,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let answered_questions = q_res.rows_affected();
 
         // Atomically unblock linked ticket if it is in `blocked` stage and owner approved /
-        // selected an alternative with no remaining pending questions on the ticket.
+        // selected an alternative with no remaining pending questions or unresolved decision cards.
         let mut ticket_unblocked = false;
         if let Some(ticket_id) = updated_card.ticket_id() {
             let ticket_row = sqlx::query(
@@ -889,8 +1025,24 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .map_err(|e| map_db_err(e.into()))?
                 .is_some();
 
+                let remaining_pending_cards = sqlx::query(
+                    r#"
+                    SELECT 1
+                    FROM decision_cards
+                    WHERE org_id = $1 AND ticket_id = $2 AND resolution IS NULL
+                    LIMIT 1
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(ticket_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?
+                .is_some();
+
                 if should_unblock
                     && !remaining_pending
+                    && !remaining_pending_cards
                     && ticket.workflow.stage() == TicketStage::Blocked
                     && ticket.workflow.unblock().is_ok()
                 {
@@ -1069,10 +1221,53 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok(out)
     }
 
+    async fn list_goal_guardrails_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<GoalId, GoalGuardrails>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, max_active_secs, max_attempts, max_review_rounds
+            FROM goals
+            WHERE org_id = $1
+              AND max_active_secs IS NOT NULL
+              AND max_attempts IS NOT NULL
+              AND max_review_rounds IS NOT NULL
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let goal_id = GoalId::new(
+                row.try_get::<String, _>("id")
+                    .map_err(|e| map_db_err(e.into()))?,
+            )
+            .map_err(|e| map_db_err(e.into()))?;
+            let max_active_secs: i64 = row
+                .try_get("max_active_secs")
+                .map_err(|e| map_db_err(e.into()))?;
+            let max_attempts: i32 = row
+                .try_get("max_attempts")
+                .map_err(|e| map_db_err(e.into()))?;
+            let max_review_rounds: i32 = row
+                .try_get("max_review_rounds")
+                .map_err(|e| map_db_err(e.into()))?;
+            let guardrails = GoalGuardrails::new(max_active_secs, max_attempts, max_review_rounds)
+                .map_err(|e| map_db_err(DbError::from(e)))?;
+            out.insert(goal_id, guardrails);
+        }
+        Ok(out)
+    }
+
     async fn create_goal_with_scope(
         &self,
         goal: &GoalRecord,
         scope: Option<&GoalScope>,
+        guardrails: Option<GoalGuardrails>,
     ) -> Result<(), OwnerError> {
         let mut tx = self
             .repos
@@ -1082,7 +1277,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
 
         // Lock the parent project policy FOR SHARE inside the same transaction so concurrent
-        // project policy narrowing cannot race with goal + scope insertion.
+        // project policy narrowing cannot race with goal + scope + guardrail insertion.
         let Some(policy) = crate::db::policy::get_project_policy_in_tx(
             &mut tx,
             Some(&goal.org_id),
@@ -1099,6 +1294,15 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .validate_against_project(&policy)
                 .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
         }
+        if let Some(g) = guardrails
+            && (g.max_active_secs() > policy.goal_guardrails.max_active_secs()
+                || g.max_attempts() > policy.goal_guardrails.max_attempts()
+                || g.max_review_rounds() > policy.goal_guardrails.max_review_rounds())
+        {
+            return Err(OwnerError::BadRequest(
+                "goal guardrails cannot exceed the parent project's guardrail ceilings",
+            ));
+        }
 
         sqlx::query(
             r#"
@@ -1112,10 +1316,13 @@ impl OwnerBackend for PostgresOwnerBackend {
                 active_secs,
                 attempts,
                 review_rounds,
+                max_active_secs,
+                max_attempts,
+                max_review_rounds,
                 created_at,
                 updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             "#,
         )
         .bind(goal.id.as_str())
@@ -1127,6 +1334,9 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(goal.usage.active_secs)
         .bind(goal.usage.attempts)
         .bind(goal.usage.review_rounds)
+        .bind(guardrails.map(|g| g.max_active_secs()))
+        .bind(guardrails.map(|g| g.max_attempts()))
+        .bind(guardrails.map(|g| g.max_review_rounds()))
         .bind(goal.created_at)
         .bind(goal.updated_at)
         .execute(&mut *tx)
@@ -1239,13 +1449,14 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
 
         if let Some(Some(ref goal_id)) = mutation.goal_id {
-            let goal_row =
-                sqlx::query("SELECT project_id FROM goals WHERE org_id = $1 AND id = $2 FOR SHARE")
-                    .bind(org_id.as_str())
-                    .bind(goal_id.as_str())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| map_db_err(e.into()))?;
+            let goal_row = sqlx::query(
+                "SELECT project_id, status FROM goals WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(org_id.as_str())
+            .bind(goal_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
             let Some(goal_row) = goal_row else {
                 return Err(OwnerError::NotFound("goal not found in organization"));
             };
@@ -1255,6 +1466,14 @@ impl OwnerBackend for PostgresOwnerBackend {
             if g_proj != project_id {
                 return Err(OwnerError::BadRequest(
                     "goal does not belong to the routine's project",
+                ));
+            }
+            let g_status: String = goal_row
+                .try_get("status")
+                .map_err(|e| map_db_err(e.into()))?;
+            if matches!(g_status.as_str(), "completed" | "cancelled") {
+                return Err(OwnerError::Conflict(
+                    "cannot attach routine to a completed or cancelled goal",
                 ));
             }
         }
@@ -1354,16 +1573,42 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok(out)
     }
 
-    async fn update_project_policy(
+    async fn mutate_project_policy(
         &self,
-        policy: &ProjectPolicy,
-        auto_merge_repos: &[String],
-    ) -> Result<(), OwnerError> {
-        self.repos
-            .policy()
-            .upsert_project_policy_with_auto_merge(policy, Some(auto_merge_repos))
+        org_id: &OrgId,
+        project_id: &ProjectId,
+        mutation: &ProjectPolicyMutation,
+    ) -> Result<Option<(ProjectPolicy, Vec<String>)>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_err)
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let Some((existing, existing_auto_merge)) =
+            crate::db::policy::get_project_policy_with_auto_merge_for_update_in_tx(
+                &mut tx, org_id, project_id,
+            )
+            .await
+            .map_err(map_db_err)?
+        else {
+            return Ok(None);
+        };
+
+        let (updated_policy, next_auto_merge) =
+            merge_locked_project_policy(existing, existing_auto_merge, mutation)?;
+
+        crate::db::policy::upsert_project_policy_with_auto_merge_in_tx(
+            &mut tx,
+            &updated_policy,
+            Some(&next_auto_merge),
+        )
+        .await
+        .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(Some((updated_policy, next_auto_merge)))
     }
 
     async fn list_linear_mappings_for_org(

@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardKind, ExecutionId, ExecutionRecord, GitCommitSha,
-    GoalId, GoalScope, GoalUsage, HostId, OrgId, OrgRoster, PolicyScope, ProjectId, ProjectPolicy,
-    PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy, ReviewRecord, SubtaskScope,
-    TargetEnvironment, TicketId,
+    GoalGuardrails, GoalId, GoalScope, GoalUsage, HostId, OrgId, OrgRoster, PolicyScope, ProjectId,
+    ProjectPolicy, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
+    ReviewRecord, SubtaskScope, TargetEnvironment, TicketId,
 };
 use sqlx::Row;
 use tokio::sync::{Notify, RwLock, futures::OwnedNotified};
@@ -489,6 +489,46 @@ impl WorkerBackend for PostgresWorkerBackend {
             .get_goal(org_id, goal_id)
             .await
             .map_err(map_db_error)
+    }
+
+    async fn get_goal_guardrails(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<Option<GoalGuardrails>, WorkerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT max_active_secs, max_attempts, max_review_rounds
+            FROM goals
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(goal_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_error(e.into()))?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let max_active: Option<i64> = row
+            .try_get("max_active_secs")
+            .map_err(|e| map_db_error(e.into()))?;
+        let max_attempts: Option<i32> = row
+            .try_get("max_attempts")
+            .map_err(|e| map_db_error(e.into()))?;
+        let max_review_rounds: Option<i32> = row
+            .try_get("max_review_rounds")
+            .map_err(|e| map_db_error(e.into()))?;
+        match (max_active, max_attempts, max_review_rounds) {
+            (Some(active), Some(attempts), Some(reviews)) => {
+                GoalGuardrails::new(active, attempts, reviews)
+                    .map(Some)
+                    .map_err(|e| map_db_error(DbError::from(e)))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn get_project_policy(

@@ -178,11 +178,26 @@ export function GoalsView() {
     },
   });
 
+  const [routineToggleError, setRoutineToggleError] = useState<string | null>(
+    null,
+  );
+
   const toggleRoutineMutation = useMutation({
     mutationFn: (payload: { routineId: string; enabled: boolean }) =>
       api.updateRoutine(payload.routineId, { enabled: payload.enabled }),
+    onMutate: () => {
+      setRoutineToggleError(null);
+    },
     onSuccess: () => {
+      setRoutineToggleError(null);
       void queryClient.invalidateQueries({ queryKey: ["routines"] });
+    },
+    onError: (err) => {
+      setRoutineToggleError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update recurring schedule state.",
+      );
     },
   });
 
@@ -500,6 +515,22 @@ export function GoalsView() {
         <section className="placeholder-card">
           <p>Loading recurring schedules...</p>
         </section>
+      ) : routinesQuery.isError && !routinesQuery.data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            {routinesQuery.error instanceof ApiError &&
+            routinesQuery.error.status === 401
+              ? "Owner sign-in is required to view Recurring Schedules."
+              : "Unable to load Recurring Schedules from dispatch-server."}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void routinesQuery.refetch()}
+          >
+            Retry
+          </button>
+        </div>
       ) : routines.length === 0 ? (
         <section className="placeholder-card">
           <h2 className="dash-card-title">No Recurring Schedules</h2>
@@ -510,6 +541,11 @@ export function GoalsView() {
         </section>
       ) : (
         <div className="stack-md">
+          {routineToggleError ? (
+            <div className="form-error" role="alert">
+              {routineToggleError}
+            </div>
+          ) : null}
           {routines.map((routine) => (
             <article
               key={routine.id}
@@ -794,7 +830,10 @@ export function GoalsView() {
                     id="routine-project"
                     className="field-select"
                     value={routineProjectId}
-                    onChange={(e) => setRoutineProjectId(e.target.value)}
+                    onChange={(e) => {
+                      setRoutineProjectId(e.target.value);
+                      setRoutineGoalId("");
+                    }}
                   >
                     {projects.map((p) => (
                       <option key={p.project_id} value={p.project_id}>
@@ -837,7 +876,12 @@ export function GoalsView() {
                   >
                     <option value="">None</option>
                     {goals
-                      .filter((g) => g.project_id === routineProjectId)
+                      .filter(
+                        (g) =>
+                          g.project_id === routineProjectId &&
+                          g.status !== "completed" &&
+                          g.status !== "cancelled",
+                      )
                       .map((g) => (
                         <option key={g.id} value={g.id}>
                           {g.title}

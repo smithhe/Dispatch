@@ -1258,6 +1258,12 @@
           "execution_id": {
             "$ref": "#/components/schemas/ExecutionId"
           },
+          "follow_up_questions": {
+            "items": {
+              "$ref": "#/components/schemas/InboxFollowUpQuestion"
+            },
+            "type": "array"
+          },
           "goal_id": {
             "$ref": "#/components/schemas/GoalId"
           },
@@ -1375,6 +1381,27 @@
           "label",
           "kind",
           "reference"
+        ],
+        "type": "object"
+      },
+      "InboxFollowUpQuestion": {
+        "description": "Recorded follow-up question added by the owner while keeping a Decision Card pending.",
+        "properties": {
+          "asked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "asked_by": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "asked_by",
+          "question",
+          "asked_at"
         ],
         "type": "object"
       },

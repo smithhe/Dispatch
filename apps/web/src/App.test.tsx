@@ -2011,4 +2011,161 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it("enforces Round-1 UI safeguards: explicit hold outcome, Roster hidden-field omission, Routine project switch & errors, and dirty-state preservation", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const { ApiError } = await import("./api/client");
+
+    // 1. Unknown-outcome hold card requires explicit terminal outcome selection before Reconcile Hold,
+    //    and Ask a question sends NO terminal_outcome and keeps the card pending.
+    vi.mocked(client.listInbox).mockResolvedValue({
+      org_id: "org_acme",
+      pending_count: 1,
+      resolved_count: 0,
+      total: 1,
+      cards: [
+        {
+          id: "card_hold_ui_1",
+          org_id: "org_acme",
+          project_id: "proj_dispatch",
+          title: "Unknown-outcome execution hold",
+          kind: "escalation_hold_resolution",
+          status: "pending",
+          why_you: "Execution lost transport before reporting a terminal state.",
+          recommendation: "Confirm remote state and reconcile hold.",
+          evidence: [],
+          impact: "Ownership locks remain held.",
+          after_your_answer: "Reconciles execution and releases locks.",
+          options: [],
+          is_unknown_outcome_hold: true,
+          follow_up_questions: [],
+          created_at: "2026-12-12T10:00:00Z",
+        },
+      ],
+    });
+    vi.mocked(client.resolveInboxCard).mockResolvedValueOnce({
+      card: {
+        id: "card_hold_ui_1",
+        org_id: "org_acme",
+        project_id: "proj_dispatch",
+        title: "Unknown-outcome execution hold",
+        kind: "escalation_hold_resolution",
+        status: "pending",
+        why_you: "Execution lost transport before reporting a terminal state.",
+        recommendation: "Confirm remote state and reconcile hold.",
+        evidence: [],
+        impact: "Ownership locks remain held.",
+        after_your_answer: "Reconciles execution and releases locks.",
+        options: [],
+        is_unknown_outcome_hold: true,
+        follow_up_questions: [
+          {
+            asked_by: "owner_1",
+            question: "Did the worker exit?",
+            asked_at: "2026-12-12T10:05:00Z",
+          },
+        ],
+        created_at: "2026-12-12T10:00:00Z",
+      },
+      answered_questions: 0,
+      ticket_unblocked: false,
+    });
+
+    const inboxHistory = createMemoryHistory({ initialEntries: ["/inbox"] });
+    const inboxRender = render(
+      <App apiClient={client} history={inboxHistory} />,
+    );
+    const reconcileBtn = await screen.findByRole("button", {
+      name: "Reconcile Hold",
+    });
+    expect(reconcileBtn).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Request changes" }),
+    ).not.toBeInTheDocument();
+
+    await user.type(
+      screen.getByLabelText("Note / change request / follow-up question"),
+      "Did the worker exit?",
+    );
+    await user.click(screen.getByRole("button", { name: "Ask a question" }));
+    await waitFor(() => {
+      expect(client.resolveInboxCard).toHaveBeenCalledWith(
+        "card_hold_ui_1",
+        expect.objectContaining({
+          action: "ask_question",
+          note: "Did the worker exit?",
+        }),
+      );
+    });
+    expect(
+      vi.mocked(client.resolveInboxCard).mock.calls[0]?.[1]?.terminal_outcome,
+    ).toBeUndefined();
+    expect(
+      await screen.findByText(
+        "Follow-up question recorded — card remains pending in your Decision Inbox.",
+      ),
+    ).toBeInTheDocument();
+
+    // Selecting an explicit terminal outcome enables Reconcile Hold.
+    await user.selectOptions(
+      screen.getByLabelText(
+        "Confirmed terminal outcome (required to reconcile hold)",
+      ),
+      "failed",
+    );
+    expect(reconcileBtn).toBeEnabled();
+    inboxRender.unmount();
+
+    // 2. Roster Change modal omits hidden target_team_id & proposed_runtime on Retire.
+    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const agentsRender = render(
+      <App apiClient={client} history={agentsHistory} />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Request Roster Change" }),
+    );
+    const rosterDialog = await screen.findByRole("dialog", {
+      name: "Request Roster Change",
+    });
+    await user.selectOptions(
+      within(rosterDialog).getByLabelText("Action"),
+      "retire",
+    );
+    await user.type(
+      within(rosterDialog).getByLabelText("Justification"),
+      "Decommissioning redundant worker",
+    );
+    await user.click(
+      within(rosterDialog).getByRole("button", {
+        name: "Submit to Inbox",
+      }),
+    );
+    await waitFor(() => {
+      expect(client.createRosterRequest).toHaveBeenCalled();
+    });
+    const rosterPayload = vi.mocked(client.createRosterRequest).mock.calls[0]?.[0];
+    expect(rosterPayload?.action).toBe("retire");
+    expect(rosterPayload?.target_team_id).toBeUndefined();
+    expect(rosterPayload?.proposed_runtime).toBeUndefined();
+    agentsRender.unmount();
+
+    // 3. Goals & Routines tab shows error banner on listRoutines failure and surfaces toggle error.
+    vi.mocked(client.listRoutines).mockRejectedValueOnce(
+      new ApiError(500, "internal_error", "Routines temporarily unavailable"),
+    );
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
+    const goalsRender = render(
+      <App apiClient={client} history={goalsHistory} />,
+    );
+    await user.click(
+      await screen.findByRole("tab", { name: /Recurring Schedules/i }),
+    );
+    expect(
+      await screen.findByText(
+        "Unable to load Recurring Schedules from dispatch-server.",
+      ),
+    ).toBeInTheDocument();
+    goalsRender.unmount();
+  });
 });

@@ -116,9 +116,15 @@ impl WorkerService {
         let execution_guardrails = project_policy
             .as_ref()
             .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
-        let goal_guardrails = project_policy
+        let project_goal_guardrails = project_policy
             .as_ref()
             .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
+        let goal_guardrails = crate::owner::backend::effective_goal_guardrails(
+            self.backend
+                .get_goal_guardrails(&principal.org_id, &goal.id)
+                .await?,
+            project_goal_guardrails,
+        );
 
         let directives = self
             .build_directives(
@@ -229,9 +235,15 @@ impl WorkerService {
         let execution_guardrails = project_policy
             .as_ref()
             .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
-        let goal_guardrails = project_policy
+        let project_goal_guardrails = project_policy
             .as_ref()
             .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
+        let goal_guardrails = crate::owner::backend::effective_goal_guardrails(
+            self.backend
+                .get_goal_guardrails(&principal.org_id, &goal.id)
+                .await?,
+            project_goal_guardrails,
+        );
 
         let refreshed_execution = self
             .backend
@@ -930,9 +942,13 @@ impl WorkerService {
         let execution_guardrails = project_policy
             .as_ref()
             .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
-        let goal_guardrails = project_policy
+        let project_goal_guardrails = project_policy
             .as_ref()
             .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
+        let goal_guardrails = crate::owner::backend::effective_goal_guardrails(
+            self.backend.get_goal_guardrails(org_id, &goal.id).await?,
+            project_goal_guardrails,
+        );
 
         let directives = self
             .build_directives(

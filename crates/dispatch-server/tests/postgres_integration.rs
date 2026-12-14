@@ -4389,7 +4389,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // 3. Goals create (with scope narrowing) + Stop Goal + Routines.
+    // 3. Goals create (with scope narrowing + persisted per-goal guardrails) + Stop Goal + Routines.
     let (status, new_goal) = send(
         Method::POST,
         "/api/v1/goals".into(),
@@ -4397,12 +4397,128 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             "org_id": org_id.as_str(),
             "project_id": project_id.as_str(),
             "title": "PG Narrowed Goal",
-            "allowed_actions": ["read_repo"]
+            "allowed_actions": ["read_repo"],
+            "guardrails": {
+                "max_active_secs": 3600,
+                "max_attempts": 6,
+                "max_review_rounds": 2
+            }
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let new_goal_id = new_goal["id"].as_str().unwrap().to_string();
+
+    // Confirm custom per-goal guardrails persist across GET /api/v1/goals in PostgreSQL.
+    let (status, pg_goals) =
+        send(Method::GET, format!("/api/v1/goals?org_id={org_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let pg_narrowed = pg_goals["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == new_goal_id.as_str())
+        .unwrap();
+    assert_eq!(pg_narrowed["guardrails"]["max_active_secs"], 3600);
+    assert_eq!(pg_narrowed["guardrails"]["max_attempts"], 6);
+    assert_eq!(pg_narrowed["guardrails"]["max_review_rounds"], 2);
+
+    // Verify unknown-outcome hold reconciliation in PostgreSQL releases execution_runs active lock
+    // and that ask_question keeps the card pending without releasing the hold.
+    let hold_exec_id = ExecutionId::new("exec_pg_hold_1").unwrap();
+    let hold_run = ExecutionRecord::from_persisted(
+        hold_exec_id.clone(),
+        org_id.clone(),
+        goal_id.clone(),
+        TicketId::new(&ticket_id).unwrap(),
+        Vec::new(),
+        agent_id.clone(),
+        Some(HostId::new("pg-worker-hold").unwrap()),
+        ExecutionOutcome::UnknownHold,
+        None,
+        Some("PG simulated transport disconnect".into()),
+        None,
+    )
+    .unwrap();
+    repos.work().insert_execution_run(&hold_run).await.unwrap();
+
+    let hold_card_id = DecisionCardId::new("card_pg_hold_1").unwrap();
+    let hold_card = DecisionCard::new(
+        hold_card_id.clone(),
+        org_id.clone(),
+        project_id.clone(),
+        "PG Unknown-Outcome Hold",
+        DecisionCardKind::EscalationHoldResolution {
+            execution_id: Some(hold_exec_id.clone()),
+            reason: "Lost worker heartbeat".into(),
+            is_unknown_outcome_hold: true,
+        },
+    )
+    .unwrap()
+    .with_context(
+        Some(goal_id.clone()),
+        Some(TicketId::new(&ticket_id).unwrap()),
+        None,
+    )
+    .unwrap();
+    repos
+        .decisions()
+        .create_decision_card(&hold_card)
+        .await
+        .unwrap();
+
+    // Non-host agent edit succeeds even while agent holds an active execution lock with same host.
+    let (status, pg_busy_patch) = send(
+        Method::PATCH,
+        format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
+        Some(json!({ "model": "codex-pg-busy-ok" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_busy_patch["model"], "codex-pg-busy-ok");
+
+    // `ask_question` keeps the hold card pending.
+    let (status, pg_asked) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "ask_question", "note": "Did any migration run?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_asked["card"]["status"], "pending");
+
+    // `accept` without `terminal_outcome` fails with 400; with explicit `cancelled` reconciles DB.
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, pg_reconciled) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{hold_card_id}/resolve?org_id={org_id}"),
+        Some(json!({
+            "action": "accept",
+            "terminal_outcome": "cancelled",
+            "note": "Confirmed aborted remotely"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_reconciled["card"]["status"], "resolved");
+    let active_after = repos
+        .work()
+        .list_active_execution_run_records_for_org(&org_id)
+        .await
+        .unwrap();
+    assert!(
+        !active_after
+            .iter()
+            .any(|r| r.record.execution_id() == &hold_exec_id),
+        "reconciled hold execution must release active ownership lock in Postgres"
+    );
 
     let (status, stopped_goal) = send(
         Method::POST,

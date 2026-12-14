@@ -1211,6 +1211,7 @@ export interface components {
             created_at: string;
             evidence: components["schemas"]["InboxEvidenceItem"][];
             execution_id?: components["schemas"]["ExecutionId"];
+            follow_up_questions?: components["schemas"]["InboxFollowUpQuestion"][];
             goal_id?: components["schemas"]["GoalId"];
             goal_title?: string;
             id: components["schemas"]["DecisionCardId"];
@@ -1246,6 +1247,13 @@ export interface components {
             kind: string;
             label: string;
             reference: string;
+        };
+        /** @description Recorded follow-up question added by the owner while keeping a Decision Card pending. */
+        InboxFollowUpQuestion: {
+            /** Format: date-time */
+            asked_at: string;
+            asked_by: string;
+            question: string;
         };
         /** @description Response returned by `GET /api/v1/inbox`. */
         InboxListResponse: {

@@ -41,17 +41,22 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   const [draft, setDraft] = useState<StageDraftMap>(() =>
     buildDraftFromTeam(team),
   );
+  const [isDirty, setIsDirty] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraft(buildDraftFromTeam(team));
-  }, [team]);
+    if (!isDirty) {
+      setDraft(buildDraftFromTeam(team));
+    }
+  }, [team, isDirty]);
 
   const updateMutation = useMutation({
     mutationFn: (mappings: LinearStageMappingEntry[]) =>
       api.updateLinearMappings(team.team_id, { mappings }),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      setIsDirty(false);
+      setDraft(buildDraftFromTeam(updated));
       setSaveError(null);
       setSaveSuccess(`Saved Linear status mappings for ${team.team_name}.`);
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
@@ -139,42 +144,45 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               aria-label={`${team.team_key} ${col.label} Linear state ID`}
               placeholder="state-uuid"
               value={draft[col.id].linear_state_id}
-              onChange={(e) =>
+              onChange={(e) => {
+                setIsDirty(true);
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: { ...prev[col.id], linear_state_id: e.target.value },
-                }))
-              }
+                }));
+              }}
             />
             <input
               className="field-input"
               aria-label={`${team.team_key} ${col.label} Linear state name`}
               placeholder={col.label}
               value={draft[col.id].linear_state_name}
-              onChange={(e) =>
+              onChange={(e) => {
+                setIsDirty(true);
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: {
                     ...prev[col.id],
                     linear_state_name: e.target.value,
                   },
-                }))
-              }
+                }));
+              }}
             />
             <input
               className="field-input"
               aria-label={`${team.team_key} ${col.label} Linear state type`}
               placeholder="started / unstarted / completed"
               value={draft[col.id].linear_state_type}
-              onChange={(e) =>
+              onChange={(e) => {
+                setIsDirty(true);
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: {
                     ...prev[col.id],
                     linear_state_type: e.target.value,
                   },
-                }))
-              }
+                }));
+              }}
             />
           </div>
         ))}

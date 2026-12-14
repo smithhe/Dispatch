@@ -62,8 +62,9 @@ export function InboxView() {
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [note, setNote] = useState<string>("");
-  const [terminalOutcome, setTerminalOutcome] =
-    useState<TerminalOutcome>("completed");
+  const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcome | "">(
+    "",
+  );
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
@@ -89,6 +90,7 @@ export function InboxView() {
     if (activeCard) {
       setSelectedOption(activeCard.options[0] ?? "");
       setNote("");
+      setTerminalOutcome("");
       setActionError(null);
     }
   }, [activeCard?.id]);
@@ -109,17 +111,24 @@ export function InboxView() {
       }),
     onSuccess: (res) => {
       setActionError(null);
-      const extras: string[] = [];
-      if (res.answered_questions > 0) {
-        extras.push(`${res.answered_questions} linked question(s) answered`);
+      if (res.card.status === "pending") {
+        setActionSuccess(
+          "Follow-up question recorded — card remains pending in your Decision Inbox.",
+        );
+      } else {
+        const extras: string[] = [];
+        if (res.answered_questions > 0) {
+          extras.push(`${res.answered_questions} linked question(s) answered`);
+        }
+        if (res.ticket_unblocked) {
+          extras.push("blocked ticket restored to prior stage");
+        }
+        setActionSuccess(
+          `Decision recorded (${formatResolutionActionLabel(res.card.resolution?.action ?? "accept")})${extras.length > 0 ? ` — ${extras.join(", ")}` : ""}.`,
+        );
       }
-      if (res.ticket_unblocked) {
-        extras.push("blocked ticket restored to prior stage");
-      }
-      setActionSuccess(
-        `Decision recorded (${formatResolutionActionLabel(res.card.resolution?.action ?? "accept")})${extras.length > 0 ? ` — ${extras.join(", ")}` : ""}.`,
-      );
       setNote("");
+      setTerminalOutcome("");
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
@@ -141,6 +150,12 @@ export function InboxView() {
 
     const trimmedNote = note.trim();
     if (action === "choose_alternative") {
+      if (activeCard.is_unknown_outcome_hold) {
+        setActionError(
+          "Unknown-outcome holds require explicit terminal reconciliation or a follow-up question.",
+        );
+        return;
+      }
       if (!selectedOption) {
         setActionError("Select an alternative option before submitting.");
         return;
@@ -150,9 +165,6 @@ export function InboxView() {
         action,
         selected_option: selectedOption,
         note: trimmedNote || undefined,
-        terminal_outcome: activeCard.is_unknown_outcome_hold
-          ? terminalOutcome
-          : undefined,
       });
       return;
     }
@@ -169,13 +181,33 @@ export function InboxView() {
       return;
     }
 
+    if (action === "request_changes" && activeCard.is_unknown_outcome_hold) {
+      setActionError(
+        "Use Ask a question for a non-terminal follow-up, or confirm a terminal outcome to reconcile this hold.",
+      );
+      return;
+    }
+
+    if (action === "accept" && activeCard.is_unknown_outcome_hold) {
+      if (!terminalOutcome) {
+        setActionError(
+          "Select the confirmed terminal outcome (Completed, Failed, or Cancelled) before reconciling this hold.",
+        );
+        return;
+      }
+      resolveMutation.mutate({
+        cardId: activeCard.id,
+        action,
+        note: trimmedNote || undefined,
+        terminal_outcome: terminalOutcome,
+      });
+      return;
+    }
+
     resolveMutation.mutate({
       cardId: activeCard.id,
       action,
       note: trimmedNote || undefined,
-      terminal_outcome: activeCard.is_unknown_outcome_hold
-        ? terminalOutcome
-        : undefined,
     });
   }
 
@@ -457,6 +489,27 @@ export function InboxView() {
                 </div>
               </div>
 
+              {activeCard.follow_up_questions &&
+              activeCard.follow_up_questions.length > 0 ? (
+                <div className="inbox-section-box" aria-label="Follow-up questions">
+                  <h3 className="inbox-section-label">Follow-up questions</h3>
+                  <ul className="evidence-list">
+                    {activeCard.follow_up_questions.map((fq, idx) => (
+                      <li
+                        key={`${fq.asked_at}-${idx}`}
+                        className="evidence-item"
+                      >
+                        <span className="pill">{fq.asked_by}</span>
+                        <span>{fq.question}</span>
+                        <span className="ticket-id">
+                          {formatRelativeTime(fq.asked_at)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
               {activeCard.status === "resolved" && activeCard.resolution ? (
                 <div className="detail-row-card" aria-label="Resolution summary">
                   <div className="toolbar-row">
@@ -503,7 +556,7 @@ export function InboxView() {
                   {activeCard.is_unknown_outcome_hold ? (
                     <div className="form-field">
                       <label htmlFor="inbox-terminal-outcome">
-                        Confirmed terminal outcome
+                        Confirmed terminal outcome (required to reconcile hold)
                       </label>
                       <select
                         id="inbox-terminal-outcome"
@@ -511,10 +564,13 @@ export function InboxView() {
                         value={terminalOutcome}
                         onChange={(event) =>
                           setTerminalOutcome(
-                            event.target.value as TerminalOutcome,
+                            event.target.value as TerminalOutcome | "",
                           )
                         }
                       >
+                        <option value="">
+                          Select confirmed terminal outcome...
+                        </option>
                         <option value="completed">Completed</option>
                         <option value="failed">Failed</option>
                         <option value="cancelled">Cancelled</option>
@@ -546,30 +602,39 @@ export function InboxView() {
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={resolveMutation.isPending}
-                      onClick={() => submitAction("accept")}
-                    >
-                      Accept
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
                       disabled={
                         resolveMutation.isPending ||
-                        activeCard.options.length === 0
+                        (activeCard.is_unknown_outcome_hold && !terminalOutcome)
                       }
-                      onClick={() => submitAction("choose_alternative")}
+                      onClick={() => submitAction("accept")}
                     >
-                      Choose alternative
+                      {activeCard.is_unknown_outcome_hold
+                        ? "Reconcile Hold"
+                        : "Accept"}
                     </button>
-                    <button
-                      type="button"
-                      className="btn btn-warning"
-                      disabled={resolveMutation.isPending}
-                      onClick={() => submitAction("request_changes")}
-                    >
-                      Request changes
-                    </button>
+                    {!activeCard.is_unknown_outcome_hold ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={
+                            resolveMutation.isPending ||
+                            activeCard.options.length === 0
+                          }
+                          onClick={() => submitAction("choose_alternative")}
+                        >
+                          Choose alternative
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-warning"
+                          disabled={resolveMutation.isPending}
+                          onClick={() => submitAction("request_changes")}
+                        >
+                          Request changes
+                        </button>
+                      </>
+                    ) : null}
                     <button
                       type="button"
                       className="btn"

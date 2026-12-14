@@ -1,14 +1,15 @@
 //! Persistence boundary and shared atomic workflow-transition planner for owner workspace endpoints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, AgentStatus, BlockerState, DecisionCard, DecisionCardId, DecisionCardKind,
-    DecisionError, GoalId, GoalScope, HostId, OrgId, Organization, ProjectId, ProjectPolicy,
-    ReviewGate, RuntimeKind, StopControl, Team, TeamId, TerminalOutcome, TicketId, TicketKind,
-    TicketStage, TicketWorkflow, WorkflowError,
+    ActionType, Agent, AgentId, AgentStatus, BlockerState, DecisionCard, DecisionCardId,
+    DecisionCardKind, DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId,
+    GoalGuardrails, GoalId, GoalScope, HostId, OrgId, Organization, PolicyScope, ProjectId,
+    ProjectPolicy, RepoIdentifier, ReviewGate, RuntimeKind, StopControl, TargetEnvironment, Team,
+    TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage, TicketWorkflow, WorkflowError,
 };
 use serde_json::{Value, json};
 
@@ -489,10 +490,16 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
     ) -> Result<HashMap<GoalId, GoalScope>, OwnerError>;
 
+    async fn list_goal_guardrails_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<GoalId, GoalGuardrails>, OwnerError>;
+
     async fn create_goal_with_scope(
         &self,
         goal: &GoalRecord,
         scope: Option<&GoalScope>,
+        guardrails: Option<GoalGuardrails>,
     ) -> Result<(), OwnerError>;
 
     async fn set_goal_stop(
@@ -525,11 +532,12 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
     ) -> Result<HashMap<ProjectId, Vec<String>>, OwnerError>;
 
-    async fn update_project_policy(
+    async fn mutate_project_policy(
         &self,
-        policy: &ProjectPolicy,
-        auto_merge_repos: &[String],
-    ) -> Result<(), OwnerError>;
+        org_id: &OrgId,
+        project_id: &ProjectId,
+        mutation: &ProjectPolicyMutation,
+    ) -> Result<Option<(ProjectPolicy, Vec<String>)>, OwnerError>;
 
     async fn list_linear_mappings_for_org(
         &self,
@@ -603,6 +611,133 @@ pub struct RoutineMutation {
     pub assigned_agent_id: Option<Option<AgentId>>,
 }
 
+/// Atomic partial project policy update evaluated inside a single DB transaction (`FOR UPDATE`)
+/// or in-memory write lock so concurrent PATCHes to different fields never overwrite each other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectPolicyMutation {
+    pub allowed_repositories: Option<BTreeSet<RepoIdentifier>>,
+    pub allowed_environments: Option<Vec<TargetEnvironment>>,
+    pub allowed_actions: Option<Vec<ActionType>>,
+    pub auto_merge_repositories: Option<Vec<String>>,
+    pub execution_guardrails: Option<ExecutionGuardrails>,
+    pub goal_guardrails: Option<GoalGuardrails>,
+}
+
+/// Applies a partial [`ProjectPolicyMutation`] to a locked `(existing_policy, existing_auto_merge)`
+/// pair and validates `auto_merge_repositories ⊆ allowed_repositories`.
+pub fn merge_locked_project_policy(
+    existing: ProjectPolicy,
+    existing_auto_merge: Vec<String>,
+    mutation: &ProjectPolicyMutation,
+) -> Result<(ProjectPolicy, Vec<String>), OwnerError> {
+    let next_repos = mutation
+        .allowed_repositories
+        .clone()
+        .unwrap_or_else(|| existing.scope.repositories().clone());
+    let next_envs = mutation
+        .allowed_environments
+        .clone()
+        .unwrap_or_else(|| existing.scope.environments().iter().cloned().collect());
+    let next_actions = mutation
+        .allowed_actions
+        .clone()
+        .unwrap_or_else(|| existing.scope.actions().iter().copied().collect());
+
+    let next_scope = PolicyScope::new(next_repos.clone(), next_envs, next_actions)
+        .map_err(|_| OwnerError::BadRequest("invalid project policy scope"))?;
+
+    let next_auto_merge: Vec<String> = match &mutation.auto_merge_repositories {
+        Some(raw_list) => {
+            let mut set = BTreeSet::new();
+            for raw in raw_list {
+                let parsed = RepoIdentifier::parse(raw.trim()).map_err(|_| {
+                    OwnerError::BadRequest(
+                        "auto_merge_repositories must use canonical `<owner>/<repo>` format",
+                    )
+                })?;
+                if !next_repos.contains(&parsed) {
+                    return Err(OwnerError::BadRequest(
+                        "auto_merge_repositories must be a subset of allowed_repositories",
+                    ));
+                }
+                set.insert(parsed.as_str().to_string());
+            }
+            set.into_iter().collect()
+        }
+        None => {
+            let mut filtered: Vec<String> = existing_auto_merge
+                .into_iter()
+                .filter(|r| {
+                    RepoIdentifier::parse(r)
+                        .map(|id| next_repos.contains(&id))
+                        .unwrap_or(false)
+                })
+                .collect();
+            filtered.sort();
+            filtered.dedup();
+            filtered
+        }
+    };
+
+    let updated = ProjectPolicy {
+        org_id: existing.org_id,
+        project_id: existing.project_id,
+        scope: next_scope,
+        execution_guardrails: mutation
+            .execution_guardrails
+            .unwrap_or(existing.execution_guardrails),
+        goal_guardrails: mutation.goal_guardrails.unwrap_or(existing.goal_guardrails),
+    };
+    Ok((updated, next_auto_merge))
+}
+
+/// Target execution reconciliation details when resolving an `is_unknown_outcome_hold` card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldReconciliationTarget {
+    pub execution_id: Option<ExecutionId>,
+    pub terminal_outcome: TerminalOutcome,
+    pub note: String,
+}
+
+/// Planned mutation returned by [`resolve_locked_decision_card`].
+#[derive(Debug, Clone)]
+pub enum DecisionCardResolutionPlan {
+    /// Non-terminal follow-up question (`ask_question`): card remains pending with recorded note.
+    FollowUpPending {
+        card: DecisionCard,
+        inbox_metadata: Value,
+    },
+    /// Terminal card resolution.
+    Resolved {
+        card: DecisionCard,
+        inbox_metadata: Value,
+        answer_text: String,
+        should_unblock: bool,
+        hold_reconciliation: Option<HoldReconciliationTarget>,
+    },
+}
+
+/// Computes effective goal guardrails by clamping any persisted per-goal guardrail override to the
+/// parent project's ceiling (so narrowing project policy never allows child goals to exceed it).
+pub fn effective_goal_guardrails(
+    goal_override: Option<GoalGuardrails>,
+    project_ceiling: GoalGuardrails,
+) -> GoalGuardrails {
+    match goal_override {
+        Some(custom) => GoalGuardrails::new(
+            custom
+                .max_active_secs()
+                .min(project_ceiling.max_active_secs()),
+            custom.max_attempts().min(project_ceiling.max_attempts()),
+            custom
+                .max_review_rounds()
+                .min(project_ceiling.max_review_rounds()),
+        )
+        .unwrap_or(project_ceiling),
+        None => project_ceiling,
+    }
+}
+
 /// Extracted available decision options from a [`DecisionCard`] and its `inbox_metadata`.
 pub fn extract_card_options(card: &DecisionCard, inbox_metadata: &Value) -> Vec<String> {
     if let DecisionCardKind::ClarificationQuestion { options, .. } = card.kind()
@@ -626,17 +761,18 @@ pub fn extract_card_options(card: &DecisionCard, inbox_metadata: &Value) -> Vec<
 }
 
 /// Applies `input` to a locked pending [`DecisionCard`], validating options/notes and returning
-/// `(updated_card, updated_inbox_metadata, answer_text_for_linked_questions, should_unblock_ticket)`.
+/// a [`DecisionCardResolutionPlan`] describing either a non-terminal follow-up (`ask_question`) or
+/// a terminal resolution with optional execution-hold reconciliation.
 pub fn resolve_locked_decision_card(
     card: &DecisionCard,
     inbox_metadata: &Value,
     input: &ResolveDecisionCardInput,
-) -> Result<(DecisionCard, Value, String, bool), OwnerError> {
+    now: DateTime<Utc>,
+) -> Result<DecisionCardResolutionPlan, OwnerError> {
     if !card.is_pending() {
         return Err(OwnerError::Conflict("decision card is already resolved"));
     }
 
-    let mut next_card = card.clone();
     let available_options = extract_card_options(card, inbox_metadata);
     let note_trimmed = input
         .note
@@ -645,7 +781,47 @@ pub fn resolve_locked_decision_card(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let (answer_text, chosen_option, should_unblock) = match input.action {
+    // `ask_question` is strictly non-terminal: it appends the owner's follow-up question to
+    // `inbox_metadata` while keeping the card pending (preserving linked holds and blocked state).
+    if input.action == InboxResolutionAction::AskQuestion {
+        if input.terminal_outcome.is_some() {
+            return Err(OwnerError::BadRequest(
+                "terminal_outcome cannot be specified when asking a follow-up question",
+            ));
+        }
+        let Some(note) = note_trimmed else {
+            return Err(OwnerError::BadRequest(
+                "note is required when asking a follow-up question",
+            ));
+        };
+        let mut next_meta = inbox_metadata.as_object().cloned().unwrap_or_default();
+        let mut follow_ups = next_meta
+            .get("follow_up_questions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        follow_ups.push(json!({
+            "asked_by": input.operator_id,
+            "question": note,
+            "asked_at": now.to_rfc3339(),
+        }));
+        if follow_ups.len() > 50 {
+            let drain_count = follow_ups.len() - 50;
+            follow_ups.drain(0..drain_count);
+        }
+        next_meta.insert("follow_up_questions".to_string(), Value::Array(follow_ups));
+        next_meta.insert("last_action".to_string(), json!(input.action));
+        next_meta.insert("last_note".to_string(), json!(note));
+        return Ok(DecisionCardResolutionPlan::FollowUpPending {
+            card: card.clone(),
+            inbox_metadata: Value::Object(next_meta),
+        });
+    }
+
+    let mut next_card = card.clone();
+    let mut hold_reconciliation: Option<HoldReconciliationTarget> = None;
+
+    let (answer_text, chosen_option) = match input.action {
         InboxResolutionAction::Accept => {
             let note = note_trimmed.clone();
             match card.kind() {
@@ -657,7 +833,7 @@ pub fn resolve_locked_decision_card(
                     next_card
                         .answer_clarification(answer.clone(), &input.operator_id)
                         .map_err(map_decision_err)?;
-                    (answer, options.first().cloned(), true)
+                    (answer, options.first().cloned())
                 }
                 DecisionCardKind::PlanActionApproval { .. } => {
                     next_card
@@ -666,7 +842,6 @@ pub fn resolve_locked_decision_card(
                     (
                         note.unwrap_or_else(|| "Approved by owner".to_string()),
                         None,
-                        true,
                     )
                 }
                 DecisionCardKind::InfraExactPlanApproval { plan_sha256, .. } => {
@@ -680,38 +855,61 @@ pub fn resolve_locked_decision_card(
                     (
                         note.unwrap_or_else(|| "Exact infrastructure plan approved".to_string()),
                         None,
-                        true,
                     )
                 }
                 DecisionCardKind::EscalationHoldResolution {
+                    execution_id,
                     is_unknown_outcome_hold,
                     ..
                 } => {
-                    let resolution_note = note.unwrap_or_else(|| {
-                        if *is_unknown_outcome_hold {
-                            "Reconciled hold as completed".to_string()
-                        } else {
-                            "Escalation accepted by owner".to_string()
-                        }
-                    });
                     if *is_unknown_outcome_hold {
+                        let Some(terminal_outcome) = input.terminal_outcome else {
+                            return Err(OwnerError::BadRequest(
+                                "terminal_outcome is required to reconcile an unknown-outcome hold",
+                            ));
+                        };
+                        let resolution_note = note.unwrap_or_else(|| {
+                            format!(
+                                "Owner manually reconciled unknown-outcome hold as {}",
+                                terminal_outcome_str(terminal_outcome)
+                            )
+                        });
                         next_card
                             .reconcile_unknown_hold(
-                                input.terminal_outcome.unwrap_or(TerminalOutcome::Completed),
+                                terminal_outcome,
                                 resolution_note.clone(),
                                 &input.operator_id,
                             )
                             .map_err(map_decision_err)?;
+                        hold_reconciliation = Some(HoldReconciliationTarget {
+                            execution_id: execution_id.clone(),
+                            terminal_outcome,
+                            note: resolution_note.clone(),
+                        });
+                        (resolution_note, None)
                     } else {
+                        let resolution_note =
+                            note.unwrap_or_else(|| "Escalation accepted by owner".to_string());
                         next_card
                             .resolve_escalation(resolution_note.clone(), &input.operator_id)
                             .map_err(map_decision_err)?;
+                        (resolution_note, None)
                     }
-                    (resolution_note, None, true)
                 }
             }
         }
         InboxResolutionAction::ChooseAlternative => {
+            if matches!(
+                card.kind(),
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold: true,
+                    ..
+                }
+            ) {
+                return Err(OwnerError::BadRequest(
+                    "unknown-outcome holds must be reconciled via accept with an explicit terminal_outcome, or use ask_question for a non-terminal follow-up",
+                ));
+            }
             let Some(raw_option) = input
                 .selected_option
                 .as_deref()
@@ -745,9 +943,15 @@ pub fn resolve_locked_decision_card(
                         .map_err(map_decision_err)?;
                 }
                 DecisionCardKind::PlanActionApproval { .. } => {
-                    next_card
-                        .approve_plan_action(Some(summary.clone()), &input.operator_id)
-                        .map_err(map_decision_err)?;
+                    if option_is_rejection(inbox_metadata, &matched) {
+                        next_card
+                            .reject(summary.clone(), &input.operator_id)
+                            .map_err(map_decision_err)?;
+                    } else {
+                        next_card
+                            .approve_plan_action(Some(summary.clone()), &input.operator_id)
+                            .map_err(map_decision_err)?;
+                    }
                 }
                 DecisionCardKind::InfraExactPlanApproval { .. } => {
                     next_card
@@ -757,17 +961,10 @@ pub fn resolve_locked_decision_card(
                         )
                         .map_err(map_decision_err)?;
                 }
-                DecisionCardKind::EscalationHoldResolution {
-                    is_unknown_outcome_hold,
-                    ..
-                } => {
-                    if *is_unknown_outcome_hold {
+                DecisionCardKind::EscalationHoldResolution { .. } => {
+                    if option_is_rejection(inbox_metadata, &matched) {
                         next_card
-                            .reconcile_unknown_hold(
-                                input.terminal_outcome.unwrap_or(TerminalOutcome::Cancelled),
-                                summary.clone(),
-                                &input.operator_id,
-                            )
+                            .reject(summary.clone(), &input.operator_id)
                             .map_err(map_decision_err)?;
                     } else {
                         next_card
@@ -776,9 +973,25 @@ pub fn resolve_locked_decision_card(
                     }
                 }
             }
-            (summary, Some(matched), true)
+            (summary, Some(matched))
         }
         InboxResolutionAction::RequestChanges => {
+            if matches!(
+                card.kind(),
+                DecisionCardKind::EscalationHoldResolution {
+                    is_unknown_outcome_hold: true,
+                    ..
+                }
+            ) {
+                return Err(OwnerError::BadRequest(
+                    "unknown-outcome holds must be reconciled via accept with an explicit terminal_outcome, or use ask_question for a non-terminal follow-up",
+                ));
+            }
+            if input.terminal_outcome.is_some() {
+                return Err(OwnerError::BadRequest(
+                    "terminal_outcome cannot be specified when requesting changes",
+                ));
+            }
             let Some(note) = note_trimmed.clone() else {
                 return Err(OwnerError::BadRequest(
                     "note is required when requesting changes",
@@ -792,73 +1005,31 @@ pub fn resolve_locked_decision_card(
                         .map_err(map_decision_err)?;
                 }
                 DecisionCardKind::PlanActionApproval { .. }
-                | DecisionCardKind::InfraExactPlanApproval { .. } => {
+                | DecisionCardKind::InfraExactPlanApproval { .. }
+                | DecisionCardKind::EscalationHoldResolution { .. } => {
                     next_card
                         .reject(formatted.clone(), &input.operator_id)
                         .map_err(map_decision_err)?;
                 }
-                DecisionCardKind::EscalationHoldResolution {
-                    is_unknown_outcome_hold,
-                    ..
-                } => {
-                    if *is_unknown_outcome_hold {
-                        next_card
-                            .reconcile_unknown_hold(
-                                input.terminal_outcome.unwrap_or(TerminalOutcome::Failed),
-                                formatted.clone(),
-                                &input.operator_id,
-                            )
-                            .map_err(map_decision_err)?;
-                    } else {
-                        next_card
-                            .reject(formatted.clone(), &input.operator_id)
-                            .map_err(map_decision_err)?;
-                    }
-                }
             }
-            (formatted, None, false)
+            (formatted, None)
         }
-        InboxResolutionAction::AskQuestion => {
-            let Some(note) = note_trimmed.clone() else {
-                return Err(OwnerError::BadRequest(
-                    "note is required when asking a follow-up question",
-                ));
-            };
-            let formatted = format!("Follow-up question: {note}");
-            match card.kind() {
-                DecisionCardKind::ClarificationQuestion { .. } => {
-                    next_card
-                        .answer_clarification(formatted.clone(), &input.operator_id)
-                        .map_err(map_decision_err)?;
-                }
-                DecisionCardKind::PlanActionApproval { .. }
-                | DecisionCardKind::InfraExactPlanApproval { .. } => {
-                    next_card
-                        .reject(formatted.clone(), &input.operator_id)
-                        .map_err(map_decision_err)?;
-                }
-                DecisionCardKind::EscalationHoldResolution {
-                    is_unknown_outcome_hold,
-                    ..
-                } => {
-                    if *is_unknown_outcome_hold {
-                        next_card
-                            .reconcile_unknown_hold(
-                                input.terminal_outcome.unwrap_or(TerminalOutcome::Cancelled),
-                                formatted.clone(),
-                                &input.operator_id,
-                            )
-                            .map_err(map_decision_err)?;
-                    } else {
-                        next_card
-                            .resolve_escalation(formatted.clone(), &input.operator_id)
-                            .map_err(map_decision_err)?;
-                    }
-                }
-            }
-            (formatted, None, false)
-        }
+        InboxResolutionAction::AskQuestion => unreachable!("handled above"),
     };
+
+    // Derive `should_unblock` strictly from the actual resolution outcome: rejections and
+    // `RequestChanges` never unblock a linked ticket.
+    let should_unblock = input.action != InboxResolutionAction::RequestChanges
+        && matches!(
+            next_card.resolution().map(|r| &r.resolution),
+            Some(
+                DecisionResolution::Answered { .. }
+                    | DecisionResolution::Approved { .. }
+                    | DecisionResolution::ExactPlanApproved { .. }
+                    | DecisionResolution::HoldReconciled { .. }
+                    | DecisionResolution::EscalationResolved { .. }
+            )
+        );
 
     let mut next_meta = inbox_metadata.as_object().cloned().unwrap_or_default();
     next_meta.insert("resolution_action".to_string(), json!(input.action));
@@ -869,12 +1040,38 @@ pub fn resolve_locked_decision_card(
         next_meta.insert("resolution_note".to_string(), json!(note));
     }
 
-    Ok((
-        next_card,
-        Value::Object(next_meta),
+    Ok(DecisionCardResolutionPlan::Resolved {
+        card: next_card,
+        inbox_metadata: Value::Object(next_meta),
         answer_text,
         should_unblock,
-    ))
+        hold_reconciliation,
+    })
+}
+
+pub(crate) const fn terminal_outcome_str(outcome: TerminalOutcome) -> &'static str {
+    match outcome {
+        TerminalOutcome::Completed => "completed",
+        TerminalOutcome::Failed => "failed",
+        TerminalOutcome::Cancelled => "cancelled",
+    }
+}
+
+fn option_is_rejection(inbox_metadata: &Value, option: &str) -> bool {
+    if let Some(outcome) = inbox_metadata
+        .get("option_outcomes")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(option))
+        .and_then(Value::as_str)
+    {
+        return outcome.eq_ignore_ascii_case("reject") || outcome.eq_ignore_ascii_case("defer");
+    }
+    let lower = option.trim().to_ascii_lowercase();
+    lower.starts_with("reject")
+        || lower.starts_with("defer")
+        || lower.starts_with("decline")
+        || lower.starts_with("deny")
+        || lower.starts_with("cancel")
 }
 
 fn map_decision_err(err: DecisionError) -> OwnerError {

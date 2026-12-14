@@ -2,6 +2,8 @@
 -- 1. Optional agent runtime model/profile metadata (`agents.model`, `agents.profile`).
 -- 2. Generic per-repo auto-merge opt-in list on project policies (`project_policies.auto_merge_repositories`).
 -- 3. Structured Decision Inbox metadata (`decision_cards.inbox_metadata`) for rich human-action cards.
+-- 4. Optional narrowed per-goal guardrail ceilings (`goals.max_active_secs`, `goals.max_attempts`,
+--    `goals.max_review_rounds`, either all NULL or all positive).
 -- All statements are unqualified so isolated test schemas and custom search_path work cleanly.
 
 ALTER TABLE agents
@@ -14,3 +16,12 @@ ALTER TABLE project_policies
 ALTER TABLE decision_cards
     ADD COLUMN inbox_metadata JSONB NOT NULL DEFAULT '{}'::jsonb
         CHECK (jsonb_typeof(inbox_metadata) = 'object');
+
+ALTER TABLE goals
+    ADD COLUMN max_active_secs BIGINT CHECK (max_active_secs IS NULL OR max_active_secs > 0),
+    ADD COLUMN max_attempts INTEGER CHECK (max_attempts IS NULL OR max_attempts > 0),
+    ADD COLUMN max_review_rounds INTEGER CHECK (max_review_rounds IS NULL OR max_review_rounds > 0),
+    ADD CONSTRAINT goals_guardrails_all_or_none CHECK (
+        (max_active_secs IS NULL) = (max_attempts IS NULL)
+        AND (max_active_secs IS NULL) = (max_review_rounds IS NULL)
+    );

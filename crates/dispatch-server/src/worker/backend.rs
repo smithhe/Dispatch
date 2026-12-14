@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, DecisionCard, ExecutionId, ExecutionRecord, GitCommitSha, GoalId, GoalScope,
-    GoalUsage, OrgId, OrgRoster, ProjectId, ProjectPolicy, PullRequestRef, ReviewGate,
-    SubtaskScope, TicketId,
+    Agent, AgentId, DecisionCard, ExecutionId, ExecutionRecord, GitCommitSha, GoalGuardrails,
+    GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, ProjectId, ProjectPolicy, PullRequestRef,
+    ReviewGate, SubtaskScope, TicketId,
 };
 
 use crate::db::{
@@ -65,6 +65,14 @@ pub trait WorkerBackend: Send + Sync {
         org_id: &OrgId,
         goal_id: &GoalId,
     ) -> Result<Option<GoalRecord>, WorkerError>;
+
+    async fn get_goal_guardrails(
+        &self,
+        _org_id: &OrgId,
+        _goal_id: &GoalId,
+    ) -> Result<Option<GoalGuardrails>, WorkerError> {
+        Ok(None)
+    }
 
     async fn get_project_policy(
         &self,
