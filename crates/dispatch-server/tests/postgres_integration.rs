@@ -4574,7 +4574,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
                     summary: "Guarded plan".into(),
                     action: ActionType::OpenPullRequest,
                     target_environment: None,
-                    repository: None,
+                    repository: Some(RepoIdentifier::parse("acme/pg-dispatch").unwrap()),
                 },
             )
             .unwrap()
