@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
@@ -7,6 +7,7 @@ import { formatGuardrailDuration } from "../lib/meta";
 import {
   BOARD_COLUMNS,
   type LinearStageMappingEntry,
+  type OwnerSettingsResponse,
   type TeamLinearMappingsItem,
   type TicketStage,
 } from "../types";
@@ -41,22 +42,32 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   const [draft, setDraft] = useState<StageDraftMap>(() =>
     buildDraftFromTeam(team),
   );
-  const [isDirty, setIsDirty] = useState(false);
+  const isDirtyRef = useRef(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isDirty) {
+    if (!isDirtyRef.current) {
       setDraft(buildDraftFromTeam(team));
     }
-  }, [team, isDirty]);
+  }, [team]);
 
   const updateMutation = useMutation({
     mutationFn: (mappings: LinearStageMappingEntry[]) =>
       api.updateLinearMappings(team.team_id, { mappings }),
     onSuccess: (updated) => {
-      setIsDirty(false);
+      isDirtyRef.current = false;
       setDraft(buildDraftFromTeam(updated));
+      queryClient.setQueryData<OwnerSettingsResponse>(["settings"], (prev) =>
+        prev
+          ? {
+              ...prev,
+              linear_team_mappings: prev.linear_team_mappings.map((t) =>
+                t.team_id === updated.team_id ? updated : t,
+              ),
+            }
+          : prev,
+      );
       setSaveError(null);
       setSaveSuccess(`Saved Linear status mappings for ${team.team_name}.`);
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
@@ -145,7 +156,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               placeholder="state-uuid"
               value={draft[col.id].linear_state_id}
               onChange={(e) => {
-                setIsDirty(true);
+                isDirtyRef.current = true;
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: { ...prev[col.id], linear_state_id: e.target.value },
@@ -158,7 +169,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               placeholder={col.label}
               value={draft[col.id].linear_state_name}
               onChange={(e) => {
-                setIsDirty(true);
+                isDirtyRef.current = true;
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: {
@@ -174,7 +185,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               placeholder="started / unstarted / completed"
               value={draft[col.id].linear_state_type}
               onChange={(e) => {
-                setIsDirty(true);
+                isDirtyRef.current = true;
                 setDraft((prev) => ({
                   ...prev,
                   [col.id]: {

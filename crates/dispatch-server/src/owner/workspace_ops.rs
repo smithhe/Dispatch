@@ -195,45 +195,49 @@ impl OwnerService {
                 .backend
                 .list_active_execution_runs_for_org(&org_id)
                 .await?;
-            let run = runs
-                .iter()
-                .find(|r| r.record.execution_id() == exec_id)
-                .ok_or(OwnerError::Conflict(
-                    "linked unknown-outcome hold execution is no longer active",
-                ))?;
-            let agents = self.backend.list_agents_for_org(&org_id).await?;
-            let runtime = agents
-                .iter()
-                .find(|a| a.id() == run.record.agent_id())
-                .map(|a| a.runtime())
-                .ok_or(OwnerError::Conflict(
-                    "agent for linked unknown-outcome hold execution was not found",
-                ))?;
-            let resolution_note = req
-                .note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    format!(
-                        "Owner manually reconciled unknown-outcome hold as {}",
-                        super::backend::terminal_outcome_str(terminal_outcome)
+            // Only invoke the supervisor when the execution is still active in `UnknownHold`.
+            // If it is already terminal (e.g., after a prior partial retry or background
+            // auto-reconciliation) or in another state, fall through to
+            // `resolve_decision_card_atomic` so it can atomically verify the stored outcome
+            // against `terminal_outcome` (making retries idempotent) or return 409 on mismatch.
+            if let Some(run) = runs.iter().find(|r| {
+                r.record.execution_id() == exec_id
+                    && r.record.outcome() == dispatch_core::ExecutionOutcome::UnknownHold
+            }) {
+                let agents = self.backend.list_agents_for_org(&org_id).await?;
+                let runtime = agents
+                    .iter()
+                    .find(|a| a.id() == run.record.agent_id())
+                    .map(|a| a.runtime())
+                    .ok_or(OwnerError::Conflict(
+                        "agent for linked unknown-outcome hold execution was not found",
+                    ))?;
+                let resolution_note = req
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Owner manually reconciled unknown-outcome hold as {}",
+                            super::backend::terminal_outcome_str(terminal_outcome)
+                        )
+                    });
+                supervisor
+                    .reconcile_unknown_hold_manually(
+                        exec_id,
+                        runtime,
+                        terminal_outcome,
+                        resolution_note,
                     )
-                });
-            supervisor
-                .reconcile_unknown_hold_manually(
-                    exec_id,
-                    runtime,
-                    terminal_outcome,
-                    resolution_note,
-                )
-                .await
-                .map_err(|_| {
-                    OwnerError::Conflict(
-                        "failed to reconcile unknown-outcome hold execution; decision card remains pending",
-                    )
-                })?;
+                    .await
+                    .map_err(|_| {
+                        OwnerError::Conflict(
+                            "failed to reconcile unknown-outcome hold execution; decision card remains pending",
+                        )
+                    })?;
+            }
         }
 
         let operator_id = derive_operator_id(owner);

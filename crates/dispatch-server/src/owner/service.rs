@@ -69,6 +69,18 @@ impl OwnerService {
         self
     }
 
+    /// Replaces the backing [`OwnerBackend`] while preserving server config and any attached
+    /// [`ExecutionSupervisor`].
+    pub(crate) fn with_backend(mut self, backend: Arc<dyn OwnerBackend>) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Returns any attached [`ExecutionSupervisor`].
+    pub fn execution_supervisor(&self) -> Option<&Arc<ExecutionSupervisor>> {
+        self.supervisor.as_ref()
+    }
+
     pub fn backend(&self) -> &Arc<dyn OwnerBackend> {
         &self.backend
     }

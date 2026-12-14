@@ -2526,3 +2526,300 @@ async fn council_round_1_hardening_regression_checks() {
         Err(WorkspaceAiHarnessError::Saturated)
     ));
 }
+
+#[tokio::test]
+async fn council_round_2_hardening_regression_checks() {
+    use dispatch_core::{BlockerState, Sha256Digest};
+    use dispatch_server::runtime::{
+        ExecutionSupervisor, InMemoryExecutionRuntimeStore, RuntimeRegistry, SupervisorConfig,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // 1. Order-independent auto-unblock: rejecting card A on a blocked ticket prevents a later
+    //    `accept` on sibling card B from auto-unblocking the ticket; manually moving out of
+    //    `blocked` resets the rejection hold for future block cycles.
+    let reject_tkt = TicketId::new("tkt_reject_hold").unwrap();
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: reject_tkt.clone(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: h.goal_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.agent_codex.clone()),
+            linear_issue_id: None,
+            title: "Blocked ticket with two cards".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_blocked_with_kind(
+                BlockerState {
+                    reason: "Pending approval and clarification".into(),
+                    owner: "owner".into(),
+                    next_action: "Resolve both cards".into(),
+                    prior_stage: TicketStage::Ready,
+                },
+                TicketKind::Code,
+            )
+            .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    let card_approve = DecisionCardId::new("card_r2_infra").unwrap();
+    let card_clarify = DecisionCardId::new("card_r2_clarify").unwrap();
+    h.backend
+        .seed_decision_card(
+            DecisionCard::new(
+                card_approve.clone(),
+                h.org_a.clone(),
+                h.project_a.clone(),
+                "Infra plan approval",
+                DecisionCardKind::InfraExactPlanApproval {
+                    summary: "Apply prod change".into(),
+                    target_environment: TargetEnvironment::new("prod", EnvironmentTier::Production)
+                        .unwrap(),
+                    plan_sha256: Sha256Digest::parse(
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    )
+                    .unwrap(),
+                    artifact_ref: None,
+                },
+            )
+            .unwrap()
+            .with_context(Some(h.goal_a.clone()), Some(reject_tkt.clone()), None)
+            .unwrap(),
+        )
+        .await;
+    h.backend
+        .seed_decision_card(
+            DecisionCard::new(
+                card_clarify.clone(),
+                h.org_a.clone(),
+                h.project_a.clone(),
+                "Clarify rollout window",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Can we deploy tonight?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                },
+            )
+            .unwrap()
+            .with_context(Some(h.goal_a.clone()), Some(reject_tkt.clone()), None)
+            .unwrap(),
+        )
+        .await;
+
+    // Reject the approval card first via request_changes -> ticket stays blocked.
+    let (status, rej) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_approve}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "request_changes", "note": "Do not touch prod" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rej["ticket_unblocked"], false);
+
+    // Accepting the sibling clarification card must NOT auto-unblock the ticket!
+    let (status, acc) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_clarify}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept", "note": "Answered" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(acc["ticket_unblocked"], false);
+
+    let (status, tkt_state) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/tickets/{reject_tkt}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tkt_state["ticket"]["stage"], "blocked");
+
+    // Manually moving the ticket out of `blocked` clears the rejection hold for the next cycle.
+    let (status, unblocked) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{reject_tkt}/stage?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "target_stage": "ready" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unblocked["stage"], "ready");
+
+    // Re-block in a fresh cycle and accept a new card -> auto-unblocks cleanly.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{reject_tkt}/stage?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "target_stage": "blocked",
+            "blocker": {
+                "reason": "Second cycle question",
+                "owner": "owner",
+                "next_action": "Answer"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let card_cycle2 = DecisionCardId::new("card_r2_cycle2").unwrap();
+    h.backend
+        .seed_decision_card(
+            DecisionCard::new(
+                card_cycle2.clone(),
+                h.org_a.clone(),
+                h.project_a.clone(),
+                "Second cycle clarification",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Proceed with staging?".into(),
+                    options: vec!["Proceed".into()],
+                },
+            )
+            .unwrap()
+            .with_context(Some(h.goal_a.clone()), Some(reject_tkt.clone()), None)
+            .unwrap(),
+        )
+        .await;
+    let (status, acc2) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_cycle2}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(acc2["ticket_unblocked"], true);
+
+    // 2. AppState::with_execution_supervisor is preserved across with_owner_backend, and retrying
+    //    hold card resolution when the execution was already reconciled to a matching terminal
+    //    outcome succeeds idempotently (while a mismatched outcome returns 409 Conflict).
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).unwrap());
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    session_store
+        .create(OwnerSession::new(
+            "sess_sup_1".into(),
+            hash_native_owner_token(&h.owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-subject-1".into(),
+            None,
+            None,
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+    let supervisor = Arc::new(
+        ExecutionSupervisor::with_tokio_clock(
+            Arc::new(RuntimeRegistry::new()),
+            Arc::new(InMemoryExecutionRuntimeStore::new()),
+            SupervisorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let state = AppState::with_auth(config, auth)
+        .with_execution_supervisor(Arc::clone(&supervisor))
+        .with_owner_backend(h.backend.clone());
+    assert!(
+        state.owner.execution_supervisor().is_some(),
+        "with_owner_backend must preserve an attached ExecutionSupervisor"
+    );
+    let sup_app = build_router(state).unwrap();
+
+    // Seed an already-reconciled terminal execution (simulating prior supervisor reconciliation
+    // followed by a transient card-commit error) and a still-pending unknown-outcome hold card.
+    let retry_exec_id = ExecutionId::new("exec_r2_already_terminal").unwrap();
+    let retry_exec = ExecutionRecord::from_persisted(
+        retry_exec_id.clone(),
+        h.org_a.clone(),
+        h.goal_a.clone(),
+        h.ticket_non_code.clone(),
+        Vec::new(),
+        h.agent_cursor.clone(),
+        None,
+        ExecutionOutcome::Cancelled,
+        None,
+        Some("lost transport".into()),
+        Some("previously reconciled by supervisor".into()),
+    )
+    .unwrap();
+    h.backend
+        .seed_execution(ExecutionRunRecord {
+            record: retry_exec,
+            started_at: now,
+            updated_at: now,
+            finished_at: Some(now),
+        })
+        .await;
+    let retry_card_id = DecisionCardId::new("card_r2_hold_retry").unwrap();
+    h.backend
+        .seed_decision_card(
+            DecisionCard::new(
+                retry_card_id.clone(),
+                h.org_a.clone(),
+                h.project_a.clone(),
+                "Retryable hold card",
+                DecisionCardKind::EscalationHoldResolution {
+                    execution_id: Some(retry_exec_id),
+                    reason: "Lost heartbeat".into(),
+                    is_unknown_outcome_hold: true,
+                },
+            )
+            .unwrap()
+            .with_context(
+                Some(h.goal_a.clone()),
+                Some(h.ticket_non_code.clone()),
+                None,
+            )
+            .unwrap(),
+        )
+        .await;
+
+    // Mismatched terminal_outcome ("completed" vs stored "cancelled") -> 409 Conflict, stays pending.
+    let (status, _) = send_json(
+        &sup_app,
+        Method::POST,
+        &format!("/api/v1/inbox/{retry_card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept", "terminal_outcome": "completed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Matching terminal_outcome ("cancelled") succeeds idempotently even with supervisor attached!
+    let (status, retried) = send_json(
+        &sup_app,
+        Method::POST,
+        &format!("/api/v1/inbox/{retry_card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept", "terminal_outcome": "cancelled" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retried["card"]["status"], "resolved");
+}

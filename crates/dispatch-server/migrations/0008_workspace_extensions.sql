@@ -4,6 +4,8 @@
 -- 3. Structured Decision Inbox metadata (`decision_cards.inbox_metadata`) for rich human-action cards.
 -- 4. Optional narrowed per-goal guardrail ceilings (`goals.max_active_secs`, `goals.max_attempts`,
 --    `goals.max_review_rounds`, either all NULL or all positive).
+-- 5. Per-block-cycle rejection hold flag on tickets (`tickets.decision_rejection_hold`) so
+--    resolving a sibling decision card cannot auto-unblock a ticket whose prior card was rejected.
 -- All statements are unqualified so isolated test schemas and custom search_path work cleanly.
 
 ALTER TABLE agents
@@ -25,3 +27,6 @@ ALTER TABLE goals
         (max_active_secs IS NULL) = (max_attempts IS NULL)
         AND (max_active_secs IS NULL) = (max_review_rounds IS NULL)
     );
+
+ALTER TABLE tickets
+    ADD COLUMN decision_rejection_hold BOOLEAN NOT NULL DEFAULT FALSE;

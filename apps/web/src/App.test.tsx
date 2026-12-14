@@ -2167,5 +2167,60 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       ),
     ).toBeInTheDocument();
     goalsRender.unmount();
+
+    // 4. ProjectsView & SettingsView preserve saved edits without snapping back to stale props
+    //    even if the post-save background refetch fails.
+    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projRender = render(<App apiClient={client} history={projHistory} />);
+    const autoMergeToggle = await screen.findByLabelText(
+      "Auto-merge opt-in for acme/dispatch",
+    );
+    expect(autoMergeToggle).not.toBeChecked();
+    await user.click(autoMergeToggle);
+    expect(autoMergeToggle).toBeChecked();
+    // Make the post-save listProjects refetch fail to prove local state + cache stay updated.
+    vi.mocked(client.listProjects).mockRejectedValueOnce(
+      new Error("transient refetch failure"),
+    );
+    await user.click(screen.getByRole("button", { name: "Save Policy" }));
+    expect(
+      await screen.findByText("Project policy saved."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
+    ).toBeChecked();
+    projRender.unmount();
+
+    const settingsHistory = createMemoryHistory({
+      initialEntries: ["/settings"],
+    });
+    const settingsRender = render(
+      <App apiClient={client} history={settingsHistory} />,
+    );
+    const stateIdInput = await screen.findByLabelText(
+      "CORE Ready Linear state ID",
+    );
+    await user.type(stateIdInput, "st_ready_2");
+    await user.type(
+      screen.getByLabelText("CORE Ready Linear state name"),
+      "Ready",
+    );
+    await user.type(
+      screen.getByLabelText("CORE Ready Linear state type"),
+      "unstarted",
+    );
+    vi.mocked(client.getSettings).mockRejectedValueOnce(
+      new Error("transient settings refetch failure"),
+    );
+    await user.click(screen.getByRole("button", { name: "Save Mappings" }));
+    expect(
+      await screen.findByText(
+        "Saved Linear status mappings for Core Platform.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("CORE Ready Linear state ID"),
+    ).toHaveValue("st_ready_2");
+    settingsRender.unmount();
   });
 });

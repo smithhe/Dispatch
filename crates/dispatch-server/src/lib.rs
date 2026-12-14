@@ -218,9 +218,21 @@ impl AppState {
         self
     }
 
-    /// Replaces the owner workspace persistence backend.
+    /// Replaces the owner workspace persistence backend while preserving any attached
+    /// [`crate::runtime::ExecutionSupervisor`].
     pub fn with_owner_backend(mut self, backend: Arc<dyn OwnerBackend>) -> Self {
-        self.owner = OwnerService::new(backend, Arc::clone(&self.config));
+        self.owner = self.owner.with_backend(backend);
+        self
+    }
+
+    /// Attaches an [`crate::runtime::ExecutionSupervisor`] to the owner workspace service so
+    /// unknown-outcome hold reconciliations also release live in-memory supervisor locks and
+    /// adapter slots.
+    pub fn with_execution_supervisor(
+        mut self,
+        supervisor: Arc<crate::runtime::ExecutionSupervisor>,
+    ) -> Self {
+        self.owner = self.owner.with_execution_supervisor(supervisor);
         self
     }
 

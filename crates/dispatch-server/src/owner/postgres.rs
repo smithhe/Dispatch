@@ -333,6 +333,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 blocker_owner = $8,
                 blocker_next_action = $9,
                 blocker_prior_stage = $10,
+                decision_rejection_hold = CASE WHEN $6 = 'blocked' THEN decision_rejection_hold ELSE FALSE END,
                 updated_at = NOW()
             WHERE org_id = $1 AND id = $2
             "#,
@@ -996,7 +997,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                     id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
                     linear_issue_id, title, description, kind, stage,
                     blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
-                    created_at, updated_at
+                    decision_rejection_hold, created_at, updated_at
                 FROM tickets
                 WHERE org_id = $1 AND id = $2
                 FOR UPDATE
@@ -1010,6 +1011,9 @@ impl OwnerBackend for PostgresOwnerBackend {
 
             if let Some(ticket_row) = ticket_row {
                 let mut ticket = map_ticket_row(&ticket_row).map_err(map_db_err)?;
+                let decision_rejection_hold: bool = ticket_row
+                    .try_get("decision_rejection_hold")
+                    .map_err(|e| map_db_err(e.into()))?;
                 let remaining_pending = sqlx::query(
                     r#"
                     SELECT 1
@@ -1043,6 +1047,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 if should_unblock
                     && !remaining_pending
                     && !remaining_pending_cards
+                    && !decision_rejection_hold
                     && ticket.workflow.stage() == TicketStage::Blocked
                     && ticket.workflow.unblock().is_ok()
                 {
@@ -1057,6 +1062,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                             blocker_owner = $5,
                             blocker_next_action = $6,
                             blocker_prior_stage = $7,
+                            decision_rejection_hold = FALSE,
                             updated_at = NOW()
                         WHERE org_id = $1 AND id = $2
                         "#,
@@ -1073,15 +1079,20 @@ impl OwnerBackend for PostgresOwnerBackend {
                     .map_err(|e| map_db_err(map_write_error(e)))?;
                     ticket_unblocked = true;
                 } else {
+                    let next_rejection_hold = decision_rejection_hold
+                        || (!should_unblock && ticket.workflow.stage() == TicketStage::Blocked);
                     sqlx::query(
                         r#"
                         UPDATE tickets
-                        SET updated_at = NOW()
+                        SET
+                            decision_rejection_hold = $3,
+                            updated_at = NOW()
                         WHERE org_id = $1 AND id = $2
                         "#,
                     )
                     .bind(org_id.as_str())
                     .bind(ticket_id.as_str())
+                    .bind(next_rejection_hold)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| map_db_err(map_write_error(e)))?;

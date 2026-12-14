@@ -4530,6 +4530,94 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         "reconciled hold execution must release active ownership lock in Postgres"
     );
 
+    // Order-independent unblock in Postgres: rejecting one card on a blocked ticket latches
+    // `tickets.decision_rejection_hold` so accepting a sibling card does NOT auto-unblock.
+    let (status, blk_tkt) = send(
+        Method::POST,
+        "/api/v1/tickets".into(),
+        Some(json!({
+            "org_id": org_id.as_str(),
+            "project_id": project_id.as_str(),
+            "goal_id": goal_id.as_str(),
+            "title": "PG Multi-Card Blocked Ticket",
+            "stage": "blocked",
+            "blocker": {
+                "reason": "Awaiting two cards",
+                "owner": "owner",
+                "next_action": "Resolve both",
+                "prior_stage": "ready"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let blk_tkt_id = TicketId::new(blk_tkt["id"].as_str().unwrap()).unwrap();
+    let pg_card_a = DecisionCardId::new("card_pg_r2_a").unwrap();
+    let pg_card_b = DecisionCardId::new("card_pg_r2_b").unwrap();
+    repos
+        .decisions()
+        .create_decision_card(
+            &DecisionCard::new(
+                pg_card_a.clone(),
+                org_id.clone(),
+                project_id.clone(),
+                "PG Plan Approval",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "Guarded plan".into(),
+                    action: ActionType::OpenPullRequest,
+                    target_environment: None,
+                    repository: None,
+                },
+            )
+            .unwrap()
+            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .decisions()
+        .create_decision_card(
+            &DecisionCard::new(
+                pg_card_b.clone(),
+                org_id.clone(),
+                project_id.clone(),
+                "PG Clarification",
+                DecisionCardKind::ClarificationQuestion {
+                    question: "Confirm scope?".into(),
+                    options: vec!["Confirmed".into()],
+                },
+            )
+            .unwrap()
+            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, _) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{pg_card_a}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "request_changes", "note": "Needs revision" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, pg_sibling) = send(
+        Method::POST,
+        format!("/api/v1/inbox/{pg_card_b}/resolve?org_id={org_id}"),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_sibling["ticket_unblocked"], false);
+    let (status, pg_blk_after) = send(
+        Method::GET,
+        format!("/api/v1/tickets/{blk_tkt_id}?org_id={org_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pg_blk_after["ticket"]["stage"], "blocked");
+
     let (status, stopped_goal) = send(
         Method::POST,
         format!("/api/v1/goals/{new_goal_id}/stop?org_id={org_id}"),

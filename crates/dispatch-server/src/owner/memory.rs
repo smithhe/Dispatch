@@ -42,6 +42,7 @@ struct MemoryOwnerState {
     goal_guardrails: HashMap<(OrgId, GoalId), GoalGuardrails>,
     routines: HashMap<(OrgId, String), RoutineRecord>,
     tickets: HashMap<(OrgId, TicketId), TicketRecord>,
+    ticket_rejection_holds: HashSet<(OrgId, TicketId)>,
     executions: HashMap<(OrgId, ExecutionId), ExecutionRunRecord>,
     goal_stops: HashMap<(OrgId, GoalId), StopControl>,
     ticket_stops: HashMap<(OrgId, TicketId), StopControl>,
@@ -452,8 +453,14 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if let Some(ref assign) = mutation.assign_agent {
             ticket.assigned_agent_id = assign.clone();
         }
+        let next_stage = next_workflow.stage();
         ticket.workflow = next_workflow;
         ticket.updated_at = Utc::now();
+        if next_stage != TicketStage::Blocked {
+            guard
+                .ticket_rejection_holds
+                .remove(&(org_id.clone(), ticket_id.clone()));
+        }
         Ok(true)
     }
 
@@ -1017,16 +1024,29 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     && rec.card.ticket_id() == Some(ticket_id)
                     && rec.card.is_pending()
             });
-            if let Some(ticket) = guard.tickets.get_mut(&(org_id.clone(), ticket_id.clone())) {
+            let ticket_key = (org_id.clone(), ticket_id.clone());
+            let has_rejection_hold = guard.ticket_rejection_holds.contains(&ticket_key);
+            let mut set_rejection_hold = false;
+            let mut clear_rejection_hold = false;
+            if let Some(ticket) = guard.tickets.get_mut(&ticket_key) {
                 if should_unblock
                     && !has_other_pending_q
                     && !has_other_pending_cards
+                    && !has_rejection_hold
                     && ticket.workflow.stage() == TicketStage::Blocked
                     && ticket.workflow.unblock().is_ok()
                 {
                     ticket_unblocked = true;
+                    clear_rejection_hold = true;
+                } else if !should_unblock && ticket.workflow.stage() == TicketStage::Blocked {
+                    set_rejection_hold = true;
                 }
                 ticket.updated_at = now;
+            }
+            if clear_rejection_hold {
+                guard.ticket_rejection_holds.remove(&ticket_key);
+            } else if set_rejection_hold {
+                guard.ticket_rejection_holds.insert(ticket_key);
             }
         }
 

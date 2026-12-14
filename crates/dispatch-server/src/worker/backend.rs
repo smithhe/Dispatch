@@ -68,11 +68,9 @@ pub trait WorkerBackend: Send + Sync {
 
     async fn get_goal_guardrails(
         &self,
-        _org_id: &OrgId,
-        _goal_id: &GoalId,
-    ) -> Result<Option<GoalGuardrails>, WorkerError> {
-        Ok(None)
-    }
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<Option<GoalGuardrails>, WorkerError>;
 
     async fn get_project_policy(
         &self,

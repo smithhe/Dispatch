@@ -1755,4 +1755,60 @@ async fn council_round_2_hardening_regression_checks() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "ticket_stopped");
+
+    // 5. InMemoryWorkerBackend honors persisted per-goal guardrail overrides (parity with Postgres).
+    let tight_goal_id = GoalId::new("goal_inmem_override").unwrap();
+    let tight_ticket_id = TicketId::new("tkt_inmem_override").unwrap();
+    h.backend
+        .seed_goal(GoalRecord {
+            id: tight_goal_id.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            title: "Goal with narrowed in-memory guardrails".into(),
+            description: String::new(),
+            status: GoalStatus::Active,
+            usage: GoalUsage {
+                active_secs: 1800,
+                attempts: 4,
+                review_rounds: 1,
+            },
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    h.backend
+        .seed_goal_guardrails(
+            h.org_id.clone(),
+            tight_goal_id.clone(),
+            dispatch_core::GoalGuardrails::new(3600, 3, 2).unwrap(),
+        )
+        .await;
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: tight_ticket_id.clone(),
+            org_id: h.org_id.clone(),
+            project_id: h.project_id.clone(),
+            goal_id: tight_goal_id,
+            parent_ticket_id: None,
+            assigned_agent_id: Some(h.worker_id.clone()),
+            linear_issue_id: None,
+            title: "Tight guardrail ticket".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
+                .unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let (status, ctx_body) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/worker/tasks/{tight_ticket_id}/context"),
+        Some(&h.worker_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ctx_body["goal_guardrails"]["max_attempts"], 3);
+    assert_eq!(ctx_body["directives"]["should_stop"], true);
 }
