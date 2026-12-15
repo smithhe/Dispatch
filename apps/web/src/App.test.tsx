@@ -905,7 +905,8 @@ function createMockClient() {
 }
 
 describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
-  it("renders Dashboard with Attention Required, 3-runtime Agent Pulse, Active Goals guardrails, and clean AI drawer metadata", async () => {
+  it("renders Dashboard with Attention Required, 3-runtime Agent Pulse, and clean AI drawer metadata", async () => {
+    const user = userEvent.setup();
     const { client } = createMockClient();
     const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
 
@@ -928,18 +929,29 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
 
     const pulse = screen.getByRole("region", { name: "Agent Pulse" });
-    expect(within(pulse).getByText("Codex")).toBeInTheDocument();
+    expect(
+      within(pulse).getByText("Build owner workspace API"),
+    ).toBeInTheDocument();
+    expect(within(pulse).getAllByText("Codex").length).toBeGreaterThanOrEqual(
+      1,
+    );
     expect(within(pulse).getByText("CursorCloud")).toBeInTheDocument();
     expect(within(pulse).getByText("Antigravity")).toBeInTheDocument();
 
-    const goals = screen.getByRole("region", { name: "Active Goals" });
-    expect(within(goals).getByText("Ship Kanban Workspace")).toBeInTheDocument();
-    expect(within(goals).getByText("0/2")).toBeInTheDocument();
-    expect(within(goals).getByText("1 blocked")).toBeInTheDocument();
+    // Active Goals is intentionally omitted from Dashboard (lives in /goals)
+    expect(
+      screen.queryByRole("region", { name: "Active Goals" }),
+    ).not.toBeInTheDocument();
 
-    // AI drawer renders cleanly formatted fractional guardrail minutes (90s -> 1m 30s)
-    // and resizer has aria-controls & aria-valuetext
-    const resizer = screen.getByRole("separator", { name: "Resize AI panel" });
+    // AI drawer starts closed by default; opening it renders formatted fractional
+    // guardrail minutes (90s -> 1m 30s) and resizer with aria-controls & aria-valuetext
+    expect(
+      screen.queryByRole("complementary", { name: "AI Assistant panel" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /AI/ }));
+    const resizer = await screen.findByRole("separator", {
+      name: "Resize AI panel",
+    });
     expect(resizer).toHaveAttribute("aria-controls", "ai-assistant-drawer");
     expect(resizer.getAttribute("aria-valuetext")).toMatch(/\d+ pixels/);
     expect(await screen.findByText(/1m 30s stall/)).toBeInTheDocument();
@@ -1951,7 +1963,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await user.keyboard("{Escape}");
     expect(document.activeElement).not.toBe(searchInput);
 
-    // Send a message in the live AI Assistant panel
+    // Open the live AI Assistant panel and send a message
+    await user.click(screen.getByRole("button", { name: /AI/ }));
     const aiInput = await screen.findByLabelText("Ask Workspace AI");
     await user.type(aiInput, "What is blocking this sprint?");
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -2472,6 +2485,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     const dashHistory = createMemoryHistory({ initialEntries: ["/dashboard"] });
     const dashRender = render(<App apiClient={client} history={dashHistory} />);
+    await user.click(await screen.findByRole("button", { name: /AI/ }));
     const aiInput = await screen.findByLabelText("Ask Workspace AI");
     await user.type(aiInput, "Status check");
     await user.click(screen.getByRole("button", { name: "Send" }));

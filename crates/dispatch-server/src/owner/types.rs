@@ -44,6 +44,9 @@ pub struct TicketListQuery {
     pub kind: Option<TicketKind>,
     /// Restrict results to tickets in the `blocked` stage.
     pub blocked_only: Option<bool>,
+    /// Include tickets belonging to completed or cancelled goals.
+    /// Defaults to `false` unless an explicit `goal_id` filter is provided.
+    pub include_completed: Option<bool>,
     /// Case-insensitive substring query matching ticket ID, title, description, or blocker details.
     pub q: Option<String>,
 }

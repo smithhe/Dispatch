@@ -69,6 +69,7 @@ export interface TicketListParams {
   agent_id?: string;
   kind?: components["schemas"]["TicketKind"];
   blocked_only?: boolean;
+  include_completed?: boolean;
   q?: string;
 }
 
@@ -578,6 +579,7 @@ export function createApiClient(
         agent_id: params?.agent_id,
         kind: params?.kind,
         blocked_only: params?.blocked_only ? true : undefined,
+        include_completed: params?.include_completed ? true : undefined,
         q: params?.q,
       });
       return requestJson(`/api/v1/tickets${qs}`, {

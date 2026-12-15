@@ -58,6 +58,9 @@ pub struct SavedViewFilters {
     pub blocked_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
+    pub include_completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub q: Option<String>,
 }
 

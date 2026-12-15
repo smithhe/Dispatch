@@ -8,15 +8,13 @@ import {
   formatRuntimeLabel,
   formatStageLabel,
 } from "../lib/format";
-import { formatElapsedOverLimit } from "../lib/meta";
 import type {
+  ActiveExecutionSummary,
   AttentionItem,
-  DashboardGoalSummary,
   TicketStage,
 } from "../types";
 
 const MAX_VISIBLE_ATTENTION = 5;
-const MAX_VISIBLE_GOALS = 4;
 
 interface ConsolidatedAttention {
   id: string;
@@ -209,36 +207,42 @@ function consolidateAttentionItems(
   return consolidated;
 }
 
-function goalAlertBadge(
-  goal: DashboardGoalSummary,
-): { label: string; tone: "danger" | "warning" } | null {
-  if (goal.stopped) {
-    return { label: "Stopped", tone: "danger" };
+function formatElapsedShort(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) {
+    return "";
   }
-  if (goal.guardrail_status.status === "exceeded") {
-    return { label: "Limit exceeded", tone: "danger" };
+  const diffSecs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSecs < 60) return "<1m";
+  const diffMins = Math.floor(diffSecs / 60);
+  if (diffMins < 60) return `${diffMins}m`;
+  const hours = Math.floor(diffMins / 60);
+  const mins = diffMins % 60;
+  if (hours < 24) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
   }
-  const ratios = [
-    goal.guardrails.max_active_secs > 0
-      ? goal.usage.active_secs / goal.guardrails.max_active_secs
-      : 0,
-    goal.guardrails.max_attempts > 0
-      ? goal.usage.attempts / goal.guardrails.max_attempts
-      : 0,
-    goal.guardrails.max_review_rounds > 0
-      ? goal.usage.review_rounds / goal.guardrails.max_review_rounds
-      : 0,
-  ];
-  if (Math.max(...ratios) >= 0.75) {
-    return { label: "Near limit", tone: "warning" };
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
+}
+
+function agentInitials(name: string): string {
+  const [first, second] = name.trim().split(/\s+/).filter(Boolean);
+  if (!first) return "?";
+  if (!second) return first.slice(0, 2).toUpperCase();
+  return `${first.charAt(0)}${second.charAt(0)}`.toUpperCase();
+}
+
+function classifyExecution(exec: ActiveExecutionSummary): {
+  label: string;
+  tone: "running" | "danger" | "warning";
+} {
+  if (exec.outcome === "unknown_hold") {
+    return { label: "Hold", tone: "danger" };
   }
-  if (goal.blocked_tickets > 0) {
-    return {
-      label: `${goal.blocked_tickets} blocked`,
-      tone: "warning",
-    };
+  if (exec.stop_requested || exec.outcome === "cancelling") {
+    return { label: "Stopping", tone: "warning" };
   }
-  return null;
+  return { label: "Running", tone: "running" };
 }
 
 function stageSegmentClass(stage: TicketStage): string {
@@ -330,21 +334,48 @@ export function DashboardView() {
   const stageCountMap = new Map(
     data.stage_counts.map((sc) => [sc.stage, sc.count]),
   );
-  const totalTickets = data.stage_counts.reduce(
+  const activeGoalDoneCount = data.active_goals.reduce(
+    (sum, goal) => sum + goal.done_tickets,
+    0,
+  );
+  const rawDoneCount = stageCountMap.get("done") ?? 0;
+  const scopedDoneCount = Math.min(rawDoneCount, activeGoalDoneCount);
+  const archivedDoneCount = Math.max(0, rawDoneCount - scopedDoneCount);
+  const pipelineStageCounts = data.stage_counts.map((sc) =>
+    sc.stage === "done" ? { ...sc, count: scopedDoneCount } : sc,
+  );
+  const pipelineTicketTotal = pipelineStageCounts.reduce(
     (sum, item) => sum + item.count,
     0,
   );
   const inProgressCount = stageCountMap.get("in_progress") ?? 0;
   const inReviewCount = stageCountMap.get("in_review") ?? 0;
   const inFlightCount = inProgressCount + inReviewCount;
-  const doneGoalTickets = data.active_goals.reduce(
-    (sum, g) => sum + g.done_tickets,
-    0,
+
+  const configuredRuntimes = data.agent_pulse.by_runtime.filter(
+    (rt) => rt.total > 0,
   );
-  const totalGoalTickets = data.active_goals.reduce(
-    (sum, g) => sum + g.total_tickets,
-    0,
-  );
+  const visibleRuntimes =
+    configuredRuntimes.length > 0
+      ? configuredRuntimes
+      : data.agent_pulse.by_runtime;
+
+  const holdRunCount = data.agent_pulse.active_executions.filter(
+    (exec) => exec.outcome === "unknown_hold",
+  ).length;
+  const liveRunCount = data.agent_pulse.active_executions.length - holdRunCount;
+
+  const runningSummaryParts: string[] = [];
+  if (liveRunCount > 0) {
+    runningSummaryParts.push(`${liveRunCount} running`);
+  }
+  if (holdRunCount > 0) {
+    runningSummaryParts.push(
+      `${holdRunCount} ${holdRunCount === 1 ? "hold" : "holds"}`,
+    );
+  }
+  const runningSummaryText =
+    runningSummaryParts.length > 0 ? runningSummaryParts.join(" · ") : "All idle";
 
   const hasInboxItems =
     data.attention.pending_decisions +
@@ -372,7 +403,6 @@ export function DashboardView() {
     attentionBreakdown.push(`${activeStops} stopped`);
   }
 
-  const visibleGoals = data.active_goals.slice(0, MAX_VISIBLE_GOALS);
   const extraAttentionCount = Math.max(
     0,
     consolidatedAttention.length - visibleAttention.length,
@@ -407,7 +437,7 @@ export function DashboardView() {
       {/* Calm Entrance Header */}
       <header className="dash-hero">
         <div className="dash-hero-copy">
-          <span className="dash-eyebrow">{data.org_name}</span>
+          <span className="dash-eyebrow">Overview</span>
           <h1 className="dash-hero-title">
             <span
               className={`dash-status-dot ${
@@ -428,9 +458,9 @@ export function DashboardView() {
         <div className="dash-hero-actions">
           <button
             type="button"
-            className="btn-icon-ghost"
+            className={`dash-action-icon${dashboardQuery.isFetching ? " is-spinning" : ""}`}
             aria-label="Refresh"
-            title="Refresh"
+            title="Refresh dashboard"
             onClick={() => void dashboardQuery.refetch()}
           >
             <svg
@@ -443,7 +473,7 @@ export function DashboardView() {
               <path
                 d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"
                 stroke="currentColor"
-                strokeWidth="1.5"
+                strokeWidth="1.45"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -451,18 +481,73 @@ export function DashboardView() {
           </button>
           <button
             type="button"
-            className="btn"
+            className="dash-action-btn dash-action-primary"
             onClick={() => void navigate({ to: "/board" })}
           >
-            Open Board
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect
+                x="2"
+                y="2.5"
+                width="3.2"
+                height="11"
+                rx="0.9"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              <rect
+                x="6.4"
+                y="2.5"
+                width="3.2"
+                height="7.5"
+                rx="0.9"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              <rect
+                x="10.8"
+                y="2.5"
+                width="3.2"
+                height="9.5"
+                rx="0.9"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+            </svg>
+            <span>Open Board</span>
           </button>
           {hasInboxItems ? (
             <button
               type="button"
-              className="btn btn-primary"
+              className="dash-action-btn dash-action-primary"
               onClick={() => void navigate({ to: "/inbox" })}
             >
-              Review Inbox
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M2.25 9.25V4a1.25 1.25 0 0 1 1.25-1.25h9A1.25 1.25 0 0 1 13.75 4v5.25m-11.5 0V12a1.25 1.25 0 0 0 1.25 1.25h9A1.25 1.25 0 0 0 13.75 12V9.25m-11.5 0h3.3l1 1.75h2.9l1-1.75h3.3"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>Review Inbox</span>
+              {consolidatedAttention.length > 0 ? (
+                <span className="dash-action-count">
+                  {consolidatedAttention.length}
+                </span>
+              ) : null}
             </button>
           ) : null}
         </div>
@@ -487,7 +572,7 @@ export function DashboardView() {
         </div>
       ) : null}
 
-      {/* 4-Tile Full-Width Overview Strip */}
+      {/* 3-Tile Full-Width Overview Strip */}
       <section className="dash-overview-strip" aria-label="Workspace overview">
         <button
           type="button"
@@ -539,23 +624,6 @@ export function DashboardView() {
           <div className="dash-stat-sub">
             {data.agent_pulse.online} of {data.agent_pulse.total_agents} online
             {data.agent_pulse.idle > 0 ? ` · ${data.agent_pulse.idle} idle` : ""}
-          </div>
-        </button>
-
-        <button
-          type="button"
-          className="dash-stat-tile"
-          onClick={() => void navigate({ to: "/goals" })}
-        >
-          <div className="dash-stat-top">
-            <span className="dash-stat-label">Active Goals</span>
-            <span className="dash-stat-dot tone-muted" aria-hidden="true" />
-          </div>
-          <div className="dash-stat-value">{data.active_goals.length}</div>
-          <div className="dash-stat-sub">
-            {totalGoalTickets > 0
-              ? `${doneGoalTickets}/${totalGoalTickets} tickets complete`
-              : "No tickets tracked yet"}
           </div>
         </button>
       </section>
@@ -659,7 +727,9 @@ export function DashboardView() {
               <div className="dash-surface-title-group">
                 <h2 className="dash-surface-title">Workflow Pipeline</h2>
                 <span className="dash-inline-meta">
-                  {totalTickets} {totalTickets === 1 ? "ticket" : "tickets"}
+                  {pipelineTicketTotal}{" "}
+                  {pipelineTicketTotal === 1 ? "ticket" : "tickets"} · active
+                  work
                 </span>
               </div>
               <button
@@ -673,13 +743,13 @@ export function DashboardView() {
 
             <div className="dash-stage-meter">
               <div className="dash-stage-bar" role="presentation">
-                {data.stage_counts.map((sc) =>
-                  sc.count > 0 && totalTickets > 0 ? (
+                {pipelineStageCounts.map((sc) =>
+                  sc.count > 0 && pipelineTicketTotal > 0 ? (
                     <div
                       key={sc.stage}
                       className={`dash-stage-seg ${stageSegmentClass(sc.stage)}`}
                       style={{
-                        width: `${(sc.count / totalTickets) * 100}%`,
+                        width: `${(sc.count / pipelineTicketTotal) * 100}%`,
                       }}
                       title={`${formatStageLabel(sc.stage)}: ${sc.count}`}
                     />
@@ -687,7 +757,7 @@ export function DashboardView() {
                 )}
               </div>
               <div className="dash-stage-legend-grid">
-                {data.stage_counts.map((sc) => (
+                {pipelineStageCounts.map((sc) => (
                   <button
                     key={sc.stage}
                     type="button"
@@ -696,6 +766,11 @@ export function DashboardView() {
                         ? " is-blocked"
                         : ""
                     }${sc.count === 0 ? " is-empty" : ""}`}
+                    title={
+                      sc.stage === "done" && archivedDoneCount > 0
+                        ? `${sc.count} done in active work (${archivedDoneCount} from completed goals excluded)`
+                        : undefined
+                    }
                     onClick={() =>
                       void navigate({
                         to: "/board",
@@ -718,16 +793,28 @@ export function DashboardView() {
           </section>
         </div>
 
-        {/* Right Column: Active Agents & Runs + Active Goals */}
+        {/* Right Column: Running Now */}
         <div className="dash-col">
-          <section className="dash-surface" aria-label="Agent Pulse">
+          <section
+            className="dash-surface dash-running-surface"
+            aria-label="Agent Pulse"
+          >
             <div className="dash-surface-head">
               <div className="dash-surface-title-group">
                 <h2 className="dash-surface-title">Running Now</h2>
-                <span className="dash-inline-meta">
-                  {data.agent_pulse.busy > 0
-                    ? `${data.agent_pulse.busy} active`
-                    : "All idle"}
+                <span
+                  className={`dash-live-pill${
+                    holdRunCount > 0
+                      ? " tone-danger"
+                      : liveRunCount > 0
+                        ? " tone-running"
+                        : ""
+                  }`}
+                >
+                  {liveRunCount > 0 ? (
+                    <span className="dash-live-pill-dot" aria-hidden="true" />
+                  ) : null}
+                  {runningSummaryText}
                 </span>
               </div>
               <button
@@ -739,141 +826,215 @@ export function DashboardView() {
               </button>
             </div>
 
-            <div className="dash-subsection-body">
+            <div className="dash-run-body">
               {data.agent_pulse.active_executions.length === 0 ? (
-                <div className="dash-quiet-empty">
-                  No agents are currently executing a ticket.
+                <div className="dash-run-empty">
+                  <span className="dash-run-empty-icon" aria-hidden="true">
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                    >
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r="5.5"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                      />
+                      <path
+                        d="M5.75 8.25 7.25 9.75 10.5 6.5"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </span>
+                  <div>
+                    <div className="dash-run-empty-title">
+                      All agents are idle
+                    </div>
+                    <div className="dash-run-empty-sub">
+                      {data.agent_pulse.online} of{" "}
+                      {data.agent_pulse.total_agents} online and ready to pick
+                      up queued work.
+                    </div>
+                  </div>
                 </div>
               ) : (
-                <div className="dash-compact-list">
-                  {data.agent_pulse.active_executions.map((exec) => (
-                    <button
-                      key={exec.execution_id}
-                      type="button"
-                      className="dash-activity-row"
-                      onClick={() =>
-                        void navigate({
-                          to: "/board",
-                          search: { ticket: exec.ticket_id },
-                        })
-                      }
-                    >
-                      <span className="dash-pulse-dot" aria-hidden="true" />
-                      <div className="dash-activity-copy">
-                        <div className="dash-activity-title">
-                          {exec.ticket_title}
+                <div className="dash-run-list" role="list">
+                  {data.agent_pulse.active_executions.map((exec) => {
+                    const status = classifyExecution(exec);
+                    const elapsed = formatElapsedShort(exec.started_at);
+                    return (
+                      <button
+                        key={exec.execution_id}
+                        type="button"
+                        role="listitem"
+                        className={`dash-run-card tone-${status.tone}`}
+                        onClick={() =>
+                          void navigate({
+                            to: "/board",
+                            search: { ticket: exec.ticket_id },
+                          })
+                        }
+                      >
+                        <div className="dash-run-card-top">
+                          <div className="dash-run-title-wrap">
+                            <span
+                              className={`dash-run-beacon tone-${status.tone}`}
+                              aria-hidden="true"
+                            />
+                            <span className="dash-run-title">
+                              {exec.ticket_title}
+                            </span>
+                          </div>
+                          <div className="dash-run-status-wrap">
+                            {status.tone === "running" ? (
+                              <span
+                                className="dash-run-elapsed"
+                                title={`Started ${formatRelativeTime(exec.started_at)}`}
+                              >
+                                {elapsed || formatRelativeTime(exec.started_at)}
+                              </span>
+                            ) : (
+                              <span
+                                className={`dash-tag tone-${status.tone}`}
+                                title={`Started ${formatRelativeTime(exec.started_at)}`}
+                              >
+                                {status.label}
+                                {elapsed ? ` · ${elapsed}` : ""}
+                              </span>
+                            )}
+                            <span className="dash-chevron" aria-hidden="true">
+                              ›
+                            </span>
+                          </div>
                         </div>
-                        <div className="dash-activity-meta">
-                          {exec.agent_name} · {formatRuntimeLabel(exec.runtime)}
+
+                        {exec.hold_reason ? (
+                          <div className="dash-run-hold-reason">
+                            <svg
+                              width="12"
+                              height="12"
+                              viewBox="0 0 16 16"
+                              fill="none"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M8 2.25 14 13H2L8 2.25Z"
+                                stroke="currentColor"
+                                strokeWidth="1.4"
+                                strokeLinejoin="round"
+                              />
+                              <path
+                                d="M8 6.25v3M8 11.25h.01"
+                                stroke="currentColor"
+                                strokeWidth="1.4"
+                                strokeLinecap="round"
+                              />
+                            </svg>
+                            <span>{exec.hold_reason}</span>
+                          </div>
+                        ) : null}
+
+                        <div className="dash-run-card-foot">
+                          <span className="dash-run-agent">
+                            <span
+                              className="dash-agent-monogram"
+                              aria-hidden="true"
+                            >
+                              {agentInitials(exec.agent_name)}
+                            </span>
+                            <span className="dash-run-agent-name">
+                              {exec.agent_name}
+                            </span>
+                          </span>
+                          <span className="dash-run-runtime-badge">
+                            {formatRuntimeLabel(exec.runtime)}
+                          </span>
                         </div>
-                      </div>
-                      <span className="dash-time-meta">
-                        {formatRelativeTime(exec.started_at)}
-                      </span>
-                      <span className="dash-chevron" aria-hidden="true">
-                        ›
-                      </span>
-                    </button>
-                  ))}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
 
-            <div className="dash-surface-foot dash-runtime-foot">
-              {data.agent_pulse.by_runtime.map((rt) => (
-                <span key={rt.runtime} className="dash-runtime-chip">
-                  <span
-                    className={`dash-runtime-dot${rt.busy > 0 ? " busy" : rt.online > 0 ? " online" : ""}`}
-                    aria-hidden="true"
-                  />
-                  {formatRuntimeLabel(rt.runtime)}{" "}
-                  <strong>
-                    {rt.online}/{rt.total}
-                  </strong>
-                </span>
-              ))}
-            </div>
-          </section>
-
-          <section className="dash-surface" aria-label="Active Goals">
-            <div className="dash-surface-head">
-              <div className="dash-surface-title-group">
-                <h2 className="dash-surface-title">Active Goals</h2>
-                <span className="dash-inline-meta">
-                  {data.active_goals.length} active
+            <div className="dash-fleet-section">
+              <div className="dash-fleet-head">
+                <span className="dash-fleet-label">Fleet Capacity</span>
+                <span className="dash-fleet-summary">
+                  {data.agent_pulse.online}/{data.agent_pulse.total_agents}{" "}
+                  online
+                  {data.agent_pulse.idle > 0
+                    ? ` · ${data.agent_pulse.idle} idle`
+                    : ""}
+                  {data.agent_pulse.offline > 0
+                    ? ` · ${data.agent_pulse.offline} offline`
+                    : ""}
                 </span>
               </div>
-              <button
-                type="button"
-                className="dash-text-link"
-                onClick={() => void navigate({ to: "/goals" })}
-              >
-                All goals →
-              </button>
-            </div>
-
-            {visibleGoals.length === 0 ? (
-              <div className="dash-quiet-empty">
-                No active goals in this workspace yet.
-              </div>
-            ) : (
-              <div className="dash-compact-list">
-                {visibleGoals.map((goal) => {
-                  const pct =
-                    goal.total_tickets > 0
-                      ? Math.round(
-                          (goal.done_tickets / goal.total_tickets) * 100,
-                        )
-                      : 0;
-                  const alert = goalAlertBadge(goal);
+              <div className="dash-runtime-grid">
+                {visibleRuntimes.map((rt) => {
+                  const busyPct =
+                    rt.total > 0 ? Math.round((rt.busy / rt.total) * 100) : 0;
+                  const onlinePct =
+                    rt.total > 0 ? Math.round((rt.online / rt.total) * 100) : 0;
+                  const stateNote =
+                    rt.total === 0
+                      ? "No agents"
+                      : rt.busy > 0
+                        ? `${rt.busy} busy${rt.idle > 0 ? ` · ${rt.idle} idle` : ""}`
+                        : rt.online > 0
+                          ? `${rt.online} idle`
+                          : "Offline";
                   return (
-                    <button
-                      key={goal.id}
-                      type="button"
-                      className="dash-goal-row"
-                      onClick={() =>
-                        void navigate({
-                          to: "/board",
-                          search: { goalId: goal.id },
-                        })
-                      }
-                    >
-                      <div className="dash-goal-copy">
-                        <div className="dash-goal-row-main">
-                          <span className="dash-goal-row-title">
-                            {goal.title}
-                          </span>
-                          {alert ? (
-                            <span className={`dash-tag tone-${alert.tone}`}>
-                              {alert.label}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="dash-goal-sub">
-                          {formatElapsedOverLimit(
-                            goal.usage.active_secs,
-                            goal.guardrails.max_active_secs,
-                          )}{" "}
-                          · {goal.usage.attempts}/{goal.guardrails.max_attempts}{" "}
-                          attempts
-                        </div>
-                      </div>
-                      <div className="dash-goal-row-progress">
-                        <span className="dash-muted">
-                          {goal.done_tickets}/{goal.total_tickets}
-                        </span>
-                        <span className="dash-mini-track" aria-hidden="true">
+                    <div key={rt.runtime} className="dash-runtime-card">
+                      <div className="dash-runtime-card-top">
+                        <span className="dash-runtime-card-name">
                           <span
-                            className="dash-mini-fill"
-                            style={{ width: `${pct}%` }}
+                            className={`dash-runtime-dot${
+                              rt.busy > 0
+                                ? " busy"
+                                : rt.online > 0
+                                  ? " online"
+                                  : ""
+                            }`}
+                            aria-hidden="true"
                           />
+                          <span>{formatRuntimeLabel(rt.runtime)}</span>
+                        </span>
+                        <span className="dash-runtime-ratio">
+                          {rt.online}/{rt.total}
                         </span>
                       </div>
-                    </button>
+                      <div
+                        className="dash-runtime-bar"
+                        role="presentation"
+                        aria-hidden="true"
+                      >
+                        {onlinePct > 0 ? (
+                          <span
+                            className="dash-runtime-bar-online"
+                            style={{ width: `${onlinePct}%` }}
+                          />
+                        ) : null}
+                        {busyPct > 0 ? (
+                          <span
+                            className="dash-runtime-bar-busy"
+                            style={{ width: `${busyPct}%` }}
+                          />
+                        ) : null}
+                      </div>
+                      <div className="dash-runtime-sub">{stateNote}</div>
+                    </div>
                   );
                 })}
               </div>
-            )}
+            </div>
           </section>
         </div>
       </div>

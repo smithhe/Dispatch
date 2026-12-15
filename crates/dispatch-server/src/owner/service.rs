@@ -272,8 +272,18 @@ impl OwnerService {
             .filter_map(|rt| runtime_map.remove(&rt))
             .collect();
 
-        // Stage counts across org + per-goal ticket stats.
-        let stage_counts = compute_stage_counts(&tickets);
+        // Stage counts across active/paused goals so completed or cancelled work
+        // does not bloat live pipeline metrics.
+        let active_goal_ids: HashSet<&GoalId> = goals
+            .iter()
+            .filter(|g| matches!(g.status, GoalStatus::Active | GoalStatus::Paused))
+            .map(|g| &g.id)
+            .collect();
+        let stage_counts = compute_stage_counts(
+            tickets
+                .iter()
+                .filter(|t| active_goal_ids.contains(&t.goal_id)),
+        );
 
         let mut goal_ticket_stats: HashMap<&GoalId, (u64, u64, u64, u64)> = HashMap::new();
         let mut project_ticket_counts: HashMap<&ProjectId, u64> = HashMap::new();
@@ -542,6 +552,7 @@ impl OwnerService {
         let agent_filter = parse_optional_agent_id(query.agent_id.as_deref())?;
         let text_filter = normalize_optional_search_filter(query.q.as_deref())?;
         let blocked_only = query.blocked_only.unwrap_or(false);
+        let include_completed = query.include_completed.unwrap_or(false) || goal_filter.is_some();
 
         let all_tickets = self.backend.list_tickets_for_org(&org_id).await?;
         let ctx = self.load_ticket_enrichment(&org_id, &all_tickets).await?;
@@ -549,6 +560,9 @@ impl OwnerService {
         let mut filtered: Vec<OwnerTicketSummary> = all_tickets
             .iter()
             .filter(|ticket| {
+                if !include_completed && !ctx.active_goal_ids.contains(&ticket.goal_id) {
+                    return false;
+                }
                 if let Some(ref project_id) = project_filter
                     && &ticket.project_id != project_id
                 {
@@ -1222,6 +1236,11 @@ impl OwnerService {
 
         let agent_by_id: HashMap<AgentId, Agent> =
             agents.into_iter().map(|a| (a.id().clone(), a)).collect();
+        let active_goal_ids: HashSet<GoalId> = goals
+            .iter()
+            .filter(|g| matches!(g.status, GoalStatus::Active | GoalStatus::Paused))
+            .map(|g| g.id.clone())
+            .collect();
         let goal_title_by_id: HashMap<GoalId, String> =
             goals.into_iter().map(|g| (g.id, g.title)).collect();
         let mut active_outcome_by_ticket: HashMap<TicketId, ExecutionOutcome> = HashMap::new();
@@ -1256,6 +1275,7 @@ impl OwnerService {
 
         Ok(TicketEnrichmentContext {
             agent_by_id,
+            active_goal_ids,
             goal_title_by_id,
             active_outcome_by_ticket,
             pending_question_count_by_ticket,
@@ -1270,6 +1290,7 @@ impl OwnerService {
 
 struct TicketEnrichmentContext {
     agent_by_id: HashMap<AgentId, Agent>,
+    active_goal_ids: HashSet<GoalId>,
     goal_title_by_id: HashMap<GoalId, String>,
     active_outcome_by_ticket: HashMap<TicketId, ExecutionOutcome>,
     pending_question_count_by_ticket: HashMap<TicketId, u64>,
@@ -1388,7 +1409,7 @@ fn empty_stage_counts() -> Vec<StageCount> {
         .collect()
 }
 
-fn compute_stage_counts(tickets: &[TicketRecord]) -> Vec<StageCount> {
+fn compute_stage_counts<'a>(tickets: impl IntoIterator<Item = &'a TicketRecord>) -> Vec<StageCount> {
     let mut counts: HashMap<TicketStage, u64> = HashMap::new();
     for t in tickets {
         *counts.entry(t.workflow.stage()).or_default() += 1;

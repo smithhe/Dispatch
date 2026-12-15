@@ -41,13 +41,50 @@ export function stagePillClass(stage: TicketStage): string {
   }
 }
 
+export function formatProjectLabel(projectId: string): string {
+  const cleaned = projectId.replace(/^proj[_-]/i, "").trim();
+  if (!cleaned) return projectId;
+  return cleaned
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+export function formatOutcomeLabel(outcome: string): string {
+  switch (outcome) {
+    case "running":
+      return "Running";
+    case "cancelling":
+      return "Stopping";
+    case "unknown_hold":
+      return "Hold";
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return outcome;
+  }
+}
+
+export function formatAgentInitials(name: string): string {
+  const [first, second] = name.trim().split(/\s+/).filter(Boolean);
+  if (!first) return "?";
+  if (!second) return first.slice(0, 2).toUpperCase();
+  return `${first.charAt(0)}${second.charAt(0)}`.toUpperCase();
+}
+
 export function outcomePillClass(outcome: string): string {
   switch (outcome) {
     case "running":
       return "pill pill-running";
     case "cancelling":
-    case "unknown_hold":
       return "pill pill-blocked";
+    case "unknown_hold":
+      return "pill pill-stopped";
     case "completed":
       return "pill pill-done";
     case "failed":

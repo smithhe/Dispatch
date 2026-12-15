@@ -101,6 +101,23 @@ export function GlobalSearch() {
       }}
     >
       <div className="search-input-wrap">
+        <span className="search-icon" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+            <circle
+              cx="7.25"
+              cy="7.25"
+              r="4.75"
+              stroke="currentColor"
+              strokeWidth="1.4"
+            />
+            <path
+              d="M10.8 10.8 13.75 13.75"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+          </svg>
+        </span>
         <input
           ref={inputRef}
           className="search-input"

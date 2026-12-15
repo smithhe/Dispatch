@@ -213,6 +213,7 @@ export interface BoardFilterState {
   agentId: string;
   kind: TicketKind | "";
   blockedOnly: boolean;
+  includeCompleted: boolean;
   q: string;
 }
 
@@ -223,5 +224,6 @@ export const EMPTY_BOARD_FILTERS: BoardFilterState = {
   agentId: "",
   kind: "",
   blockedOnly: false,
+  includeCompleted: false,
   q: "",
 };

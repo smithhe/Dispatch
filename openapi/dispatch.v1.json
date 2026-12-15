@@ -2681,6 +2681,9 @@
           "goal_id": {
             "$ref": "#/components/schemas/GoalId"
           },
+          "include_completed": {
+            "type": "boolean"
+          },
           "kind": {
             "$ref": "#/components/schemas/TicketKind"
           },
@@ -7226,6 +7229,15 @@
             "description": "Restrict results to tickets in the `blocked` stage.",
             "in": "query",
             "name": "blocked_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Include tickets belonging to completed or cancelled goals.\nDefaults to `false` unless an explicit `goal_id` filter is provided.",
+            "in": "query",
+            "name": "include_completed",
             "required": false,
             "schema": {
               "type": "boolean"

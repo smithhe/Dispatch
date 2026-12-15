@@ -1651,6 +1651,7 @@ export interface components {
             agent_id?: components["schemas"]["AgentId"];
             blocked_only?: boolean;
             goal_id?: components["schemas"]["GoalId"];
+            include_completed?: boolean;
             kind?: components["schemas"]["TicketKind"];
             project_id?: components["schemas"]["ProjectId"];
             q?: string;
@@ -4013,6 +4014,11 @@ export interface operations {
                 kind?: components["schemas"]["TicketKind"];
                 /** @description Restrict results to tickets in the `blocked` stage. */
                 blocked_only?: boolean;
+                /**
+                 * @description Include tickets belonging to completed or cancelled goals.
+                 *     Defaults to `false` unless an explicit `goal_id` filter is provided.
+                 */
+                include_completed?: boolean;
                 /** @description Case-insensitive substring query matching ticket ID, title, description, or blocker details. */
                 q?: string;
             };

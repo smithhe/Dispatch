@@ -70,11 +70,56 @@ export function ShellLayout() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <Link to="/board" className="brand">
-          <span className="brand-dot" aria-hidden="true" />
-          <span>Dispatch</span>
+        <Link to="/dashboard" className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none">
+              <rect
+                x="2"
+                y="2"
+                width="5"
+                height="5"
+                rx="1.25"
+                fill="currentColor"
+              />
+              <rect
+                x="9"
+                y="2"
+                width="5"
+                height="5"
+                rx="1.25"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                opacity="0.7"
+              />
+              <rect
+                x="2"
+                y="9"
+                width="5"
+                height="5"
+                rx="1.25"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                opacity="0.7"
+              />
+              <rect
+                x="9"
+                y="9"
+                width="5"
+                height="5"
+                rx="1.25"
+                fill="currentColor"
+                opacity="0.45"
+              />
+            </svg>
+          </span>
+          <span className="brand-name">Dispatch</span>
           {dashboard?.org_name ? (
-            <span className="brand-badge">{dashboard.org_name}</span>
+            <>
+              <span className="brand-sep" aria-hidden="true" />
+              <span className="brand-org" title={dashboard.org_name}>
+                {dashboard.org_name}
+              </span>
+            </>
           ) : null}
         </Link>
 
@@ -83,19 +128,33 @@ export function ShellLayout() {
         <div className="topbar-actions">
           <button
             type="button"
-            className="btn"
+            className="btn topbar-btn"
             onClick={() => setQuickAddOpen(true)}
           >
             + Quick Add
           </button>
           <button
             type="button"
-            className="btn btn-ai"
+            className={`btn topbar-btn btn-ai${aiOpen ? " is-active" : ""}`}
             aria-expanded={aiOpen}
             aria-controls="ai-assistant-drawer"
             onClick={() => setAiOpen((open) => !open)}
           >
-            {aiOpen ? "AI ▾" : "AI ▸"}
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8 2.25 9.35 6.65 13.75 8 9.35 9.35 8 13.75 6.65 9.35 2.25 8 6.65 6.65 8 2.25Z"
+                stroke="currentColor"
+                strokeWidth="1.35"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span>AI</span>
           </button>
         </div>
       </header>

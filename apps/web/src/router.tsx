@@ -76,6 +76,7 @@ const boardRoute = createRoute({
     stage: parseOptionalStage(search.stage),
     kind: parseOptionalKind(search.kind),
     blockedOnly: parseOptionalBool(search.blockedOnly),
+    includeCompleted: parseOptionalBool(search.includeCompleted),
     q:
       typeof search.q === "string" && search.q.length > 0
         ? search.q
