@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/dispatch-readme-banner-1280x420.png" alt="Dispatch — Private-first AI agent orchestration" width="100%" />
+</p>
+
 # Dispatch
 
 Private-first AI agent orchestration and dispatch platform backed by Linear and GitHub.

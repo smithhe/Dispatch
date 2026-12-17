@@ -25,11 +25,9 @@ export function clampAiWidth(width: number, viewportWidth: number): number {
 }
 
 /**
- * Initial open state aligned strictly with the CSS `@media (max-width: 900px)` overlay breakpoint.
+ * Initial open state: always starts closed across all viewports so workspace
+ * views use full width until the user opens the AI Assistant panel explicitly.
  */
-export function initialAiDrawerOpen(viewportWidth?: number): boolean {
-  if (typeof viewportWidth !== "number") {
-    return true;
-  }
-  return viewportWidth > AI_OVERLAY_BREAKPOINT;
+export function initialAiDrawerOpen(_viewportWidth?: number): boolean {
+  return false;
 }

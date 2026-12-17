@@ -1,4 +1,5 @@
 import {
+  type CSSProperties,
   type DragEvent,
   type FormEvent,
   useEffect,
@@ -22,11 +23,15 @@ import {
 } from "../components/StageModals";
 import { TicketDetailPane } from "../components/TicketDetailPane";
 import {
+  formatAgentInitials,
+  formatOutcomeLabel,
+  formatProjectLabel,
   formatRuntimeLabel,
   formatStageLabel,
   outcomePillClass,
   stagePillClass,
 } from "../lib/format";
+import { useWorkspacePreferences } from "../lib/preferences";
 import {
   BOARD_COLUMNS,
   EMPTY_BOARD_FILTERS,
@@ -48,6 +53,7 @@ export interface BoardSearchParams {
   stage?: TicketStage;
   kind?: TicketKind;
   blockedOnly?: boolean;
+  includeCompleted?: boolean;
   q?: string;
 }
 
@@ -61,6 +67,7 @@ function searchParamsToFilters(search: BoardSearchParams): BoardFilterState {
     stage: blockedOnly ? "" : (search.stage ?? ""),
     kind: search.kind ?? "",
     blockedOnly,
+    includeCompleted: Boolean(search.includeCompleted),
     q: search.q ?? "",
   };
 }
@@ -79,6 +86,7 @@ function filtersToSearchParams(
     stage,
     kind: filters.kind || undefined,
     blockedOnly,
+    includeCompleted: filters.includeCompleted ? true : undefined,
     q: filters.q.length > 0 ? filters.q : undefined,
   };
 }
@@ -92,6 +100,7 @@ function serializeBoardSearch(search: BoardSearchParams): string {
     search.stage ?? "",
     search.kind ?? "",
     Boolean(search.blockedOnly),
+    Boolean(search.includeCompleted),
     search.q ?? "",
   ]);
 }
@@ -125,6 +134,7 @@ function savedViewMatches(
   layout: BoardLayoutMode,
 ): boolean {
   const viewBlockedOnly = Boolean(view.filters.blocked_only);
+  const viewIncludeCompleted = Boolean(view.filters.include_completed);
   const viewStage = viewBlockedOnly ? "" : (view.filters.stage ?? "");
   return (
     view.layout === layout &&
@@ -134,6 +144,7 @@ function savedViewMatches(
     (view.filters.agent_id ?? "") === filters.agentId &&
     (view.filters.kind ?? "") === filters.kind &&
     viewBlockedOnly === filters.blockedOnly &&
+    viewIncludeCompleted === filters.includeCompleted &&
     (view.filters.q ?? "").trim() === filters.q.trim()
   );
 }
@@ -161,6 +172,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     [initialSearch],
   );
   const [layout, setLayout] = useState<BoardLayoutMode>("board");
+  const [prefs] = useWorkspacePreferences();
+  const [backlogOverride, setBacklogOverride] = useState<boolean | null>(null);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [searchDraft, setSearchDraft] = useState(filters.q);
   const [savingViewOpen, setSavingViewOpen] = useState(false);
@@ -320,6 +333,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
           agent_id: filters.agentId || undefined,
           kind: filters.kind || undefined,
           blocked_only: filters.blockedOnly || undefined,
+          include_completed: filters.includeCompleted || undefined,
           q: filters.q.trim() || undefined,
         },
         signal,
@@ -408,6 +422,21 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     },
   });
 
+  const resumeMutation = useMutation({
+    mutationFn: (ticketId: string) => api.resumeTicket(ticketId),
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof ApiError ? err.message : "Unable to resume ticket.",
+      );
+    },
+  });
+
   const createViewMutation = useMutation({
     mutationFn: (name: string) =>
       api.createSavedView({
@@ -421,6 +450,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
           agent_id: filters.agentId || undefined,
           kind: filters.kind || undefined,
           blocked_only: filters.blockedOnly,
+          include_completed: filters.includeCompleted ? true : undefined,
           q: searchDraft.trim() || undefined,
         },
       }),
@@ -513,6 +543,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
       agentId: view.filters.agent_id ?? "",
       kind: view.filters.kind ?? "",
       blockedOnly,
+      includeCompleted: Boolean(view.filters.include_completed),
       q: view.filters.q ?? "",
     };
     setSearchDraft(nextFilters.q);
@@ -566,6 +597,22 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     }
   }
 
+  const showBacklogColumn =
+    filters.stage === "backlog"
+      ? true
+      : (backlogOverride ?? prefs.showBacklogByDefault);
+  const visibleColumns = useMemo(
+    () =>
+      BOARD_COLUMNS.filter(
+        (col) => col.id !== "backlog" || showBacklogColumn,
+      ),
+    [showBacklogColumn],
+  );
+  const backlogTicketCount = useMemo(
+    () => tickets.filter((t) => t.stage === "backlog").length,
+    [tickets],
+  );
+
   const hasActiveFilters =
     Boolean(filters.projectId) ||
     Boolean(filters.goalId) ||
@@ -573,21 +620,46 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     Boolean(filters.agentId) ||
     Boolean(filters.kind) ||
     filters.blockedOnly ||
+    filters.includeCompleted ||
     Boolean(searchDraft.trim());
 
   return (
-    <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Organization Board</h1>
-          <p className="view-subtitle">
-            Six-stage bidirectional workflow with dedicated Blocked metadata &amp;
-            prior-stage restoration
-          </p>
+    <div className="board-page">
+      <header className="board-header">
+        <div className="board-header-copy">
+          <span className="dash-eyebrow">Workspace</span>
+          <div className="board-title-row">
+            <h1 className="dash-hero-title">Board</h1>
+            <span className="board-count-meta">
+              {tickets.length} {tickets.length === 1 ? "ticket" : "tickets"}
+            </span>
+          </div>
         </div>
 
-        <div className="pill-group">
-          <span className="pill">{tickets.length} Tickets</span>
+        <div className="board-header-actions">
+          {layout === "board" ? (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={showBacklogColumn}
+              className={`board-switch${showBacklogColumn ? " is-on" : ""}`}
+              title="Show or hide Backlog column (configure default in Settings)"
+              onClick={() => setBacklogOverride(!showBacklogColumn)}
+            >
+              <span className="board-switch-label">
+                Backlog
+                {!showBacklogColumn && backlogTicketCount > 0 ? (
+                  <span className="board-switch-count">
+                    {backlogTicketCount}
+                  </span>
+                ) : null}
+              </span>
+              <span className="board-switch-track" aria-hidden="true">
+                <span className="board-switch-thumb" />
+              </span>
+            </button>
+          ) : null}
+
           <div className="segmented" role="group" aria-label="Board view layout">
             <button
               type="button"
@@ -595,7 +667,42 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               aria-pressed={layout === "board"}
               onClick={() => setLayout("board")}
             >
-              Board
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="2"
+                  y="2.5"
+                  width="3.2"
+                  height="11"
+                  rx="0.9"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                />
+                <rect
+                  x="6.4"
+                  y="2.5"
+                  width="3.2"
+                  height="7.5"
+                  rx="0.9"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                />
+                <rect
+                  x="10.8"
+                  y="2.5"
+                  width="3.2"
+                  height="9.5"
+                  rx="0.9"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                />
+              </svg>
+              <span>Board</span>
             </button>
             <button
               type="button"
@@ -603,11 +710,25 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               aria-pressed={layout === "list"}
               onClick={() => setLayout("list")}
             >
-              List
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M2.5 4.25h11M2.5 8h11M2.5 11.75h11"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <span>List</span>
             </button>
           </div>
         </div>
-      </div>
+      </header>
 
       {ticketsQuery.isError ? (
         <div className="offline-banner" role="status">
@@ -641,31 +762,60 @@ export function BoardView({ initialSearch }: BoardViewProps) {
       <section className="board-toolbar" aria-label="Board filters and saved views">
         <div className="toolbar-row">
           <div className="filter-controls">
+            <div className="board-search-wrap">
+              <span className="board-search-icon" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                  <circle
+                    cx="7.25"
+                    cy="7.25"
+                    r="4.75"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                  />
+                  <path
+                    d="M10.8 10.8 13.75 13.75"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </span>
+              <input
+                type="search"
+                className="field-input board-search-input"
+                aria-label="Filter board text"
+                placeholder="Filter cards..."
+                maxLength={256}
+                value={searchDraft}
+                onChange={(e) => handleSearchDraftChange(e.target.value)}
+              />
+            </div>
+
             <select
               className="field-select"
-              aria-label="Filter by project"
+              aria-label="Filter by product"
               value={filters.projectId}
               onChange={(e) =>
                 updateFilters({ ...filters, projectId: e.target.value })
               }
             >
-              <option value="">All Projects</option>
+              <option value="">All Products</option>
               {projects.map((p) => (
                 <option key={p.project_id} value={p.project_id}>
-                  {p.project_id}
+                  {formatProjectLabel(p.project_id)}
                 </option>
               ))}
             </select>
 
             <select
               className="field-select"
-              aria-label="Filter by goal"
+              aria-label="Filter by project"
               value={filters.goalId}
               onChange={(e) =>
                 updateFilters({ ...filters, goalId: e.target.value })
               }
             >
-              <option value="">All Goals</option>
+              <option value="">All Projects</option>
               {goals.map((g) => (
                 <option key={g.id} value={g.id}>
                   {g.title}
@@ -738,18 +888,24 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                 });
               }}
             >
-              Blocked only
+              <span className="toggle-chip-dot" aria-hidden="true" />
+              <span>Blocked only</span>
             </button>
 
-            <input
-              type="search"
-              className="field-input"
-              aria-label="Filter board text"
-              placeholder="Filter cards..."
-              maxLength={256}
-              value={searchDraft}
-              onChange={(e) => handleSearchDraftChange(e.target.value)}
-            />
+            <button
+              type="button"
+              className={`toggle-chip toggle-chip-completed${filters.includeCompleted ? " active" : ""}`}
+              aria-pressed={filters.includeCompleted}
+              title="Include tickets from completed and cancelled projects"
+              onClick={() =>
+                updateFilters({
+                  ...filters,
+                  includeCompleted: !filters.includeCompleted,
+                })
+              }
+            >
+              <span>Show completed</span>
+            </button>
           </div>
 
           {hasActiveFilters ? (
@@ -765,7 +921,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
         {/* Saved Views Bar */}
         <div className="saved-views-row">
-          <span className="ticket-id">Views:</span>
+          <span className="saved-views-label">Views</span>
           <button
             type="button"
             className={`saved-view-pill${effectiveActiveViewId === null && !hasActiveFilters ? " active" : ""}`}
@@ -842,8 +998,14 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
       {/* Main Board or List View */}
       {layout === "board" ? (
-        <section className="kanban-grid" aria-label="Kanban board">
-          {BOARD_COLUMNS.map((col) => {
+        <section
+          className="kanban-grid"
+          aria-label="Kanban board"
+          style={
+            { "--kanban-cols": visibleColumns.length } as CSSProperties
+          }
+        >
+          {visibleColumns.map((col) => {
             const colTickets = tickets.filter((t) => t.stage === col.id);
             const isOver = dragOverStage === col.id;
             return (
@@ -869,116 +1031,202 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                 onDrop={(e) => handleColumnDrop(e, col.id)}
               >
                 <div className="kanban-col-head">
-                  <span>{col.label}</span>
+                  <span className="kanban-col-title">
+                    <span
+                      className={`kanban-stage-dot stage-dot-${col.id}`}
+                      aria-hidden="true"
+                    />
+                    <span>{col.label}</span>
+                  </span>
                   <span className="kanban-col-count">{colTickets.length}</span>
                 </div>
 
                 {colTickets.length === 0 ? (
                   <div className="kanban-empty">{col.emptyHint}</div>
                 ) : (
-                  colTickets.map((ticket) => (
-                    <article
-                      key={ticket.id}
-                      draggable={ticket.stage !== "done"}
-                      onDragStart={(e) => handleDragStart(e, ticket.id)}
-                      onDragEnd={() => {
-                        setDraggedTicketId(null);
-                        setDragOverStage(null);
-                      }}
-                      className={`ticket-card${ticket.stage === "blocked" ? " blocked-card" : ""}${selectedTicketId === ticket.id ? " selected" : ""}`}
-                    >
-                      <div className="ticket-card-top">
-                        <span className="ticket-id">{ticket.id}</span>
-                        <div className="pill-group">
-                          {ticket.stopped ? (
-                            <span className="pill pill-stopped">Stopped</span>
+                  <div className="kanban-col-cards">
+                    {colTickets.map((ticket) => {
+                      const displayKey = ticket.linear_issue_id ?? ticket.id;
+                      const isDragging = draggedTicketId === ticket.id;
+                      return (
+                        <article
+                          key={ticket.id}
+                          draggable={ticket.stage !== "done"}
+                          onDragStart={(e) => handleDragStart(e, ticket.id)}
+                          onDragEnd={() => {
+                            setDraggedTicketId(null);
+                            setDragOverStage(null);
+                          }}
+                          onClick={(e) => {
+                            const target = e.target as HTMLElement;
+                            if (
+                              target.closest(
+                                "button, select, input, a, textarea, option",
+                              )
+                            ) {
+                              return;
+                            }
+                            openTicketDetail(ticket.id);
+                          }}
+                          className={`ticket-card${ticket.stage === "blocked" ? " blocked-card" : ""}${selectedTicketId === ticket.id ? " selected" : ""}${isDragging ? " is-dragging" : ""}`}
+                        >
+                          <div className="ticket-card-top">
+                            <div className="ticket-key-group">
+                              <span className="ticket-key">{displayKey}</span>
+                              {ticket.kind === "non_code" ? (
+                                <span className="ticket-kind-tag">
+                                  Non-Code
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="pill-group">
+                              {ticket.stopped ? (
+                                <span className="pill pill-stopped">
+                                  Stopped
+                                </span>
+                              ) : null}
+                              {ticket.active_execution_outcome ? (
+                                <span
+                                  className={outcomePillClass(
+                                    ticket.active_execution_outcome,
+                                  )}
+                                >
+                                  {formatOutcomeLabel(
+                                    ticket.active_execution_outcome,
+                                  )}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="ticket-title-btn"
+                            onClick={() => openTicketDetail(ticket.id)}
+                          >
+                            {ticket.title}
+                          </button>
+
+                          {ticket.goal_title ||
+                          ticket.pending_question_count > 0 ||
+                          ticket.child_ticket_count > 0 ? (
+                            <div className="ticket-meta-line">
+                              {ticket.goal_title ? (
+                                <span
+                                  className="ticket-goal-label"
+                                  title={ticket.goal_title}
+                                >
+                                  {ticket.goal_title}
+                                </span>
+                              ) : null}
+                              {ticket.pending_question_count > 0 ? (
+                                <span className="ticket-signal-chip tone-info">
+                                  {ticket.pending_question_count}Q
+                                </span>
+                              ) : null}
+                              {ticket.child_ticket_count > 0 ? (
+                                <span className="ticket-signal-chip">
+                                  {ticket.child_ticket_count} sub
+                                </span>
+                              ) : null}
+                            </div>
                           ) : null}
-                          {ticket.active_execution_outcome ? (
+
+                          {/* Prominent Blocker Metadata on Blocked Cards */}
+                          {ticket.blocker ? (
+                            <div className="blocker-box">
+                              <div className="blocker-row">
+                                <span className="blocker-key">Reason</span>
+                                <span className="blocker-val">
+                                  {ticket.blocker.reason}
+                                </span>
+                              </div>
+                              <div className="blocker-row">
+                                <span className="blocker-key">Owner</span>
+                                <span className="blocker-val">
+                                  {ticket.blocker.owner}
+                                </span>
+                              </div>
+                              <div className="blocker-row">
+                                <span className="blocker-key">Next</span>
+                                <span className="blocker-val">
+                                  {ticket.blocker.next_action}
+                                </span>
+                              </div>
+                              <div className="blocker-foot">
+                                <span className="blocker-prior">
+                                  Prior:{" "}
+                                  {formatStageLabel(ticket.blocker.prior_stage)}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-warning"
+                                  onClick={() =>
+                                    stageMutation.mutate({
+                                      ticketId: ticket.id,
+                                      targetStage: ticket.blocker!.prior_stage,
+                                    })
+                                  }
+                                >
+                                  Unblock
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+
+                          <div className="ticket-card-footer">
                             <span
-                              className={outcomePillClass(
-                                ticket.active_execution_outcome,
-                              )}
-                            >
-                              {ticket.active_execution_outcome}
-                            </span>
-                          ) : null}
-                          <span className="pill">
-                            {ticket.kind === "code" ? "Code" : "Non-Code"}
-                          </span>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="ticket-title-btn"
-                        onClick={() => openTicketDetail(ticket.id)}
-                      >
-                        {ticket.title}
-                      </button>
-
-                      {/* Prominent Blocker Metadata on Blocked Cards */}
-                      {ticket.blocker ? (
-                        <div className="blocker-box">
-                          <div className="blocker-row">
-                            <span className="blocker-key">Reason:</span>
-                            <span>{ticket.blocker.reason}</span>
-                          </div>
-                          <div className="blocker-row">
-                            <span className="blocker-key">Owner:</span>
-                            <span>{ticket.blocker.owner}</span>
-                          </div>
-                          <div className="blocker-row">
-                            <span className="blocker-key">Next:</span>
-                            <span>{ticket.blocker.next_action}</span>
-                          </div>
-                          <div className="toolbar-row">
-                            <span className="ticket-id">
-                              Prior: {formatStageLabel(ticket.blocker.prior_stage)}
-                            </span>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-warning"
-                              onClick={() =>
-                                stageMutation.mutate({
-                                  ticketId: ticket.id,
-                                  targetStage: ticket.blocker!.prior_stage,
-                                })
+                              className="ticket-assignee"
+                              title={
+                                ticket.assigned_agent_name
+                                  ? `${ticket.assigned_agent_name}${ticket.assigned_agent_runtime ? ` · ${formatRuntimeLabel(ticket.assigned_agent_runtime)}` : ""}`
+                                  : "Unassigned"
                               }
                             >
-                              Unblock
-                            </button>
+                              {ticket.assigned_agent_name ? (
+                                <>
+                                  <span
+                                    className="ticket-agent-monogram"
+                                    aria-hidden="true"
+                                  >
+                                    {formatAgentInitials(
+                                      ticket.assigned_agent_name,
+                                    )}
+                                  </span>
+                                  <span className="ticket-agent-name">
+                                    {ticket.assigned_agent_name}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="ticket-unassigned">
+                                  Unassigned
+                                </span>
+                              )}
+                            </span>
+
+                            <select
+                              aria-label={`Move stage for ${ticket.title}`}
+                              className="field-select stage-select-compact"
+                              value={ticket.stage}
+                              disabled={ticket.stage === "done"}
+                              onChange={(e) =>
+                                handleRequestStageChange(
+                                  ticket,
+                                  e.target.value as TicketStage,
+                                )
+                              }
+                            >
+                              {BOARD_COLUMNS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
                           </div>
-                        </div>
-                      ) : null}
-
-                      <div className="ticket-card-footer">
-                        <span className="ticket-id">
-                          {ticket.assigned_agent_name
-                            ? `${ticket.assigned_agent_name}${ticket.assigned_agent_runtime ? ` · ${formatRuntimeLabel(ticket.assigned_agent_runtime)}` : ""}`
-                            : "Unassigned"}
-                        </span>
-
-                        <select
-                          aria-label={`Move stage for ${ticket.title}`}
-                          className="field-select stage-select-compact"
-                          value={ticket.stage}
-                          disabled={ticket.stage === "done"}
-                          onChange={(e) =>
-                            handleRequestStageChange(
-                              ticket,
-                              e.target.value as TicketStage,
-                            )
-                          }
-                        >
-                          {BOARD_COLUMNS.map((opt) => (
-                            <option key={opt.id} value={opt.id}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </article>
-                  ))
+                        </article>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             );
@@ -991,7 +1239,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               <tr>
                 <th>Ticket</th>
                 <th>Stage</th>
-                <th>Project / Goal</th>
+                <th>Product / Project</th>
                 <th>Assignee</th>
                 <th>Status</th>
                 <th>Actions</th>
@@ -1006,21 +1254,39 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                 </tr>
               ) : (
                 tickets.map((ticket) => (
-                  <tr key={ticket.id}>
+                  <tr
+                    key={ticket.id}
+                    className="list-row-clickable"
+                    onClick={(e) => {
+                      const target = e.target as HTMLElement;
+                      if (
+                        target.closest(
+                          "button, select, input, a, textarea, option",
+                        )
+                      ) {
+                        return;
+                      }
+                      openTicketDetail(ticket.id);
+                    }}
+                  >
                     <td>
-                      <button
-                        type="button"
-                        className="ticket-title-btn"
-                        onClick={() => openTicketDetail(ticket.id)}
-                      >
-                        {ticket.title}
-                      </button>
-                      <div className="ticket-id">{ticket.id}</div>
+                      <div className="list-ticket-title-row">
+                        <span className="ticket-key">
+                          {ticket.linear_issue_id ?? ticket.id}
+                        </span>
+                        <button
+                          type="button"
+                          className="ticket-title-btn"
+                          onClick={() => openTicketDetail(ticket.id)}
+                        >
+                          {ticket.title}
+                        </button>
+                      </div>
                       {ticket.blocker ? (
-                        <div className="view-subtitle">
-                          Blocked: {ticket.blocker.reason} (Owner:{" "}
+                        <div className="list-blocker-note">
+                          Blocked: {ticket.blocker.reason} · Owner:{" "}
                           {ticket.blocker.owner} · Next:{" "}
-                          {ticket.blocker.next_action})
+                          {ticket.blocker.next_action}
                         </div>
                       ) : null}
                     </td>
@@ -1030,14 +1296,28 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                       </span>
                     </td>
                     <td>
-                      <div className="ticket-id">{ticket.project_id}</div>
-                      <div className="view-subtitle">
+                      <div className="list-project-name">
+                        {formatProjectLabel(ticket.project_id)}
+                      </div>
+                      <div className="list-goal-sub">
                         {ticket.goal_title ?? ticket.goal_id}
                       </div>
                     </td>
                     <td>
-                      {ticket.assigned_agent_name ?? (
-                        <span className="ticket-id">Unassigned</span>
+                      {ticket.assigned_agent_name ? (
+                        <span className="ticket-assignee">
+                          <span
+                            className="ticket-agent-monogram"
+                            aria-hidden="true"
+                          >
+                            {formatAgentInitials(ticket.assigned_agent_name)}
+                          </span>
+                          <span className="ticket-agent-name">
+                            {ticket.assigned_agent_name}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="ticket-unassigned">Unassigned</span>
                       )}
                     </td>
                     <td>
@@ -1051,7 +1331,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                               ticket.active_execution_outcome,
                             )}
                           >
-                            {ticket.active_execution_outcome}
+                            {formatOutcomeLabel(ticket.active_execution_outcome)}
                           </span>
                         ) : null}
                       </div>
@@ -1083,13 +1363,15 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                         >
                           Inspect
                         </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => setStopPromptTicket(ticket)}
-                        >
-                          Stop
-                        </button>
+                        {!ticket.stopped ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => setStopPromptTicket(ticket)}
+                          >
+                            Halt
+                          </button>
+                        ) : null}
                       </div>
                     </td>
                   </tr>
@@ -1116,6 +1398,9 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         }}
         onRequestStageChange={handleRequestStageChange}
         onRequestStop={(ticket) => setStopPromptTicket(ticket)}
+        onResumeTicket={(ticket) => resumeMutation.mutate(ticket.id)}
+        resumePending={resumeMutation.isPending}
+        onOpenInbox={() => void navigate({ to: "/inbox" })}
       />
 
       {/* Modals for Blocked metadata, Completion confirmation, and Stop Ticket */}
@@ -1169,6 +1454,6 @@ export function BoardView({ initialSearch }: BoardViewProps) {
           stopMutation.mutate({ ticketId: stopPromptTicket.id, reason });
         }}
       />
-    </>
+    </div>
   );
 }

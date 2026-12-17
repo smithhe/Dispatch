@@ -37,9 +37,9 @@ use super::types::{
     InboxResolutionAction, InboxResolutionSummary, InboxStatusFilter, LinearStageMappingEntry,
     OidcSettingsSummary, OwnerAgentDetail, OwnerDecisionCardKind, OwnerGoalDetail,
     OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTeamItem, PolicyScopeSummary,
-    ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse, RosterChangeAction,
-    RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse, StopGoalRequest,
-    StopGoalResponse, TeamLinearMappingsItem, UpdateAgentConfigRequest,
+    ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse, ResumeGoalResponse,
+    RosterChangeAction, RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse,
+    StopGoalRequest, StopGoalResponse, TeamLinearMappingsItem, UpdateAgentConfigRequest,
     UpdateLinearMappingsRequest, UpdateProjectPolicyRequest, UpdateRoutineRequest,
     WorkspaceAiChatRequest, WorkspaceAiChatResponse, WorkspaceAiChatStatus,
     WritingPipelineStatusSummary,
@@ -463,6 +463,40 @@ impl OwnerService {
             ));
         }
 
+        let name_update = if let Some(raw) = req.name {
+            let trimmed = validate_non_empty_bounded(
+                &raw,
+                MAX_SHORT_LABEL_LEN,
+                "name must not be empty",
+                "name exceeds maximum length",
+            )?;
+            if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(OwnerError::BadRequest(
+                    "name must not contain control characters",
+                ));
+            }
+            Some(trimmed)
+        } else {
+            None
+        };
+
+        let role_update = if let Some(raw) = req.role {
+            let trimmed = validate_non_empty_bounded(
+                &raw,
+                MAX_SHORT_LABEL_LEN,
+                "role must not be empty",
+                "role exceeds maximum length",
+            )?;
+            if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(OwnerError::BadRequest(
+                    "role must not contain control characters",
+                ));
+            }
+            Some(trimmed)
+        } else {
+            None
+        };
+
         let model_update = if req.clear_model {
             Some(None)
         } else if let Some(raw) = req.model {
@@ -508,6 +542,8 @@ impl OwnerService {
         };
 
         let mutation = AgentConfigMutation {
+            name: name_update,
+            role: role_update,
             runtime_kind: req.runtime_kind,
             host_id: host_update,
             status: req.availability.map(Into::into),
@@ -1119,6 +1155,44 @@ impl OwnerService {
             reason,
             affected_executions,
             stopped_at: Utc::now(),
+        })
+    }
+
+    /// `DELETE /api/v1/goals/{goal_id}/stop`
+    pub async fn resume_goal(
+        &self,
+        requested_org_id: Option<&str>,
+        goal_id: &GoalId,
+    ) -> Result<ResumeGoalResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("goal not found"));
+        };
+
+        let mut resumed = self.backend.clear_goal_stop(&org_id, goal_id).await?;
+
+        if let Some(ref supervisor) = self.supervisor {
+            match supervisor.resume_goal(&org_id, goal_id).await {
+                Ok(cleared) => {
+                    resumed = resumed || cleared;
+                }
+                Err(err) => {
+                    let cleared_lock = supervisor.clear_goal_stop_lock(goal_id).await;
+                    resumed = resumed || cleared_lock;
+                    tracing::warn!(
+                        org_id = %org_id,
+                        goal_id = %goal_id,
+                        cleared_lock,
+                        error = %err,
+                        "ExecutionSupervisor::resume_goal store clear failed after durable stop clearance; released in-memory lock"
+                    );
+                }
+            }
+        }
+
+        Ok(ResumeGoalResponse {
+            goal_id: goal_id.clone(),
+            resumed,
+            resumed_at: Utc::now(),
         })
     }
 

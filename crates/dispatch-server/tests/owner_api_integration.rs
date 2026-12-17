@@ -1651,13 +1651,15 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Valid runtime + host + model + profile + availability update on idle/paused agent succeeds.
+    // Valid name + role + runtime + host + model + profile + availability update on idle/paused agent succeeds.
     let (status, updated) = send_json(
         &h.app,
         Method::PATCH,
         &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
         Some(&h.owner_bearer),
         Some(json!({
+            "name": "Codex Planner",
+            "role": "Architect",
             "runtime_kind": "codex",
             "host_id": "runner-01",
             "availability": "active",
@@ -1667,13 +1669,27 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["name"], "Codex Planner");
+    assert_eq!(updated["role"], "Architect");
     assert_eq!(updated["runtime"], "codex");
     assert_eq!(updated["host_id"], "runner-01");
     assert_eq!(updated["status"], "active");
     assert_eq!(updated["model"], "codex-default");
     assert_eq!(updated["profile"], "builder");
 
-    // 3. Changing runtime_kind while agent owns an active execution returns 409 Conflict.
+    // Blank agent name is rejected with 400 Bad Request.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "name": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Changing runtime_kind while agent owns an active execution returns 409 Conflict,
+    //    but renaming an agent with an active execution succeeds.
     let (status, _) = send_json(
         &h.app,
         Method::PATCH,
@@ -1683,6 +1699,17 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, renamed_active) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_codex, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "name": "Primary Codex Builder" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed_active["name"], "Primary Codex Builder");
 
     // 4. Rotate worker token: revokes previous active token and issues a working replacement once.
     let (status, me_before) = send_json(
@@ -1847,6 +1874,36 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
         .find(|g| g["id"] == h.goal_a.as_str())
         .unwrap();
     assert_eq!(stopped_goal["stopped"], true);
+
+    // DELETE /api/v1/goals/{goal_id}/stop clears the goal halt control.
+    let (status, resumed) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/v1/goals/{}/stop?org_id={}", h.goal_a, h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resumed["goal_id"], h.goal_a.as_str());
+    assert_eq!(resumed["resumed"], true);
+
+    let (status, goals_after_resume) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/goals?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resumed_goal = goals_after_resume["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == h.goal_a.as_str())
+        .unwrap();
+    assert_eq!(resumed_goal["stopped"], false);
 
     // 3. Routines CRUD & cron validation.
     let (status, _) = send_json(
@@ -3273,4 +3330,194 @@ async fn product_review_audit_hardening_checks() {
         ExecutionOutcome::Running,
         "stop_goal must propagate cancellation/hold to ExecutionSupervisor"
     );
+}
+
+#[tokio::test]
+async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_requested() {
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    let completed_goal = GoalId::new("goal_completed_archive").unwrap();
+    let cancelled_goal = GoalId::new("goal_cancelled_archive").unwrap();
+    for (goal_id, status) in [
+        (&completed_goal, GoalStatus::Completed),
+        (&cancelled_goal, GoalStatus::Cancelled),
+    ] {
+        h.backend
+            .seed_goal(GoalRecord {
+                id: goal_id.clone(),
+                org_id: h.org_a.clone(),
+                project_id: h.project_a.clone(),
+                title: format!("Archived {}", goal_id.as_str()),
+                description: String::new(),
+                status,
+                usage: GoalUsage::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await;
+    }
+
+    let archived_done = TicketId::new("tkt_archived_done").unwrap();
+    let archived_backlog = TicketId::new("tkt_archived_backlog").unwrap();
+    let done_wf = TicketWorkflow::restore(TicketStage::Done, TicketKind::Code, None).unwrap();
+
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: archived_done.clone(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: completed_goal.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: None,
+            linear_issue_id: None,
+            title: "Finished ticket in completed goal".into(),
+            description: String::new(),
+            workflow: done_wf,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: archived_backlog.clone(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: cancelled_goal.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: None,
+            linear_issue_id: None,
+            title: "Backlog ticket in cancelled goal".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::Backlog).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    let archived_blocked = TicketId::new("tkt_archived_blocked").unwrap();
+    let blocked_wf = TicketWorkflow::new_blocked_with_kind(
+        dispatch_core::BlockerState {
+            reason: "Stale blocker on cancelled goal".into(),
+            owner: "owner".into(),
+            next_action: "Ignore after cancellation".into(),
+            prior_stage: TicketStage::Ready,
+        },
+        TicketKind::Code,
+    )
+    .unwrap();
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: archived_blocked.clone(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: cancelled_goal.clone(),
+            parent_ticket_id: None,
+            linear_issue_id: None,
+            assigned_agent_id: None,
+            title: "Blocked ticket in cancelled goal".into(),
+            description: String::new(),
+            workflow: blocked_wf,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    // 1. Default GET /api/v1/tickets excludes tickets from completed and cancelled goals.
+    let (status, default_list) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/tickets?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let default_ids: Vec<&str> = default_list["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(!default_ids.contains(&archived_done.as_str()));
+    assert!(!default_ids.contains(&archived_backlog.as_str()));
+    assert!(!default_ids.contains(&archived_blocked.as_str()));
+
+    // 2. Dashboard stage_counts, project ticket_counts, and blocked attention items all exclude
+    //    tickets from completed and cancelled goals.
+    let (status, dashboard) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let done_count = dashboard["stage_counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "done")
+        .unwrap()["count"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(done_count, 0);
+    assert_eq!(dashboard["attention"]["blocked_tickets"], 1);
+    let attention_ids: Vec<&str> = dashboard["attention"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["ticket_id"].as_str())
+        .collect();
+    assert!(!attention_ids.contains(&archived_blocked.as_str()));
+    let proj_ticket_count = dashboard["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project_id"] == h.project_a.as_str())
+        .unwrap()["ticket_count"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(proj_ticket_count, default_ids.len() as u64);
+
+    // 3. Explicit include_completed=true returns archived goal tickets.
+    let (status, all_list) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/tickets?org_id={}&include_completed=true", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let all_ids: Vec<&str> = all_list["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(all_ids.contains(&archived_done.as_str()));
+    assert!(all_ids.contains(&archived_backlog.as_str()));
+
+    // 4. Explicit goal_id filter returns that completed goal's tickets automatically.
+    let (status, goal_list) = send_json(
+        &h.app,
+        Method::GET,
+        &format!(
+            "/api/v1/tickets?org_id={}&goal_id={}",
+            h.org_a, completed_goal
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let goal_ids: Vec<&str> = goal_list["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(goal_ids, vec![archived_done.as_str()]);
 }

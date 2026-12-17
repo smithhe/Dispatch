@@ -83,9 +83,11 @@ describe("guardrail duration formatting", () => {
 });
 
 describe("responsive layout & Vite proxy config helpers", () => {
-  it("clamps AI drawer width dynamically on 901-960px viewports and aligns 900px breakpoint", () => {
+  it("defaults AI drawer closed across viewports and clamps width dynamically on 901-960px viewports", () => {
+    expect(initialAiDrawerOpen(undefined)).toBe(false);
     expect(initialAiDrawerOpen(900)).toBe(false);
-    expect(initialAiDrawerOpen(901)).toBe(true);
+    expect(initialAiDrawerOpen(901)).toBe(false);
+    expect(initialAiDrawerOpen(1440)).toBe(false);
     expect(computeMaxAiWidth(920)).toBe(320);
     expect(clampAiWidth(540, 920)).toBe(320);
     expect(clampAiWidth(540, 1440)).toBe(540);

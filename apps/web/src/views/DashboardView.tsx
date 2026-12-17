@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -6,181 +7,264 @@ import {
   formatRelativeTime,
   formatRuntimeLabel,
   formatStageLabel,
-  outcomePillClass,
 } from "../lib/format";
-import {
-  formatElapsedOverLimit,
-  formatGuardrailDuration,
-  isServerMeta,
-} from "../lib/meta";
-import type { AttentionItem, DashboardGoalSummary } from "../types";
+import type {
+  ActiveExecutionSummary,
+  AttentionItem,
+  TicketStage,
+} from "../types";
 
-function gaugeTone(ratio: number): "" | "warn" | "danger" {
-  if (ratio >= 0.95) return "danger";
-  if (ratio >= 0.75) return "warn";
-  return "";
+const MAX_VISIBLE_ATTENTION = 5;
+
+interface ConsolidatedAttention {
+  id: string;
+  primary: AttentionItem;
+  title: string;
+  summary: string;
+  tagLabel: string;
+  tone: "danger" | "warning" | "review" | "info";
+  secondaryHint?: string;
+  createdAt?: string | null;
+  destination: "inbox" | "ticket" | "goals";
 }
 
-function clampPercent(current: number, limit: number): number {
-  if (limit <= 0) return 0;
-  return Math.min(100, Math.max(0, Math.round((current / limit) * 100)));
+function isGenericInboxSummary(summary: string): boolean {
+  const normalized = summary.trim().toLowerCase();
+  return (
+    normalized === "" ||
+    normalized === "pending owner decision card in inbox." ||
+    normalized === "pending owner decision card in inbox"
+  );
 }
 
-function attentionPill(kind: AttentionItem["kind"]): {
-  label: string;
-  className: string;
+function cleanBlockerSummary(summary: string): string {
+  const dashIdx = summary.indexOf(" — Owner:");
+  if (dashIdx > 0) {
+    return summary.slice(0, dashIdx).trim();
+  }
+  return summary.trim();
+}
+
+function classifyAttention(item: AttentionItem): {
+  tagLabel: string;
+  tone: ConsolidatedAttention["tone"];
 } {
-  switch (kind) {
-    case "blocked_ticket":
-      return { label: "Blocked", className: "pill pill-blocked" };
+  switch (item.kind) {
     case "execution_hold":
-      return { label: "Hold", className: "pill pill-stopped" };
-    case "pending_decision":
-      return { label: "Decision", className: "pill pill-review" };
-    case "pending_question":
-      return { label: "Question", className: "pill pill-running" };
+      return { tagLabel: "Hold", tone: "danger" };
     case "stop_control":
-      return { label: "Stopped", className: "pill pill-stopped" };
+      return { tagLabel: "Stopped", tone: "danger" };
+    case "blocked_ticket":
+      return { tagLabel: "Blocked", tone: "warning" };
+    case "pending_decision":
+      return { tagLabel: "Decision", tone: "review" };
+    case "pending_question":
+      return { tagLabel: "Question", tone: "info" };
   }
 }
 
-function GoalGuardrailCard({
-  goal,
-  onOpenGoal,
-}: {
-  goal: DashboardGoalSummary;
-  onOpenGoal: (goalId: string) => void;
-}) {
-  const timeRatio =
-    goal.guardrails.max_active_secs > 0
-      ? goal.usage.active_secs / goal.guardrails.max_active_secs
-      : 0;
-  const attemptsRatio =
-    goal.guardrails.max_attempts > 0
-      ? goal.usage.attempts / goal.guardrails.max_attempts
-      : 0;
-  const reviewsRatio =
-    goal.guardrails.max_review_rounds > 0
-      ? goal.usage.review_rounds / goal.guardrails.max_review_rounds
-      : 0;
+/**
+ * Consolidates overlapping attention rows that belong to the same underlying
+ * decision card or ticket so the Dashboard shows each real issue once.
+ */
+function consolidateAttentionItems(
+  items: readonly AttentionItem[],
+): ConsolidatedAttention[] {
+  const decisionByCardId = new Map<string, AttentionItem>();
+  const decisionByTicketId = new Map<string, AttentionItem>();
 
-  return (
-    <div className="goal-card">
-      <div className="goal-card-head">
-        <div>
-          <div className="goal-title">{goal.title}</div>
-          <div className="goal-meta">
-            {goal.project_id} · {goal.done_tickets}/{goal.total_tickets} done
-            {goal.blocked_tickets > 0
-              ? ` · ${goal.blocked_tickets} blocked`
-              : ""}
-          </div>
-        </div>
-        <div className="pill-group">
-          {goal.stopped ? (
-            <span className="pill pill-stopped">Stopped</span>
-          ) : null}
-          {goal.guardrail_status.status === "exceeded" ? (
-            <span className="pill pill-stopped">Limit Exceeded</span>
-          ) : (
-            <span className="pill pill-done">Within Guardrails</span>
-          )}
-        </div>
-      </div>
+  for (const item of items) {
+    if (item.kind === "pending_decision") {
+      if (item.decision_card_id) {
+        decisionByCardId.set(item.decision_card_id, item);
+      }
+      if (item.ticket_id && !decisionByTicketId.has(item.ticket_id)) {
+        decisionByTicketId.set(item.ticket_id, item);
+      }
+    }
+  }
 
-      <div className="gauge-list">
-        <div className="gauge-row">
-          <div className="gauge-label-row">
-            <span>Active Time</span>
-            <span>
-              {formatElapsedOverLimit(
-                goal.usage.active_secs,
-                goal.guardrails.max_active_secs,
-              )}
-            </span>
-          </div>
-          <div className="gauge-track">
-            <div
-              className={`gauge-fill ${gaugeTone(timeRatio)}`}
-              style={{
-                width: `${clampPercent(
-                  goal.usage.active_secs,
-                  goal.guardrails.max_active_secs,
-                )}%`,
-              }}
-            />
-          </div>
-        </div>
+  const contextByCardId = new Map<
+    string,
+    {
+      summary?: string;
+      hasHold?: boolean;
+      isBlocked?: boolean;
+      createdAt?: string;
+    }
+  >();
+  const absorbedIds = new Set<string>();
 
-        <div className="gauge-row">
-          <div className="gauge-label-row">
-            <span>Attempts</span>
-            <span>
-              {goal.usage.attempts} / {goal.guardrails.max_attempts}
-            </span>
-          </div>
-          <div className="gauge-track">
-            <div
-              className={`gauge-fill ${gaugeTone(attemptsRatio)}`}
-              style={{
-                width: `${clampPercent(
-                  goal.usage.attempts,
-                  goal.guardrails.max_attempts,
-                )}%`,
-              }}
-            />
-          </div>
-        </div>
+  for (const item of items) {
+    if (item.kind === "pending_question" && item.decision_card_id) {
+      const parent = decisionByCardId.get(item.decision_card_id);
+      if (parent) {
+        absorbedIds.add(item.id);
+        const ctx = contextByCardId.get(parent.id) ?? {};
+        if (!ctx.summary && item.title.trim()) {
+          ctx.summary = item.title.trim();
+        }
+        if (!ctx.createdAt && item.created_at) {
+          ctx.createdAt = item.created_at;
+        }
+        contextByCardId.set(parent.id, ctx);
+      }
+      continue;
+    }
 
-        <div className="gauge-row">
-          <div className="gauge-label-row">
-            <span>Review Rounds</span>
-            <span>
-              {goal.usage.review_rounds} / {goal.guardrails.max_review_rounds}
-            </span>
-          </div>
-          <div className="gauge-track">
-            <div
-              className={`gauge-fill ${gaugeTone(reviewsRatio)}`}
-              style={{
-                width: `${clampPercent(
-                  goal.usage.review_rounds,
-                  goal.guardrails.max_review_rounds,
-                )}%`,
-              }}
-            />
-          </div>
-        </div>
-      </div>
+    if (
+      (item.kind === "execution_hold" || item.kind === "blocked_ticket") &&
+      item.ticket_id
+    ) {
+      const parent = decisionByTicketId.get(item.ticket_id);
+      if (parent) {
+        absorbedIds.add(item.id);
+        const ctx = contextByCardId.get(parent.id) ?? {};
+        if (item.kind === "execution_hold") {
+          ctx.hasHold = true;
+          if (item.summary.trim()) {
+            ctx.summary = item.summary.trim();
+          }
+        } else {
+          ctx.isBlocked = true;
+          if (!ctx.summary && item.summary.trim()) {
+            ctx.summary = cleanBlockerSummary(item.summary);
+          }
+        }
+        if (!ctx.createdAt && item.created_at) {
+          ctx.createdAt = item.created_at;
+        }
+        contextByCardId.set(parent.id, ctx);
+      }
+    }
+  }
 
-      <div className="toolbar-row">
-        <span className="ticket-id">
-          Updated {formatRelativeTime(goal.updated_at)}
-        </span>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => onOpenGoal(goal.id)}
-        >
-          View on Board
-        </button>
-      </div>
-    </div>
-  );
+  const consolidated: ConsolidatedAttention[] = [];
+
+  for (const item of items) {
+    if (absorbedIds.has(item.id)) continue;
+
+    const base = classifyAttention(item);
+    const merged = contextByCardId.get(item.id);
+
+    let tagLabel = base.tagLabel;
+    let tone = base.tone;
+    let secondaryHint: string | undefined;
+    let summary =
+      item.kind === "blocked_ticket"
+        ? cleanBlockerSummary(item.summary)
+        : item.summary.trim();
+    let createdAt = item.created_at ?? null;
+
+    if (merged) {
+      if (merged.hasHold) {
+        tagLabel = "Hold";
+        tone = "danger";
+      }
+      if (merged.isBlocked) {
+        secondaryHint = "Blocks ticket";
+      }
+      if (merged.summary && isGenericInboxSummary(summary)) {
+        summary = merged.summary;
+      }
+      if (!createdAt && merged.createdAt) {
+        createdAt = merged.createdAt;
+      }
+    }
+
+    const destination: ConsolidatedAttention["destination"] =
+      item.kind === "pending_decision" ||
+      item.kind === "pending_question" ||
+      item.decision_card_id
+        ? "inbox"
+        : item.ticket_id
+          ? "ticket"
+          : item.goal_id
+            ? "goals"
+            : "inbox";
+
+    consolidated.push({
+      id: item.id,
+      primary: item,
+      title: item.title,
+      summary: summary || "Action required",
+      tagLabel,
+      tone,
+      secondaryHint,
+      createdAt,
+      destination,
+    });
+  }
+
+  const tonePriority: Record<ConsolidatedAttention["tone"], number> = {
+    danger: 0,
+    warning: 1,
+    review: 2,
+    info: 3,
+  };
+  consolidated.sort((a, b) => tonePriority[a.tone] - tonePriority[b.tone]);
+
+  return consolidated;
+}
+
+function formatElapsedShort(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) {
+    return "";
+  }
+  const diffSecs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSecs < 60) return "<1m";
+  const diffMins = Math.floor(diffSecs / 60);
+  if (diffMins < 60) return `${diffMins}m`;
+  const hours = Math.floor(diffMins / 60);
+  const mins = diffMins % 60;
+  if (hours < 24) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
+}
+
+function agentInitials(name: string): string {
+  const [first, second] = name.trim().split(/\s+/).filter(Boolean);
+  if (!first) return "?";
+  if (!second) return first.slice(0, 2).toUpperCase();
+  return `${first.charAt(0)}${second.charAt(0)}`.toUpperCase();
+}
+
+function classifyExecution(exec: ActiveExecutionSummary): {
+  label: string;
+  tone: "running" | "danger" | "warning";
+} {
+  if (exec.outcome === "unknown_hold") {
+    return { label: "Hold", tone: "danger" };
+  }
+  if (exec.stop_requested || exec.outcome === "cancelling") {
+    return { label: "Stopping", tone: "warning" };
+  }
+  return { label: "Running", tone: "running" };
+}
+
+function stageSegmentClass(stage: TicketStage): string {
+  switch (stage) {
+    case "backlog":
+      return "stage-seg-backlog";
+    case "ready":
+      return "stage-seg-ready";
+    case "in_progress":
+      return "stage-seg-progress";
+    case "blocked":
+      return "stage-seg-blocked";
+    case "in_review":
+      return "stage-seg-review";
+    case "done":
+      return "stage-seg-done";
+  }
 }
 
 export function DashboardView() {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
-
-  const metaQuery = useQuery({
-    queryKey: ["server-meta"],
-    queryFn: ({ signal }) => api.getMeta(signal),
-    staleTime: 60_000,
-    retry: false,
-  });
-  const serverMeta =
-    metaQuery.data && isServerMeta(metaQuery.data) ? metaQuery.data : null;
 
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
@@ -191,12 +275,22 @@ export function DashboardView() {
     retry: false,
   });
 
+  const consolidatedAttention = useMemo(
+    () =>
+      dashboardQuery.data
+        ? consolidateAttentionItems(dashboardQuery.data.attention.items)
+        : [],
+    [dashboardQuery.data],
+  );
+
   if (dashboardQuery.isLoading && !dashboardQuery.data) {
     return (
-      <section className="placeholder-card">
-        <h1>Dashboard</h1>
-        <p>Loading workspace pulse, attention items, and active goals...</p>
-      </section>
+      <div className="dashboard-page">
+        <section className="dash-surface dash-empty-state">
+          <h1 className="dash-hero-title">Dashboard</h1>
+          <p className="dash-muted">Loading workspace summary...</p>
+        </section>
+      </div>
     );
   }
 
@@ -205,16 +299,15 @@ export function DashboardView() {
       dashboardQuery.error instanceof ApiError &&
       dashboardQuery.error.status === 401;
     return (
-      <>
-        <div className="view-header">
-          <div>
-            <h1 className="view-title">Dashboard</h1>
-            <p className="view-subtitle">
-              Organization command center for attention triage, agent pulse, and
-              goal guardrails
+      <div className="dashboard-page">
+        <header className="dash-hero">
+          <div className="dash-hero-copy">
+            <h1 className="dash-hero-title">Dashboard</h1>
+            <p className="dash-muted">
+              Workspace overview and items requiring your attention
             </p>
           </div>
-        </div>
+        </header>
         <div className="offline-banner" role="status">
           <span>
             {isUnauth
@@ -229,48 +322,236 @@ export function DashboardView() {
             Retry
           </button>
         </div>
-      </>
+      </div>
     );
   }
 
   const data = dashboardQuery.data;
+  const visibleAttention = consolidatedAttention.slice(
+    0,
+    MAX_VISIBLE_ATTENTION,
+  );
+  const stageCountMap = new Map(
+    data.stage_counts.map((sc) => [sc.stage, sc.count]),
+  );
+  const activeGoalDoneCount = data.active_goals.reduce(
+    (sum, goal) => sum + goal.done_tickets,
+    0,
+  );
+  const rawDoneCount = stageCountMap.get("done") ?? 0;
+  const scopedDoneCount = Math.min(rawDoneCount, activeGoalDoneCount);
+  const archivedDoneCount = Math.max(0, rawDoneCount - scopedDoneCount);
+  const pipelineStageCounts = data.stage_counts.map((sc) =>
+    sc.stage === "done" ? { ...sc, count: scopedDoneCount } : sc,
+  );
+  const pipelineTicketTotal = pipelineStageCounts.reduce(
+    (sum, item) => sum + item.count,
+    0,
+  );
+  const inProgressCount = stageCountMap.get("in_progress") ?? 0;
+  const inReviewCount = stageCountMap.get("in_review") ?? 0;
+  const inFlightCount = inProgressCount + inReviewCount;
 
-  function handleAttentionClick(item: AttentionItem) {
-    if (item.ticket_id) {
-      void navigate({ to: "/board", search: { ticket: item.ticket_id } });
-    } else if (item.goal_id) {
-      void navigate({ to: "/board", search: { goalId: item.goal_id } });
+  const configuredRuntimes = data.agent_pulse.by_runtime.filter(
+    (rt) => rt.total > 0,
+  );
+  const visibleRuntimes =
+    configuredRuntimes.length > 0
+      ? configuredRuntimes
+      : data.agent_pulse.by_runtime;
+
+  const holdRunCount = data.agent_pulse.active_executions.filter(
+    (exec) => exec.outcome === "unknown_hold",
+  ).length;
+  const liveRunCount = data.agent_pulse.active_executions.length - holdRunCount;
+
+  const runningSummaryParts: string[] = [];
+  if (liveRunCount > 0) {
+    runningSummaryParts.push(`${liveRunCount} running`);
+  }
+  if (holdRunCount > 0) {
+    runningSummaryParts.push(
+      `${holdRunCount} ${holdRunCount === 1 ? "hold" : "holds"}`,
+    );
+  }
+  const runningSummaryText =
+    runningSummaryParts.length > 0 ? runningSummaryParts.join(" · ") : "All idle";
+
+  const hasInboxItems =
+    data.attention.pending_decisions +
+      data.attention.pending_questions +
+      data.attention.active_holds >
+    0;
+
+  const attentionBreakdown: string[] = [];
+  if (data.attention.active_holds > 0) {
+    attentionBreakdown.push(
+      `${data.attention.active_holds} ${data.attention.active_holds === 1 ? "hold" : "holds"}`,
+    );
+  }
+  if (data.attention.blocked_tickets > 0) {
+    attentionBreakdown.push(`${data.attention.blocked_tickets} blocked`);
+  }
+  if (data.attention.pending_decisions > 0) {
+    attentionBreakdown.push(
+      `${data.attention.pending_decisions} ${data.attention.pending_decisions === 1 ? "decision" : "decisions"}`,
+    );
+  }
+  const activeStops =
+    data.attention.stopped_tickets + data.attention.stopped_goals;
+  if (activeStops > 0) {
+    attentionBreakdown.push(`${activeStops} stopped`);
+  }
+
+  const extraAttentionCount = Math.max(
+    0,
+    consolidatedAttention.length - visibleAttention.length,
+  );
+  const serverTruncated =
+    data.attention.items.length < data.attention.total_attention_count;
+
+  const needsYouTone =
+    data.attention.active_holds + activeStops > 0
+      ? "danger"
+      : consolidatedAttention.length > 0
+        ? "warning"
+        : "clear";
+
+  function handleAttentionClick(entry: ConsolidatedAttention) {
+    if (entry.destination === "inbox") {
+      void navigate({ to: "/inbox" });
+    } else if (entry.destination === "ticket" && entry.primary.ticket_id) {
+      void navigate({
+        to: "/board",
+        search: { ticket: entry.primary.ticket_id },
+      });
+    } else if (entry.destination === "goals") {
+      void navigate({ to: "/projects" });
     } else {
       void navigate({ to: "/inbox" });
     }
   }
 
   return (
-    <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Dashboard</h1>
-          <p className="view-subtitle">
-            Attention triage, 3-runtime agent pulse, and goal guardrail budgets
-          </p>
+    <div className="dashboard-page">
+      {/* Calm Entrance Header */}
+      <header className="dash-hero">
+        <div className="dash-hero-copy">
+          <span className="dash-eyebrow">Overview</span>
+          <h1 className="dash-hero-title">
+            <span
+              className={`dash-status-dot ${
+                consolidatedAttention.length > 0 ? "attention" : "clear"
+              }`}
+              aria-hidden="true"
+            />
+            {consolidatedAttention.length > 0
+              ? `${consolidatedAttention.length} ${
+                  consolidatedAttention.length === 1
+                    ? "item needs"
+                    : "items need"
+                } your attention`
+              : "All clear"}
+          </h1>
         </div>
-        <div className="pill-group">
+
+        <div className="dash-hero-actions">
           <button
             type="button"
-            className="btn btn-sm"
-            onClick={() => void navigate({ to: "/board" })}
-          >
-            Open Board
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
+            className={`dash-action-icon${dashboardQuery.isFetching ? " is-spinning" : ""}`}
+            aria-label="Refresh"
+            title="Refresh dashboard"
             onClick={() => void dashboardQuery.refetch()}
           >
-            Refresh
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"
+                stroke="currentColor"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
+          <button
+            type="button"
+            className="dash-action-btn dash-action-primary"
+            onClick={() => void navigate({ to: "/board" })}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect
+                x="2"
+                y="2.5"
+                width="3.2"
+                height="11"
+                rx="0.9"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              <rect
+                x="6.4"
+                y="2.5"
+                width="3.2"
+                height="7.5"
+                rx="0.9"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+              <rect
+                x="10.8"
+                y="2.5"
+                width="3.2"
+                height="9.5"
+                rx="0.9"
+                stroke="currentColor"
+                strokeWidth="1.35"
+              />
+            </svg>
+            <span>Open Board</span>
+          </button>
+          {hasInboxItems ? (
+            <button
+              type="button"
+              className="dash-action-btn dash-action-primary"
+              onClick={() => void navigate({ to: "/inbox" })}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M2.25 9.25V4a1.25 1.25 0 0 1 1.25-1.25h9A1.25 1.25 0 0 1 13.75 4v5.25m-11.5 0V12a1.25 1.25 0 0 0 1.25 1.25h9A1.25 1.25 0 0 0 13.75 12V9.25m-11.5 0h3.3l1 1.75h2.9l1-1.75h3.3"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>Review Inbox</span>
+              {consolidatedAttention.length > 0 ? (
+                <span className="dash-action-count">
+                  {consolidatedAttention.length}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
         </div>
-      </div>
+      </header>
 
       {/* Non-blocking background refresh error banner */}
       {dashboardQuery.isError ? (
@@ -291,240 +572,472 @@ export function DashboardView() {
         </div>
       ) : null}
 
-      {/* Stage Counts Strip */}
-      <section className="stage-bar" aria-label="Organization stage counts">
-        {data.stage_counts.map((sc) => (
-          <button
-            key={sc.stage}
-            type="button"
-            className={`kpi-box${sc.stage === "blocked" && sc.count > 0 ? " warning" : ""}`}
-            style={{ textAlign: "left", cursor: "pointer", font: "inherit" }}
-            onClick={() =>
-              void navigate({ to: "/board", search: { stage: sc.stage } })
-            }
-          >
-            <span className="kpi-value">{sc.count}</span>
-            <span className="kpi-label">{formatStageLabel(sc.stage)}</span>
-          </button>
-        ))}
+      {/* 3-Tile Full-Width Overview Strip */}
+      <section className="dash-overview-strip" aria-label="Workspace overview">
+        <button
+          type="button"
+          className={`dash-stat-tile tone-${needsYouTone}`}
+          onClick={() => void navigate({ to: "/inbox" })}
+        >
+          <div className="dash-stat-top">
+            <span className="dash-stat-label">Needs Attention</span>
+            <span className={`dash-stat-dot tone-${needsYouTone}`} aria-hidden="true" />
+          </div>
+          <div className="dash-stat-value">{consolidatedAttention.length}</div>
+          <div className="dash-stat-sub">
+            {attentionBreakdown.length > 0
+              ? attentionBreakdown.join(" · ")
+              : "Nothing waiting on you"}
+          </div>
+        </button>
+
+        <button
+          type="button"
+          className="dash-stat-tile"
+          onClick={() =>
+            void navigate({ to: "/board", search: { stage: "in_progress" } })
+          }
+        >
+          <div className="dash-stat-top">
+            <span className="dash-stat-label">In Flight</span>
+            <span className="dash-stat-dot tone-info" aria-hidden="true" />
+          </div>
+          <div className="dash-stat-value">{inFlightCount}</div>
+          <div className="dash-stat-sub">
+            {inProgressCount} in progress · {inReviewCount} in review
+          </div>
+        </button>
+
+        <button
+          type="button"
+          className="dash-stat-tile"
+          onClick={() => void navigate({ to: "/agents" })}
+        >
+          <div className="dash-stat-top">
+            <span className="dash-stat-label">Active Agents</span>
+            <span
+              className={`dash-stat-dot ${data.agent_pulse.busy > 0 ? "tone-info" : "tone-clear"}`}
+              aria-hidden="true"
+            />
+          </div>
+          <div className="dash-stat-value">{data.agent_pulse.busy}</div>
+          <div className="dash-stat-sub">
+            {data.agent_pulse.online} of {data.agent_pulse.total_agents} online
+            {data.agent_pulse.idle > 0 ? ` · ${data.agent_pulse.idle} idle` : ""}
+          </div>
+        </button>
       </section>
 
-      <div className="dashboard-grid">
-        {/* Attention Required / Inbox Summary */}
-        <section
-          className="dash-card dash-card-wide"
-          aria-label="Attention Required"
-        >
-          <div className="dash-card-head">
-            <h2 className="dash-card-title">Attention Required</h2>
-            <span
-              className={
-                data.attention.total_attention_count > 0
-                  ? "pill pill-blocked"
-                  : "pill pill-done"
-              }
-            >
-              {data.attention.total_attention_count} open
-            </span>
-          </div>
+      {/* Main Full-Width 60/40 Split */}
+      <div className="dash-main-grid">
+        {/* Left Column: Needs Attention + Workflow Pipeline */}
+        <div className="dash-col">
+          <section className="dash-surface" aria-label="Attention Required">
+            <div className="dash-surface-head">
+              <div className="dash-surface-title-group">
+                <h2 className="dash-surface-title">Needs Attention</h2>
+                {attentionBreakdown.length > 0 ? (
+                  <span className="dash-inline-meta">
+                    {attentionBreakdown.join(" · ")}
+                  </span>
+                ) : null}
+              </div>
+              {consolidatedAttention.length > 0 ? (
+                <button
+                  type="button"
+                  className="dash-text-link"
+                  onClick={() => void navigate({ to: "/inbox" })}
+                >
+                  Open Inbox →
+                </button>
+              ) : null}
+            </div>
 
-          <div className="kpi-strip">
-            <div
-              className={`kpi-box${data.attention.blocked_tickets > 0 ? " warning" : ""}`}
-            >
-              <span className="kpi-value">
-                {data.attention.blocked_tickets}
-              </span>
-              <span className="kpi-label">Blocked Tickets</span>
-            </div>
-            <div className="kpi-box">
-              <span className="kpi-value">
-                {data.attention.pending_decisions}
-              </span>
-              <span className="kpi-label">Pending Decisions</span>
-            </div>
-            <div className="kpi-box">
-              <span className="kpi-value">
-                {data.attention.pending_questions}
-              </span>
-              <span className="kpi-label">Questions</span>
-            </div>
-            <div
-              className={`kpi-box${data.attention.active_holds > 0 ? " danger" : ""}`}
-            >
-              <span className="kpi-value">{data.attention.active_holds}</span>
-              <span className="kpi-label">Active Holds</span>
-            </div>
-            <div
-              className={`kpi-box${data.attention.stopped_tickets + data.attention.stopped_goals > 0 ? " danger" : ""}`}
-            >
-              <span className="kpi-value">
-                {data.attention.stopped_tickets + data.attention.stopped_goals}
-              </span>
-              <span className="kpi-label">Active Stops</span>
-            </div>
-          </div>
-
-          <div className="attention-list">
-            {data.attention.items.length === 0 ? (
-              <div className="kanban-empty">
-                All clear — no blocked tickets, pending decisions, or active
-                holds.
+            {visibleAttention.length === 0 ? (
+              <div className="dash-all-clear">
+                Nothing is blocked, on hold, or waiting on a decision right now.
               </div>
             ) : (
-              data.attention.items.map((item) => {
-                const badge = attentionPill(item.kind);
-                return (
+              <div className="dash-list" role="list">
+                {visibleAttention.map((entry) => (
                   <button
-                    key={item.id}
+                    key={entry.id}
                     type="button"
-                    className="attention-item"
-                    onClick={() => handleAttentionClick(item)}
+                    role="listitem"
+                    className="dash-attention-row"
+                    onClick={() => handleAttentionClick(entry)}
                   >
-                    <div>
-                      <div className="attention-item-title">{item.title}</div>
-                      <div className="attention-item-summary">
-                        {item.summary}
+                    <span
+                      className={`dash-row-dot tone-${entry.tone}`}
+                      aria-hidden="true"
+                    />
+                    <div className="dash-attention-copy">
+                      <div className="dash-attention-title">{entry.title}</div>
+                      <div className="dash-attention-summary">
+                        {entry.summary}
                       </div>
                     </div>
-                    <span className={badge.className}>{badge.label}</span>
+                    <div className="dash-attention-meta">
+                      {entry.secondaryHint ? (
+                        <span className="dash-subtle-hint">
+                          {entry.secondaryHint}
+                        </span>
+                      ) : null}
+                      {entry.createdAt ? (
+                        <span className="dash-time-meta">
+                          {formatRelativeTime(entry.createdAt)}
+                        </span>
+                      ) : null}
+                      <span className={`dash-tag tone-${entry.tone}`}>
+                        {entry.tagLabel}
+                      </span>
+                      <span className="dash-chevron" aria-hidden="true">
+                        ›
+                      </span>
+                    </div>
                   </button>
-                );
-              })
+                ))}
+              </div>
             )}
-          </div>
 
-          {data.attention.items.length <
-          data.attention.total_attention_count ? (
-            <div className="toolbar-row">
-              <span className="view-subtitle">
-                Showing {data.attention.items.length} of{" "}
-                {data.attention.total_attention_count} attention items.
-              </span>
+            {extraAttentionCount > 0 || serverTruncated ? (
+              <div className="dash-surface-foot">
+                <span className="dash-muted">
+                  {serverTruncated
+                    ? `Showing ${data.attention.items.length} of ${data.attention.total_attention_count} attention items.`
+                    : `+${extraAttentionCount} more in Inbox`}
+                </span>
+                <button
+                  type="button"
+                  className="dash-text-link"
+                  onClick={() => void navigate({ to: "/inbox" })}
+                >
+                  View all →
+                </button>
+              </div>
+            ) : null}
+          </section>
+
+          {/* Workflow Pipeline Summary */}
+          <section
+            className="dash-surface"
+            aria-label="Organization stage counts"
+          >
+            <div className="dash-surface-head">
+              <div className="dash-surface-title-group">
+                <h2 className="dash-surface-title">Workflow Pipeline</h2>
+                <span className="dash-inline-meta">
+                  {pipelineTicketTotal}{" "}
+                  {pipelineTicketTotal === 1 ? "ticket" : "tickets"} · active
+                  work
+                </span>
+              </div>
               <button
                 type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={() => void navigate({ to: "/inbox" })}
+                className="dash-text-link"
+                onClick={() => void navigate({ to: "/board" })}
               >
-                Open Inbox
+                Open Board →
               </button>
             </div>
-          ) : null}
-        </section>
 
-        {/* Agent Pulse across 3 runtimes */}
-        <section className="dash-card dash-card-narrow" aria-label="Agent Pulse">
-          <div className="dash-card-head">
-            <h2 className="dash-card-title">Agent Pulse</h2>
-            <span className="pill">
-              {data.agent_pulse.online}/{data.agent_pulse.total_agents} online
-            </span>
-          </div>
-
-          <div className="kpi-strip">
-            <div className="kpi-box">
-              <span className="kpi-value">{data.agent_pulse.busy}</span>
-              <span className="kpi-label">Busy</span>
-            </div>
-            <div className="kpi-box">
-              <span className="kpi-value">{data.agent_pulse.idle}</span>
-              <span className="kpi-label">Idle</span>
-            </div>
-            <div className="kpi-box">
-              <span className="kpi-value">{data.agent_pulse.offline}</span>
-              <span className="kpi-label">Offline</span>
-            </div>
-          </div>
-
-          <div className="runtime-grid">
-            {data.agent_pulse.by_runtime.map((rt) => (
-              <div key={rt.runtime} className="runtime-card">
-                <div className="runtime-name">
-                  {formatRuntimeLabel(rt.runtime)}
-                </div>
-                <div className="runtime-stats">
-                  <span>{rt.busy} busy</span>
-                  <span>·</span>
-                  <span>{rt.idle} idle</span>
-                  <span>·</span>
-                  <span>{rt.offline} off</span>
-                </div>
+            <div className="dash-stage-meter">
+              <div className="dash-stage-bar" role="presentation">
+                {pipelineStageCounts.map((sc) =>
+                  sc.count > 0 && pipelineTicketTotal > 0 ? (
+                    <div
+                      key={sc.stage}
+                      className={`dash-stage-seg ${stageSegmentClass(sc.stage)}`}
+                      style={{
+                        width: `${(sc.count / pipelineTicketTotal) * 100}%`,
+                      }}
+                      title={`${formatStageLabel(sc.stage)}: ${sc.count}`}
+                    />
+                  ) : null,
+                )}
               </div>
-            ))}
-          </div>
-
-          <div className="attention-list">
-            <div className="detail-section-title">
-              Active Executions ({data.agent_pulse.active_executions.length})
-            </div>
-            {data.agent_pulse.active_executions.length === 0 ? (
-              <div className="kanban-empty">
-                No active executions currently running.
+              <div className="dash-stage-legend-grid">
+                {pipelineStageCounts.map((sc) => (
+                  <button
+                    key={sc.stage}
+                    type="button"
+                    className={`dash-stage-chip${
+                      sc.stage === "blocked" && sc.count > 0
+                        ? " is-blocked"
+                        : ""
+                    }${sc.count === 0 ? " is-empty" : ""}`}
+                    title={
+                      sc.stage === "done" && archivedDoneCount > 0
+                        ? `${sc.count} done in active work (${archivedDoneCount} from completed projects excluded)`
+                        : undefined
+                    }
+                    onClick={() =>
+                      void navigate({
+                        to: "/board",
+                        search: { stage: sc.stage },
+                      })
+                    }
+                  >
+                    <span
+                      className={`dash-stage-dot ${stageSegmentClass(sc.stage)}`}
+                      aria-hidden="true"
+                    />
+                    <span className="dash-stage-label">
+                      {formatStageLabel(sc.stage)}
+                    </span>
+                    <span className="dash-stage-count">{sc.count}</span>
+                  </button>
+                ))}
               </div>
-            ) : (
-              data.agent_pulse.active_executions.map((exec) => (
-                <button
-                  key={exec.execution_id}
-                  type="button"
-                  className="attention-item"
-                  onClick={() =>
-                    void navigate({
-                      to: "/board",
-                      search: { ticket: exec.ticket_id },
-                    })
-                  }
+            </div>
+          </section>
+        </div>
+
+        {/* Right Column: Running Now */}
+        <div className="dash-col">
+          <section
+            className="dash-surface dash-running-surface"
+            aria-label="Agent Pulse"
+          >
+            <div className="dash-surface-head">
+              <div className="dash-surface-title-group">
+                <h2 className="dash-surface-title">Running Now</h2>
+                <span
+                  className={`dash-live-pill${
+                    holdRunCount > 0
+                      ? " tone-danger"
+                      : liveRunCount > 0
+                        ? " tone-running"
+                        : ""
+                  }`}
                 >
+                  {liveRunCount > 0 ? (
+                    <span className="dash-live-pill-dot" aria-hidden="true" />
+                  ) : null}
+                  {runningSummaryText}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="dash-text-link"
+                onClick={() => void navigate({ to: "/agents" })}
+              >
+                Agents &amp; Teams →
+              </button>
+            </div>
+
+            <div className="dash-run-body">
+              {data.agent_pulse.active_executions.length === 0 ? (
+                <div className="dash-run-empty">
+                  <span className="dash-run-empty-icon" aria-hidden="true">
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                    >
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r="5.5"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                      />
+                      <path
+                        d="M5.75 8.25 7.25 9.75 10.5 6.5"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </span>
                   <div>
-                    <div className="attention-item-title">
-                      {exec.ticket_title}
+                    <div className="dash-run-empty-title">
+                      All agents are idle
                     </div>
-                    <div className="attention-item-summary">
-                      {exec.agent_name} · {formatRuntimeLabel(exec.runtime)}
+                    <div className="dash-run-empty-sub">
+                      {data.agent_pulse.online} of{" "}
+                      {data.agent_pulse.total_agents} online and ready to pick
+                      up queued work.
                     </div>
                   </div>
-                  <span className={outcomePillClass(exec.outcome)}>
-                    {exec.outcome}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-        </section>
+                </div>
+              ) : (
+                <div className="dash-run-list" role="list">
+                  {data.agent_pulse.active_executions.map((exec) => {
+                    const status = classifyExecution(exec);
+                    const elapsed = formatElapsedShort(exec.started_at);
+                    return (
+                      <button
+                        key={exec.execution_id}
+                        type="button"
+                        role="listitem"
+                        className={`dash-run-card tone-${status.tone}`}
+                        onClick={() =>
+                          void navigate({
+                            to: "/board",
+                            search: { ticket: exec.ticket_id },
+                          })
+                        }
+                      >
+                        <div className="dash-run-card-top">
+                          <div className="dash-run-title-wrap">
+                            <span
+                              className={`dash-run-beacon tone-${status.tone}`}
+                              aria-hidden="true"
+                            />
+                            <span className="dash-run-title">
+                              {exec.ticket_title}
+                            </span>
+                          </div>
+                          <div className="dash-run-status-wrap">
+                            {status.tone === "running" ? (
+                              <span
+                                className="dash-run-elapsed"
+                                title={`Started ${formatRelativeTime(exec.started_at)}`}
+                              >
+                                {elapsed || formatRelativeTime(exec.started_at)}
+                              </span>
+                            ) : (
+                              <span
+                                className={`dash-tag tone-${status.tone}`}
+                                title={`Started ${formatRelativeTime(exec.started_at)}`}
+                              >
+                                {status.label}
+                                {elapsed ? ` · ${elapsed}` : ""}
+                              </span>
+                            )}
+                            <span className="dash-chevron" aria-hidden="true">
+                              ›
+                            </span>
+                          </div>
+                        </div>
 
-        {/* Active Goals + Guardrails */}
-        <section
-          className="dash-card dash-card-full"
-          aria-label="Active Goals"
-        >
-          <div className="dash-card-head">
-            <h2 className="dash-card-title">Active Goals &amp; Guardrails</h2>
-            <span className="pill">
-              Default ceiling:{" "}
-              {serverMeta
-                ? `${formatGuardrailDuration(serverMeta.goal_guardrails.max_active_secs)} / ${serverMeta.goal_guardrails.max_attempts} attempts / ${serverMeta.goal_guardrails.max_review_rounds} review rounds`
-                : "4h / 15 attempts / 3 review rounds"}
-            </span>
-          </div>
+                        {exec.hold_reason ? (
+                          <div className="dash-run-hold-reason">
+                            <svg
+                              width="12"
+                              height="12"
+                              viewBox="0 0 16 16"
+                              fill="none"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M8 2.25 14 13H2L8 2.25Z"
+                                stroke="currentColor"
+                                strokeWidth="1.4"
+                                strokeLinejoin="round"
+                              />
+                              <path
+                                d="M8 6.25v3M8 11.25h.01"
+                                stroke="currentColor"
+                                strokeWidth="1.4"
+                                strokeLinecap="round"
+                              />
+                            </svg>
+                            <span>{exec.hold_reason}</span>
+                          </div>
+                        ) : null}
 
-          {data.active_goals.length === 0 ? (
-            <div className="kanban-empty">
-              No active goals in this organization yet.
+                        <div className="dash-run-card-foot">
+                          <span className="dash-run-agent">
+                            <span
+                              className="dash-agent-monogram"
+                              aria-hidden="true"
+                            >
+                              {agentInitials(exec.agent_name)}
+                            </span>
+                            <span className="dash-run-agent-name">
+                              {exec.agent_name}
+                            </span>
+                          </span>
+                          <span className="dash-run-runtime-badge">
+                            {formatRuntimeLabel(exec.runtime)}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          ) : (
-            <div className="goals-grid">
-              {data.active_goals.map((goal) => (
-                <GoalGuardrailCard
-                  key={goal.id}
-                  goal={goal}
-                  onOpenGoal={(goalId) =>
-                    void navigate({ to: "/board", search: { goalId } })
-                  }
-                />
-              ))}
+
+            <div className="dash-fleet-section">
+              <div className="dash-fleet-head">
+                <span className="dash-fleet-label">Fleet Capacity</span>
+                <span className="dash-fleet-summary">
+                  {data.agent_pulse.online}/{data.agent_pulse.total_agents}{" "}
+                  online
+                  {data.agent_pulse.idle > 0
+                    ? ` · ${data.agent_pulse.idle} idle`
+                    : ""}
+                  {data.agent_pulse.offline > 0
+                    ? ` · ${data.agent_pulse.offline} offline`
+                    : ""}
+                </span>
+              </div>
+              <div className="dash-runtime-grid">
+                {visibleRuntimes.map((rt) => {
+                  const busyPct =
+                    rt.total > 0 ? Math.round((rt.busy / rt.total) * 100) : 0;
+                  const onlinePct =
+                    rt.total > 0 ? Math.round((rt.online / rt.total) * 100) : 0;
+                  const stateNote =
+                    rt.total === 0
+                      ? "No agents"
+                      : rt.busy > 0
+                        ? `${rt.busy} busy${rt.idle > 0 ? ` · ${rt.idle} idle` : ""}`
+                        : rt.online > 0
+                          ? `${rt.online} idle`
+                          : "Offline";
+                  return (
+                    <div key={rt.runtime} className="dash-runtime-card">
+                      <div className="dash-runtime-card-top">
+                        <span className="dash-runtime-card-name">
+                          <span
+                            className={`dash-runtime-dot${
+                              rt.busy > 0
+                                ? " busy"
+                                : rt.online > 0
+                                  ? " online"
+                                  : ""
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span>{formatRuntimeLabel(rt.runtime)}</span>
+                        </span>
+                        <span className="dash-runtime-ratio">
+                          {rt.online}/{rt.total}
+                        </span>
+                      </div>
+                      <div
+                        className="dash-runtime-bar"
+                        role="presentation"
+                        aria-hidden="true"
+                      >
+                        {onlinePct > 0 ? (
+                          <span
+                            className="dash-runtime-bar-online"
+                            style={{ width: `${onlinePct}%` }}
+                          />
+                        ) : null}
+                        {busyPct > 0 ? (
+                          <span
+                            className="dash-runtime-bar-busy"
+                            style={{ width: `${busyPct}%` }}
+                          />
+                        ) : null}
+                      </div>
+                      <div className="dash-runtime-sub">{stateNote}</div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-          )}
-        </section>
+          </section>
+        </div>
       </div>
-    </>
+    </div>
   );
 }

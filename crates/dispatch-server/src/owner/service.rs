@@ -26,11 +26,11 @@ use super::types::{
     AttentionItemKind, AttentionSeverity, BlockerInput, CreateSavedViewRequest,
     CreateTicketRequest, DashboardAttentionSummary, DashboardGoalSummary, DashboardResponse,
     DeleteSavedViewResponse, OwnerAgentSummary, OwnerProjectSummary, OwnerTicketDetailResponse,
-    OwnerTicketSummary, ReviewGateStatusKind, RuntimePulseSummary, SavedViewItem,
-    SavedViewListResponse, SearchAgentHit, SearchGoalHit, SearchProjectHit, SearchTicketHit,
-    StageCount, StopTicketRequest, StopTicketResponse, TicketExecutionItem, TicketListQuery,
-    TicketListResponse, TicketPendingQuestionItem, TicketReviewGateItem, TicketStopControlItem,
-    TransitionTicketStageRequest, UpdateTicketRequest, WorkspaceSearchQuery,
+    OwnerTicketSummary, ResumeTicketResponse, ReviewGateStatusKind, RuntimePulseSummary,
+    SavedViewItem, SavedViewListResponse, SearchAgentHit, SearchGoalHit, SearchProjectHit,
+    SearchTicketHit, StageCount, StopTicketRequest, StopTicketResponse, TicketExecutionItem,
+    TicketListQuery, TicketListResponse, TicketPendingQuestionItem, TicketReviewGateItem,
+    TicketStopControlItem, TransitionTicketStageRequest, UpdateTicketRequest, WorkspaceSearchQuery,
     WorkspaceSearchResponse,
 };
 
@@ -272,13 +272,25 @@ impl OwnerService {
             .filter_map(|rt| runtime_map.remove(&rt))
             .collect();
 
-        // Stage counts across org + per-goal ticket stats.
-        let stage_counts = compute_stage_counts(&tickets);
+        // Stage counts across active/paused goals so completed or cancelled work
+        // does not bloat live pipeline metrics.
+        let active_goal_ids: HashSet<&GoalId> = goals
+            .iter()
+            .filter(|g| matches!(g.status, GoalStatus::Active | GoalStatus::Paused))
+            .map(|g| &g.id)
+            .collect();
+        let stage_counts = compute_stage_counts(
+            tickets
+                .iter()
+                .filter(|t| active_goal_ids.contains(&t.goal_id)),
+        );
 
         let mut goal_ticket_stats: HashMap<&GoalId, (u64, u64, u64, u64)> = HashMap::new();
         let mut project_ticket_counts: HashMap<&ProjectId, u64> = HashMap::new();
         for ticket in &tickets {
-            *project_ticket_counts.entry(&ticket.project_id).or_default() += 1;
+            if active_goal_ids.contains(&ticket.goal_id) {
+                *project_ticket_counts.entry(&ticket.project_id).or_default() += 1;
+            }
             let entry = goal_ticket_stats.entry(&ticket.goal_id).or_default();
             entry.0 += 1;
             match ticket.workflow.stage() {
@@ -380,6 +392,9 @@ impl OwnerService {
 
         let mut blocked_count = 0u64;
         for ticket in &tickets {
+            if !active_goal_ids.contains(&ticket.goal_id) {
+                continue;
+            }
             if let Some(blocker) = ticket.workflow.blocker() {
                 blocked_count += 1;
                 attention_items.push(AttentionItem {
@@ -542,6 +557,7 @@ impl OwnerService {
         let agent_filter = parse_optional_agent_id(query.agent_id.as_deref())?;
         let text_filter = normalize_optional_search_filter(query.q.as_deref())?;
         let blocked_only = query.blocked_only.unwrap_or(false);
+        let include_completed = query.include_completed.unwrap_or(false) || goal_filter.is_some();
 
         let all_tickets = self.backend.list_tickets_for_org(&org_id).await?;
         let ctx = self.load_ticket_enrichment(&org_id, &all_tickets).await?;
@@ -549,6 +565,9 @@ impl OwnerService {
         let mut filtered: Vec<OwnerTicketSummary> = all_tickets
             .iter()
             .filter(|ticket| {
+                if !include_completed && !ctx.active_goal_ids.contains(&ticket.goal_id) {
+                    return false;
+                }
                 if let Some(ref project_id) = project_filter
                     && &ticket.project_id != project_id
                 {
@@ -973,6 +992,44 @@ impl OwnerService {
         })
     }
 
+    /// `DELETE /api/v1/tickets/{ticket_id}/stop`
+    pub async fn resume_ticket(
+        &self,
+        requested_org_id: Option<&str>,
+        ticket_id: &TicketId,
+    ) -> Result<ResumeTicketResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("ticket not found"));
+        };
+
+        let mut resumed = self.backend.clear_ticket_stop(&org_id, ticket_id).await?;
+
+        if let Some(ref supervisor) = self.supervisor {
+            match supervisor.resume_ticket(&org_id, ticket_id).await {
+                Ok(cleared) => {
+                    resumed = resumed || cleared;
+                }
+                Err(err) => {
+                    let cleared_lock = supervisor.clear_ticket_stop_lock(ticket_id).await;
+                    resumed = resumed || cleared_lock;
+                    tracing::warn!(
+                        org_id = %org_id,
+                        ticket_id = %ticket_id,
+                        cleared_lock,
+                        error = %err,
+                        "ExecutionSupervisor::resume_ticket store clear failed after durable stop clearance; released in-memory lock"
+                    );
+                }
+            }
+        }
+
+        Ok(ResumeTicketResponse {
+            ticket_id: ticket_id.clone(),
+            resumed,
+            resumed_at: Utc::now(),
+        })
+    }
+
     /// `GET /api/v1/search`
     pub async fn search_workspace(
         &self,
@@ -1222,6 +1279,11 @@ impl OwnerService {
 
         let agent_by_id: HashMap<AgentId, Agent> =
             agents.into_iter().map(|a| (a.id().clone(), a)).collect();
+        let active_goal_ids: HashSet<GoalId> = goals
+            .iter()
+            .filter(|g| matches!(g.status, GoalStatus::Active | GoalStatus::Paused))
+            .map(|g| g.id.clone())
+            .collect();
         let goal_title_by_id: HashMap<GoalId, String> =
             goals.into_iter().map(|g| (g.id, g.title)).collect();
         let mut active_outcome_by_ticket: HashMap<TicketId, ExecutionOutcome> = HashMap::new();
@@ -1256,6 +1318,7 @@ impl OwnerService {
 
         Ok(TicketEnrichmentContext {
             agent_by_id,
+            active_goal_ids,
             goal_title_by_id,
             active_outcome_by_ticket,
             pending_question_count_by_ticket,
@@ -1270,6 +1333,7 @@ impl OwnerService {
 
 struct TicketEnrichmentContext {
     agent_by_id: HashMap<AgentId, Agent>,
+    active_goal_ids: HashSet<GoalId>,
     goal_title_by_id: HashMap<GoalId, String>,
     active_outcome_by_ticket: HashMap<TicketId, ExecutionOutcome>,
     pending_question_count_by_ticket: HashMap<TicketId, u64>,
@@ -1388,7 +1452,9 @@ fn empty_stage_counts() -> Vec<StageCount> {
         .collect()
 }
 
-fn compute_stage_counts(tickets: &[TicketRecord]) -> Vec<StageCount> {
+fn compute_stage_counts<'a>(
+    tickets: impl IntoIterator<Item = &'a TicketRecord>,
+) -> Vec<StageCount> {
     let mut counts: HashMap<TicketStage, u64> = HashMap::new();
     for t in tickets {
         *counts.entry(t.workflow.stage()).or_default() += 1;

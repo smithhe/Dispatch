@@ -170,6 +170,13 @@ describe("createApiClient", () => {
       "/api/v1/tickets?project_id=proj_1&blocked_only=true&q=oidc",
     );
 
+    await client.listTickets({
+      include_completed: true,
+    });
+    expect(String(fetchImpl.mock.calls[1]?.[0])).toBe(
+      "/api/v1/tickets?include_completed=true",
+    );
+
     await expect(
       client.transitionTicketStage("tkt_1", { target_stage: "done" }),
     ).rejects.toMatchObject({

@@ -13,6 +13,7 @@ import { DashboardView } from "./views/DashboardView";
 import { GoalsView } from "./views/GoalsView";
 import { InboxView } from "./views/InboxView";
 import { ProjectsView } from "./views/ProjectsView";
+import { SchedulesView } from "./views/SchedulesView";
 import { SettingsView } from "./views/SettingsView";
 
 const VALID_STAGES: readonly TicketStage[] = [
@@ -76,6 +77,7 @@ const boardRoute = createRoute({
     stage: parseOptionalStage(search.stage),
     kind: parseOptionalKind(search.kind),
     blockedOnly: parseOptionalBool(search.blockedOnly),
+    includeCompleted: parseOptionalBool(search.includeCompleted),
     q:
       typeof search.q === "string" && search.q.length > 0
         ? search.q
@@ -99,15 +101,37 @@ const agentsRoute = createRoute({
   component: AgentsTeamsView,
 });
 
-const goalsRoute = createRoute({
+const goalsLegacyRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/goals",
-  component: GoalsView,
+  beforeLoad: () => {
+    throw redirect({ to: "/projects" });
+  },
 });
 
 const projectsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/projects",
+  component: GoalsView,
+});
+
+const routinesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/routines",
+  component: SchedulesView,
+});
+
+const schedulesLegacyRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/schedules",
+  beforeLoad: () => {
+    throw redirect({ to: "/routines" });
+  },
+});
+
+const productsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/products",
   component: ProjectsView,
 });
 
@@ -123,8 +147,11 @@ const routeTree = rootRoute.addChildren([
   boardRoute,
   inboxRoute,
   agentsRoute,
-  goalsRoute,
+  routinesRoute,
+  schedulesLegacyRoute,
+  goalsLegacyRoute,
   projectsRoute,
+  productsRoute,
   settingsRoute,
 ]);
 

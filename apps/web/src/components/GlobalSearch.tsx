@@ -3,7 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatRuntimeLabel, formatStageLabel } from "../lib/format";
+import {
+  formatProjectLabel,
+  formatRuntimeLabel,
+  formatStageLabel,
+} from "../lib/format";
 
 export function GlobalSearch() {
   const api = useWorkspaceApi();
@@ -101,6 +105,23 @@ export function GlobalSearch() {
       }}
     >
       <div className="search-input-wrap">
+        <span className="search-icon" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+            <circle
+              cx="7.25"
+              cy="7.25"
+              r="4.75"
+              stroke="currentColor"
+              strokeWidth="1.4"
+            />
+            <path
+              d="M10.8 10.8 13.75 13.75"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+          </svg>
+        </span>
         <input
           ref={inputRef}
           className="search-input"
@@ -112,7 +133,7 @@ export function GlobalSearch() {
             setQuery(event.target.value);
             setOpen(true);
           }}
-          placeholder="Search tickets, goals, agents, projects..."
+          placeholder="Search tickets, projects, products, agents..."
           aria-label="Global search"
           aria-expanded={open && debouncedQuery.length > 0}
           aria-controls="global-search-results"
@@ -176,7 +197,7 @@ export function GlobalSearch() {
 
               {data.goals.length > 0 ? (
                 <div>
-                  <div className="search-group-title">Goals</div>
+                  <div className="search-group-title">Projects</div>
                   {data.goals.map((goal) => (
                     <button
                       key={goal.id}
@@ -199,7 +220,7 @@ export function GlobalSearch() {
 
               {data.projects.length > 0 ? (
                 <div>
-                  <div className="search-group-title">Projects</div>
+                  <div className="search-group-title">Products</div>
                   {data.projects.map((project) => (
                     <button
                       key={project.project_id}
@@ -213,7 +234,7 @@ export function GlobalSearch() {
                         });
                       }}
                     >
-                      <span>{project.project_id}</span>
+                      <span>{formatProjectLabel(project.project_id)}</span>
                       <span className="search-result-meta">
                         {project.allowed_repositories.length} repos
                       </span>

@@ -611,6 +611,24 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(affected)
     }
 
+    async fn clear_ticket_stop(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard
+            .tickets
+            .contains_key(&(org_id.clone(), ticket_id.clone()))
+        {
+            return Err(OwnerError::NotFound("ticket not found"));
+        }
+        Ok(guard
+            .ticket_stops
+            .remove(&(org_id.clone(), ticket_id.clone()))
+            .is_some())
+    }
+
     async fn list_pending_decision_cards(
         &self,
         org_id: &OrgId,
@@ -779,6 +797,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }
         }
 
+        let next_name = mutation.name.as_deref().unwrap_or_else(|| existing.name());
+        let next_role = mutation.role.as_deref().unwrap_or_else(|| existing.role());
         let next_status = mutation.status.unwrap_or_else(|| existing.status());
 
         let mut rebuilt = match next_host {
@@ -786,8 +806,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 existing.id().clone(),
                 existing.org_id().clone(),
                 existing.team_id().clone(),
-                existing.name(),
-                existing.role(),
+                next_name,
+                next_role,
                 next_runtime,
                 host,
             ),
@@ -795,8 +815,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 existing.id().clone(),
                 existing.org_id().clone(),
                 existing.team_id().clone(),
-                existing.name(),
-                existing.role(),
+                next_name,
+                next_role,
                 next_runtime,
             ),
         }
@@ -1196,6 +1216,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }
         }
         Ok(affected)
+    }
+
+    async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard.goals.contains_key(&(org_id.clone(), goal_id.clone())) {
+            return Err(OwnerError::NotFound("goal not found"));
+        }
+        Ok(guard
+            .goal_stops
+            .remove(&(org_id.clone(), goal_id.clone()))
+            .is_some())
     }
 
     async fn list_routines_for_org(

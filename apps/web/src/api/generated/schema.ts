@@ -333,7 +333,8 @@ export interface paths {
          *     cancellation atomically across all active executions under the goal.
          */
         post: operations["stop_goal"];
-        delete?: never;
+        /** `DELETE /api/v1/goals/{goal_id}/stop` — clears a project halt control so new runs may start. */
+        delete: operations["resume_goal"];
         options?: never;
         head?: never;
         patch?: never;
@@ -636,7 +637,8 @@ export interface paths {
          *     propagates cancellation to active executions on the ticket and its descendant subtree.
          */
         post: operations["stop_ticket"];
-        delete?: never;
+        /** `DELETE /api/v1/tickets/{ticket_id}/stop` — clears a ticket halt control so new runs may start. */
+        delete: operations["resume_ticket"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1582,6 +1584,20 @@ export interface components {
             card: components["schemas"]["InboxCardItem"];
             ticket_unblocked: boolean;
         };
+        /** @description Response returned by `DELETE /api/v1/goals/{goal_id}/stop`. */
+        ResumeGoalResponse: {
+            goal_id: components["schemas"]["GoalId"];
+            resumed: boolean;
+            /** Format: date-time */
+            resumed_at: string;
+        };
+        /** @description Response returned by `DELETE /api/v1/tickets/{ticket_id}/stop`. */
+        ResumeTicketResponse: {
+            resumed: boolean;
+            /** Format: date-time */
+            resumed_at: string;
+            ticket_id: components["schemas"]["TicketId"];
+        };
         /**
          * @description Evaluated status of a pull-request review gate.
          * @enum {string}
@@ -1651,6 +1667,7 @@ export interface components {
             agent_id?: components["schemas"]["AgentId"];
             blocked_only?: boolean;
             goal_id?: components["schemas"]["GoalId"];
+            include_completed?: boolean;
             kind?: components["schemas"]["TicketKind"];
             project_id?: components["schemas"]["ProjectId"];
             q?: string;
@@ -1880,8 +1897,12 @@ export interface components {
             host_id?: components["schemas"]["HostId"] | null;
             /** @description Optional model identifier metadata. */
             model?: string | null;
+            /** @description Optional updated agent display name. */
+            name?: string | null;
             /** @description Optional profile metadata. */
             profile?: string | null;
+            /** @description Optional updated agent role label. */
+            role?: string | null;
             runtime_kind?: components["schemas"]["RuntimeKind"] | null;
         };
         /** @description Request body for `PATCH /api/v1/settings/linear-mappings/{team_id}`. */
@@ -3182,6 +3203,68 @@ export interface operations {
             };
         };
     };
+    resume_goal: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Target goal identifier */
+                goal_id: components["schemas"]["GoalId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project halt control cleared */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResumeGoalResponse"];
+                };
+            };
+            /** @description Invalid goal identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Goal or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_inbox: {
         parameters: {
             query?: {
@@ -4013,6 +4096,11 @@ export interface operations {
                 kind?: components["schemas"]["TicketKind"];
                 /** @description Restrict results to tickets in the `blocked` stage. */
                 blocked_only?: boolean;
+                /**
+                 * @description Include tickets belonging to completed or cancelled goals.
+                 *     Defaults to `false` unless an explicit `goal_id` filter is provided.
+                 */
+                include_completed?: boolean;
                 /** @description Case-insensitive substring query matching ticket ID, title, description, or blocker details. */
                 q?: string;
             };
@@ -4361,6 +4449,68 @@ export interface operations {
                 };
             };
             /** @description Invalid ticket identifier or stop reason */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Ticket or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    resume_ticket: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Target ticket identifier */
+                ticket_id: components["schemas"]["TicketId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ticket halt control cleared */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResumeTicketResponse"];
+                };
+            };
+            /** @description Invalid ticket identifier */
             400: {
                 headers: {
                     [name: string]: unknown;

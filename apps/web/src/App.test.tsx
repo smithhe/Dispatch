@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { DispatchApiClient } from "./api/client";
+import { ApiError, type DispatchApiClient } from "./api/client";
 import { WorkspaceApiProvider } from "./api/workspace";
 import { App } from "./App";
 import { TicketDetailPane } from "./components/TicketDetailPane";
@@ -616,6 +616,16 @@ function createMockClient() {
     }),
     transitionTicketStage,
     stopTicket,
+    resumeTicket: vi.fn<DispatchApiClient["resumeTicket"]>(async (ticketId) => {
+      tickets = tickets.map((t) =>
+        t.id === ticketId ? { ...t, stopped: false } : t,
+      );
+      return {
+        ticket_id: ticketId,
+        resumed: true,
+        resumed_at: now,
+      };
+    }),
     searchWorkspace: vi.fn(async (params) => ({
       org_id: "org_demo",
       query: params.q,
@@ -812,6 +822,22 @@ function createMockClient() {
         stopped_at: now,
       };
     }),
+    resumeGoal: vi.fn<DispatchApiClient["resumeGoal"]>(async (goalId) => {
+      goalsState = goalsState.map((g) =>
+        g.id === goalId
+          ? {
+              ...g,
+              stopped: false,
+              stop_reason: undefined,
+            }
+          : g,
+      );
+      return {
+        goal_id: goalId,
+        resumed: true,
+        resumed_at: now,
+      };
+    }),
     listRoutines: vi.fn<DispatchApiClient["listRoutines"]>(async () => ({
       org_id: "org_demo",
       routines: routinesState,
@@ -905,7 +931,8 @@ function createMockClient() {
 }
 
 describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
-  it("renders Dashboard with Attention Required, 3-runtime Agent Pulse, Active Goals guardrails, and clean AI drawer metadata", async () => {
+  it("renders Dashboard with Attention Required, 3-runtime Agent Pulse, and clean AI drawer metadata", async () => {
+    const user = userEvent.setup();
     const { client } = createMockClient();
     const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
 
@@ -928,19 +955,29 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
 
     const pulse = screen.getByRole("region", { name: "Agent Pulse" });
-    expect(within(pulse).getByText("Codex")).toBeInTheDocument();
+    expect(
+      within(pulse).getByText("Build owner workspace API"),
+    ).toBeInTheDocument();
+    expect(within(pulse).getAllByText("Codex").length).toBeGreaterThanOrEqual(
+      1,
+    );
     expect(within(pulse).getByText("CursorCloud")).toBeInTheDocument();
     expect(within(pulse).getByText("Antigravity")).toBeInTheDocument();
 
-    const goals = screen.getByRole("region", { name: "Active Goals" });
-    expect(within(goals).getByText("Ship Kanban Workspace")).toBeInTheDocument();
-    expect(within(goals).getByText("1h 30m / 4h")).toBeInTheDocument();
-    expect(within(goals).getByText("5 / 15")).toBeInTheDocument();
-    expect(within(goals).getByText("1 / 3")).toBeInTheDocument();
+    // Active Goals is intentionally omitted from Dashboard (lives in /goals)
+    expect(
+      screen.queryByRole("region", { name: "Active Goals" }),
+    ).not.toBeInTheDocument();
 
-    // AI drawer renders cleanly formatted fractional guardrail minutes (90s -> 1m 30s)
-    // and resizer has aria-controls & aria-valuetext
-    const resizer = screen.getByRole("separator", { name: "Resize AI panel" });
+    // AI drawer starts closed by default; opening it renders formatted fractional
+    // guardrail minutes (90s -> 1m 30s) and resizer with aria-controls & aria-valuetext
+    expect(
+      screen.queryByRole("complementary", { name: "AI Assistant panel" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /AI/ }));
+    const resizer = await screen.findByRole("separator", {
+      name: "Resize AI panel",
+    });
     expect(resizer).toHaveAttribute("aria-controls", "ai-assistant-drawer");
     expect(resizer.getAttribute("aria-valuetext")).toMatch(/\d+ pixels/);
     expect(await screen.findByText(/1m 30s stall/)).toBeInTheDocument();
@@ -954,16 +991,21 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     render(<App apiClient={client} history={history} />);
 
     const board = await screen.findByRole("region", { name: "Kanban board" });
-    for (const colLabel of [
-      "Backlog",
-      "Ready",
-      "In Progress",
-      "Blocked",
-      "In Review",
-      "Done",
+    // Backlog column is hidden by default until toggled on (or enabled in Settings)
+    expect(board.querySelector('[data-stage="backlog"]')).toBeNull();
+    for (const stageId of [
+      "ready",
+      "blocked",
+      "in_progress",
+      "in_review",
+      "done",
     ]) {
-      expect(within(board).getByText(colLabel)).toBeInTheDocument();
+      expect(board.querySelector(`[data-stage="${stageId}"]`)).not.toBeNull();
     }
+
+    // Toggling Backlog reveals the Backlog column
+    await user.click(screen.getByRole("switch", { name: /^Backlog/ }));
+    expect(board.querySelector('[data-stage="backlog"]')).not.toBeNull();
 
     // Blocked card prominently renders reason, owner, next action
     expect(
@@ -1012,7 +1054,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       await screen.findByRole("region", { name: "Ticket list view" }),
     ).toBeInTheDocument();
 
-    // Open ticket detail pane and trigger Stop Ticket
+    // Open ticket detail pane and trigger Halt Ticket
     await user.click(
       screen.getByRole("button", { name: "Build owner workspace API" }),
     );
@@ -1020,11 +1062,11 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       name: "Ticket detail pane",
     });
     await user.click(
-      within(detailPane).getByRole("button", { name: "Stop Ticket" }),
+      within(detailPane).getByRole("button", { name: "Halt Ticket" }),
     );
     const stopDialog = await screen.findByRole("dialog");
     await user.click(
-      within(stopDialog).getByRole("button", { name: "Stop Ticket" }),
+      within(stopDialog).getByRole("button", { name: "Confirm Halt Ticket" }),
     );
 
     await waitFor(() => {
@@ -1130,7 +1172,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     await user.click(within(nav).getByRole("link", { name: "Board" }));
     await waitFor(() => {
-      expect(screen.getByLabelText("Filter by goal")).toHaveValue("");
+      expect(screen.getByLabelText("Filter by project")).toHaveValue("");
       expect(
         screen.getByRole("button", { name: "Blocked only" }),
       ).toHaveAttribute("aria-pressed", "false");
@@ -1165,7 +1207,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     // Escape closes StopTicketModal WITHOUT closing TicketDetailPane behind it
     await user.click(
-      within(detailPane).getByRole("button", { name: "Stop Ticket" }),
+      within(detailPane).getByRole("button", { name: "Halt Ticket" }),
     );
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     await user.keyboard("{Escape}");
@@ -1749,12 +1791,19 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("Core Platform")).toBeInTheDocument();
 
-    // Edit runtime config on Antigravity Planner
+    // Edit runtime config + rename on Antigravity Planner
     const plannerCard = screen.getByRole("article", {
       name: "Agent Antigravity Planner",
     });
     await user.click(
       within(plannerCard).getByRole("button", { name: "Edit Runtime Config" }),
+    );
+    const nameInput = within(plannerCard).getByLabelText("Name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Codex Planner");
+    await user.selectOptions(
+      within(plannerCard).getByLabelText("Role"),
+      "Engineer",
     );
     await user.selectOptions(
       within(plannerCard).getByLabelText("Runtime"),
@@ -1767,7 +1816,11 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
         "agent_antigravity",
-        expect.objectContaining({ runtime_kind: "codex" }),
+        expect.objectContaining({
+          name: "Codex Planner",
+          role: "Engineer",
+          runtime_kind: "codex",
+        }),
       );
     });
 
@@ -1826,24 +1879,24 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
   it("renders Goals & Schedules, creates a goal, triggers Stop Goal, and toggles a routine", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
-    const history = createMemoryHistory({ initialEntries: ["/goals"] });
+    const history = createMemoryHistory({ initialEntries: ["/projects"] });
 
     render(<App apiClient={client} history={history} />);
 
     expect(
-      await screen.findByRole("heading", { name: "Goals & Schedules" }),
+      await screen.findByRole("heading", { name: "Projects" }),
     ).toBeInTheDocument();
     expect(await screen.findByText("Ship Kanban Workspace")).toBeInTheDocument();
 
-    // Stop Goal confirmation modal
-    await user.click(screen.getByRole("button", { name: "Stop Goal" }));
+    // Halt Project confirmation modal
+    await user.click(screen.getByRole("button", { name: "Halt Project" }));
     const stopDialog = await screen.findByRole("dialog");
     await user.type(
       within(stopDialog).getByLabelText("Reason"),
       "Freeze for release verification",
     );
     await user.click(
-      within(stopDialog).getByRole("button", { name: "Confirm Stop Goal" }),
+      within(stopDialog).getByRole("button", { name: "Confirm Halt Project" }),
     );
     await waitFor(() => {
       expect(client.stopGoal).toHaveBeenCalledWith("goal_1", {
@@ -1851,10 +1904,19 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       });
     });
 
-    // Switch to Recurring Schedules tab and pause routine
+    // Resume halted project directly from UI
     await user.click(
-      screen.getByRole("tab", { name: /Recurring Schedules/ }),
+      await screen.findByRole("button", { name: "Resume Project" }),
     );
+    await waitFor(() => {
+      expect(client.resumeGoal).toHaveBeenCalledWith("goal_1");
+    });
+
+    // Navigate to dedicated Routines view and pause routine
+    await user.click(screen.getByRole("link", { name: "Routines" }));
+    expect(
+      await screen.findByRole("heading", { name: "Routines" }),
+    ).toBeInTheDocument();
     expect(await screen.findByText("Weekday PR Audit")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Pause" }));
     await waitFor(() => {
@@ -1867,12 +1929,12 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
   it("renders Projects policy editor with generic per-repo auto-merge toggle and saves updates", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
-    const history = createMemoryHistory({ initialEntries: ["/projects"] });
+    const history = createMemoryHistory({ initialEntries: ["/products"] });
 
     render(<App apiClient={client} history={history} />);
 
     expect(
-      await screen.findByRole("heading", { name: "Projects" }),
+      await screen.findByRole("heading", { name: "Products" }),
     ).toBeInTheDocument();
     const autoMergeToggle = await screen.findByLabelText(
       "Auto-merge opt-in for acme/dispatch",
@@ -1901,12 +1963,20 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       await screen.findByRole("heading", { name: "Settings" }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Workspace Preferences" }),
+    ).toBeInTheDocument();
+
+    // System & Auth tab shows OIDC, Guardrail Defaults, and Central Writing Pipeline
+    await user.click(screen.getByRole("tab", { name: /System & Auth/i }));
     expect(await screen.findByText("OIDC & Auth Status")).toBeInTheDocument();
     expect(screen.getByText("Central Writing Pipeline")).toBeInTheDocument();
     expect(screen.getByText("clarity → tone")).toBeInTheDocument();
 
+    // Linear Sync tab edits per-team 6-stage mappings
+    await user.click(screen.getByRole("tab", { name: /Linear Sync/i }));
     await user.type(
-      screen.getByLabelText("CORE Ready Linear state ID"),
+      await screen.findByLabelText("CORE Ready Linear state ID"),
       "st_2",
     );
     await user.type(
@@ -1952,7 +2022,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await user.keyboard("{Escape}");
     expect(document.activeElement).not.toBe(searchInput);
 
-    // Send a message in the live AI Assistant panel
+    // Open the live AI Assistant panel and send a message
+    await user.click(screen.getByRole("button", { name: /AI/ }));
     const aiInput = await screen.findByLabelText("Ask Workspace AI");
     await user.type(aiInput, "What is blocking this sprint?");
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -1975,43 +2046,73 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
   });
 
-  it("reads serverMeta.goal_guardrails dynamically on DashboardView", async () => {
+  it("consolidates overlapping linked attention items into single actionable rows on DashboardView", async () => {
+    const user = userEvent.setup();
     const { client } = createMockClient();
-    vi.mocked(client.getMeta).mockResolvedValueOnce({
-      service: "dispatch-server",
-      version: "0.1.0",
-      stages: [
-        "backlog",
-        "ready",
-        "in_progress",
-        "blocked",
-        "in_review",
-        "done",
-      ],
-      runtimes: ["codex", "cursor_cloud", "antigravity"],
-      oidc_configured: true,
-      object_store_backend: "s3",
-      log_retention_days: 30,
-      execution_guardrails: {
-        stall_timeout_secs: 600,
-        soft_checkpoint_secs: 2700,
-        hard_ceiling_secs: 5400,
-      },
-      goal_guardrails: {
-        max_active_secs: 7200,
-        max_attempts: 9,
-        max_review_rounds: 2,
+    const baseDashboard = await client.getDashboard();
+    vi.mocked(client.getDashboard).mockResolvedValueOnce({
+      ...baseDashboard,
+      attention: {
+        ...baseDashboard.attention,
+        total_attention_count: 3,
+        blocked_tickets: 1,
+        pending_decisions: 1,
+        pending_questions: 1,
+        items: [
+          {
+            id: "blocked:tkt_auth",
+            kind: "blocked_ticket",
+            severity: "high",
+            title: "Enable OIDC redirects",
+            summary:
+              "Awaiting owner decision — Owner: owner · Next: Answer in Inbox",
+            project_id: "proj_core",
+            goal_id: "goal_1",
+            ticket_id: "tkt_auth",
+          },
+          {
+            id: "decision:card_oidc",
+            kind: "pending_decision",
+            severity: "high",
+            title: "Confirm OIDC callback policy",
+            summary: "Pending owner decision card in Inbox.",
+            project_id: "proj_core",
+            goal_id: "goal_1",
+            ticket_id: "tkt_auth",
+            decision_card_id: "card_oidc",
+          },
+          {
+            id: "question:q_oidc",
+            kind: "pending_question",
+            severity: "medium",
+            title: "Allow preview wildcard origins?",
+            summary: "Clarification requested by agent_agy",
+            project_id: "proj_core",
+            goal_id: "goal_1",
+            ticket_id: "tkt_auth",
+            decision_card_id: "card_oidc",
+          },
+        ],
       },
     });
     const history = createMemoryHistory({ initialEntries: ["/dashboard"] });
 
     render(<App apiClient={client} history={history} />);
 
+    const attention = await screen.findByRole("region", {
+      name: "Attention Required",
+    });
+    const rows = within(attention).getAllByRole("listitem");
+    expect(rows).toHaveLength(1);
+    const firstRow = rows[0]!;
     expect(
-      await screen.findByText(
-        "Default ceiling: 2h / 9 attempts / 2 review rounds",
-      ),
+      within(firstRow).getByText("Confirm OIDC callback policy"),
     ).toBeInTheDocument();
+    expect(within(firstRow).getByText("Blocks ticket")).toBeInTheDocument();
+
+    // Clicking a decision-backed attention row routes straight to Inbox
+    await user.click(firstRow);
+    expect(history.location.pathname).toBe("/inbox");
   });
 
   it("enforces Round-1 UI safeguards: explicit hold outcome, Roster hidden-field omission, Routine project switch & errors, and dirty-state preservation", async () => {
@@ -2152,27 +2253,26 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(rosterPayload?.proposed_runtime).toBeUndefined();
     agentsRender.unmount();
 
-    // 3. Goals & Routines tab shows error banner on listRoutines failure and surfaces toggle error.
+    // 3. Dedicated Routines route shows error banner on listRoutines failure.
     vi.mocked(client.listRoutines).mockRejectedValueOnce(
       new ApiError(500, "internal_error", "Routines temporarily unavailable"),
     );
-    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
-    const goalsRender = render(
-      <App apiClient={client} history={goalsHistory} />,
-    );
-    await user.click(
-      await screen.findByRole("tab", { name: /Recurring Schedules/i }),
+    const schedulesHistory = createMemoryHistory({
+      initialEntries: ["/routines"],
+    });
+    const schedulesRender = render(
+      <App apiClient={client} history={schedulesHistory} />,
     );
     expect(
       await screen.findByText(
         "Unable to load Recurring Schedules from dispatch-server.",
       ),
     ).toBeInTheDocument();
-    goalsRender.unmount();
+    schedulesRender.unmount();
 
     // 4. ProjectsView & SettingsView preserve saved edits without snapping back to stale props
     //    even if the post-save background refetch fails.
-    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projHistory = createMemoryHistory({ initialEntries: ["/products"] });
     const projRender = render(<App apiClient={client} history={projHistory} />);
     const autoMergeToggle = await screen.findByLabelText(
       "Auto-merge opt-in for acme/dispatch",
@@ -2186,7 +2286,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     );
     await user.click(screen.getByRole("button", { name: "Save Policy" }));
     expect(
-      await screen.findByText("Project policy saved."),
+      await screen.findByText("Product policy saved."),
     ).toBeInTheDocument();
     expect(
       screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
@@ -2232,6 +2332,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     const settingsRender = render(
       <App apiClient={client} history={settingsHistory} />,
     );
+    await user.click(
+      await screen.findByRole("tab", { name: /Linear Sync/i }),
+    );
     const stateIdInput = await screen.findByLabelText(
       "CORE Ready Linear state ID",
     );
@@ -2276,27 +2379,43 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
         }),
     );
 
-    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
     const goalsRender = render(
       <App apiClient={client} history={goalsHistory} />,
     );
-    await user.click(await screen.findByRole("button", { name: "+ New Goal" }));
+    await user.click(
+      await screen.findByRole("button", { name: "+ New Project" }),
+    );
     const goalDialog = await screen.findByRole("dialog", {
-      name: "New Manual Goal",
+      name: "New Project",
     });
 
-    // Resolve projects AFTER modal is already open!
+    // Resolve products AFTER modal is already open!
     resolveProjects(defaultProjects);
     await waitFor(() => {
-      expect(within(goalDialog).getByLabelText("Project")).toHaveValue(
+      expect(within(goalDialog).getByLabelText("Product")).toHaveValue(
         "proj_core",
       );
     });
 
     await user.type(within(goalDialog).getByLabelText("Title"), "Harden Auth");
-    await user.click(within(goalDialog).getByLabelText("Narrow scope"));
+    // Explicit scope & guardrails must be selected (never defaulted to all)
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Create Goal" }),
+      within(goalDialog).getByRole("button", { name: "Create Project" }),
+    );
+    expect(
+      await within(goalDialog).findByText(
+        "Select at least one repository for this project.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(goalDialog).getByLabelText("acme/dispatch"));
+    await user.click(within(goalDialog).getByLabelText("read repo"));
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Use Product ceiling" }),
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Create Project" }),
     );
     await waitFor(() => {
       expect(client.createGoal).toHaveBeenCalledWith(
@@ -2304,17 +2423,33 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
           project_id: "proj_core",
           title: "Harden Auth",
           allowed_repositories: ["acme/dispatch"],
+          allowed_actions: ["read_repo"],
+          guardrails: expect.objectContaining({
+            max_active_secs: 14400,
+            max_attempts: 15,
+            max_review_rounds: 3,
+          }),
         }),
       );
     });
-    expect(
-      vi.mocked(client.createGoal).mock.calls[0]?.[0]?.allowed_actions,
-    ).toBeUndefined();
 
-    // Opening + New Routine and dismissing with Escape works cleanly.
-    await user.click(screen.getByRole("button", { name: "+ New Routine" }));
+    // Open + New Project again and dismiss with Escape
+    await user.click(screen.getByRole("button", { name: "+ New Project" }));
+    expect(
+      await screen.findByRole("dialog", { name: "New Project" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // Navigate to Routines, create a routine, and verify routine toggle error banner
+    await user.click(screen.getByRole("link", { name: "Routines" }));
+    await user.click(
+      await screen.findByRole("button", { name: "+ New Routine" }),
+    );
     const routineDialog = await screen.findByRole("dialog", {
-      name: "New Recurring Schedule",
+      name: "New Routine",
     });
     await user.type(
       within(routineDialog).getByLabelText("Routine Name"),
@@ -2338,10 +2473,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       );
     });
 
-    // Switch to Recurring Schedules and verify routine toggle error banner
-    await user.click(
-      screen.getByRole("tab", { name: /Recurring Schedules/i }),
-    );
     vi.mocked(client.updateRoutine).mockRejectedValueOnce(
       new ApiError(409, "conflict", "Goal is completed"),
     );
@@ -2350,16 +2481,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
     await user.click(pauseButtons[0]!);
     expect(await screen.findByText("Goal is completed")).toBeInTheDocument();
-
-    // Open + New Goal again and dismiss with Escape
-    await user.click(screen.getByRole("button", { name: "+ New Goal" }));
-    expect(
-      await screen.findByRole("dialog", { name: "New Manual Goal" }),
-    ).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    });
     goalsRender.unmount();
 
     // 2. AgentsTeamsView: Rotate Token form TTL validation, Escape dismissal, and cross-agent
@@ -2443,6 +2564,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     const dashHistory = createMemoryHistory({ initialEntries: ["/dashboard"] });
     const dashRender = render(<App apiClient={client} history={dashHistory} />);
+    await user.click(await screen.findByRole("button", { name: /AI/ }));
     const aiInput = await screen.findByLabelText("Ask Workspace AI");
     await user.type(aiInput, "Status check");
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -2494,7 +2616,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     boardRender.unmount();
 
     // 5. ProjectsView: pressing Enter in the new environment input adds the environment pill.
-    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projHistory = createMemoryHistory({ initialEntries: ["/products"] });
     const projRender = render(<App apiClient={client} history={projHistory} />);
     const envInput = await screen.findByLabelText(
       "New environment name for proj_core",
@@ -2503,4 +2625,192 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(await screen.findByText(/qa \(staging\)/)).toBeInTheDocument();
     projRender.unmount();
   }, 15_000);
+
+  it("handles council edge cases: tracker URL UUID rejection, exact guardrail ceilings, resume error banner, inherited ticket halts, and storage-unavailable prefs", async () => {
+    const user = userEvent.setup();
+
+    // 1. buildTrackerIssueUrl rejects Linear GraphQL UUIDs while accepting 1+ char human keys and https URLs.
+    const { buildTrackerIssueUrl } = await import("./lib/format");
+    expect(buildTrackerIssueUrl("ENG-142")).toBe(
+      "https://linear.app/issue/ENG-142",
+    );
+    expect(buildTrackerIssueUrl("A-142")).toBe(
+      "https://linear.app/issue/A-142",
+    );
+    expect(buildTrackerIssueUrl("https://linear.app/acme/issue/ENG-142")).toBe(
+      "https://linear.app/acme/issue/ENG-142",
+    );
+    expect(
+      buildTrackerIssueUrl("550e8400-e29b-41d4-a716-446655440000"),
+    ).toBeNull();
+
+    // 2. GoalsView: non-half-hour / repeating-decimal product ceiling (2000s) submits exact max_active_secs,
+    //    and Resume Project failure surfaces at page level.
+    const { client } = createMockClient();
+    const baseProjects = await client.listProjects();
+    vi.mocked(client.listProjects).mockResolvedValue({
+      ...baseProjects,
+      projects: [
+        {
+          ...baseProjects.projects[0]!,
+          goal_guardrails: {
+            max_active_secs: 2000,
+            max_attempts: 4,
+            max_review_rounds: 2,
+          },
+        },
+      ],
+    });
+    const baseGoals = await client.listGoals();
+    vi.mocked(client.listGoals).mockResolvedValue({
+      ...baseGoals,
+      goals: [
+        {
+          ...baseGoals.goals[0]!,
+          stopped: true,
+        },
+      ],
+    });
+    vi.mocked(client.resumeGoal).mockRejectedValueOnce(
+      new ApiError(500, "internal_error", "Resume service unavailable"),
+    );
+
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const goalsRender = render(
+      <App apiClient={client} history={goalsHistory} />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Resume Project" }),
+    );
+    expect(
+      await screen.findByText("Resume service unavailable"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "+ New Project" }));
+    const goalDialog = await screen.findByRole("dialog");
+    await user.type(
+      within(goalDialog).getByLabelText("Title"),
+      "Exact Ceiling Project",
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Select all" }),
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Use Product ceiling" }),
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Create Project" }),
+    );
+    await waitFor(() => {
+      expect(client.createGoal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Exact Ceiling Project",
+          guardrails: {
+            max_active_secs: 2000,
+            max_attempts: 4,
+            max_review_rounds: 2,
+          },
+        }),
+      );
+    });
+    goalsRender.unmount();
+
+    // 3. TicketDetailPane: inherited project stop does not render Halt Ticket (prevents stacked stops).
+    const detailClient = createMockClient().client;
+    const baseDetail = await detailClient.getTicketDetail("tkt_active_1");
+    vi.mocked(detailClient.getTicketDetail).mockResolvedValueOnce({
+      ...baseDetail,
+      ticket: {
+        ...baseDetail.ticket,
+        stopped: true,
+      },
+      stop_controls: [
+        {
+          scope: "goal",
+          target_id: "goal_q2",
+          reason: "Project halted for audit",
+        },
+      ],
+    });
+    const boardHistory = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+    const boardRender = render(
+      <App apiClient={detailClient} history={boardHistory} />,
+    );
+    const pane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    expect(
+      await within(pane).findByText("Halted by project"),
+    ).toBeInTheDocument();
+    expect(
+      within(pane).queryByRole("button", { name: "Halt Ticket" }),
+    ).not.toBeInTheDocument();
+    boardRender.unmount();
+
+    // 3b. TicketDetailPane: direct stop without onResumeTicket surfaces directTicketStop.reason on the fallback pill.
+    const directStopClient = createMockClient().client;
+    const directStopDetail = await directStopClient.getTicketDetail("tkt_active_1");
+    vi.mocked(directStopClient.getTicketDetail).mockResolvedValueOnce({
+      ...directStopDetail,
+      ticket: {
+        ...directStopDetail.ticket,
+        stopped: true,
+      },
+      stop_controls: [
+        {
+          scope: "ticket",
+          target_id: "tkt_active_1",
+          reason: "Waiting on manual database check",
+        },
+      ],
+    });
+    const standaloneQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const standaloneRender = render(
+      <QueryClientProvider client={standaloneQueryClient}>
+        <WorkspaceApiProvider client={directStopClient}>
+          <TicketDetailPane
+            ticketId="tkt_active_1"
+            agents={[]}
+            onClose={() => {}}
+            onSelectTicket={() => {}}
+            onRequestStageChange={() => {}}
+            onRequestStop={() => {}}
+          />
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+    const directPill = await screen.findByText("Ticket halted");
+    expect(directPill).toHaveAttribute(
+      "title",
+      "Waiting on manual database check",
+    );
+    standaloneRender.unmount();
+
+    // 4. writeWorkspacePreferences retains updates in memory even when stale persisted data exists and setItem throws.
+    const { writeWorkspacePreferences, readWorkspacePreferences } =
+      await import("./lib/preferences");
+    writeWorkspacePreferences({ theme: "dark", showBacklogByDefault: false });
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("QuotaExceededError");
+      });
+    try {
+      const updated = writeWorkspacePreferences({ theme: "light" });
+      expect(updated.theme).toBe("light");
+      expect(readWorkspacePreferences().theme).toBe("light");
+      const merged = writeWorkspacePreferences({ showBacklogByDefault: true });
+      expect(merged.theme).toBe("light");
+      expect(merged.showBacklogByDefault).toBe(true);
+      expect(readWorkspacePreferences().theme).toBe("light");
+      expect(readWorkspacePreferences().showBacklogByDefault).toBe(true);
+    } finally {
+      setItemSpy.mockRestore();
+      writeWorkspacePreferences({ theme: "dark", showBacklogByDefault: false });
+    }
+  });
 });

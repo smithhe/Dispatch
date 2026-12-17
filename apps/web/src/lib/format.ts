@@ -1,4 +1,4 @@
-import type { RuntimeKind, TicketStage } from "../types";
+import type { ActionType, RuntimeKind, TargetEnvironment, TicketStage } from "../types";
 
 export const RUNTIME_LABELS: Record<RuntimeKind, string> = {
   codex: "Codex",
@@ -41,13 +41,68 @@ export function stagePillClass(stage: TicketStage): string {
   }
 }
 
+export function formatProjectLabel(projectId: string): string {
+  const cleaned = projectId.replace(/^proj[_-]/i, "").trim();
+  if (!cleaned) return projectId;
+  return cleaned
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+export function formatOutcomeLabel(outcome: string): string {
+  switch (outcome) {
+    case "running":
+      return "Running";
+    case "cancelling":
+      return "Stopping";
+    case "unknown_hold":
+      return "Hold";
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return outcome;
+  }
+}
+
+export function formatAgentInitials(name: string): string {
+  const [first, second] = name.trim().split(/\s+/).filter(Boolean);
+  if (!first) return "?";
+  if (!second) return first.slice(0, 2).toUpperCase();
+  return `${first.charAt(0)}${second.charAt(0)}`.toUpperCase();
+}
+
+/**
+ * Resolves an external PM tracker URL for a synced Linear issue key (e.g. `ENG-142`)
+ * or explicit `https://` issue URL. Returns `null` for internal local ticket IDs.
+ */
+export function buildTrackerIssueUrl(
+  linearIssueId?: string | null,
+): string | null {
+  const trimmed = linearIssueId?.trim();
+  if (!trimmed) return null;
+  if (/^https:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^[A-Z][A-Z0-9]*-\d+$/.test(trimmed)) {
+    return `https://linear.app/issue/${encodeURIComponent(trimmed)}`;
+  }
+  return null;
+}
+
 export function outcomePillClass(outcome: string): string {
   switch (outcome) {
     case "running":
       return "pill pill-running";
     case "cancelling":
-    case "unknown_hold":
       return "pill pill-blocked";
+    case "unknown_hold":
+      return "pill pill-stopped";
     case "completed":
       return "pill pill-done";
     case "failed":
@@ -71,4 +126,89 @@ export function formatRelativeTime(iso: string): string {
   if (diffHours < 24) return `${diffHours}h ago`;
   const diffDays = Math.floor(diffHours / 24);
   return `${diffDays}d ago`;
+}
+
+function joinList(items: readonly string[]): string {
+  if (items.length === 0) return "";
+  if (items.length === 1) return items[0]!;
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+}
+
+/**
+ * Produces a concise plain-English summary of what agents are permitted to do
+ * under a Product or Project policy scope.
+ */
+export function summarizeAgentScope(opts: {
+  repositories: readonly string[];
+  environments: readonly TargetEnvironment[];
+  actions: readonly ActionType[];
+  autoMergeRepositories?: readonly string[];
+}): string {
+  const { repositories, environments, actions, autoMergeRepositories } = opts;
+
+  if (repositories.length === 0 && actions.length === 0) {
+    return "No repositories or actions enabled — agents cannot run work here yet.";
+  }
+
+  const capabilities: string[] = [];
+  if (actions.includes("read_repo")) capabilities.push("read code");
+  if (actions.includes("create_branch") || actions.includes("push_code")) {
+    capabilities.push("push branches");
+  }
+  if (actions.includes("run_tests")) capabilities.push("run tests");
+  if (actions.includes("open_pull_request")) capabilities.push("open PRs");
+  if (actions.includes("comment_pull_request")) capabilities.push("comment on PRs");
+  if (actions.includes("merge_pull_request")) capabilities.push("merge PRs");
+
+  const deployTargets: string[] = [];
+  if (actions.includes("deploy_staging")) {
+    const stagingNames = environments
+      .filter((e) => e.tier === "staging")
+      .map((e) => e.name);
+    deployTargets.push(
+      stagingNames.length > 0 ? joinList(stagingNames) : "staging",
+    );
+  }
+  if (actions.includes("deploy_production")) {
+    const prodNames = environments
+      .filter((e) => e.tier === "production")
+      .map((e) => e.name);
+    deployTargets.push(
+      prodNames.length > 0 ? joinList(prodNames) : "production",
+    );
+  }
+  if (deployTargets.length > 0) {
+    capabilities.push(`deploy to ${joinList(deployTargets)}`);
+  }
+  if (actions.includes("modify_infrastructure")) {
+    capabilities.push("modify infrastructure");
+  }
+  if (actions.includes("manage_tickets")) {
+    capabilities.push("manage tickets");
+  }
+
+  const actionClause =
+    capabilities.length > 0
+      ? `Agents can ${joinList(capabilities)}`
+      : "No agent actions enabled";
+
+  const repoClause =
+    repositories.length === 0
+      ? " (no repositories attached)"
+      : repositories.length === 1
+        ? ` in ${repositories[0]}`
+        : ` across ${repositories.length} repositories`;
+
+  let autoMergeClause = "";
+  if (autoMergeRepositories !== undefined && repositories.length > 0) {
+    autoMergeClause =
+      autoMergeRepositories.length === 0
+        ? " · Auto-merge off"
+        : autoMergeRepositories.length === repositories.length
+          ? " · Auto-merge on"
+          : ` · Auto-merge on ${autoMergeRepositories.length} of ${repositories.length} repos`;
+  }
+
+  return `${actionClause}${repoClause}${autoMergeClause}.`;
 }

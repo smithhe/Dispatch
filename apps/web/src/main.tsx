@@ -3,6 +3,12 @@ import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import { App } from "./App";
+import {
+  applyWorkspaceTheme,
+  readWorkspacePreferences,
+} from "./lib/preferences";
+
+applyWorkspaceTheme(readWorkspacePreferences().theme);
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
