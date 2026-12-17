@@ -28,7 +28,8 @@ use super::types::{
     DeleteSavedViewResponse, OwnerAgentSummary, OwnerProjectSummary, OwnerTicketDetailResponse,
     OwnerTicketSummary, ReviewGateStatusKind, RuntimePulseSummary, SavedViewItem,
     SavedViewListResponse, SearchAgentHit, SearchGoalHit, SearchProjectHit, SearchTicketHit,
-    StageCount, StopTicketRequest, StopTicketResponse, TicketExecutionItem, TicketListQuery,
+    ResumeTicketResponse, StageCount, StopTicketRequest, StopTicketResponse, TicketExecutionItem,
+    TicketListQuery,
     TicketListResponse, TicketPendingQuestionItem, TicketReviewGateItem, TicketStopControlItem,
     TransitionTicketStageRequest, UpdateTicketRequest, WorkspaceSearchQuery,
     WorkspaceSearchResponse,
@@ -984,6 +985,44 @@ impl OwnerService {
             reason,
             affected_executions,
             stopped_at: Utc::now(),
+        })
+    }
+
+    /// `DELETE /api/v1/tickets/{ticket_id}/stop`
+    pub async fn resume_ticket(
+        &self,
+        requested_org_id: Option<&str>,
+        ticket_id: &TicketId,
+    ) -> Result<ResumeTicketResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("ticket not found"));
+        };
+
+        let mut resumed = self
+            .backend
+            .clear_ticket_stop(&org_id, ticket_id)
+            .await?;
+
+        if let Some(ref supervisor) = self.supervisor {
+            match supervisor.resume_ticket(&org_id, ticket_id).await {
+                Ok(cleared) => {
+                    resumed = resumed || cleared;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        ticket_id = %ticket_id,
+                        error = %err,
+                        "ExecutionSupervisor::resume_ticket failed after clearing durable stop"
+                    );
+                }
+            }
+        }
+
+        Ok(ResumeTicketResponse {
+            ticket_id: ticket_id.clone(),
+            resumed,
+            resumed_at: Utc::now(),
         })
     }
 

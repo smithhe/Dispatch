@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatRuntimeLabel } from "../lib/format";
+import { formatProjectLabel, formatRuntimeLabel } from "../lib/format";
 import type {
   DashboardGoalSummary,
   OwnerAgentSummary,
@@ -134,7 +134,7 @@ export function QuickAddModal({
       return;
     }
     if (!projectId.trim() || !goalId.trim()) {
-      setErrorMessage("Project and Goal are required.");
+      setErrorMessage("Product and Project are required.");
       return;
     }
     setErrorMessage(null);
@@ -190,7 +190,7 @@ export function QuickAddModal({
 
             <div className="form-row-2">
               <div className="form-field">
-                <label htmlFor="qa-project">Project</label>
+                <label htmlFor="qa-project">Product</label>
                 {projects.length > 0 ? (
                   <select
                     id="qa-project"
@@ -207,7 +207,7 @@ export function QuickAddModal({
                   >
                     {projects.map((p) => (
                       <option key={p.project_id} value={p.project_id}>
-                        {p.project_id}
+                        {formatProjectLabel(p.project_id)}
                       </option>
                     ))}
                   </select>
@@ -225,7 +225,7 @@ export function QuickAddModal({
               </div>
 
               <div className="form-field">
-                <label htmlFor="qa-goal">Goal</label>
+                <label htmlFor="qa-goal">Project</label>
                 {goalsForProject.length > 0 ? (
                   <select
                     id="qa-goal"

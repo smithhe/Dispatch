@@ -616,6 +616,16 @@ function createMockClient() {
     }),
     transitionTicketStage,
     stopTicket,
+    resumeTicket: vi.fn<DispatchApiClient["resumeTicket"]>(async (ticketId) => {
+      tickets = tickets.map((t) =>
+        t.id === ticketId ? { ...t, stopped: false } : t,
+      );
+      return {
+        ticket_id: ticketId,
+        resumed: true,
+        resumed_at: now,
+      };
+    }),
     searchWorkspace: vi.fn(async (params) => ({
       org_id: "org_demo",
       query: params.q,
@@ -812,6 +822,22 @@ function createMockClient() {
         stopped_at: now,
       };
     }),
+    resumeGoal: vi.fn<DispatchApiClient["resumeGoal"]>(async (goalId) => {
+      goalsState = goalsState.map((g) =>
+        g.id === goalId
+          ? {
+              ...g,
+              stopped: false,
+              stop_reason: undefined,
+            }
+          : g,
+      );
+      return {
+        goal_id: goalId,
+        resumed: true,
+        resumed_at: now,
+      };
+    }),
     listRoutines: vi.fn<DispatchApiClient["listRoutines"]>(async () => ({
       org_id: "org_demo",
       routines: routinesState,
@@ -965,16 +991,21 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     render(<App apiClient={client} history={history} />);
 
     const board = await screen.findByRole("region", { name: "Kanban board" });
-    for (const colLabel of [
-      "Backlog",
-      "Ready",
-      "In Progress",
-      "Blocked",
-      "In Review",
-      "Done",
+    // Backlog column is hidden by default until toggled on (or enabled in Settings)
+    expect(board.querySelector('[data-stage="backlog"]')).toBeNull();
+    for (const stageId of [
+      "ready",
+      "blocked",
+      "in_progress",
+      "in_review",
+      "done",
     ]) {
-      expect(within(board).getByText(colLabel)).toBeInTheDocument();
+      expect(board.querySelector(`[data-stage="${stageId}"]`)).not.toBeNull();
     }
+
+    // Toggling Backlog reveals the Backlog column
+    await user.click(screen.getByRole("switch", { name: /^Backlog/ }));
+    expect(board.querySelector('[data-stage="backlog"]')).not.toBeNull();
 
     // Blocked card prominently renders reason, owner, next action
     expect(
@@ -1023,7 +1054,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       await screen.findByRole("region", { name: "Ticket list view" }),
     ).toBeInTheDocument();
 
-    // Open ticket detail pane and trigger Stop Ticket
+    // Open ticket detail pane and trigger Halt Ticket
     await user.click(
       screen.getByRole("button", { name: "Build owner workspace API" }),
     );
@@ -1031,11 +1062,11 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       name: "Ticket detail pane",
     });
     await user.click(
-      within(detailPane).getByRole("button", { name: "Stop Ticket" }),
+      within(detailPane).getByRole("button", { name: "Halt Ticket" }),
     );
     const stopDialog = await screen.findByRole("dialog");
     await user.click(
-      within(stopDialog).getByRole("button", { name: "Stop Ticket" }),
+      within(stopDialog).getByRole("button", { name: "Confirm Halt Ticket" }),
     );
 
     await waitFor(() => {
@@ -1141,7 +1172,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     await user.click(within(nav).getByRole("link", { name: "Board" }));
     await waitFor(() => {
-      expect(screen.getByLabelText("Filter by goal")).toHaveValue("");
+      expect(screen.getByLabelText("Filter by project")).toHaveValue("");
       expect(
         screen.getByRole("button", { name: "Blocked only" }),
       ).toHaveAttribute("aria-pressed", "false");
@@ -1176,7 +1207,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     // Escape closes StopTicketModal WITHOUT closing TicketDetailPane behind it
     await user.click(
-      within(detailPane).getByRole("button", { name: "Stop Ticket" }),
+      within(detailPane).getByRole("button", { name: "Halt Ticket" }),
     );
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     await user.keyboard("{Escape}");
@@ -1760,12 +1791,19 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("Core Platform")).toBeInTheDocument();
 
-    // Edit runtime config on Antigravity Planner
+    // Edit runtime config + rename on Antigravity Planner
     const plannerCard = screen.getByRole("article", {
       name: "Agent Antigravity Planner",
     });
     await user.click(
       within(plannerCard).getByRole("button", { name: "Edit Runtime Config" }),
+    );
+    const nameInput = within(plannerCard).getByLabelText("Name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Codex Planner");
+    await user.selectOptions(
+      within(plannerCard).getByLabelText("Role"),
+      "Engineer",
     );
     await user.selectOptions(
       within(plannerCard).getByLabelText("Runtime"),
@@ -1778,7 +1816,11 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
         "agent_antigravity",
-        expect.objectContaining({ runtime_kind: "codex" }),
+        expect.objectContaining({
+          name: "Codex Planner",
+          role: "Engineer",
+          runtime_kind: "codex",
+        }),
       );
     });
 
@@ -1837,24 +1879,24 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
   it("renders Goals & Schedules, creates a goal, triggers Stop Goal, and toggles a routine", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
-    const history = createMemoryHistory({ initialEntries: ["/goals"] });
+    const history = createMemoryHistory({ initialEntries: ["/projects"] });
 
     render(<App apiClient={client} history={history} />);
 
     expect(
-      await screen.findByRole("heading", { name: "Goals & Schedules" }),
+      await screen.findByRole("heading", { name: "Projects" }),
     ).toBeInTheDocument();
     expect(await screen.findByText("Ship Kanban Workspace")).toBeInTheDocument();
 
-    // Stop Goal confirmation modal
-    await user.click(screen.getByRole("button", { name: "Stop Goal" }));
+    // Halt Project confirmation modal
+    await user.click(screen.getByRole("button", { name: "Halt Project" }));
     const stopDialog = await screen.findByRole("dialog");
     await user.type(
       within(stopDialog).getByLabelText("Reason"),
       "Freeze for release verification",
     );
     await user.click(
-      within(stopDialog).getByRole("button", { name: "Confirm Stop Goal" }),
+      within(stopDialog).getByRole("button", { name: "Confirm Halt Project" }),
     );
     await waitFor(() => {
       expect(client.stopGoal).toHaveBeenCalledWith("goal_1", {
@@ -1862,10 +1904,19 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       });
     });
 
-    // Switch to Recurring Schedules tab and pause routine
+    // Resume halted project directly from UI
     await user.click(
-      screen.getByRole("tab", { name: /Recurring Schedules/ }),
+      await screen.findByRole("button", { name: "Resume Project" }),
     );
+    await waitFor(() => {
+      expect(client.resumeGoal).toHaveBeenCalledWith("goal_1");
+    });
+
+    // Navigate to dedicated Routines view and pause routine
+    await user.click(screen.getByRole("link", { name: "Routines" }));
+    expect(
+      await screen.findByRole("heading", { name: "Routines" }),
+    ).toBeInTheDocument();
     expect(await screen.findByText("Weekday PR Audit")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Pause" }));
     await waitFor(() => {
@@ -1878,12 +1929,12 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
   it("renders Projects policy editor with generic per-repo auto-merge toggle and saves updates", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
-    const history = createMemoryHistory({ initialEntries: ["/projects"] });
+    const history = createMemoryHistory({ initialEntries: ["/products"] });
 
     render(<App apiClient={client} history={history} />);
 
     expect(
-      await screen.findByRole("heading", { name: "Projects" }),
+      await screen.findByRole("heading", { name: "Products" }),
     ).toBeInTheDocument();
     const autoMergeToggle = await screen.findByLabelText(
       "Auto-merge opt-in for acme/dispatch",
@@ -1912,12 +1963,20 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       await screen.findByRole("heading", { name: "Settings" }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Workspace Preferences" }),
+    ).toBeInTheDocument();
+
+    // System & Auth tab shows OIDC, Guardrail Defaults, and Central Writing Pipeline
+    await user.click(screen.getByRole("tab", { name: /System & Auth/i }));
     expect(await screen.findByText("OIDC & Auth Status")).toBeInTheDocument();
     expect(screen.getByText("Central Writing Pipeline")).toBeInTheDocument();
     expect(screen.getByText("clarity → tone")).toBeInTheDocument();
 
+    // Linear Sync tab edits per-team 6-stage mappings
+    await user.click(screen.getByRole("tab", { name: /Linear Sync/i }));
     await user.type(
-      screen.getByLabelText("CORE Ready Linear state ID"),
+      await screen.findByLabelText("CORE Ready Linear state ID"),
       "st_2",
     );
     await user.type(
@@ -2194,27 +2253,26 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(rosterPayload?.proposed_runtime).toBeUndefined();
     agentsRender.unmount();
 
-    // 3. Goals & Routines tab shows error banner on listRoutines failure and surfaces toggle error.
+    // 3. Dedicated Routines route shows error banner on listRoutines failure.
     vi.mocked(client.listRoutines).mockRejectedValueOnce(
       new ApiError(500, "internal_error", "Routines temporarily unavailable"),
     );
-    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
-    const goalsRender = render(
-      <App apiClient={client} history={goalsHistory} />,
-    );
-    await user.click(
-      await screen.findByRole("tab", { name: /Recurring Schedules/i }),
+    const schedulesHistory = createMemoryHistory({
+      initialEntries: ["/routines"],
+    });
+    const schedulesRender = render(
+      <App apiClient={client} history={schedulesHistory} />,
     );
     expect(
       await screen.findByText(
         "Unable to load Recurring Schedules from dispatch-server.",
       ),
     ).toBeInTheDocument();
-    goalsRender.unmount();
+    schedulesRender.unmount();
 
     // 4. ProjectsView & SettingsView preserve saved edits without snapping back to stale props
     //    even if the post-save background refetch fails.
-    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projHistory = createMemoryHistory({ initialEntries: ["/products"] });
     const projRender = render(<App apiClient={client} history={projHistory} />);
     const autoMergeToggle = await screen.findByLabelText(
       "Auto-merge opt-in for acme/dispatch",
@@ -2228,7 +2286,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     );
     await user.click(screen.getByRole("button", { name: "Save Policy" }));
     expect(
-      await screen.findByText("Project policy saved."),
+      await screen.findByText("Product policy saved."),
     ).toBeInTheDocument();
     expect(
       screen.getByLabelText("Auto-merge opt-in for acme/dispatch"),
@@ -2274,6 +2332,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     const settingsRender = render(
       <App apiClient={client} history={settingsHistory} />,
     );
+    await user.click(
+      await screen.findByRole("tab", { name: /Linear Sync/i }),
+    );
     const stateIdInput = await screen.findByLabelText(
       "CORE Ready Linear state ID",
     );
@@ -2318,27 +2379,43 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
         }),
     );
 
-    const goalsHistory = createMemoryHistory({ initialEntries: ["/goals"] });
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
     const goalsRender = render(
       <App apiClient={client} history={goalsHistory} />,
     );
-    await user.click(await screen.findByRole("button", { name: "+ New Goal" }));
+    await user.click(
+      await screen.findByRole("button", { name: "+ New Project" }),
+    );
     const goalDialog = await screen.findByRole("dialog", {
-      name: "New Manual Goal",
+      name: "New Project",
     });
 
-    // Resolve projects AFTER modal is already open!
+    // Resolve products AFTER modal is already open!
     resolveProjects(defaultProjects);
     await waitFor(() => {
-      expect(within(goalDialog).getByLabelText("Project")).toHaveValue(
+      expect(within(goalDialog).getByLabelText("Product")).toHaveValue(
         "proj_core",
       );
     });
 
     await user.type(within(goalDialog).getByLabelText("Title"), "Harden Auth");
-    await user.click(within(goalDialog).getByLabelText("Narrow scope"));
+    // Explicit scope & guardrails must be selected (never defaulted to all)
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Create Goal" }),
+      within(goalDialog).getByRole("button", { name: "Create Project" }),
+    );
+    expect(
+      await within(goalDialog).findByText(
+        "Select at least one repository for this project.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(goalDialog).getByLabelText("acme/dispatch"));
+    await user.click(within(goalDialog).getByLabelText("read repo"));
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Use Product ceiling" }),
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Create Project" }),
     );
     await waitFor(() => {
       expect(client.createGoal).toHaveBeenCalledWith(
@@ -2346,17 +2423,33 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
           project_id: "proj_core",
           title: "Harden Auth",
           allowed_repositories: ["acme/dispatch"],
+          allowed_actions: ["read_repo"],
+          guardrails: expect.objectContaining({
+            max_active_secs: 14400,
+            max_attempts: 15,
+            max_review_rounds: 3,
+          }),
         }),
       );
     });
-    expect(
-      vi.mocked(client.createGoal).mock.calls[0]?.[0]?.allowed_actions,
-    ).toBeUndefined();
 
-    // Opening + New Routine and dismissing with Escape works cleanly.
-    await user.click(screen.getByRole("button", { name: "+ New Routine" }));
+    // Open + New Project again and dismiss with Escape
+    await user.click(screen.getByRole("button", { name: "+ New Project" }));
+    expect(
+      await screen.findByRole("dialog", { name: "New Project" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // Navigate to Routines, create a routine, and verify routine toggle error banner
+    await user.click(screen.getByRole("link", { name: "Routines" }));
+    await user.click(
+      await screen.findByRole("button", { name: "+ New Routine" }),
+    );
     const routineDialog = await screen.findByRole("dialog", {
-      name: "New Recurring Schedule",
+      name: "New Routine",
     });
     await user.type(
       within(routineDialog).getByLabelText("Routine Name"),
@@ -2380,10 +2473,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       );
     });
 
-    // Switch to Recurring Schedules and verify routine toggle error banner
-    await user.click(
-      screen.getByRole("tab", { name: /Recurring Schedules/i }),
-    );
     vi.mocked(client.updateRoutine).mockRejectedValueOnce(
       new ApiError(409, "conflict", "Goal is completed"),
     );
@@ -2392,16 +2481,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
     await user.click(pauseButtons[0]!);
     expect(await screen.findByText("Goal is completed")).toBeInTheDocument();
-
-    // Open + New Goal again and dismiss with Escape
-    await user.click(screen.getByRole("button", { name: "+ New Goal" }));
-    expect(
-      await screen.findByRole("dialog", { name: "New Manual Goal" }),
-    ).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    });
     goalsRender.unmount();
 
     // 2. AgentsTeamsView: Rotate Token form TTL validation, Escape dismissal, and cross-agent
@@ -2537,7 +2616,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     boardRender.unmount();
 
     // 5. ProjectsView: pressing Enter in the new environment input adds the environment pill.
-    const projHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projHistory = createMemoryHistory({ initialEntries: ["/products"] });
     const projRender = render(<App apiClient={client} history={projHistory} />);
     const envInput = await screen.findByLabelText(
       "New environment name for proj_core",

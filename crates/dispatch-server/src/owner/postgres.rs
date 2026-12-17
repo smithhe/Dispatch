@@ -403,6 +403,27 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn clear_ticket_stop(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<bool, OwnerError> {
+        let Some(_ticket) = self
+            .repos
+            .work()
+            .get_ticket(org_id, ticket_id)
+            .await
+            .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("ticket not found"));
+        };
+        self.repos
+            .work()
+            .clear_ticket_stop(org_id, ticket_id)
+            .await
+            .map_err(map_db_err)
+    }
+
     async fn list_pending_decision_cards(
         &self,
         org_id: &OrgId,
@@ -549,7 +570,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let existing = sqlx::query(
             r#"
-            SELECT runtime_kind, host_id, status, model, profile
+            SELECT name, role, runtime_kind, host_id, status, model, profile
             FROM agents
             WHERE org_id = $1 AND id = $2
             FOR NO KEY UPDATE
@@ -565,6 +586,12 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(false);
         };
 
+        let current_name: String = existing
+            .try_get("name")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_role: String = existing
+            .try_get("role")
+            .map_err(|e| map_db_err(e.into()))?;
         let current_runtime: String = existing
             .try_get("runtime_kind")
             .map_err(|e| map_db_err(e.into()))?;
@@ -615,6 +642,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        let next_name: &str = mutation.name.as_deref().unwrap_or(current_name.as_str());
+        let next_role: &str = mutation.role.as_deref().unwrap_or(current_role.as_str());
         let next_status_str = mutation
             .status
             .map(agent_status_to_str)
@@ -632,17 +661,21 @@ impl OwnerBackend for PostgresOwnerBackend {
             r#"
             UPDATE agents
             SET
-                runtime_kind = $3,
-                host_id = $4,
-                status = $5,
-                model = $6,
-                profile = $7,
+                name = $3,
+                role = $4,
+                runtime_kind = $5,
+                host_id = $6,
+                status = $7,
+                model = $8,
+                profile = $9,
                 updated_at = NOW()
             WHERE org_id = $1 AND id = $2
             "#,
         )
         .bind(org_id.as_str())
         .bind(agent_id.as_str())
+        .bind(next_name)
+        .bind(next_role)
         .bind(next_runtime_str)
         .bind(next_host)
         .bind(next_status_str)
@@ -1379,6 +1412,27 @@ impl OwnerBackend for PostgresOwnerBackend {
         self.repos
             .work()
             .set_goal_stop(org_id, goal_id, control)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn clear_goal_stop(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<bool, OwnerError> {
+        let Some(_goal) = self
+            .repos
+            .work()
+            .get_goal(org_id, goal_id)
+            .await
+            .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("goal not found"));
+        };
+        self.repos
+            .work()
+            .clear_goal_stop(org_id, goal_id)
             .await
             .map_err(map_db_err)
     }

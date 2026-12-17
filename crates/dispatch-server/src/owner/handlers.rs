@@ -22,7 +22,8 @@ use super::types::{
     OwnerSettingsResponse, OwnerTicketDetailResponse, OwnerTicketSummary, ProjectListResponse,
     ResolveInboxCardRequest, ResolveInboxCardResponse, RotateAgentTokenRequest,
     RotateAgentTokenResponse, RoutineListResponse, SavedViewItem, SavedViewListResponse,
-    StopGoalRequest, StopGoalResponse, StopTicketRequest, StopTicketResponse,
+    ResumeGoalResponse, ResumeTicketResponse, StopGoalRequest, StopGoalResponse, StopTicketRequest,
+    StopTicketResponse,
     TeamLinearMappingsItem, TicketListQuery, TicketListResponse, TransitionTicketStageRequest,
     UpdateAgentConfigRequest, UpdateLinearMappingsRequest, UpdateProjectPolicyRequest,
     UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
@@ -329,6 +330,42 @@ pub async fn stop_ticket(
     let response = state
         .owner
         .stop_ticket(query.org_id.as_deref(), &ticket_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `DELETE /api/v1/tickets/{ticket_id}/stop` — clears a ticket halt control so new runs may start.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/tickets/{ticket_id}/stop",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("ticket_id" = TicketId, Path, description = "Target ticket identifier"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Ticket halt control cleared", body = ResumeTicketResponse),
+        (status = 400, description = "Invalid ticket identifier", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Ticket or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn resume_ticket(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let ticket_id = parse_ticket_id(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .owner
+        .resume_ticket(query.org_id.as_deref(), &ticket_id)
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -768,6 +805,42 @@ pub async fn stop_goal(
     let response = state
         .owner
         .stop_goal(query.org_id.as_deref(), &goal_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `DELETE /api/v1/goals/{goal_id}/stop` — clears a project halt control so new runs may start.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/goals/{goal_id}/stop",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("goal_id" = GoalId, Path, description = "Target goal identifier"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Project halt control cleared", body = ResumeGoalResponse),
+        (status = 400, description = "Invalid goal identifier", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Goal or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn resume_goal(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let goal_id = parse_goal_id(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .owner
+        .resume_goal(query.org_id.as_deref(), &goal_id)
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

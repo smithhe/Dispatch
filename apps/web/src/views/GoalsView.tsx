@@ -3,9 +3,17 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatRelativeTime } from "../lib/format";
+import {
+  formatProjectLabel,
+  formatRelativeTime,
+  summarizeAgentScope,
+} from "../lib/format";
 import { formatElapsedOverLimit, formatGuardrailDuration } from "../lib/meta";
-import type { OwnerGoalDetail } from "../types";
+import type { ActionType, OwnerGoalDetail } from "../types";
+
+function formatActionLabel(action: ActionType): string {
+  return action.replace(/_/g, " ");
+}
 
 function gaugeTone(ratio: number): "" | "warn" | "danger" {
   if (ratio >= 0.95) return "danger";
@@ -18,23 +26,52 @@ function clampPercent(current: number, limit: number): number {
   return Math.min(100, Math.max(0, Math.round((current / limit) * 100)));
 }
 
+function formatGoalStatusLabel(status: string): string {
+  switch (status) {
+    case "active":
+      return "Active";
+    case "paused":
+      return "Paused";
+    case "completed":
+      return "Completed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return status.charAt(0).toUpperCase() + status.slice(1);
+  }
+}
+
+function goalStatusPillClass(status: string, stopped: boolean): string {
+  if (stopped) return "pill pill-stopped";
+  switch (status) {
+    case "active":
+      return "pill pill-running";
+    case "completed":
+      return "pill pill-done";
+    case "paused":
+      return "pill pill-blocked";
+    case "cancelled":
+      return "pill";
+    default:
+      return "pill";
+  }
+}
+
+function formatEnvLabel(name: string, tier: string): string {
+  if (name.trim().toLowerCase() === tier.trim().toLowerCase()) {
+    return name;
+  }
+  return `${name} (${tier})`;
+}
+
 export function GoalsView() {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const [activeTab, setActiveTab] = useState<"goals" | "routines">("goals");
-
   const goalsQuery = useQuery({
     queryKey: ["goals"],
     queryFn: ({ signal }) => api.listGoals(undefined, signal),
-    staleTime: 15_000,
-    retry: false,
-  });
-
-  const routinesQuery = useQuery({
-    queryKey: ["routines"],
-    queryFn: ({ signal }) => api.listRoutines(undefined, signal),
     staleTime: 15_000,
     retry: false,
   });
@@ -46,48 +83,33 @@ export function GoalsView() {
     retry: false,
   });
 
-  const agentsQuery = useQuery({
-    queryKey: ["agents-teams"],
-    queryFn: ({ signal }) => api.listAgentsAndTeams(undefined, signal),
-    staleTime: 30_000,
-    retry: false,
-  });
-
-  // + New Goal modal state
+  // + New Project modal state
   const [newGoalOpen, setNewGoalOpen] = useState(false);
   const [goalProjectId, setGoalProjectId] = useState("");
   const [goalTitle, setGoalTitle] = useState("");
   const [goalDescription, setGoalDescription] = useState("");
   const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
-  const [narrowScope, setNarrowScope] = useState(false);
+  const [selectedEnvNames, setSelectedEnvNames] = useState<string[]>([]);
+  const [selectedActions, setSelectedActions] = useState<ActionType[]>([]);
+  const [goalMaxActiveHours, setGoalMaxActiveHours] = useState("");
+  const [goalMaxAttempts, setGoalMaxAttempts] = useState("");
+  const [goalMaxReviewRounds, setGoalMaxReviewRounds] = useState("");
   const [goalFormError, setGoalFormError] = useState<string | null>(null);
   const goalModalSessionRef = useRef(0);
 
-  // Stop Goal confirmation modal state
+  // Halt Project confirmation modal state
   const [stopTarget, setStopTarget] = useState<OwnerGoalDetail | null>(null);
   const [stopReason, setStopReason] = useState("");
   const [stopError, setStopError] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const stopModalSessionRef = useRef(0);
 
-  // + New Routine modal state
-  const [newRoutineOpen, setNewRoutineOpen] = useState(false);
-  const [routineProjectId, setRoutineProjectId] = useState("");
-  const [routineGoalId, setRoutineGoalId] = useState("");
-  const [routineAgentId, setRoutineAgentId] = useState("");
-  const [routineName, setRoutineName] = useState("");
-  const [routineCron, setRoutineCron] = useState("0 9 * * 1-5");
-  const [routinePrompt, setRoutinePrompt] = useState("");
-  const [routineError, setRoutineError] = useState<string | null>(null);
-  const routineModalSessionRef = useRef(0);
-  const toggleRoutineSeqRef = useRef(0);
-
   const projects = projectsQuery.data?.projects ?? [];
   const selectedProject =
     projects.find((p) => p.project_id === goalProjectId) ?? projects[0] ?? null;
 
-  // Sync default project & inherited repositories when `projects` finishes loading while
-  // the `+ New Goal` modal is already open.
+  // Sync default product when `projects` finishes loading while `+ New Project` is open.
+  // Scope and guardrails stay explicitly unselected until the owner chooses them.
   useEffect(() => {
     const first = projects[0];
     if (!newGoalOpen || !first) return;
@@ -96,29 +118,25 @@ export function GoalsView() {
       !projects.some((p) => p.project_id === goalProjectId)
     ) {
       setGoalProjectId(first.project_id);
-      setSelectedRepos(first.allowed_repositories);
+      setSelectedRepos([]);
+      setSelectedEnvNames([]);
+      setSelectedActions([]);
+      setGoalMaxActiveHours("");
+      setGoalMaxAttempts("");
+      setGoalMaxReviewRounds("");
     }
   }, [newGoalOpen, projects, goalProjectId]);
-
-  // Sync default project when `projects` finishes loading while `+ New Routine` is open.
-  useEffect(() => {
-    const first = projects[0];
-    if (!newRoutineOpen || !first) return;
-    if (
-      !routineProjectId ||
-      !projects.some((p) => p.project_id === routineProjectId)
-    ) {
-      setRoutineProjectId(first.project_id);
-      setRoutineGoalId("");
-    }
-  }, [newRoutineOpen, projects, routineProjectId]);
 
   function openNewGoalModal() {
     goalModalSessionRef.current += 1;
     const first = projects[0];
     setGoalProjectId(first?.project_id ?? "");
-    setSelectedRepos(first?.allowed_repositories ?? []);
-    setNarrowScope(false);
+    setSelectedRepos([]);
+    setSelectedEnvNames([]);
+    setSelectedActions([]);
+    setGoalMaxActiveHours("");
+    setGoalMaxAttempts("");
+    setGoalMaxReviewRounds("");
     setGoalTitle("");
     setGoalDescription("");
     setGoalFormError(null);
@@ -145,27 +163,9 @@ export function GoalsView() {
     setStopError(null);
   }
 
-  function openNewRoutineModal() {
-    routineModalSessionRef.current += 1;
-    setRoutineProjectId(projects[0]?.project_id ?? "");
-    setRoutineGoalId("");
-    setRoutineAgentId("");
-    setRoutineName("");
-    setRoutineCron("0 9 * * 1-5");
-    setRoutinePrompt("");
-    setRoutineError(null);
-    setNewRoutineOpen(true);
-  }
-
-  function closeNewRoutineModal() {
-    routineModalSessionRef.current += 1;
-    setNewRoutineOpen(false);
-    setRoutineError(null);
-  }
-
-  // Allow Escape key to dismiss whichever Goals modal is open.
+  // Allow Escape key to dismiss whichever Projects modal is open.
   useEffect(() => {
-    if (!newGoalOpen && !stopTarget && !newRoutineOpen) return;
+    if (!newGoalOpen && !stopTarget) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) {
         return;
@@ -175,20 +175,21 @@ export function GoalsView() {
         closeStopGoalModal();
       } else if (newGoalOpen) {
         closeNewGoalModal();
-      } else if (newRoutineOpen) {
-        closeNewRoutineModal();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newGoalOpen, stopTarget, newRoutineOpen]);
+  }, [newGoalOpen, stopTarget]);
 
   function handleSelectGoalProject(projectId: string) {
     setGoalProjectId(projectId);
-    const proj = projects.find((p) => p.project_id === projectId);
-    if (proj) {
-      setSelectedRepos(proj.allowed_repositories);
-    }
+    setSelectedRepos([]);
+    setSelectedEnvNames([]);
+    setSelectedActions([]);
+    setGoalMaxActiveHours("");
+    setGoalMaxAttempts("");
+    setGoalMaxReviewRounds("");
+    setGoalFormError(null);
   }
 
   const createGoalMutation = useMutation({
@@ -201,7 +202,7 @@ export function GoalsView() {
         setNewGoalOpen(false);
         setGoalFormError(null);
       }
-      setStatusBanner(`Created goal "${created.title}" (${created.id}).`);
+      setStatusBanner(`Created project "${created.title}".`);
       void queryClient.invalidateQueries({ queryKey: ["goals"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     },
@@ -210,7 +211,7 @@ export function GoalsView() {
         return;
       }
       setGoalFormError(
-        err instanceof ApiError ? err.message : "Failed to create goal.",
+        err instanceof ApiError ? err.message : "Failed to create project.",
       );
     },
   });
@@ -231,7 +232,7 @@ export function GoalsView() {
         setStopError(null);
       }
       setStatusBanner(
-        `Stop Goal recorded for ${res.goal_id} (${res.affected_executions} active execution(s) cancelling).`,
+        `Halted project "${variables.goal.title}" (${res.affected_executions} active execution(s) cancelling).`,
       );
       void queryClient.invalidateQueries({ queryKey: ["goals"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
@@ -242,65 +243,25 @@ export function GoalsView() {
         return;
       }
       setStopError(
-        err instanceof ApiError ? err.message : "Failed to stop goal.",
+        err instanceof ApiError ? err.message : "Failed to stop project.",
       );
     },
   });
 
-  const createRoutineMutation = useMutation({
-    mutationFn: (payload: {
-      sessionId: number;
-      body: Parameters<typeof api.createRoutine>[0];
-    }) => api.createRoutine(payload.body),
-    onSuccess: (created, variables) => {
-      if (routineModalSessionRef.current === variables.sessionId) {
-        setNewRoutineOpen(false);
-        setRoutineError(null);
-        setRoutineName("");
-        setRoutinePrompt("");
-      }
+  const resumeGoalMutation = useMutation({
+    mutationFn: (goal: OwnerGoalDetail) => api.resumeGoal(goal.id),
+    onSuccess: (_res, goal) => {
       setStatusBanner(
-        `Scheduled routine "${created.name}" (${created.schedule_cron}).`,
+        `Resumed project "${goal.title}" — new agent runs can start again.`,
       );
-      void queryClient.invalidateQueries({ queryKey: ["routines"] });
+      void queryClient.invalidateQueries({ queryKey: ["goals"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["tickets"] });
     },
-    onError: (err, variables) => {
-      if (routineModalSessionRef.current !== variables.sessionId) {
-        return;
-      }
-      setRoutineError(
-        err instanceof ApiError ? err.message : "Failed to create routine.",
-      );
-    },
-  });
-
-  const [routineToggleError, setRoutineToggleError] = useState<string | null>(
-    null,
-  );
-
-  const toggleRoutineMutation = useMutation({
-    mutationFn: (payload: {
-      routineId: string;
-      enabled: boolean;
-      seq: number;
-    }) => api.updateRoutine(payload.routineId, { enabled: payload.enabled }),
-    onMutate: () => {
-      setRoutineToggleError(null);
-    },
-    onSuccess: (_res, variables) => {
-      if (toggleRoutineSeqRef.current === variables.seq) {
-        setRoutineToggleError(null);
-      }
-      void queryClient.invalidateQueries({ queryKey: ["routines"] });
-    },
-    onError: (err, variables) => {
-      if (toggleRoutineSeqRef.current !== variables.seq) {
-        return;
-      }
-      setRoutineToggleError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to update recurring schedule state.",
+    onError: (err) => {
+      setStatusBanner(null);
+      setStopError(
+        err instanceof ApiError ? err.message : "Failed to resume project.",
       );
     },
   });
@@ -309,20 +270,76 @@ export function GoalsView() {
     event.preventDefault();
     setGoalFormError(null);
     if (!goalTitle.trim()) {
-      setGoalFormError("Goal title is required.");
+      setGoalFormError("Project title is required.");
       return;
     }
     const effectiveProjectId = selectedProject?.project_id ?? goalProjectId;
-    if (!effectiveProjectId) {
-      setGoalFormError("Select a project first.");
+    if (!effectiveProjectId || !selectedProject) {
+      setGoalFormError("Select a product first.");
       return;
     }
-    if (narrowScope && selectedRepos.length === 0) {
+    if (
+      selectedProject.allowed_repositories.length > 0 &&
+      selectedRepos.length === 0
+    ) {
+      setGoalFormError("Select at least one repository for this project.");
+      return;
+    }
+    if (
+      selectedProject.allowed_actions.length > 0 &&
+      selectedActions.length === 0
+    ) {
+      setGoalFormError("Select at least one allowed action for this project.");
+      return;
+    }
+
+    const activeHoursNum = Number(goalMaxActiveHours.trim());
+    const attemptsNum = Number(goalMaxAttempts.trim());
+    const reviewRoundsNum = Number(goalMaxReviewRounds.trim());
+    if (
+      !goalMaxActiveHours.trim() ||
+      !Number.isFinite(activeHoursNum) ||
+      activeHoursNum <= 0
+    ) {
       setGoalFormError(
-        "Select at least one repository when narrowing goal scope.",
+        "Enter an active time guardrail (or click Use Product ceiling).",
       );
       return;
     }
+    const maxActiveSecs = Math.round(activeHoursNum * 3600);
+    if (maxActiveSecs > selectedProject.goal_guardrails.max_active_secs) {
+      setGoalFormError(
+        `Active time cannot exceed the product ceiling (${formatGuardrailDuration(selectedProject.goal_guardrails.max_active_secs)}).`,
+      );
+      return;
+    }
+    if (
+      !goalMaxAttempts.trim() ||
+      !Number.isInteger(attemptsNum) ||
+      attemptsNum < 1 ||
+      attemptsNum > selectedProject.goal_guardrails.max_attempts
+    ) {
+      setGoalFormError(
+        `Max attempts must be an integer between 1 and ${selectedProject.goal_guardrails.max_attempts}.`,
+      );
+      return;
+    }
+    if (
+      !goalMaxReviewRounds.trim() ||
+      !Number.isInteger(reviewRoundsNum) ||
+      reviewRoundsNum < 1 ||
+      reviewRoundsNum > selectedProject.goal_guardrails.max_review_rounds
+    ) {
+      setGoalFormError(
+        `Review rounds must be an integer between 1 and ${selectedProject.goal_guardrails.max_review_rounds}.`,
+      );
+      return;
+    }
+
+    const chosenEnvs = selectedProject.allowed_environments.filter((env) =>
+      selectedEnvNames.includes(env.name),
+    );
+
     createGoalMutation.mutate({
       sessionId: goalModalSessionRef.current,
       body: {
@@ -330,96 +347,78 @@ export function GoalsView() {
         project_id: effectiveProjectId,
         title: goalTitle.trim(),
         description: goalDescription.trim() || undefined,
-        allowed_repositories: narrowScope ? selectedRepos : undefined,
-      },
-    });
-  }
-
-  function handleRoutineSubmit(event: FormEvent) {
-    event.preventDefault();
-    setRoutineError(null);
-    const effectiveProjectId = routineProjectId || projects[0]?.project_id || "";
-    if (!effectiveProjectId) {
-      setRoutineError("Select a project first.");
-      return;
-    }
-    if (!routineName.trim() || !routineCron.trim() || !routinePrompt.trim()) {
-      setRoutineError("Name, 5-field cron schedule, and prompt are required.");
-      return;
-    }
-    createRoutineMutation.mutate({
-      sessionId: routineModalSessionRef.current,
-      body: {
-        org_id: routinesQuery.data?.org_id,
-        project_id: effectiveProjectId,
-        goal_id: routineGoalId || undefined,
-        assigned_agent_id: routineAgentId || undefined,
-        name: routineName.trim(),
-        schedule_cron: routineCron.trim(),
-        prompt_template: routinePrompt.trim(),
-        enabled: true,
+        allowed_repositories: selectedRepos,
+        allowed_environments: chosenEnvs,
+        allowed_actions: selectedActions,
+        guardrails: {
+          max_active_secs: maxActiveSecs,
+          max_attempts: attemptsNum,
+          max_review_rounds: reviewRoundsNum,
+        },
       },
     });
   }
 
   const goals = goalsQuery.data?.goals ?? [];
-  const routines = routinesQuery.data?.routines ?? [];
+  const activeCount = goals.filter(
+    (g) => g.status === "active" && !g.stopped,
+  ).length;
 
   return (
-    <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Goals &amp; Schedules</h1>
-          <p className="view-subtitle">
-            Manual goal budgets with inherited project scope narrowing, Stop
-            Goal controls, and recurring cron schedules
-          </p>
+    <div className="proj-page">
+      <header className="proj-header">
+        <div className="proj-header-copy">
+          <span className="dash-eyebrow">Workspace</span>
+          <div className="proj-title-row">
+            <h1 className="dash-hero-title">Projects</h1>
+            {goalsQuery.data ? (
+              <span className="agents-count-meta">
+                {goals.length} {goals.length === 1 ? "project" : "projects"}
+                {activeCount > 0 ? ` · ${activeCount} active` : ""}
+              </span>
+            ) : null}
+          </div>
         </div>
-        <div className="pill-group">
+
+        <div className="proj-header-controls">
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="dash-action-btn dash-action-primary"
             onClick={openNewGoalModal}
           >
-            + New Goal
+            + New Project
           </button>
+
           <button
             type="button"
-            className="btn btn-sm"
-            onClick={openNewRoutineModal}
+            className={`dash-action-icon${goalsQuery.isFetching ? " is-spinning" : ""}`}
+            aria-label="Refresh"
+            title="Refresh projects"
+            onClick={() => void goalsQuery.refetch()}
           >
-            + New Routine
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"
+                stroke="currentColor"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
-      </div>
+      </header>
 
-      <div className="toolbar-row" style={{ marginBottom: 12 }}>
-        <div className="tab-group" role="tablist" aria-label="Goals sections">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "goals"}
-            className={`tab-btn${activeTab === "goals" ? " active" : ""}`}
-            onClick={() => setActiveTab("goals")}
-          >
-            Manual Goals ({goals.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "routines"}
-            className={`tab-btn${activeTab === "routines" ? " active" : ""}`}
-            onClick={() => setActiveTab("routines")}
-          >
-            Recurring Schedules ({routines.length})
-          </button>
-        </div>
-      </div>
-
-      {activeTab === "goals" && goalsQuery.isError && goalsQuery.data ? (
+      {goalsQuery.isError && goalsQuery.data ? (
         <div className="offline-banner" role="status">
           <span>
-            Unable to refresh goals from dispatch-server. Showing last loaded
+            Unable to refresh projects from dispatch-server. Showing last loaded
             data.
           </span>
           <button
@@ -432,141 +431,271 @@ export function GoalsView() {
         </div>
       ) : null}
 
-      {activeTab === "routines" && routinesQuery.isError && routinesQuery.data ? (
-        <div className="offline-banner" role="status">
-          <span>
-            Unable to refresh recurring schedules from dispatch-server. Showing
-            last loaded data.
-          </span>
+      {statusBanner ? (
+        <div className="success-banner" role="status">
+          <span>{statusBanner}</span>
           <button
             type="button"
-            className="btn btn-sm"
-            onClick={() => void routinesQuery.refetch()}
+            className="inbox-banner-dismiss"
+            aria-label="Dismiss notification"
+            onClick={() => setStatusBanner(null)}
           >
-            Retry
+            ×
           </button>
         </div>
       ) : null}
 
-      {statusBanner ? (
-        <div className="success-banner" role="status">
-          {statusBanner}
+      {goalsQuery.isLoading && !goalsQuery.data ? (
+        <section className="inbox-empty-card">
+          <p className="inbox-empty-sub">
+            Loading projects and scope policies...
+          </p>
+        </section>
+      ) : goalsQuery.isError && !goalsQuery.data ? (
+        <div className="offline-banner" role="status">
+          <span>
+            {goalsQuery.error instanceof ApiError &&
+            goalsQuery.error.status === 401
+              ? "Owner sign-in is required to view Projects."
+              : "Unable to load projects from dispatch-server."}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void goalsQuery.refetch()}
+          >
+            Retry
+          </button>
         </div>
-      ) : null}
+      ) : goals.length === 0 ? (
+        <section className="inbox-empty-card">
+          <h2 className="inbox-empty-title">No Projects Created Yet</h2>
+          <p className="inbox-empty-sub">
+            Create a project to track active time, attempt budgets, and scope
+            policies for related tickets.
+          </p>
+        </section>
+      ) : (
+        <div className="proj-grid">
+          {goals.map((goal) => {
+            const timeRatio =
+              goal.guardrails.max_active_secs > 0
+                ? goal.usage.active_secs / goal.guardrails.max_active_secs
+                : 0;
+            const attemptsRatio =
+              goal.guardrails.max_attempts > 0
+                ? goal.usage.attempts / goal.guardrails.max_attempts
+                : 0;
+            const reviewsRatio =
+              goal.guardrails.max_review_rounds > 0
+                ? goal.usage.review_rounds / goal.guardrails.max_review_rounds
+                : 0;
+            const progressPct = clampPercent(
+              goal.done_tickets,
+              goal.total_tickets,
+            );
+            const isExceeded = goal.guardrail_status.status === "exceeded";
 
-      {activeTab === "goals" ? (
-        goalsQuery.isLoading && !goalsQuery.data ? (
-          <section className="placeholder-card">
-            <p>Loading goals and scope policies...</p>
-          </section>
-        ) : goalsQuery.isError && !goalsQuery.data ? (
-          <div className="offline-banner" role="status">
-            <span>
-              {goalsQuery.error instanceof ApiError &&
-              goalsQuery.error.status === 401
-                ? "Owner sign-in is required to view Goals."
-                : "Unable to load goals from dispatch-server."}
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => void goalsQuery.refetch()}
-            >
-              Retry
-            </button>
-          </div>
-        ) : goals.length === 0 ? (
-          <section className="placeholder-card">
-            <h2 className="dash-card-title">No Goals Created Yet</h2>
-            <p>
-              Create a goal to track active time, attempt budgets, and scope
-              inheritance for related tickets.
-            </p>
-          </section>
-        ) : (
-          <div className="goals-grid">
-            {goals.map((goal) => {
-              const timeRatio =
-                goal.guardrails.max_active_secs > 0
-                  ? goal.usage.active_secs / goal.guardrails.max_active_secs
-                  : 0;
-              const attemptsRatio =
-                goal.guardrails.max_attempts > 0
-                  ? goal.usage.attempts / goal.guardrails.max_attempts
-                  : 0;
-              const reviewsRatio =
-                goal.guardrails.max_review_rounds > 0
-                  ? goal.usage.review_rounds /
-                    goal.guardrails.max_review_rounds
-                  : 0;
-
-              return (
-                <article
-                  key={goal.id}
-                  className="goal-card"
-                  aria-label={`Goal ${goal.title}`}
-                >
-                  <div className="goal-card-head">
-                    <div>
-                      <div className="goal-title">{goal.title}</div>
-                      <div className="goal-meta">
-                        {goal.project_id} · {goal.done_tickets}/
-                        {goal.total_tickets} done
-                        {goal.blocked_tickets > 0
-                          ? ` · ${goal.blocked_tickets} blocked`
-                          : ""}
-                      </div>
-                    </div>
-                    <div className="pill-group">
-                      {goal.stopped ? (
-                        <span className="pill pill-stopped">Stopped</span>
-                      ) : (
-                        <span className="pill">{goal.status}</span>
-                      )}
-                      {goal.guardrail_status.status === "exceeded" ? (
+            return (
+              <article
+                key={goal.id}
+                className={`proj-card${
+                  goal.stopped || isExceeded ? " proj-card-alert" : ""
+                }`}
+                aria-label={`Project ${goal.title}`}
+              >
+                <div className="proj-card-head">
+                  <div className="proj-card-eyebrow-row">
+                    <span className="proj-product-tag">
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M8 1.8l5.5 3.1v6.2L8 14.2l-5.5-3.1V4.9L8 1.8z"
+                          stroke="currentColor"
+                          strokeWidth="1.35"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                      {formatProjectLabel(goal.project_id)}
+                    </span>
+                    <div className="proj-status-badges">
+                      <span
+                        className={goalStatusPillClass(
+                          goal.status,
+                          goal.stopped,
+                        )}
+                      >
+                        {goal.stopped
+                          ? "Stopped"
+                          : formatGoalStatusLabel(goal.status)}
+                      </span>
+                      {isExceeded ? (
                         <span className="pill pill-stopped">
                           Limit Exceeded
                         </span>
-                      ) : (
-                        <span className="pill pill-done">Within Guardrails</span>
-                      )}
+                      ) : null}
                     </div>
                   </div>
 
-                  {goal.description ? (
-                    <p className="view-subtitle" style={{ margin: 0 }}>
-                      {goal.description}
+                  <h2
+                    className="proj-card-title"
+                    title={`Project ID: ${goal.id}`}
+                  >
+                    {goal.title}
+                  </h2>
+
+                  <div className="proj-objective-box">
+                    <span className="proj-subcard-label">Agent brief</span>
+                    <p
+                      className={`proj-objective-text${!goal.description ? " is-empty" : ""}`}
+                    >
+                      {goal.description ||
+                        "No project objective written yet."}
                     </p>
-                  ) : null}
+                  </div>
+                </div>
 
-                  {/* Scope inheritance badges */}
-                  <div className="scope-preview">
-                    <div className="detail-section-title">
-                      Scope ({goal.scope.inherited_from_project ? "Inherited from Project" : "Narrowed"})
-                    </div>
-                    <div className="pill-group">
-                      {goal.scope.allowed_repositories.map((repo) => (
-                        <span key={repo} className="pill">
-                          {repo}
+                {/* Ticket progress */}
+                <div className="proj-progress-block">
+                  <div className="proj-progress-top">
+                    <span className="proj-progress-count">
+                      <strong>{goal.done_tickets}</strong> /{" "}
+                      {goal.total_tickets} tickets done
+                    </span>
+                    <div className="proj-progress-pills">
+                      {goal.in_progress_tickets > 0 ? (
+                        <span className="proj-mini-stat is-running">
+                          {goal.in_progress_tickets} in progress
                         </span>
-                      ))}
-                      {goal.scope.allowed_environments.map((env) => (
-                        <span key={env.name} className="pill pill-review">
-                          {env.name}:{env.tier}
+                      ) : null}
+                      {goal.blocked_tickets > 0 ? (
+                        <span className="proj-mini-stat is-blocked">
+                          {goal.blocked_tickets} blocked
                         </span>
-                      ))}
-                      <span className="pill">
-                        {goal.scope.allowed_actions.length} actions
-                      </span>
+                      ) : null}
                     </div>
                   </div>
+                  <div className="proj-progress-track">
+                    <div
+                      className="proj-progress-fill"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                </div>
 
-                  {/* Guardrail gauges */}
+                {/* Scope block */}
+                <div className="proj-subcard">
+                  <div className="proj-subcard-head">
+                    <span className="proj-subcard-label">Scope</span>
+                    <span className="proj-subcard-meta">
+                      {goal.scope.inherited_from_project
+                        ? "Inherited from Product"
+                        : "Custom"}
+                    </span>
+                  </div>
+                  <p className="proj-scope-summary">
+                    {summarizeAgentScope({
+                      repositories: goal.scope.allowed_repositories,
+                      environments: goal.scope.allowed_environments,
+                      actions: goal.scope.allowed_actions,
+                    })}
+                  </p>
+                  <div className="proj-scope-chips">
+                    {goal.scope.allowed_repositories.map((repo) => (
+                      <span
+                        key={repo}
+                        className="proj-chip proj-chip-mono"
+                        title="Allowed repository"
+                      >
+                        <svg
+                          width="11"
+                          height="11"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          aria-hidden="true"
+                        >
+                          <circle
+                            cx="5"
+                            cy="3.5"
+                            r="1.5"
+                            stroke="currentColor"
+                            strokeWidth="1.3"
+                          />
+                          <circle
+                            cx="11"
+                            cy="5.5"
+                            r="1.5"
+                            stroke="currentColor"
+                            strokeWidth="1.3"
+                          />
+                          <circle
+                            cx="5"
+                            cy="12.5"
+                            r="1.5"
+                            stroke="currentColor"
+                            strokeWidth="1.3"
+                          />
+                          <path
+                            d="M5 5v6M11 7v1.5a2 2 0 0 1-2 2H5"
+                            stroke="currentColor"
+                            strokeWidth="1.3"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                        {repo}
+                      </span>
+                    ))}
+                    {goal.scope.allowed_environments.map((env) => (
+                      <span
+                        key={env.name}
+                        className={`proj-chip${
+                          env.tier === "production"
+                            ? " proj-chip-prod"
+                            : " proj-chip-env"
+                        }`}
+                        title={`Target environment (${env.tier})`}
+                      >
+                        {formatEnvLabel(env.name, env.tier)}
+                      </span>
+                    ))}
+                    <span
+                      className="proj-chip"
+                      title={goal.scope.allowed_actions.join(", ")}
+                    >
+                      {goal.scope.allowed_actions.length}{" "}
+                      {goal.scope.allowed_actions.length === 1
+                        ? "action"
+                        : "actions"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Guardrail gauges */}
+                <div className="proj-subcard">
+                  <div className="proj-subcard-head">
+                    <span className="proj-subcard-label">Guardrails</span>
+                    <span
+                      className={`proj-guardrail-pill${
+                        isExceeded ? " is-exceeded" : " is-ok"
+                      }`}
+                    >
+                      <span
+                        className="proj-guardrail-dot"
+                        aria-hidden="true"
+                      />
+                      {isExceeded ? "Limit exceeded" : "Within limits"}
+                    </span>
+                  </div>
                   <div className="gauge-list">
                     <div className="gauge-row">
                       <div className="gauge-label-row">
                         <span>Active Time</span>
-                        <span>
+                        <span className="proj-gauge-val">
                           {formatElapsedOverLimit(
                             goal.usage.active_secs,
                             goal.guardrails.max_active_secs,
@@ -589,7 +718,7 @@ export function GoalsView() {
                     <div className="gauge-row">
                       <div className="gauge-label-row">
                         <span>Attempts</span>
-                        <span>
+                        <span className="proj-gauge-val">
                           {goal.usage.attempts} / {goal.guardrails.max_attempts}
                         </span>
                       </div>
@@ -609,7 +738,7 @@ export function GoalsView() {
                     <div className="gauge-row">
                       <div className="gauge-label-row">
                         <span>Review Rounds</span>
-                        <span>
+                        <span className="proj-gauge-val">
                           {goal.usage.review_rounds} /{" "}
                           {goal.guardrails.max_review_rounds}
                         </span>
@@ -627,136 +756,64 @@ export function GoalsView() {
                       </div>
                     </div>
                   </div>
+                </div>
 
-                  {goal.stopped && goal.stop_reason ? (
-                    <div className="form-error">
-                      Stop reason: {goal.stop_reason}
-                    </div>
-                  ) : null}
+                {goal.stopped && goal.stop_reason ? (
+                  <div className="form-error">
+                    Stop reason: {goal.stop_reason}
+                  </div>
+                ) : null}
 
-                  <div className="toolbar-row">
-                    <span className="ticket-id">
-                      Updated {formatRelativeTime(goal.updated_at)}
-                    </span>
-                    <div className="pill-group">
+                <div className="proj-card-footer">
+                  <span className="proj-updated-time">
+                    Updated {formatRelativeTime(goal.updated_at)}
+                  </span>
+                  <div className="proj-footer-actions">
+                    <button
+                      type="button"
+                      className="roster-action-btn"
+                      onClick={() =>
+                        void navigate({
+                          to: "/board",
+                          search: { goalId: goal.id },
+                        })
+                      }
+                    >
+                      View Tickets ↗
+                    </button>
+                    {goal.stopped ? (
                       <button
                         type="button"
-                        className="btn btn-sm"
-                        onClick={() =>
-                          void navigate({
-                            to: "/board",
-                            search: { goalId: goal.id },
-                          })
-                        }
+                        className="proj-resume-btn"
+                        disabled={resumeGoalMutation.isPending}
+                        onClick={() => resumeGoalMutation.mutate(goal)}
                       >
-                        View Tickets
+                        {resumeGoalMutation.isPending
+                          ? "Resuming..."
+                          : "Resume Project"}
                       </button>
-                      {!goal.stopped ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => openStopGoalModal(goal)}
-                        >
-                          Stop Goal
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )
-      ) : routinesQuery.isLoading && !routinesQuery.data ? (
-        <section className="placeholder-card">
-          <p>Loading recurring schedules...</p>
-        </section>
-      ) : routinesQuery.isError && !routinesQuery.data ? (
-        <div className="offline-banner" role="status">
-          <span>
-            {routinesQuery.error instanceof ApiError &&
-            routinesQuery.error.status === 401
-              ? "Owner sign-in is required to view Recurring Schedules."
-              : "Unable to load Recurring Schedules from dispatch-server."}
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void routinesQuery.refetch()}
-          >
-            Retry
-          </button>
-        </div>
-      ) : routines.length === 0 ? (
-        <section className="placeholder-card">
-          <h2 className="dash-card-title">No Recurring Schedules</h2>
-          <p>
-            Create a routine with a 5-field cron expression to run recurring
-            maintenance, triage, or verification prompts.
-          </p>
-        </section>
-      ) : (
-        <div className="stack-md">
-          {routineToggleError ? (
-            <div className="form-error" role="alert">
-              {routineToggleError}
-            </div>
-          ) : null}
-          {routines.map((routine) => (
-            <article
-              key={routine.id}
-              className="dash-card"
-              aria-label={`Routine ${routine.name}`}
-            >
-              <div className="dash-card-head">
-                <div>
-                  <div className="goal-title">{routine.name}</div>
-                  <div className="goal-meta">
-                    <code className="mono-ref">{routine.schedule_cron}</code> ·{" "}
-                    {routine.project_id}
-                    {routine.assigned_agent_name
-                      ? ` · ${routine.assigned_agent_name}`
-                      : ""}
+                    ) : (
+                      <button
+                        type="button"
+                        className="proj-stop-btn"
+                        onClick={() => openStopGoalModal(goal)}
+                      >
+                        Halt Project
+                      </button>
+                    )}
                   </div>
                 </div>
-                <div className="pill-group">
-                  <span
-                    className={
-                      routine.enabled ? "pill pill-done" : "pill pill-blocked"
-                    }
-                  >
-                    {routine.enabled ? "Enabled" : "Paused"}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={toggleRoutineMutation.isPending}
-                    onClick={() => {
-                      toggleRoutineSeqRef.current += 1;
-                      toggleRoutineMutation.mutate({
-                        routineId: routine.id,
-                        enabled: !routine.enabled,
-                        seq: toggleRoutineSeqRef.current,
-                      });
-                    }}
-                  >
-                    {routine.enabled ? "Pause" : "Resume"}
-                  </button>
-                </div>
-              </div>
-              <p className="view-subtitle" style={{ margin: 0 }}>
-                {routine.prompt_template}
-              </p>
-            </article>
-          ))}
+              </article>
+            );
+          })}
         </div>
       )}
 
-      {/* + New Goal Modal */}
+      {/* + New Project Modal */}
       {newGoalOpen ? (
         <div className="modal-backdrop" role="presentation">
           <form
-            className="modal-dialog"
+            className="modal-dialog modal-dialog-wide"
             role="dialog"
             aria-modal="true"
             aria-labelledby="new-goal-title"
@@ -764,7 +821,7 @@ export function GoalsView() {
           >
             <div className="modal-head">
               <h2 id="new-goal-title" className="modal-title">
-                New Manual Goal
+                New Project
               </h2>
               <button
                 type="button"
@@ -776,16 +833,16 @@ export function GoalsView() {
             </div>
             <div className="modal-body">
               <div className="form-field">
-                <label htmlFor="goal-project">Project</label>
+                <label htmlFor="goal-project">Product</label>
                 <select
                   id="goal-project"
-                  className="field-select"
+                  className="field-select inbox-field-control"
                   value={goalProjectId}
                   onChange={(e) => handleSelectGoalProject(e.target.value)}
                 >
                   {projects.map((p) => (
                     <option key={p.project_id} value={p.project_id}>
-                      {p.project_id}
+                      {formatProjectLabel(p.project_id)}
                     </option>
                   ))}
                 </select>
@@ -795,7 +852,7 @@ export function GoalsView() {
                 <label htmlFor="goal-title-input">Title</label>
                 <input
                   id="goal-title-input"
-                  className="field-input"
+                  className="field-input inbox-field-control"
                   value={goalTitle}
                   onChange={(e) => setGoalTitle(e.target.value)}
                   placeholder="e.g. Harden OAuth session refresh"
@@ -806,7 +863,7 @@ export function GoalsView() {
                 <label htmlFor="goal-desc-input">Description</label>
                 <textarea
                   id="goal-desc-input"
-                  className="field-textarea"
+                  className="field-textarea inbox-note-input"
                   rows={3}
                   value={goalDescription}
                   onChange={(e) => setGoalDescription(e.target.value)}
@@ -815,59 +872,247 @@ export function GoalsView() {
               </div>
 
               {selectedProject ? (
-                <div className="scope-preview">
-                  <div className="toolbar-row">
-                    <strong>Inherited Project Scope &amp; Guardrails</strong>
-                    <label className="checkbox-inline">
-                      <input
-                        type="checkbox"
-                        checked={narrowScope}
-                        onChange={(e) => setNarrowScope(e.target.checked)}
-                      />
-                      Narrow scope
-                    </label>
-                  </div>
-                  <div className="goal-meta">
-                    Ceiling:{" "}
-                    {formatGuardrailDuration(
-                      selectedProject.goal_guardrails.max_active_secs,
-                    )}{" "}
-                    / {selectedProject.goal_guardrails.max_attempts} attempts /{" "}
-                    {selectedProject.goal_guardrails.max_review_rounds} review
-                    rounds
-                  </div>
-                  {narrowScope ? (
-                    <div className="stack-sm">
-                      <div className="detail-section-title">Repositories</div>
-                      <div className="pill-group">
-                        {selectedProject.allowed_repositories.map((repo) => (
-                          <label key={repo} className="checkbox-inline">
-                            <input
-                              type="checkbox"
-                              checked={selectedRepos.includes(repo)}
-                              onChange={(e) =>
-                                setSelectedRepos((prev) =>
-                                  e.target.checked
-                                    ? [...prev, repo]
-                                    : prev.filter((r) => r !== repo),
-                                )
-                              }
-                            />
-                            {repo}
-                          </label>
-                        ))}
+                <>
+                  <div className="goal-scope-section">
+                    <div className="goal-scope-head">
+                      <div>
+                        <div className="proj-subcard-label">Project Scope</div>
+                        <span className="goal-scope-hint">
+                          Choose what this project is allowed to access from{" "}
+                          {formatProjectLabel(selectedProject.project_id)}.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="roster-inline-link"
+                        onClick={() => {
+                          const allSelected =
+                            selectedRepos.length ===
+                              selectedProject.allowed_repositories.length &&
+                            selectedEnvNames.length ===
+                              selectedProject.allowed_environments.length &&
+                            selectedActions.length ===
+                              selectedProject.allowed_actions.length;
+                          if (allSelected) {
+                            setSelectedRepos([]);
+                            setSelectedEnvNames([]);
+                            setSelectedActions([]);
+                          } else {
+                            setSelectedRepos([
+                              ...selectedProject.allowed_repositories,
+                            ]);
+                            setSelectedEnvNames(
+                              selectedProject.allowed_environments.map(
+                                (e) => e.name,
+                              ),
+                            );
+                            setSelectedActions([
+                              ...selectedProject.allowed_actions,
+                            ]);
+                          }
+                        }}
+                      >
+                        {selectedRepos.length ===
+                          selectedProject.allowed_repositories.length &&
+                        selectedEnvNames.length ===
+                          selectedProject.allowed_environments.length &&
+                        selectedActions.length ===
+                          selectedProject.allowed_actions.length
+                          ? "Clear all"
+                          : "Select all"}
+                      </button>
+                    </div>
+
+                    <div className="goal-scope-group">
+                      <div className="goal-scope-group-label">
+                        Repositories <span className="goal-req">*</span>
+                      </div>
+                      <div className="goal-chip-picker">
+                        {selectedProject.allowed_repositories.map((repo) => {
+                          const checked = selectedRepos.includes(repo);
+                          return (
+                            <label
+                              key={repo}
+                              className={`goal-pick-chip goal-pick-mono${checked ? " is-checked" : ""}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) =>
+                                  setSelectedRepos((prev) =>
+                                    e.target.checked
+                                      ? [...prev, repo]
+                                      : prev.filter((r) => r !== repo),
+                                  )
+                                }
+                              />
+                              <span>{repo}</span>
+                            </label>
+                          );
+                        })}
                       </div>
                     </div>
-                  ) : (
-                    <div className="pill-group">
-                      {selectedProject.allowed_repositories.map((repo) => (
-                        <span key={repo} className="pill">
-                          {repo}
-                        </span>
-                      ))}
+
+                    {selectedProject.allowed_environments.length > 0 ? (
+                      <div className="goal-scope-group">
+                        <div className="goal-scope-group-label">
+                          Environments (optional)
+                        </div>
+                        <div className="goal-chip-picker">
+                          {selectedProject.allowed_environments.map((env) => {
+                            const checked = selectedEnvNames.includes(env.name);
+                            return (
+                              <label
+                                key={env.name}
+                                className={`goal-pick-chip${checked ? " is-checked" : ""}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setSelectedEnvNames((prev) =>
+                                      e.target.checked
+                                        ? [...prev, env.name]
+                                        : prev.filter((n) => n !== env.name),
+                                    )
+                                  }
+                                />
+                                <span>{formatEnvLabel(env.name, env.tier)}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="goal-scope-group">
+                      <div className="goal-scope-group-label">
+                        Allowed Actions <span className="goal-req">*</span>
+                      </div>
+                      <div className="goal-chip-picker">
+                        {selectedProject.allowed_actions.map((action) => {
+                          const checked = selectedActions.includes(action);
+                          return (
+                            <label
+                              key={action}
+                              className={`goal-pick-chip${checked ? " is-checked" : ""}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) =>
+                                  setSelectedActions((prev) =>
+                                    e.target.checked
+                                      ? [...prev, action]
+                                      : prev.filter((a) => a !== action),
+                                  )
+                                }
+                              />
+                              <span>{formatActionLabel(action)}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
                     </div>
-                  )}
-                </div>
+                  </div>
+
+                  <div className="goal-scope-section">
+                    <div className="goal-scope-head">
+                      <div>
+                        <div className="proj-subcard-label">Guardrails</div>
+                        <span className="goal-scope-hint">
+                          Ceiling:{" "}
+                          {formatGuardrailDuration(
+                            selectedProject.goal_guardrails.max_active_secs,
+                          )}{" "}
+                          · {selectedProject.goal_guardrails.max_attempts}{" "}
+                          attempts ·{" "}
+                          {selectedProject.goal_guardrails.max_review_rounds}{" "}
+                          reviews
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="roster-inline-link"
+                        onClick={() => {
+                          const maxHours = Number(
+                            (
+                              selectedProject.goal_guardrails.max_active_secs /
+                              3600
+                            ).toFixed(2),
+                          );
+                          setGoalMaxActiveHours(String(maxHours));
+                          setGoalMaxAttempts(
+                            String(
+                              selectedProject.goal_guardrails.max_attempts,
+                            ),
+                          );
+                          setGoalMaxReviewRounds(
+                            String(
+                              selectedProject.goal_guardrails.max_review_rounds,
+                            ),
+                          );
+                        }}
+                      >
+                        Use Product ceiling
+                      </button>
+                    </div>
+
+                    <div className="goal-guardrail-inputs">
+                      <div className="form-field">
+                        <label htmlFor="goal-max-active-hours">
+                          Active Time (hrs)
+                        </label>
+                        <input
+                          id="goal-max-active-hours"
+                          type="number"
+                          step="0.5"
+                          min="0.5"
+                          max={
+                            selectedProject.goal_guardrails.max_active_secs /
+                            3600
+                          }
+                          className="field-input inbox-field-control"
+                          value={goalMaxActiveHours}
+                          onChange={(e) =>
+                            setGoalMaxActiveHours(e.target.value)
+                          }
+                          placeholder={`Max ${Number((selectedProject.goal_guardrails.max_active_secs / 3600).toFixed(2))}`}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label htmlFor="goal-max-attempts">Max Attempts</label>
+                        <input
+                          id="goal-max-attempts"
+                          type="number"
+                          min="1"
+                          max={selectedProject.goal_guardrails.max_attempts}
+                          className="field-input inbox-field-control"
+                          value={goalMaxAttempts}
+                          onChange={(e) => setGoalMaxAttempts(e.target.value)}
+                          placeholder={`Max ${selectedProject.goal_guardrails.max_attempts}`}
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label htmlFor="goal-max-reviews">Review Rounds</label>
+                        <input
+                          id="goal-max-reviews"
+                          type="number"
+                          min="1"
+                          max={
+                            selectedProject.goal_guardrails.max_review_rounds
+                          }
+                          className="field-input inbox-field-control"
+                          value={goalMaxReviewRounds}
+                          onChange={(e) =>
+                            setGoalMaxReviewRounds(e.target.value)
+                          }
+                          placeholder={`Max ${selectedProject.goal_guardrails.max_review_rounds}`}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </>
               ) : null}
 
               {goalFormError ? (
@@ -879,24 +1124,24 @@ export function GoalsView() {
             <div className="modal-footer">
               <button
                 type="button"
-                className="btn"
+                className="inbox-btn"
                 onClick={closeNewGoalModal}
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="btn btn-primary"
+                className="inbox-btn inbox-btn-primary"
                 disabled={createGoalMutation.isPending}
               >
-                Create Goal
+                Create Project
               </button>
             </div>
           </form>
         </div>
       ) : null}
 
-      {/* Stop Goal Confirmation Modal */}
+      {/* Halt Project Confirmation Modal */}
       {stopTarget ? (
         <div className="modal-backdrop" role="presentation">
           <div
@@ -907,7 +1152,7 @@ export function GoalsView() {
           >
             <div className="modal-head">
               <h2 id="stop-goal-title" className="modal-title">
-                Stop Goal — {stopTarget.title}
+                Halt Project — {stopTarget.title}
               </h2>
               <button
                 type="button"
@@ -918,19 +1163,34 @@ export function GoalsView() {
               </button>
             </div>
             <div className="modal-body">
-              <p className="view-subtitle">
-                Stopping this goal immediately records a durable{" "}
-                <code>StopScope::Goal</code> control and propagates cancellation
-                to all active executions under <strong>{stopTarget.id}</strong>.
-              </p>
+              <div className="halt-warning-box" role="note">
+                <div className="halt-warning-title">
+                  What happens if you confirm
+                </div>
+                <ul className="halt-warning-list">
+                  <li>
+                    <strong>Cancels all active runs</strong> currently executing
+                    under <strong>{stopTarget.title}</strong>.
+                  </li>
+                  <li>
+                    <strong>Blocks new runs</strong> from starting on any ticket
+                    in this project.
+                  </li>
+                  <li>
+                    <strong>Cancelled runs stay stopped:</strong> you can click{" "}
+                    <strong>Resume Project</strong> later to allow new runs to
+                    start.
+                  </li>
+                </ul>
+              </div>
               <div className="form-field">
                 <label htmlFor="stop-goal-reason">Reason</label>
                 <input
                   id="stop-goal-reason"
-                  className="field-input"
+                  className="field-input inbox-field-control"
                   value={stopReason}
                   onChange={(e) => setStopReason(e.target.value)}
-                  placeholder="e.g. Pausing release window for audit"
+                  placeholder="e.g. Halting release window for audit"
                 />
               </div>
               {stopError ? (
@@ -942,14 +1202,14 @@ export function GoalsView() {
             <div className="modal-footer">
               <button
                 type="button"
-                className="btn"
+                className="inbox-btn"
                 onClick={closeStopGoalModal}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                className="btn btn-danger"
+                className="inbox-btn proj-btn-danger"
                 disabled={stopGoalMutation.isPending}
                 onClick={() =>
                   stopGoalMutation.mutate({
@@ -959,157 +1219,14 @@ export function GoalsView() {
                   })
                 }
               >
-                Confirm Stop Goal
+                {stopGoalMutation.isPending
+                  ? "Halting..."
+                  : "Confirm Halt Project"}
               </button>
             </div>
           </div>
         </div>
       ) : null}
-
-      {/* + New Routine Modal */}
-      {newRoutineOpen ? (
-        <div className="modal-backdrop" role="presentation">
-          <form
-            className="modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="new-routine-title"
-            onSubmit={handleRoutineSubmit}
-          >
-            <div className="modal-head">
-              <h2 id="new-routine-title" className="modal-title">
-                New Recurring Schedule
-              </h2>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={closeNewRoutineModal}
-              >
-                Close
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="form-row-2">
-                <div className="form-field">
-                  <label htmlFor="routine-project">Project</label>
-                  <select
-                    id="routine-project"
-                    className="field-select"
-                    value={routineProjectId}
-                    onChange={(e) => {
-                      setRoutineProjectId(e.target.value);
-                      setRoutineGoalId("");
-                    }}
-                  >
-                    {projects.map((p) => (
-                      <option key={p.project_id} value={p.project_id}>
-                        {p.project_id}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="form-field">
-                  <label htmlFor="routine-cron">Cron (5-field)</label>
-                  <input
-                    id="routine-cron"
-                    className="field-input mono-ref"
-                    value={routineCron}
-                    onChange={(e) => setRoutineCron(e.target.value)}
-                    placeholder="0 9 * * 1-5"
-                  />
-                </div>
-              </div>
-
-              <div className="form-field">
-                <label htmlFor="routine-name">Routine Name</label>
-                <input
-                  id="routine-name"
-                  className="field-input"
-                  value={routineName}
-                  onChange={(e) => setRoutineName(e.target.value)}
-                  placeholder="Weekday dependency audit"
-                />
-              </div>
-
-              <div className="form-row-2">
-                <div className="form-field">
-                  <label htmlFor="routine-goal">Goal (optional)</label>
-                  <select
-                    id="routine-goal"
-                    className="field-select"
-                    value={routineGoalId}
-                    onChange={(e) => setRoutineGoalId(e.target.value)}
-                  >
-                    <option value="">None</option>
-                    {goals
-                      .filter(
-                        (g) =>
-                          g.project_id === routineProjectId &&
-                          g.status !== "completed" &&
-                          g.status !== "cancelled",
-                      )
-                      .map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.title}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div className="form-field">
-                  <label htmlFor="routine-agent">Agent (optional)</label>
-                  <select
-                    id="routine-agent"
-                    className="field-select"
-                    value={routineAgentId}
-                    onChange={(e) => setRoutineAgentId(e.target.value)}
-                  >
-                    <option value="">Unassigned</option>
-                    {(agentsQuery.data?.agents ?? []).map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="form-field">
-                <label htmlFor="routine-prompt">Prompt Template</label>
-                <textarea
-                  id="routine-prompt"
-                  className="field-textarea"
-                  rows={3}
-                  value={routinePrompt}
-                  onChange={(e) => setRoutinePrompt(e.target.value)}
-                  placeholder="Describe the recurring check or workflow..."
-                />
-              </div>
-
-              {routineError ? (
-                <div className="form-error" role="alert">
-                  {routineError}
-                </div>
-              ) : null}
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn"
-                onClick={closeNewRoutineModal}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={createRoutineMutation.isPending}
-              >
-                Create Routine
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
-    </>
+    </div>
   );
 }

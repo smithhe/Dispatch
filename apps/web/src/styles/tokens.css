@@ -1,29 +1,51 @@
 :root {
   color-scheme: dark;
-  --bg-canvas: #0b0f14;
-  --bg-surface: #0f1621;
-  --bg-elevated: #111b28;
-  --bg-hover: #172436;
-  --border-subtle: #223246;
-  --border-strong: #2f4560;
-  --text-primary: #e8eef6;
-  --text-muted: #a6b3c2;
-  --text-faint: #78889b;
-  --accent-primary: #6ea8fe;
-  --accent-primary-surface: rgba(110, 168, 254, 0.14);
-  --accent-primary-ink: #0b0f14;
+
+  /* Default theme: Warm Graphite */
+  --bg-chrome: #111110;
+  --bg-canvas: #171615;
+  --bg-surface: #1f1e1c;
+  --bg-elevated: #282724;
+  --bg-hover: #32302c;
+  --bg-inset: #131211;
+  --bg-badge: #302e2a;
+
+  /* Warm stone borders */
+  --border-hairline: #2a2926;
+  --border-subtle: #36342f;
+  --border-strong: #4d4a43;
+
+  /* Elevation & depth shadows */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 250, 240, 0.04);
+  --shadow-surface: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.62);
+
+  /* High-contrast warm neutral typography */
+  --text-primary: #f5f4f0;
+  --text-muted: #b0ada5;
+  --text-faint: #807d75;
+
+  /* Restrained accent tokens */
+  --accent-primary: #7ca7dc;
+  --accent-primary-surface: rgba(124, 167, 220, 0.14);
+  --accent-primary-surface-hover: rgba(124, 167, 220, 0.22);
+  --accent-primary-border: rgba(124, 167, 220, 0.36);
+  --accent-primary-border-hover: rgba(124, 167, 220, 0.54);
+  --accent-primary-text: #dcebff;
+  --accent-primary-text-hover: #f2f8ff;
+  --accent-primary-ink: #111110;
 
   /* Semantic workflow & execution status colors */
   --status-running: #38bdf8;
-  --status-running-surface: rgba(56, 189, 248, 0.12);
-  --status-blocked: #f1c40f;
-  --status-blocked-surface: rgba(241, 196, 15, 0.09);
+  --status-running-surface: rgba(56, 189, 248, 0.13);
+  --status-blocked: #eab308;
+  --status-blocked-surface: rgba(234, 179, 8, 0.11);
   --status-review: #c084fc;
-  --status-review-surface: rgba(192, 132, 252, 0.13);
+  --status-review-surface: rgba(192, 132, 252, 0.14);
   --status-done: #22c55e;
-  --status-done-surface: rgba(34, 197, 94, 0.12);
-  --status-stopped: #ff6b6b;
-  --status-stopped-surface: rgba(255, 107, 107, 0.13);
+  --status-done-surface: rgba(34, 197, 94, 0.13);
+  --status-stopped: #f43f5e;
+  --status-stopped-surface: rgba(244, 63, 94, 0.14);
 
   /* Backward-compatible aliases */
   --status-success: var(--status-done);
@@ -36,7 +58,50 @@
   --radius-lg: 12px;
   --topbar-height: 68px;
   --sidebar-width: 220px;
-  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55);
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-chrome: #eceff4;
+  --bg-canvas: #f6f7fa;
+  --bg-surface: #eff2f6;
+  --bg-elevated: #ffffff;
+  --bg-hover: #f9fafc;
+  --bg-inset: #ffffff;
+  --bg-badge: #e6eaf0;
+
+  --border-hairline: #e4e7ee;
+  --border-subtle: #d5dae3;
+  --border-strong: #b4bccb;
+
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-surface: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-popover: 0 12px 32px rgba(15, 23, 42, 0.14);
+
+  --text-primary: #111827;
+  --text-muted: #4b5563;
+  --text-faint: #6b7280;
+
+  --accent-primary: #4f46e5;
+  --accent-primary-surface: rgba(79, 70, 229, 0.09);
+  --accent-primary-surface-hover: rgba(79, 70, 229, 0.15);
+  --accent-primary-border: rgba(79, 70, 229, 0.28);
+  --accent-primary-border-hover: rgba(79, 70, 229, 0.45);
+  --accent-primary-text: #3730a3;
+  --accent-primary-text-hover: #312e81;
+  --accent-primary-ink: #ffffff;
+
+  --status-running: #0284c7;
+  --status-running-surface: rgba(2, 132, 199, 0.1);
+  --status-blocked: #b45309;
+  --status-blocked-surface: rgba(217, 119, 6, 0.11);
+  --status-review: #7e22ce;
+  --status-review-surface: rgba(126, 34, 206, 0.1);
+  --status-done: #15803d;
+  --status-done-surface: rgba(21, 128, 61, 0.11);
+  --status-stopped: #be123c;
+  --status-stopped-surface: rgba(190, 18, 60, 0.1);
 }

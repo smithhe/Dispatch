@@ -426,7 +426,7 @@ export function DashboardView() {
         search: { ticket: entry.primary.ticket_id },
       });
     } else if (entry.destination === "goals") {
-      void navigate({ to: "/goals" });
+      void navigate({ to: "/projects" });
     } else {
       void navigate({ to: "/inbox" });
     }
@@ -768,7 +768,7 @@ export function DashboardView() {
                     }${sc.count === 0 ? " is-empty" : ""}`}
                     title={
                       sc.stage === "done" && archivedDoneCount > 0
-                        ? `${sc.count} done in active work (${archivedDoneCount} from completed goals excluded)`
+                        ? `${sc.count} done in active work (${archivedDoneCount} from completed projects excluded)`
                         : undefined
                     }
                     onClick={() =>

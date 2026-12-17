@@ -247,6 +247,10 @@ export interface DispatchApiClient {
     body?: JsonRequestBody<"/api/v1/tickets/{ticket_id}/stop", "post">,
     options?: MutationRequestOptions & { orgId?: string },
   ): Promise<JsonResponse<"/api/v1/tickets/{ticket_id}/stop", "post">>;
+  resumeTicket(
+    ticketId: components["schemas"]["TicketId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/tickets/{ticket_id}/stop", "delete">>;
   searchWorkspace(
     params: WorkspaceSearchParams,
     signal?: AbortSignal,
@@ -309,6 +313,10 @@ export interface DispatchApiClient {
     body?: JsonRequestBody<"/api/v1/goals/{goal_id}/stop", "post">,
     options?: MutationRequestOptions & { orgId?: string },
   ): Promise<JsonResponse<"/api/v1/goals/{goal_id}/stop", "post">>;
+  resumeGoal(
+    goalId: components["schemas"]["GoalId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/goals/{goal_id}/stop", "delete">>;
   listRoutines(
     orgId?: string,
     signal?: AbortSignal,
@@ -651,6 +659,19 @@ export function createApiClient(
         },
       );
     },
+    async resumeTicket(ticketId, opts) {
+      assertValidDomainId(ticketId, "ticketId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/tickets/${encodeURIComponent(ticketId)}/stop${qs}`,
+        {
+          method: "DELETE",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
     searchWorkspace(params, signal) {
       const qs = buildQueryString({
         org_id: params.org_id,
@@ -799,6 +820,19 @@ export function createApiClient(
           method: "POST",
           auth: "owner",
           body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async resumeGoal(goalId, opts) {
+      assertValidDomainId(goalId, "goalId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/goals/${encodeURIComponent(goalId)}/stop${qs}`,
+        {
+          method: "DELETE",
+          auth: "owner",
           csrfToken: opts?.csrfToken,
           signal: opts?.signal,
         },

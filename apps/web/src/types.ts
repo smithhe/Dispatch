@@ -162,6 +162,7 @@ export type NavSection =
   | "inbox"
   | "agents"
   | "goals"
+  | "schedules"
   | "projects"
   | "settings";
 
@@ -184,15 +185,15 @@ export const BOARD_COLUMNS: readonly BoardColumnSpec[] = [
     emptyHint: "Explicit assignment or delegation starts work.",
   },
   {
-    id: "in_progress",
-    label: "In Progress",
-    emptyHint: "Active agent runs appear here with live status.",
-  },
-  {
     id: "blocked",
     label: "Blocked",
     highlighted: true,
     emptyHint: "Dedicated synced column with prior-stage memory.",
+  },
+  {
+    id: "in_progress",
+    label: "In Progress",
+    emptyHint: "Active agent runs appear here with live status.",
   },
   {
     id: "in_review",

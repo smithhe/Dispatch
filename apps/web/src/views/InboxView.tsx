@@ -3,7 +3,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatRelativeTime, formatStageLabel } from "../lib/format";
+import {
+  formatAgentInitials,
+  formatProjectLabel,
+  formatRelativeTime,
+  formatStageLabel,
+} from "../lib/format";
 import type {
   InboxCardItem,
   InboxResolutionAction,
@@ -38,6 +43,21 @@ function cardKindPillClass(kind: OwnerDecisionCardKind): string {
   }
 }
 
+function cardKindTone(
+  kind: OwnerDecisionCardKind,
+): "clarification" | "plan" | "infra" | "hold" {
+  switch (kind) {
+    case "clarification_question":
+      return "clarification";
+    case "plan_action_approval":
+      return "plan";
+    case "infra_exact_plan_approval":
+      return "infra";
+    case "escalation_hold_resolution":
+      return "hold";
+  }
+}
+
 function formatResolutionActionLabel(action: InboxResolutionAction): string {
   switch (action) {
     case "accept":
@@ -49,6 +69,18 @@ function formatResolutionActionLabel(action: InboxResolutionAction): string {
     case "ask_question":
       return "Question Asked";
   }
+}
+
+function isMonospaceEvidence(kind: string): boolean {
+  const normalized = kind.toLowerCase();
+  return (
+    normalized === "artifact" ||
+    normalized === "log" ||
+    normalized === "diff" ||
+    normalized === "commit" ||
+    normalized === "pr" ||
+    normalized === "file"
+  );
 }
 
 export function InboxView() {
@@ -83,6 +115,8 @@ export function InboxView() {
   });
 
   const cards = inboxQuery.data?.cards ?? [];
+  const pendingCount = inboxQuery.data?.pending_count ?? 0;
+  const resolvedCount = inboxQuery.data?.resolved_count ?? 0;
   const activeCard: InboxCardItem | null =
     cards.find((c) => c.id === selectedCardId) ?? cards[0] ?? null;
   const activeCardIdRef = useRef<string | null>(null);
@@ -219,79 +253,92 @@ export function InboxView() {
   }
 
   return (
-    <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Decision Inbox</h1>
-          <p className="view-subtitle">
-            Human-action-only queue for clarifications, guarded approvals,
-            exact-plan infra checks, and execution holds
-          </p>
+    <div className="inbox-page">
+      <header className="inbox-header">
+        <div className="inbox-header-copy">
+          <span className="dash-eyebrow">Workspace</span>
+          <div className="inbox-title-row">
+            <h1 className="dash-hero-title">Decision Inbox</h1>
+            {inboxQuery.data ? (
+              <span className="inbox-count-meta">
+                {pendingCount > 0 ? `${pendingCount} pending` : "All clear"}
+              </span>
+            ) : null}
+          </div>
         </div>
-        <div className="pill-group">
+
+        <div className="inbox-header-controls">
+          <div className="segmented" role="tablist" aria-label="Inbox status">
+            {(
+              [
+                {
+                  id: "pending",
+                  label: `Pending (${pendingCount})`,
+                },
+                {
+                  id: "resolved",
+                  label: `Resolved (${resolvedCount})`,
+                },
+                { id: "all", label: "All" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === tab.id}
+                className={`segmented-btn${statusFilter === tab.id ? " active" : ""}`}
+                onClick={() => {
+                  setStatusFilter(tab.id);
+                  setActionError(null);
+                  setActionSuccess(null);
+                }}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <select
+            className="field-select inbox-kind-select"
+            aria-label="Filter by decision kind"
+            value={kindFilter}
+            onChange={(event) =>
+              setKindFilter(event.target.value as OwnerDecisionCardKind | "")
+            }
+          >
+            <option value="">All decision types</option>
+            <option value="clarification_question">Clarification</option>
+            <option value="plan_action_approval">Plan Approval</option>
+            <option value="infra_exact_plan_approval">Infra Exact Plan</option>
+            <option value="escalation_hold_resolution">Hold / Escalation</option>
+          </select>
+
           <button
             type="button"
-            className="btn btn-sm"
+            className={`dash-action-icon${inboxQuery.isFetching ? " is-spinning" : ""}`}
+            aria-label="Refresh"
+            title="Refresh Decision Inbox"
             onClick={() => void inboxQuery.refetch()}
           >
-            Refresh
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"
+                stroke="currentColor"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
-      </div>
-
-      {/* Filter Tabs & Kind Selector */}
-      <div className="toolbar-row" style={{ marginBottom: 12 }}>
-        <div className="tab-group" role="tablist" aria-label="Inbox status">
-          {(
-            [
-              {
-                id: "pending",
-                label: `Pending (${inboxQuery.data?.pending_count ?? 0})`,
-              },
-              {
-                id: "resolved",
-                label: `Resolved (${inboxQuery.data?.resolved_count ?? 0})`,
-              },
-              { id: "all", label: "All" },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={statusFilter === tab.id}
-              className={`tab-btn${statusFilter === tab.id ? " active" : ""}`}
-              onClick={() => {
-                setStatusFilter(tab.id);
-                setActionError(null);
-                setActionSuccess(null);
-              }}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <select
-          className="field-select"
-          aria-label="Filter by decision kind"
-          style={{ maxWidth: 220 }}
-          value={kindFilter}
-          onChange={(event) =>
-            setKindFilter(event.target.value as OwnerDecisionCardKind | "")
-          }
-        >
-          <option value="">All decision types</option>
-          <option value="clarification_question">Clarification Question</option>
-          <option value="plan_action_approval">Plan / Action Approval</option>
-          <option value="infra_exact_plan_approval">
-            Infra Exact-Plan Approval
-          </option>
-          <option value="escalation_hold_resolution">
-            Escalation / Hold Resolution
-          </option>
-        </select>
-      </div>
+      </header>
 
       {inboxQuery.isError && inboxQuery.data ? (
         <div className="offline-banner" role="status">
@@ -311,13 +358,21 @@ export function InboxView() {
 
       {actionSuccess ? (
         <div className="success-banner" role="status">
-          {actionSuccess}
+          <span>{actionSuccess}</span>
+          <button
+            type="button"
+            className="inbox-banner-dismiss"
+            aria-label="Dismiss notification"
+            onClick={() => setActionSuccess(null)}
+          >
+            ×
+          </button>
         </div>
       ) : null}
 
       {inboxQuery.isLoading && !inboxQuery.data ? (
-        <section className="placeholder-card">
-          <p>Loading Decision Inbox cards...</p>
+        <section className="inbox-empty-card">
+          <p className="inbox-empty-sub">Loading Decision Inbox cards...</p>
         </section>
       ) : inboxQuery.isError && !inboxQuery.data ? (
         <div className="offline-banner" role="status">
@@ -336,9 +391,20 @@ export function InboxView() {
           </button>
         </div>
       ) : cards.length === 0 ? (
-        <section className="placeholder-card">
-          <h2 className="dash-card-title">Inbox Zero</h2>
-          <p>
+        <section className="inbox-empty-card">
+          <div className="inbox-empty-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+              <path
+                d="M5 10.5l3.2 3.2L15 7"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+          <h2 className="inbox-empty-title">Inbox Zero</h2>
+          <p className="inbox-empty-sub">
             No {statusFilter === "all" ? "" : `${statusFilter} `}decision cards
             require your attention right now.
           </p>
@@ -353,13 +419,14 @@ export function InboxView() {
           >
             {cards.map((card) => {
               const isSelected = activeCard?.id === card.id;
+              const tone = cardKindTone(card.kind);
               return (
                 <button
                   key={card.id}
                   type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={`inbox-queue-item${isSelected ? " active" : ""}`}
+                  className={`inbox-queue-item inbox-tone-${tone}${isSelected ? " active" : ""}`}
                   onClick={() => {
                     setSelectedCardId(card.id);
                     setActionError(null);
@@ -367,26 +434,35 @@ export function InboxView() {
                   }}
                 >
                   <div className="inbox-queue-head">
-                    <span className={cardKindPillClass(card.kind)}>
-                      {formatCardKindLabel(card.kind)}
-                    </span>
-                    <span
-                      className={
-                        card.status === "pending"
-                          ? "pill pill-blocked"
-                          : "pill pill-done"
-                      }
-                    >
-                      {card.status}
+                    <div className="inbox-queue-badges">
+                      <span className={cardKindPillClass(card.kind)}>
+                        {formatCardKindLabel(card.kind)}
+                      </span>
+                      {card.status === "resolved" ? (
+                        <span className="pill pill-done">Resolved</span>
+                      ) : null}
+                    </div>
+                    <span className="inbox-queue-time">
+                      {formatRelativeTime(card.created_at)}
                     </span>
                   </div>
+
                   <div className="inbox-queue-title">{card.title}</div>
+
                   <div className="inbox-queue-meta">
-                    <span>{card.project_id}</span>
                     {card.requested_by_name ? (
-                      <span>· {card.requested_by_name}</span>
+                      <span className="inbox-queue-agent">
+                        <span className="inbox-monogram" aria-hidden="true">
+                          {formatAgentInitials(card.requested_by_name)}
+                        </span>
+                        <span className="inbox-queue-agent-name">
+                          {card.requested_by_name}
+                        </span>
+                      </span>
                     ) : null}
-                    <span>· {formatRelativeTime(card.created_at)}</span>
+                    <span className="inbox-queue-product">
+                      {formatProjectLabel(card.project_id)}
+                    </span>
                   </div>
                 </button>
               );
@@ -396,12 +472,12 @@ export function InboxView() {
           {/* Right structured card viewer */}
           {activeCard ? (
             <section
-              className="inbox-viewer"
+              className={`inbox-viewer inbox-viewer-${cardKindTone(activeCard.kind)}`}
               aria-label={`Decision Card: ${activeCard.title}`}
             >
-              <div className="inbox-viewer-head">
-                <div>
-                  <div className="pill-group" style={{ marginBottom: 6 }}>
+              <header className="inbox-viewer-head">
+                <div className="inbox-viewer-status-row">
+                  <div className="inbox-viewer-badges">
                     <span className={cardKindPillClass(activeCard.kind)}>
                       {formatCardKindLabel(activeCard.kind)}
                     </span>
@@ -412,95 +488,224 @@ export function InboxView() {
                           : "pill pill-done"
                       }
                     >
-                      {activeCard.status}
+                      {activeCard.status === "pending" ? "Pending" : "Resolved"}
                     </span>
-                    <span className="ticket-id">{activeCard.id}</span>
+                    {activeCard.is_unknown_outcome_hold ? (
+                      <span className="inbox-hold-flag">
+                        Requires outcome confirmation
+                      </span>
+                    ) : null}
                   </div>
-                  <h2 className="inbox-viewer-title">{activeCard.title}</h2>
+                  <span
+                    className="inbox-viewer-time"
+                    title={`Card ID: ${activeCard.id}`}
+                  >
+                    {formatRelativeTime(activeCard.created_at)}
+                  </span>
                 </div>
-              </div>
 
-              {/* Linked context strip */}
-              <div className="pill-group">
-                <span className="pill">Project: {activeCard.project_id}</span>
-                {activeCard.goal_id ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() =>
-                      void navigate({
-                        to: "/board",
-                        search: { goalId: activeCard.goal_id },
-                      })
-                    }
-                  >
-                    Goal: {activeCard.goal_title ?? activeCard.goal_id}
-                  </button>
-                ) : null}
-                {activeCard.ticket_id ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() =>
-                      void navigate({
-                        to: "/board",
-                        search: { ticket: activeCard.ticket_id },
-                      })
-                    }
-                  >
-                    Ticket: {activeCard.ticket_title ?? activeCard.ticket_id}
-                    {activeCard.ticket_stage
-                      ? ` (${formatStageLabel(activeCard.ticket_stage)})`
-                      : ""}
-                  </button>
-                ) : null}
-                {activeCard.requested_by_name ? (
-                  <span className="pill">
-                    Requested by: {activeCard.requested_by_name}
-                  </span>
-                ) : null}
-                {activeCard.repository ? (
-                  <span className="pill">Repo: {activeCard.repository}</span>
-                ) : null}
-                {activeCard.target_environment ? (
-                  <span className="pill">
-                    Env: {activeCard.target_environment.name} (
-                    {activeCard.target_environment.tier})
-                  </span>
-                ) : null}
-              </div>
+                <h2 className="inbox-viewer-title">{activeCard.title}</h2>
 
-              {/* Structured decision sections */}
+                {/* Linked context strip */}
+                <div className="inbox-context-strip">
+                  {activeCard.requested_by_name ? (
+                    <span className="inbox-ctx-chip" title="Requested by">
+                      <span className="inbox-monogram" aria-hidden="true">
+                        {formatAgentInitials(activeCard.requested_by_name)}
+                      </span>
+                      <span>{activeCard.requested_by_name}</span>
+                    </span>
+                  ) : null}
+
+                  <span className="inbox-ctx-chip" title="Product">
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M8 1.8l5.5 3.1v6.2L8 14.2l-5.5-3.1V4.9L8 1.8z"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>{formatProjectLabel(activeCard.project_id)}</span>
+                  </span>
+
+                  {activeCard.goal_id ? (
+                    <button
+                      type="button"
+                      className="inbox-ctx-link"
+                      onClick={() =>
+                        void navigate({
+                          to: "/board",
+                          search: { goalId: activeCard.goal_id },
+                        })
+                      }
+                    >
+                      <span className="inbox-ctx-key">Project</span>
+                      <span className="inbox-ctx-val">
+                        {activeCard.goal_title ?? activeCard.goal_id}
+                      </span>
+                      <span className="inbox-ctx-arrow" aria-hidden="true">
+                        ↗
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {activeCard.ticket_id ? (
+                    <button
+                      type="button"
+                      className="inbox-ctx-link"
+                      onClick={() =>
+                        void navigate({
+                          to: "/board",
+                          search: { ticket: activeCard.ticket_id },
+                        })
+                      }
+                    >
+                      <span className="inbox-ctx-key">Ticket</span>
+                      <span className="inbox-ctx-val">
+                        {activeCard.ticket_title ?? activeCard.ticket_id}
+                      </span>
+                      {activeCard.ticket_stage ? (
+                        <span className="inbox-ctx-stage">
+                          {formatStageLabel(activeCard.ticket_stage)}
+                        </span>
+                      ) : null}
+                      <span className="inbox-ctx-arrow" aria-hidden="true">
+                        ↗
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {activeCard.repository ? (
+                    <span className="inbox-ctx-chip inbox-ctx-mono" title="Repository">
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <circle
+                          cx="5"
+                          cy="3.5"
+                          r="1.5"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                        />
+                        <circle
+                          cx="11"
+                          cy="5.5"
+                          r="1.5"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                        />
+                        <circle
+                          cx="5"
+                          cy="12.5"
+                          r="1.5"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                        />
+                        <path
+                          d="M5 5v6M11 7v1.5a2 2 0 0 1-2 2H5"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                      <span>{activeCard.repository}</span>
+                    </span>
+                  ) : null}
+
+                  {activeCard.target_environment ? (
+                    <span className="inbox-ctx-chip" title="Target environment">
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <rect
+                          x="2.2"
+                          y="3"
+                          width="11.6"
+                          height="4.2"
+                          rx="1"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                        />
+                        <rect
+                          x="2.2"
+                          y="8.8"
+                          width="11.6"
+                          height="4.2"
+                          rx="1"
+                          stroke="currentColor"
+                          strokeWidth="1.3"
+                        />
+                      </svg>
+                      <span>
+                        {activeCard.target_environment.name} (
+                        {activeCard.target_environment.tier})
+                      </span>
+                    </span>
+                  ) : null}
+                </div>
+              </header>
+
+              {/* Structured decision brief */}
               <div className="inbox-sections">
+                <div
+                  className={`inbox-section-box inbox-section-highlight${
+                    activeCard.is_unknown_outcome_hold
+                      ? " inbox-section-hold"
+                      : ""
+                  }`}
+                >
+                  <h3 className="inbox-section-label">Recommendation</h3>
+                  <p className="inbox-section-lead">
+                    {activeCard.recommendation}
+                  </p>
+                </div>
+
                 <div className="inbox-section-box">
                   <h3 className="inbox-section-label">Why you</h3>
                   <p>{activeCard.why_you}</p>
                 </div>
 
-                <div className="inbox-section-box inbox-section-highlight">
-                  <h3 className="inbox-section-label">Recommendation</h3>
-                  <p>{activeCard.recommendation}</p>
-                </div>
-
-                <div className="inbox-section-box">
-                  <h3 className="inbox-section-label">Evidence</h3>
-                  {activeCard.evidence.length === 0 ? (
-                    <p className="view-subtitle">
-                      No additional artifacts or references attached.
-                    </p>
-                  ) : (
+                {activeCard.evidence.length > 0 ? (
+                  <div className="inbox-section-box">
+                    <h3 className="inbox-section-label">Evidence</h3>
                     <ul className="evidence-list">
                       {activeCard.evidence.map((ev, idx) => (
-                        <li key={`${ev.label}-${idx}`} className="evidence-item">
-                          <span className="pill">{ev.label}</span>
-                          <code className="mono-ref">{ev.reference}</code>
+                        <li
+                          key={`${ev.label}-${idx}`}
+                          className="evidence-item"
+                        >
+                          <span className="inbox-evidence-tag">{ev.label}</span>
+                          {isMonospaceEvidence(ev.kind) ? (
+                            <code className="mono-ref inbox-evidence-code">
+                              {ev.reference}
+                            </code>
+                          ) : (
+                            <span className="inbox-evidence-text">
+                              {ev.reference}
+                            </span>
+                          )}
                         </li>
                       ))}
                     </ul>
-                  )}
-                </div>
+                  </div>
+                ) : null}
 
-                <div className="form-row-2">
+                <div className="inbox-two-col">
                   <div className="inbox-section-box">
                     <h3 className="inbox-section-label">Impact</h3>
                     <p>{activeCard.impact}</p>
@@ -514,19 +719,26 @@ export function InboxView() {
 
               {activeCard.follow_up_questions &&
               activeCard.follow_up_questions.length > 0 ? (
-                <div className="inbox-section-box" aria-label="Follow-up questions">
+                <div
+                  className="inbox-section-box"
+                  aria-label="Follow-up questions"
+                >
                   <h3 className="inbox-section-label">Follow-up questions</h3>
-                  <ul className="evidence-list">
+                  <ul className="inbox-followup-list">
                     {activeCard.follow_up_questions.map((fq, idx) => (
                       <li
                         key={`${fq.asked_at}-${idx}`}
-                        className="evidence-item"
+                        className="inbox-followup-item"
                       >
-                        <span className="pill">{fq.asked_by}</span>
-                        <span>{fq.question}</span>
-                        <span className="ticket-id">
-                          {formatRelativeTime(fq.asked_at)}
-                        </span>
+                        <div className="inbox-followup-head">
+                          <span className="inbox-followup-author">
+                            {fq.asked_by}
+                          </span>
+                          <span className="inbox-followup-time">
+                            {formatRelativeTime(fq.asked_at)}
+                          </span>
+                        </div>
+                        <p className="inbox-followup-text">{fq.question}</p>
                       </li>
                     ))}
                   </ul>
@@ -534,15 +746,33 @@ export function InboxView() {
               ) : null}
 
               {activeCard.status === "resolved" && activeCard.resolution ? (
-                <div className="detail-row-card" aria-label="Resolution summary">
-                  <div className="toolbar-row">
-                    <strong>
+                <div
+                  className="inbox-resolution-card"
+                  aria-label="Resolution summary"
+                >
+                  <div className="inbox-resolution-head">
+                    <span className="inbox-resolution-badge">
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M3.5 8.5l3 3 6-6.5"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
                       {formatResolutionActionLabel(
                         activeCard.resolution.action,
                       )}
-                    </strong>
+                    </span>
                     {activeCard.resolution.resolved_by ? (
-                      <span className="ticket-id">
+                      <span className="inbox-resolution-meta">
                         by {activeCard.resolution.resolved_by}
                         {activeCard.resolution.resolved_at
                           ? ` · ${formatRelativeTime(activeCard.resolution.resolved_at)}`
@@ -550,10 +780,20 @@ export function InboxView() {
                       </span>
                     ) : null}
                   </div>
-                  <p style={{ margin: 0 }}>{activeCard.resolution.summary}</p>
+                  <p className="inbox-resolution-summary">
+                    {activeCard.resolution.summary}
+                  </p>
                 </div>
               ) : (
                 <div className="inbox-actions-panel">
+                  <div className="inbox-actions-head">
+                    <h3 className="inbox-section-label">
+                      {activeCard.is_unknown_outcome_hold
+                        ? "Reconcile execution hold"
+                        : "Your decision"}
+                    </h3>
+                  </div>
+
                   {activeCard.options.length > 0 ? (
                     <div className="form-field">
                       <label htmlFor="inbox-alt-option">
@@ -561,7 +801,7 @@ export function InboxView() {
                       </label>
                       <select
                         id="inbox-alt-option"
-                        className="field-select"
+                        className="field-select inbox-field-control"
                         value={selectedOption}
                         onChange={(event) =>
                           setSelectedOption(event.target.value)
@@ -577,13 +817,13 @@ export function InboxView() {
                   ) : null}
 
                   {activeCard.is_unknown_outcome_hold ? (
-                    <div className="form-field">
+                    <div className="form-field inbox-hold-field">
                       <label htmlFor="inbox-terminal-outcome">
                         Confirmed terminal outcome (required to reconcile hold)
                       </label>
                       <select
                         id="inbox-terminal-outcome"
-                        className="field-select"
+                        className="field-select inbox-field-control"
                         value={terminalOutcome}
                         onChange={(event) =>
                           setTerminalOutcome(
@@ -607,9 +847,13 @@ export function InboxView() {
                     </label>
                     <textarea
                       id="inbox-decision-note"
-                      className="field-textarea"
+                      className="field-textarea inbox-note-input"
                       rows={3}
-                      placeholder="Optional note for Accept / Choose alternative; required for Request changes or Ask a question..."
+                      placeholder={
+                        activeCard.is_unknown_outcome_hold
+                          ? "Optional reconciliation note; required to ask a follow-up question..."
+                          : "Optional note for Accept / Choose alternative; required for Request changes or Ask a question..."
+                      }
                       value={note}
                       onChange={(event) => setNote(event.target.value)}
                     />
@@ -621,46 +865,50 @@ export function InboxView() {
                     </div>
                   ) : null}
 
-                  <div className="pill-group">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={
-                        resolveMutation.isPending ||
-                        (activeCard.is_unknown_outcome_hold && !terminalOutcome)
-                      }
-                      onClick={() => submitAction("accept")}
-                    >
-                      {activeCard.is_unknown_outcome_hold
-                        ? "Reconcile Hold"
-                        : "Accept"}
-                    </button>
-                    {!activeCard.is_unknown_outcome_hold ? (
-                      <>
+                  <div className="inbox-action-bar">
+                    <div className="inbox-action-primary-group">
+                      <button
+                        type="button"
+                        className="inbox-btn inbox-btn-primary"
+                        disabled={
+                          resolveMutation.isPending ||
+                          (activeCard.is_unknown_outcome_hold &&
+                            !terminalOutcome)
+                        }
+                        onClick={() => submitAction("accept")}
+                      >
+                        {activeCard.is_unknown_outcome_hold
+                          ? "Reconcile Hold"
+                          : "Accept"}
+                      </button>
+
+                      {!activeCard.is_unknown_outcome_hold &&
+                      activeCard.options.length > 0 ? (
                         <button
                           type="button"
-                          className="btn"
-                          disabled={
-                            resolveMutation.isPending ||
-                            activeCard.options.length === 0
-                          }
+                          className="inbox-btn"
+                          disabled={resolveMutation.isPending}
                           onClick={() => submitAction("choose_alternative")}
                         >
                           Choose alternative
                         </button>
+                      ) : null}
+
+                      {!activeCard.is_unknown_outcome_hold ? (
                         <button
                           type="button"
-                          className="btn btn-warning"
+                          className="inbox-btn inbox-btn-warning"
                           disabled={resolveMutation.isPending}
                           onClick={() => submitAction("request_changes")}
                         >
                           Request changes
                         </button>
-                      </>
-                    ) : null}
+                      ) : null}
+                    </div>
+
                     <button
                       type="button"
-                      className="btn"
+                      className="inbox-btn inbox-btn-ghost"
                       disabled={resolveMutation.isPending}
                       onClick={() => submitAction("ask_question")}
                     >
@@ -673,6 +921,6 @@ export function InboxView() {
           ) : null}
         </div>
       )}
-    </>
+    </div>
   );
 }

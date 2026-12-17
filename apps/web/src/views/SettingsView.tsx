@@ -2,8 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatStageLabel } from "../lib/format";
+import { formatStageLabel, stagePillClass } from "../lib/format";
 import { formatGuardrailDuration } from "../lib/meta";
+import {
+  DEFAULT_AGENT_ROLES,
+  useWorkspacePreferences,
+} from "../lib/preferences";
 import {
   BOARD_COLUMNS,
   type LinearStageMappingEntry,
@@ -42,6 +46,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   const [draft, setDraft] = useState<StageDraftMap>(() =>
     buildDraftFromTeam(team),
   );
+  const [isDirty, setIsDirty] = useState(false);
   const isDirtyRef = useRef(false);
   const editVersionRef = useRef(0);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -49,6 +54,8 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
 
   function markDirty() {
     isDirtyRef.current = true;
+    setIsDirty(true);
+    setSaveSuccess(null);
     editVersionRef.current += 1;
   }
 
@@ -77,6 +84,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
       setSaveError(null);
       if (editVersionRef.current === variables.submittedVersion) {
         isDirtyRef.current = false;
+        setIsDirty(false);
         setDraft(buildDraftFromTeam(updated));
         setSaveSuccess(`Saved Linear status mappings for ${team.team_name}.`);
       } else {
@@ -127,28 +135,60 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
     });
   }
 
+  const configuredStages = BOARD_COLUMNS.filter((col) => {
+    const row = draft[col.id];
+    return Boolean(
+      row.linear_state_id.trim() &&
+        row.linear_state_name.trim() &&
+        row.linear_state_type.trim(),
+    );
+  }).length;
+
   return (
-    <div className="detail-row-card" aria-label={`Linear mappings for ${team.team_name}`}>
-      <div className="toolbar-row">
-        <div>
-          <strong>
-            {team.team_name} ({team.team_key})
-          </strong>
-          <div className="ticket-id">{team.team_id}</div>
+    <div
+      className="settings-team-block"
+      aria-label={`Linear mappings for ${team.team_name}`}
+    >
+      <div className="settings-team-head">
+        <div className="agents-team-title-group">
+          <h3
+            className="settings-team-name"
+            title={`Team ID: ${team.team_id}`}
+          >
+            {team.team_name}
+          </h3>
+          <span className="agents-team-key">{team.team_key}</span>
+          <span className="settings-team-progress">
+            {configuredStages}/{BOARD_COLUMNS.length} mapped
+          </span>
         </div>
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          disabled={updateMutation.isPending}
-          onClick={handleSave}
-        >
-          Save Mappings
-        </button>
+
+        <div className="prod-head-actions">
+          {isDirty ? (
+            <span className="prod-dirty-pill">Unsaved changes</span>
+          ) : null}
+          <button
+            type="button"
+            className={`inbox-btn roster-btn-sm${isDirty ? " inbox-btn-primary" : ""}`}
+            disabled={updateMutation.isPending}
+            onClick={handleSave}
+          >
+            Save Mappings
+          </button>
+        </div>
       </div>
 
       {saveSuccess ? (
         <div className="success-banner" role="status">
-          {saveSuccess}
+          <span>{saveSuccess}</span>
+          <button
+            type="button"
+            className="inbox-banner-dismiss"
+            aria-label="Dismiss notification"
+            onClick={() => setSaveSuccess(null)}
+          >
+            ×
+          </button>
         </div>
       ) : null}
       {saveError ? (
@@ -166,9 +206,11 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
         </div>
         {BOARD_COLUMNS.map((col) => (
           <div key={col.id} className="mapping-row">
-            <span className="pill">{formatStageLabel(col.id)}</span>
+            <span className={stagePillClass(col.id)}>
+              {formatStageLabel(col.id)}
+            </span>
             <input
-              className="field-input mono-ref"
+              className="field-input inbox-field-control mono-ref"
               aria-label={`${team.team_key} ${col.label} Linear state ID`}
               placeholder="state-uuid"
               value={draft[col.id].linear_state_id}
@@ -181,7 +223,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               }}
             />
             <input
-              className="field-input"
+              className="field-input inbox-field-control"
               aria-label={`${team.team_key} ${col.label} Linear state name`}
               placeholder={col.label}
               value={draft[col.id].linear_state_name}
@@ -197,7 +239,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
               }}
             />
             <input
-              className="field-input"
+              className="field-input inbox-field-control"
               aria-label={`${team.team_key} ${col.label} Linear state type`}
               placeholder="started / unstarted / completed"
               value={draft[col.id].linear_state_type}
@@ -219,8 +261,45 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   );
 }
 
+type SettingsTab = "general" | "linear" | "system";
+
 export function SettingsView() {
   const api = useWorkspaceApi();
+  const [prefs, updatePrefs] = useWorkspacePreferences();
+  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [newRoleDraft, setNewRoleDraft] = useState("");
+  const [roleError, setRoleError] = useState<string | null>(null);
+
+  function handleAddRole() {
+    const trimmed = newRoleDraft.trim();
+    if (!trimmed) {
+      setRoleError("Enter a role name.");
+      return;
+    }
+    if (
+      prefs.agentRoles.some(
+        (existing) => existing.toLowerCase() === trimmed.toLowerCase(),
+      )
+    ) {
+      setRoleError(`"${trimmed}" is already in the role list.`);
+      return;
+    }
+    setRoleError(null);
+    setNewRoleDraft("");
+    updatePrefs({ agentRoles: [...prefs.agentRoles, trimmed] });
+  }
+
+  function handleRemoveRole(role: string) {
+    if (prefs.agentRoles.length <= 1) return;
+    setRoleError(null);
+    updatePrefs({
+      agentRoles: prefs.agentRoles.filter((item) => item !== role),
+    });
+  }
+
+  const rolesMatchDefaults =
+    prefs.agentRoles.length === DEFAULT_AGENT_ROLES.length &&
+    prefs.agentRoles.every((role, idx) => role === DEFAULT_AGENT_ROLES[idx]);
 
   const settingsQuery = useQuery({
     queryKey: ["settings"],
@@ -232,23 +311,134 @@ export function SettingsView() {
   const data = settingsQuery.data;
 
   return (
-    <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Settings</h1>
-          <p className="view-subtitle">
-            OIDC owner authentication status, default guardrails, central
-            writing pipeline status, and per-Linear-team 6-stage mappings
-          </p>
+    <div className="settings-page">
+      <header className="proj-header">
+        <div className="proj-header-copy">
+          <span className="dash-eyebrow">Workspace</span>
+          <div className="proj-title-row">
+            <h1 className="dash-hero-title">Settings</h1>
+            {data?.org_name ? (
+              <span className="agents-count-meta">{data.org_name}</span>
+            ) : null}
+          </div>
         </div>
+
+        <div className="proj-header-controls">
+          <button
+            type="button"
+            className={`dash-action-icon${settingsQuery.isFetching ? " is-spinning" : ""}`}
+            aria-label="Refresh"
+            title="Refresh workspace settings"
+            onClick={() => void settingsQuery.refetch()}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"
+                stroke="currentColor"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <nav
+        className="settings-tabs"
+        role="tablist"
+        aria-label="Settings sections"
+      >
         <button
           type="button"
-          className="btn btn-sm"
-          onClick={() => void settingsQuery.refetch()}
+          role="tab"
+          aria-selected={activeTab === "general"}
+          className={`settings-tab-btn${activeTab === "general" ? " active" : ""}`}
+          onClick={() => setActiveTab("general")}
         >
-          Refresh
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle
+              cx="8"
+              cy="8"
+              r="2.4"
+              stroke="currentColor"
+              strokeWidth="1.35"
+            />
+            <path
+              d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.75 3.75l1.15 1.15M11.1 11.1l1.15 1.15M12.25 3.75L11.1 4.9M4.9 11.1l-1.15 1.15"
+              stroke="currentColor"
+              strokeWidth="1.3"
+              strokeLinecap="round"
+            />
+          </svg>
+          <span>General</span>
         </button>
-      </div>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "linear"}
+          className={`settings-tab-btn${activeTab === "linear" ? " active" : ""}`}
+          onClick={() => setActiveTab("linear")}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M3 5h10M3 8h6M3 11h8"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+          </svg>
+          <span>Linear Sync</span>
+          {data ? (
+            <span className="settings-tab-count">
+              {data.linear_team_mappings.length}
+            </span>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "system"}
+          className={`settings-tab-btn${activeTab === "system" ? " active" : ""}`}
+          onClick={() => setActiveTab("system")}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M8 2.2l5 2.2v3.7c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.4l5-2.2z"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span>System &amp; Auth</span>
+        </button>
+      </nav>
 
       {settingsQuery.isError && data ? (
         <div className="offline-banner" role="status">
@@ -266,9 +456,157 @@ export function SettingsView() {
         </div>
       ) : null}
 
-      {settingsQuery.isLoading && !data ? (
-        <section className="placeholder-card">
-          <p>Loading workspace settings...</p>
+      {activeTab === "general" ? (
+        <div className="settings-stack" role="tabpanel" aria-label="General">
+          {/* Workspace Preferences */}
+          <section className="settings-card" aria-label="Workspace Preferences">
+            <div className="settings-card-head">
+              <h2 className="settings-card-title">Workspace Preferences</h2>
+              <span className="roster-runtime-tag">Local browser</span>
+            </div>
+
+            <div className="pref-list">
+              <div className="pref-toggle-row">
+                <div className="pref-toggle-copy">
+                  <strong>Theme</strong>
+                  <span className="pref-toggle-hint">
+                    Warm Graphite dark mode is the default; Light mode is
+                    available as an optional toggle.
+                  </span>
+                </div>
+                <div className="segmented" role="group" aria-label="Theme">
+                  <button
+                    type="button"
+                    className={`segmented-btn${prefs.theme === "dark" ? " active" : ""}`}
+                    aria-pressed={prefs.theme === "dark"}
+                    onClick={() => updatePrefs({ theme: "dark" })}
+                  >
+                    Dark
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn${prefs.theme === "light" ? " active" : ""}`}
+                    aria-pressed={prefs.theme === "light"}
+                    onClick={() => updatePrefs({ theme: "light" })}
+                  >
+                    Light
+                  </button>
+                </div>
+              </div>
+
+              <label className="pref-toggle-row pref-toggle-clickable">
+                <div className="pref-toggle-copy">
+                  <strong>Show Backlog column on Board by default</strong>
+                  <span className="pref-toggle-hint">
+                    Off by default so the Board focuses on active columns. You
+                    can always toggle Backlog on demand from the Board toolbar.
+                  </span>
+                </div>
+                <span
+                  className={`settings-switch${prefs.showBacklogByDefault ? " is-on" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    className="settings-switch-input"
+                    checked={prefs.showBacklogByDefault}
+                    onChange={(e) =>
+                      updatePrefs({ showBacklogByDefault: e.target.checked })
+                    }
+                  />
+                  <span className="board-switch-track" aria-hidden="true">
+                    <span className="board-switch-thumb" />
+                  </span>
+                </span>
+              </label>
+
+              <div className="pref-roles-block">
+                <div className="pref-roles-head">
+                  <div className="pref-toggle-copy">
+                    <strong>Agent roles</strong>
+                    <span className="pref-toggle-hint">
+                      Selectable options shown in the Role dropdown when editing
+                      agents in Agents &amp; Teams.
+                    </span>
+                  </div>
+                  {!rolesMatchDefaults ? (
+                    <button
+                      type="button"
+                      className="roster-inline-link"
+                      onClick={() => {
+                        setRoleError(null);
+                        updatePrefs({ agentRoles: [...DEFAULT_AGENT_ROLES] });
+                      }}
+                    >
+                      Reset defaults
+                    </button>
+                  ) : null}
+                </div>
+
+                <div
+                  className="pref-roles-list"
+                  role="list"
+                  aria-label="Configured agent roles"
+                >
+                  {prefs.agentRoles.map((role) => (
+                    <span key={role} className="pref-role-chip" role="listitem">
+                      <span>{role}</span>
+                      <button
+                        type="button"
+                        className="pref-role-remove"
+                        aria-label={`Remove role ${role}`}
+                        disabled={prefs.agentRoles.length <= 1}
+                        title={
+                          prefs.agentRoles.length <= 1
+                            ? "Keep at least one role"
+                            : `Remove ${role}`
+                        }
+                        onClick={() => handleRemoveRole(role)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+
+                <div className="pref-role-add-row">
+                  <input
+                    type="text"
+                    className="field-input inbox-field-control"
+                    aria-label="Add agent role"
+                    placeholder="Add a role (e.g. Staff Engineer, SRE)..."
+                    value={newRoleDraft}
+                    onChange={(e) => {
+                      setNewRoleDraft(e.target.value);
+                      if (roleError) setRoleError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddRole();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="inbox-btn roster-btn-sm"
+                    onClick={handleAddRole}
+                  >
+                    Add Role
+                  </button>
+                </div>
+
+                {roleError ? (
+                  <div className="form-error" role="alert">
+                    {roleError}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </section>
+        </div>
+      ) : settingsQuery.isLoading && !data ? (
+        <section className="inbox-empty-card">
+          <p className="inbox-empty-sub">Loading workspace settings...</p>
         </section>
       ) : settingsQuery.isError && !data ? (
         <div className="offline-banner" role="status">
@@ -286,13 +624,55 @@ export function SettingsView() {
             Retry
           </button>
         </div>
-      ) : data ? (
-        <div className="stack-lg">
-          <div className="settings-grid">
+      ) : data && activeTab === "linear" ? (
+        <div
+          className="settings-stack"
+          role="tabpanel"
+          aria-label="Linear Sync"
+        >
+          {/* Per-Linear-Team 6-Stage Mapping editor */}
+          <section
+            className="settings-card"
+            aria-label="Per-Linear-Team 6-Stage Mappings"
+          >
+            <div className="settings-card-head">
+              <h2 className="settings-card-title">
+                Per-Linear-Team 6-Stage Status Mappings
+              </h2>
+              <span className="agents-count-meta">
+                {data.linear_team_mappings.length}{" "}
+                {data.linear_team_mappings.length === 1 ? "team" : "teams"}
+              </span>
+            </div>
+
+            {data.linear_team_mappings.length === 0 ? (
+              <div className="prod-empty-inline">
+                No teams registered in this organization yet.
+              </div>
+            ) : (
+              <div className="settings-teams-stack">
+                {data.linear_team_mappings.map((team) => (
+                  <TeamLinearMappingEditor key={team.team_id} team={team} />
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      ) : data && activeTab === "system" ? (
+        <div
+          className="settings-stack"
+          role="tabpanel"
+          aria-label="System & Auth"
+        >
+          {/* Server & Infrastructure Status */}
+          <div className="settings-status-grid">
             {/* OIDC & Auth status card */}
-            <section className="dash-card" aria-label="OIDC and Auth Status">
-              <div className="dash-card-head">
-                <h2 className="dash-card-title">OIDC &amp; Auth Status</h2>
+            <section
+              className="settings-card"
+              aria-label="OIDC and Auth Status"
+            >
+              <div className="settings-card-head">
+                <h2 className="settings-card-title">OIDC &amp; Auth Status</h2>
                 <span
                   className={
                     data.oidc.configured
@@ -303,75 +683,95 @@ export function SettingsView() {
                   {data.oidc.configured ? "Configured" : "Not Configured"}
                 </span>
               </div>
-              <div className="roster-meta-list">
-                <div>
-                  <strong>Issuer:</strong>{" "}
-                  {data.oidc.issuer_configured ? "Configured" : "Unset"}
+              <dl className="roster-props">
+                <div className="roster-prop-row">
+                  <dt>Issuer</dt>
+                  <dd
+                    className={`roster-prop-status ${data.oidc.issuer_configured ? "is-active" : "is-disabled"}`}
+                  >
+                    <span className="roster-prop-dot" aria-hidden="true" />
+                    {data.oidc.issuer_configured ? "Configured" : "Unset"}
+                  </dd>
                 </div>
-                <div>
-                  <strong>Desktop Redirect:</strong>{" "}
-                  {data.oidc.desktop_redirect_configured
-                    ? "Configured"
-                    : "Unset"}
+                <div className="roster-prop-row">
+                  <dt>Desktop Redirect</dt>
+                  <dd
+                    className={`roster-prop-status ${data.oidc.desktop_redirect_configured ? "is-active" : "is-disabled"}`}
+                  >
+                    <span className="roster-prop-dot" aria-hidden="true" />
+                    {data.oidc.desktop_redirect_configured
+                      ? "Configured"
+                      : "Unset"}
+                  </dd>
                 </div>
-                <div>
-                  <strong>Allowed Web Origins:</strong>{" "}
-                  {data.oidc.allowed_web_origins.join(", ") || "None"}
+                <div className="roster-prop-row">
+                  <dt>Allowed Origins</dt>
+                  <dd
+                    className="roster-spec-mono"
+                    title={data.oidc.allowed_web_origins.join(", ")}
+                  >
+                    {data.oidc.allowed_web_origins.join(", ") || "None"}
+                  </dd>
                 </div>
-              </div>
+              </dl>
             </section>
 
             {/* Guardrail defaults summary */}
-            <section className="dash-card" aria-label="Guardrail Defaults">
-              <div className="dash-card-head">
-                <h2 className="dash-card-title">Guardrail Defaults</h2>
-                <span className="pill">
+            <section className="settings-card" aria-label="Guardrail Defaults">
+              <div className="settings-card-head">
+                <h2 className="settings-card-title">Guardrail Defaults</h2>
+                <span className="roster-runtime-tag">
                   Store: {data.guardrail_defaults.object_store_backend}
                 </span>
               </div>
-              <div className="roster-meta-list">
-                <div>
-                  <strong>Execution Guardrails:</strong>{" "}
-                  {formatGuardrailDuration(
-                    data.guardrail_defaults.execution_guardrails
-                      .stall_timeout_secs,
-                  )}{" "}
-                  stall ·{" "}
-                  {formatGuardrailDuration(
-                    data.guardrail_defaults.execution_guardrails
-                      .soft_checkpoint_secs,
-                  )}{" "}
-                  soft ·{" "}
-                  {formatGuardrailDuration(
-                    data.guardrail_defaults.execution_guardrails
-                      .hard_ceiling_secs,
-                  )}{" "}
-                  hard
+              <dl className="roster-props">
+                <div className="roster-prop-row">
+                  <dt>Execution</dt>
+                  <dd>
+                    {formatGuardrailDuration(
+                      data.guardrail_defaults.execution_guardrails
+                        .stall_timeout_secs,
+                    )}{" "}
+                    /{" "}
+                    {formatGuardrailDuration(
+                      data.guardrail_defaults.execution_guardrails
+                        .soft_checkpoint_secs,
+                    )}{" "}
+                    /{" "}
+                    {formatGuardrailDuration(
+                      data.guardrail_defaults.execution_guardrails
+                        .hard_ceiling_secs,
+                    )}
+                  </dd>
                 </div>
-                <div>
-                  <strong>Goal Guardrails:</strong>{" "}
-                  {formatGuardrailDuration(
-                    data.guardrail_defaults.goal_guardrails.max_active_secs,
-                  )}{" "}
-                  active · {data.guardrail_defaults.goal_guardrails.max_attempts}{" "}
-                  attempts ·{" "}
-                  {data.guardrail_defaults.goal_guardrails.max_review_rounds}{" "}
-                  review rounds
+                <div className="roster-prop-row">
+                  <dt>Project</dt>
+                  <dd>
+                    {formatGuardrailDuration(
+                      data.guardrail_defaults.goal_guardrails.max_active_secs,
+                    )}{" "}
+                    · {data.guardrail_defaults.goal_guardrails.max_attempts}{" "}
+                    attempts ·{" "}
+                    {data.guardrail_defaults.goal_guardrails.max_review_rounds}{" "}
+                    reviews
+                  </dd>
                 </div>
-                <div>
-                  <strong>Log Retention:</strong>{" "}
-                  {data.guardrail_defaults.log_retention_days} days
+                <div className="roster-prop-row">
+                  <dt>Log Retention</dt>
+                  <dd>{data.guardrail_defaults.log_retention_days} days</dd>
                 </div>
-              </div>
+              </dl>
             </section>
 
             {/* Central Writing Pipeline status */}
             <section
-              className="dash-card"
+              className="settings-card"
               aria-label="Central Writing Pipeline"
             >
-              <div className="dash-card-head">
-                <h2 className="dash-card-title">Central Writing Pipeline</h2>
+              <div className="settings-card-head">
+                <h2 className="settings-card-title">
+                  Central Writing Pipeline
+                </h2>
                 <span
                   className={
                     data.writing_pipeline.configured
@@ -388,56 +788,37 @@ export function SettingsView() {
                       : "Disabled"}
                 </span>
               </div>
-              <div className="roster-meta-list">
-                <div>
-                  <strong>Stages:</strong>{" "}
-                  {data.writing_pipeline.stages.length > 0
-                    ? data.writing_pipeline.stages.join(" → ")
-                    : "None configured"}
+              <dl className="roster-props">
+                <div className="roster-prop-row">
+                  <dt>Stages</dt>
+                  <dd
+                    className={
+                      data.writing_pipeline.stages.length === 0
+                        ? "is-muted"
+                        : ""
+                    }
+                  >
+                    {data.writing_pipeline.stages.length > 0
+                      ? data.writing_pipeline.stages.join(" → ")
+                      : "None configured"}
+                  </dd>
                 </div>
-                <div>
-                  <strong>Fallback Tag:</strong>{" "}
-                  <code className="mono-ref">
+                <div className="roster-prop-row">
+                  <dt>Fallback Tag</dt>
+                  <dd className="roster-spec-mono">
                     {data.writing_pipeline.fallback_tag}
-                  </code>
+                  </dd>
                 </div>
-                {data.writing_pipeline.degraded_reason ? (
-                  <div className="form-error">
-                    {data.writing_pipeline.degraded_reason}
-                  </div>
-                ) : null}
-              </div>
+              </dl>
+              {data.writing_pipeline.degraded_reason ? (
+                <div className="form-error">
+                  {data.writing_pipeline.degraded_reason}
+                </div>
+              ) : null}
             </section>
           </div>
-
-          {/* Per-Linear-Team 6-Stage Mapping editor */}
-          <section
-            className="dash-card"
-            aria-label="Per-Linear-Team 6-Stage Mappings"
-          >
-            <div className="dash-card-head">
-              <h2 className="dash-card-title">
-                Per-Linear-Team 6-Stage Status Mappings
-              </h2>
-              <span className="pill">
-                {data.linear_team_mappings.length} team(s)
-              </span>
-            </div>
-
-            {data.linear_team_mappings.length === 0 ? (
-              <div className="kanban-empty">
-                No teams registered in this organization yet.
-              </div>
-            ) : (
-              <div className="stack-md">
-                {data.linear_team_mappings.map((team) => (
-                  <TeamLinearMappingEditor key={team.team_id} team={team} />
-                ))}
-              </div>
-            )}
-          </section>
         </div>
       ) : null}
-    </>
+    </div>
   );
 }

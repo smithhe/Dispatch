@@ -1651,13 +1651,15 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Valid runtime + host + model + profile + availability update on idle/paused agent succeeds.
+    // Valid name + role + runtime + host + model + profile + availability update on idle/paused agent succeeds.
     let (status, updated) = send_json(
         &h.app,
         Method::PATCH,
         &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
         Some(&h.owner_bearer),
         Some(json!({
+            "name": "Codex Planner",
+            "role": "Architect",
             "runtime_kind": "codex",
             "host_id": "runner-01",
             "availability": "active",
@@ -1667,13 +1669,27 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["name"], "Codex Planner");
+    assert_eq!(updated["role"], "Architect");
     assert_eq!(updated["runtime"], "codex");
     assert_eq!(updated["host_id"], "runner-01");
     assert_eq!(updated["status"], "active");
     assert_eq!(updated["model"], "codex-default");
     assert_eq!(updated["profile"], "builder");
 
-    // 3. Changing runtime_kind while agent owns an active execution returns 409 Conflict.
+    // Blank agent name is rejected with 400 Bad Request.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "name": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Changing runtime_kind while agent owns an active execution returns 409 Conflict,
+    //    but renaming an agent with an active execution succeeds.
     let (status, _) = send_json(
         &h.app,
         Method::PATCH,
@@ -1683,6 +1699,17 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, renamed_active) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_codex, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "name": "Primary Codex Builder" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed_active["name"], "Primary Codex Builder");
 
     // 4. Rotate worker token: revokes previous active token and issues a working replacement once.
     let (status, me_before) = send_json(
@@ -1847,6 +1874,36 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
         .find(|g| g["id"] == h.goal_a.as_str())
         .unwrap();
     assert_eq!(stopped_goal["stopped"], true);
+
+    // DELETE /api/v1/goals/{goal_id}/stop clears the goal halt control.
+    let (status, resumed) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/v1/goals/{}/stop?org_id={}", h.goal_a, h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resumed["goal_id"], h.goal_a.as_str());
+    assert_eq!(resumed["resumed"], true);
+
+    let (status, goals_after_resume) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/goals?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resumed_goal = goals_after_resume["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == h.goal_a.as_str())
+        .unwrap();
+    assert_eq!(resumed_goal["stopped"], false);
 
     // 3. Routines CRUD & cron validation.
     let (status, _) = send_json(

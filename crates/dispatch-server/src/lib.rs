@@ -381,6 +381,11 @@ define_api_routes!(
         "/api/v1/tickets/{ticket_id}/stop",
         owner::handlers::stop_ticket
     ),
+    (
+        delete,
+        "/api/v1/tickets/{ticket_id}/stop",
+        owner::handlers::resume_ticket
+    ),
     (get, "/api/v1/search", owner::handlers::search_workspace),
     (
         get,
@@ -429,6 +434,11 @@ define_api_routes!(
         post,
         "/api/v1/goals/{goal_id}/stop",
         owner::handlers::stop_goal
+    ),
+    (
+        delete,
+        "/api/v1/goals/{goal_id}/stop",
+        owner::handlers::resume_goal
     ),
     (get, "/api/v1/routines", owner::handlers::list_routines),
     (post, "/api/v1/routines", owner::handlers::create_routine),

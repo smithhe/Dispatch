@@ -2498,6 +2498,48 @@
         ],
         "type": "object"
       },
+      "ResumeGoalResponse": {
+        "description": "Response returned by `DELETE /api/v1/goals/{goal_id}/stop`.",
+        "properties": {
+          "goal_id": {
+            "$ref": "#/components/schemas/GoalId"
+          },
+          "resumed": {
+            "type": "boolean"
+          },
+          "resumed_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "goal_id",
+          "resumed",
+          "resumed_at"
+        ],
+        "type": "object"
+      },
+      "ResumeTicketResponse": {
+        "description": "Response returned by `DELETE /api/v1/tickets/{ticket_id}/stop`.",
+        "properties": {
+          "resumed": {
+            "type": "boolean"
+          },
+          "resumed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "resumed",
+          "resumed_at"
+        ],
+        "type": "object"
+      },
       "ReviewGateStatusKind": {
         "description": "Evaluated status of a pull-request review gate.",
         "enum": [
@@ -3387,8 +3429,22 @@
               "null"
             ]
           },
+          "name": {
+            "description": "Optional updated agent display name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "profile": {
             "description": "Optional profile metadata.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "description": "Optional updated agent role label.",
             "type": [
               "string",
               "null"
@@ -5885,6 +5941,93 @@
       }
     },
     "/api/v1/goals/{goal_id}/stop": {
+      "delete": {
+        "operationId": "resume_goal",
+        "parameters": [
+          {
+            "description": "Target goal identifier",
+            "in": "path",
+            "name": "goal_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/GoalId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumeGoalResponse"
+                }
+              }
+            },
+            "description": "Project halt control cleared"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid goal identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Goal or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/goals/{goal_id}/stop` — clears a project halt control so new runs may start.",
+        "tags": [
+          "owner"
+        ]
+      },
       "post": {
         "operationId": "stop_goal",
         "parameters": [
@@ -7695,6 +7838,93 @@
       }
     },
     "/api/v1/tickets/{ticket_id}/stop": {
+      "delete": {
+        "operationId": "resume_ticket",
+        "parameters": [
+          {
+            "description": "Target ticket identifier",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumeTicketResponse"
+                }
+              }
+            },
+            "description": "Ticket halt control cleared"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid ticket identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ticket or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/tickets/{ticket_id}/stop` — clears a ticket halt control so new runs may start.",
+        "tags": [
+          "owner"
+        ]
+      },
       "post": {
         "operationId": "stop_ticket",
         "parameters": [

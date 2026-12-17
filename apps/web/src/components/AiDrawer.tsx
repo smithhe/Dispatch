@@ -317,7 +317,7 @@ export function AiDrawer({
             <span>
               {dashboard.attention.blocked_tickets} blocked ·{" "}
               {dashboard.agent_pulse.busy} busy agents ·{" "}
-              {dashboard.active_goals.length} active goals ·{" "}
+              {dashboard.active_goals.length} active projects ·{" "}
               {dashboard.attention.total_attention_count} attention items.
             </span>
           ) : (
@@ -347,7 +347,7 @@ export function AiDrawer({
               hard.
             </span>
             <span>
-              Goal ceiling:{" "}
+              Project ceiling:{" "}
               {formatGuardrailDuration(
                 serverMeta.goal_guardrails.max_active_secs,
               )}{" "}
@@ -376,7 +376,7 @@ export function AiDrawer({
             <div className="ai-note">
               <strong>Ask Workspace AI</strong>
               <span>
-                Ask about blocked tickets, goal guardrail usage, pending
+                Ask about blocked tickets, project guardrail usage, pending
                 decisions, or press <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> to jump
                 directly to any entity.
               </span>
@@ -428,7 +428,7 @@ export function AiDrawer({
             className="field-textarea"
             aria-label="Ask Workspace AI"
             rows={2}
-            placeholder="Ask about this view, ticket, or goal..."
+            placeholder="Ask about this view, ticket, or project..."
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {

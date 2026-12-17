@@ -313,9 +313,13 @@ export function StopTicketModal({
       >
         <div className="modal-head">
           <h2 id="stop-modal-title" className="modal-title">
-            Stop Ticket — {ticket.id}
+            Halt Ticket — {ticket.linear_issue_id ?? ticket.id}
           </h2>
-          <button type="button" className="btn btn-sm" onClick={onCancel}>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={onCancel}
+          >
             Close
           </button>
         </div>
@@ -327,21 +331,36 @@ export function StopTicketModal({
           }}
         >
           <div className="modal-body">
-            <p className="view-subtitle">
-              Records a durable <code>ticket</code> stop control and transitions
-              active executions on this ticket and its child subtree to
-              cancelling.
-            </p>
+            <div className="halt-warning-box" role="note">
+              <div className="halt-warning-title">
+                What happens if you confirm
+              </div>
+              <ul className="halt-warning-list">
+                <li>
+                  <strong>Cancels active runs</strong> on this ticket and any
+                  child sub-tickets.
+                </li>
+                <li>
+                  <strong>Blocks new runs</strong> by recording a durable halt
+                  control on this ticket.
+                </li>
+                <li>
+                  <strong>Cancelled runs stay stopped:</strong> you can click{" "}
+                  <strong>Resume Ticket</strong> later to allow new runs to
+                  start.
+                </li>
+              </ul>
+            </div>
             {error ? (
               <div className="form-error" role="alert">
                 {error}
               </div>
             ) : null}
             <div className="form-field">
-              <label htmlFor="stop-reason">Stop Reason</label>
+              <label htmlFor="stop-reason">Halt Reason</label>
               <input
                 id="stop-reason"
-                className="field-input"
+                className="field-input inbox-field-control"
                 type="text"
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
@@ -351,15 +370,15 @@ export function StopTicketModal({
             </div>
           </div>
           <div className="modal-footer">
-            <button type="button" className="btn" onClick={onCancel}>
+            <button type="button" className="inbox-btn" onClick={onCancel}>
               Cancel
             </button>
             <button
               type="submit"
-              className="btn btn-danger"
+              className="inbox-btn proj-btn-danger"
               disabled={pending || !reason.trim()}
             >
-              {pending ? "Stopping..." : "Stop Ticket"}
+              {pending ? "Halting..." : "Confirm Halt Ticket"}
             </button>
           </div>
         </form>

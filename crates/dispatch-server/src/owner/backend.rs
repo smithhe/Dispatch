@@ -405,6 +405,12 @@ pub trait OwnerBackend: Send + Sync {
         control: &StopControl,
     ) -> Result<u64, OwnerError>;
 
+    async fn clear_ticket_stop(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<bool, OwnerError>;
+
     async fn list_pending_decision_cards(
         &self,
         org_id: &OrgId,
@@ -509,6 +515,12 @@ pub trait OwnerBackend: Send + Sync {
         control: &StopControl,
     ) -> Result<u64, OwnerError>;
 
+    async fn clear_goal_stop(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<bool, OwnerError>;
+
     async fn list_routines_for_org(&self, org_id: &OrgId)
     -> Result<Vec<RoutineRecord>, OwnerError>;
 
@@ -563,6 +575,8 @@ pub struct AgentMetadata {
 /// Atomic agent runtime/configuration update evaluated under row/table lock.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentConfigMutation {
+    pub name: Option<String>,
+    pub role: Option<String>,
     pub runtime_kind: Option<RuntimeKind>,
     /// `None` leaves `host_id` unchanged; `Some(None)` clears; `Some(Some(id))` sets.
     pub host_id: Option<Option<HostId>>,

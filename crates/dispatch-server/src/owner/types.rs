@@ -452,6 +452,14 @@ pub struct StopTicketResponse {
     pub stopped_at: DateTime<Utc>,
 }
 
+/// Response returned by `DELETE /api/v1/tickets/{ticket_id}/stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResumeTicketResponse {
+    pub ticket_id: TicketId,
+    pub resumed: bool,
+    pub resumed_at: DateTime<Utc>,
+}
+
 /// Execution run entry displayed in `GET /api/v1/tickets/{ticket_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TicketExecutionItem {
@@ -899,6 +907,12 @@ pub struct AgentsTeamsResponse {
 /// Request body for `PATCH /api/v1/agents/{agent_id}`.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct UpdateAgentConfigRequest {
+    /// Optional updated agent display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional updated agent role label.
+    #[serde(default)]
+    pub role: Option<String>,
     /// Updated execution runtime (`codex`, `cursor_cloud`, or `antigravity`).
     #[serde(default)]
     pub runtime_kind: Option<RuntimeKind>,
@@ -1102,6 +1116,14 @@ pub struct StopGoalResponse {
     pub reason: String,
     pub affected_executions: u64,
     pub stopped_at: DateTime<Utc>,
+}
+
+/// Response returned by `DELETE /api/v1/goals/{goal_id}/stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResumeGoalResponse {
+    pub goal_id: GoalId,
+    pub resumed: bool,
+    pub resumed_at: DateTime<Utc>,
 }
 
 /// Recurring schedule routine entry returned by `/api/v1/routines*`.

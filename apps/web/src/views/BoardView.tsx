@@ -1,4 +1,5 @@
 import {
+  type CSSProperties,
   type DragEvent,
   type FormEvent,
   useEffect,
@@ -30,6 +31,7 @@ import {
   outcomePillClass,
   stagePillClass,
 } from "../lib/format";
+import { useWorkspacePreferences } from "../lib/preferences";
 import {
   BOARD_COLUMNS,
   EMPTY_BOARD_FILTERS,
@@ -170,6 +172,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     [initialSearch],
   );
   const [layout, setLayout] = useState<BoardLayoutMode>("board");
+  const [prefs] = useWorkspacePreferences();
+  const [backlogOverride, setBacklogOverride] = useState<boolean | null>(null);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [searchDraft, setSearchDraft] = useState(filters.q);
   const [savingViewOpen, setSavingViewOpen] = useState(false);
@@ -418,6 +422,21 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     },
   });
 
+  const resumeMutation = useMutation({
+    mutationFn: (ticketId: string) => api.resumeTicket(ticketId),
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof ApiError ? err.message : "Unable to resume ticket.",
+      );
+    },
+  });
+
   const createViewMutation = useMutation({
     mutationFn: (name: string) =>
       api.createSavedView({
@@ -599,6 +618,22 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     }
   }
 
+  const showBacklogColumn =
+    filters.stage === "backlog"
+      ? true
+      : (backlogOverride ?? prefs.showBacklogByDefault);
+  const visibleColumns = useMemo(
+    () =>
+      BOARD_COLUMNS.filter(
+        (col) => col.id !== "backlog" || showBacklogColumn,
+      ),
+    [showBacklogColumn],
+  );
+  const backlogTicketCount = useMemo(
+    () => tickets.filter((t) => t.stage === "backlog").length,
+    [tickets],
+  );
+
   const hasActiveFilters =
     Boolean(filters.projectId) ||
     Boolean(filters.goalId) ||
@@ -623,6 +658,29 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         </div>
 
         <div className="board-header-actions">
+          {layout === "board" ? (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={showBacklogColumn}
+              className={`board-switch${showBacklogColumn ? " is-on" : ""}`}
+              title="Show or hide Backlog column (configure default in Settings)"
+              onClick={() => setBacklogOverride(!showBacklogColumn)}
+            >
+              <span className="board-switch-label">
+                Backlog
+                {!showBacklogColumn && backlogTicketCount > 0 ? (
+                  <span className="board-switch-count">
+                    {backlogTicketCount}
+                  </span>
+                ) : null}
+              </span>
+              <span className="board-switch-track" aria-hidden="true">
+                <span className="board-switch-thumb" />
+              </span>
+            </button>
+          ) : null}
+
           <div className="segmented" role="group" aria-label="Board view layout">
             <button
               type="button"
@@ -756,13 +814,13 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
             <select
               className="field-select"
-              aria-label="Filter by project"
+              aria-label="Filter by product"
               value={filters.projectId}
               onChange={(e) =>
                 updateFilters({ ...filters, projectId: e.target.value })
               }
             >
-              <option value="">All Projects</option>
+              <option value="">All Products</option>
               {projects.map((p) => (
                 <option key={p.project_id} value={p.project_id}>
                   {formatProjectLabel(p.project_id)}
@@ -772,13 +830,13 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
             <select
               className="field-select"
-              aria-label="Filter by goal"
+              aria-label="Filter by project"
               value={filters.goalId}
               onChange={(e) =>
                 updateFilters({ ...filters, goalId: e.target.value })
               }
             >
-              <option value="">All Goals</option>
+              <option value="">All Projects</option>
               {goals.map((g) => (
                 <option key={g.id} value={g.id}>
                   {g.title}
@@ -859,7 +917,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               type="button"
               className={`toggle-chip toggle-chip-completed${filters.includeCompleted ? " active" : ""}`}
               aria-pressed={filters.includeCompleted}
-              title="Include tickets from completed and cancelled goals"
+              title="Include tickets from completed and cancelled projects"
               onClick={() =>
                 updateFilters({
                   ...filters,
@@ -961,8 +1019,14 @@ export function BoardView({ initialSearch }: BoardViewProps) {
 
       {/* Main Board or List View */}
       {layout === "board" ? (
-        <section className="kanban-grid" aria-label="Kanban board">
-          {BOARD_COLUMNS.map((col) => {
+        <section
+          className="kanban-grid"
+          aria-label="Kanban board"
+          style={
+            { "--kanban-cols": visibleColumns.length } as CSSProperties
+          }
+        >
+          {visibleColumns.map((col) => {
             const colTickets = tickets.filter((t) => t.stage === col.id);
             const isOver = dragOverStage === col.id;
             return (
@@ -1013,6 +1077,17 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                           onDragEnd={() => {
                             setDraggedTicketId(null);
                             setDragOverStage(null);
+                          }}
+                          onClick={(e) => {
+                            const target = e.target as HTMLElement;
+                            if (
+                              target.closest(
+                                "button, select, input, a, textarea, option",
+                              )
+                            ) {
+                              return;
+                            }
+                            openTicketDetail(ticket.id);
                           }}
                           className={`ticket-card${ticket.stage === "blocked" ? " blocked-card" : ""}${selectedTicketId === ticket.id ? " selected" : ""}${isDragging ? " is-dragging" : ""}`}
                         >
@@ -1185,7 +1260,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               <tr>
                 <th>Ticket</th>
                 <th>Stage</th>
-                <th>Project / Goal</th>
+                <th>Product / Project</th>
                 <th>Assignee</th>
                 <th>Status</th>
                 <th>Actions</th>
@@ -1200,7 +1275,21 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                 </tr>
               ) : (
                 tickets.map((ticket) => (
-                  <tr key={ticket.id}>
+                  <tr
+                    key={ticket.id}
+                    className="list-row-clickable"
+                    onClick={(e) => {
+                      const target = e.target as HTMLElement;
+                      if (
+                        target.closest(
+                          "button, select, input, a, textarea, option",
+                        )
+                      ) {
+                        return;
+                      }
+                      openTicketDetail(ticket.id);
+                    }}
+                  >
                     <td>
                       <div className="list-ticket-title-row">
                         <span className="ticket-key">
@@ -1328,6 +1417,9 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         }}
         onRequestStageChange={handleRequestStageChange}
         onRequestStop={(ticket) => setStopPromptTicket(ticket)}
+        onResumeTicket={(ticket) => resumeMutation.mutate(ticket.id)}
+        resumePending={resumeMutation.isPending}
+        onOpenInbox={() => void navigate({ to: "/inbox" })}
       />
 
       {/* Modals for Blocked metadata, Completion confirmation, and Stop Ticket */}

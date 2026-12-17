@@ -3,6 +3,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
+  buildTrackerIssueUrl,
+  formatAgentInitials,
+  formatOutcomeLabel,
+  formatProjectLabel,
   formatRelativeTime,
   formatRuntimeLabel,
   formatStageLabel,
@@ -18,6 +22,8 @@ import {
   type UpdateTicketRequest,
 } from "../types";
 
+const CUSTOM_ANSWER_OPTION = "__custom_answer__";
+
 export interface TicketDetailPaneProps {
   ticketId: string | null;
   agents: OwnerAgentSummary[];
@@ -30,6 +36,9 @@ export interface TicketDetailPaneProps {
     targetStage: TicketStage,
   ) => void;
   onRequestStop: (ticket: OwnerTicketSummary) => void;
+  onResumeTicket?: (ticket: OwnerTicketSummary) => void;
+  resumePending?: boolean;
+  onOpenInbox?: () => void;
 }
 
 export function TicketDetailPane({
@@ -41,10 +50,25 @@ export function TicketDetailPane({
   onSelectTicket,
   onRequestStageChange,
   onRequestStop,
+  onResumeTicket,
+  resumePending = false,
+  onOpenInbox,
 }: TicketDetailPaneProps) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
   const [focusMode, setFocusMode] = useState(false);
+  const [activeTab, setActiveTab] = useState<
+    "overview" | "runs" | "reviews" | "questions" | "children"
+  >("overview");
+  const [selectedOptionsByQuestion, setSelectedOptionsByQuestion] = useState<
+    Record<string, string>
+  >({});
+  const [answerNotesByQuestion, setAnswerNotesByQuestion] = useState<
+    Record<string, string>
+  >({});
+  const [questionErrorById, setQuestionErrorById] = useState<
+    Record<string, string | null>
+  >({});
   const [titleDraft, setTitleDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [agentDraft, setAgentDraft] = useState("");
@@ -121,6 +145,10 @@ export function TicketDetailPane({
         return;
       }
       loadedTicketIdRef.current = ticket.id;
+      setActiveTab("overview");
+      setSelectedOptionsByQuestion({});
+      setAnswerNotesByQuestion({});
+      setQuestionErrorById({});
       const pendingDraft = pendingDraftsByTicketRef.current[ticket.id];
       const failedSave = failedSaveByTicketRef.current[ticket.id];
       if (pendingDraft) {
@@ -262,6 +290,53 @@ export function TicketDetailPane({
     },
   });
 
+  const resolveQuestionMutation = useMutation({
+    mutationFn: (vars: {
+      questionId: string;
+      cardId: string;
+      selectedOption?: string;
+      note?: string;
+    }) =>
+      api.resolveInboxCard(vars.cardId, {
+        action: vars.selectedOption ? "choose_alternative" : "accept",
+        selected_option: vars.selectedOption,
+        note: vars.note,
+      }),
+    onMutate: (vars) => {
+      setQuestionErrorById((prev) => ({ ...prev, [vars.questionId]: null }));
+    },
+    onSuccess: (_res, vars) => {
+      setSelectedOptionsByQuestion((prev) => {
+        const next = { ...prev };
+        delete next[vars.questionId];
+        return next;
+      });
+      setAnswerNotesByQuestion((prev) => {
+        const next = { ...prev };
+        delete next[vars.questionId];
+        return next;
+      });
+      setQuestionErrorById((prev) => ({ ...prev, [vars.questionId]: null }));
+      if (activeTicketIdRef.current) {
+        void queryClient.invalidateQueries({
+          queryKey: ["ticket-detail", activeTicketIdRef.current],
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    },
+    onError: (err, vars) => {
+      setQuestionErrorById((prev) => ({
+        ...prev,
+        [vars.questionId]:
+          err instanceof ApiError
+            ? err.message
+            : "Failed to submit answer for this question.",
+      }));
+    },
+  });
+
   if (!ticketId) {
     return null;
   }
@@ -307,6 +382,17 @@ export function TicketDetailPane({
     });
   }
 
+  const displayKey = ticket?.linear_issue_id ?? ticketId;
+  const trackerIssueUrl = buildTrackerIssueUrl(ticket?.linear_issue_id);
+  const selectedAgentObj = agents.find((a) => a.id === agentDraft);
+  const hasAnyActivity = Boolean(
+    detail &&
+      (detail.executions.length > 0 ||
+        detail.review_gates.length > 0 ||
+        detail.pending_questions.length > 0 ||
+        detail.child_tickets.length > 0),
+  );
+
   return (
     <>
       <div
@@ -319,8 +405,45 @@ export function TicketDetailPane({
         aria-label="Ticket detail pane"
       >
         <div className="detail-head">
-          <div className="status-row">
-            <span className="ticket-id">{ticketId}</span>
+          <div className="detail-breadcrumb">
+            {ticket ? (
+              <>
+                <span className="detail-project-crumb">
+                  {formatProjectLabel(ticket.project_id)}
+                </span>
+                <span className="detail-crumb-sep" aria-hidden="true">
+                  /
+                </span>
+              </>
+            ) : null}
+            {trackerIssueUrl ? (
+              <a
+                href={trackerIssueUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="detail-key-crumb detail-ref-link"
+                title={`Open ${displayKey} in Linear`}
+              >
+                <span>{displayKey}</span>
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6.25 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V9.75M9.25 2.5h4.25v4.25M13.5 2.5 7.5 8.5"
+                    stroke="currentColor"
+                    strokeWidth="1.45"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </a>
+            ) : (
+              <span className="detail-key-crumb">{displayKey}</span>
+            )}
             {ticket ? (
               <span className={stagePillClass(ticket.stage)}>
                 {formatStageLabel(ticket.stage)}
@@ -331,33 +454,86 @@ export function TicketDetailPane({
             ) : null}
           </div>
 
-          <div className="topbar-actions">
+          <div className="detail-head-actions">
             {ticket ? (
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                onClick={() => onRequestStop(ticket)}
-              >
-                Stop Ticket
-              </button>
+              detail?.stop_controls.some(
+                (stop) => stop.scope === "ticket" && stop.target_id === ticket.id,
+              ) && onResumeTicket ? (
+                <button
+                  type="button"
+                  className="proj-resume-btn"
+                  disabled={resumePending}
+                  onClick={() => onResumeTicket(ticket)}
+                >
+                  {resumePending ? "Resuming..." : "Resume Ticket"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  onClick={() => onRequestStop(ticket)}
+                >
+                  Halt Ticket
+                </button>
+              )
             ) : null}
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm btn-ghost detail-icon-btn"
+              title={focusMode ? "Compact view" : "Expand view"}
+              aria-label={focusMode ? "Compact view" : "Expand view"}
               onClick={() => setFocusMode((f) => !f)}
             >
-              {focusMode ? "Split View" : "Focus"}
+              {focusMode ? (
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M6.25 2.75v3.5h-3.5M9.75 13.25v-3.5h3.5M9.75 2.75v3.5h3.5M6.25 13.25v-3.5h-3.5"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              ) : (
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M10 2.75h3.25V6M6 13.25H2.75V10M13.25 10v3.25H10M2.75 6V2.75H6"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              )}
             </button>
-            <button type="button" className="btn btn-sm" onClick={onClose}>
-              Close
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost detail-icon-btn"
+              aria-label="Close"
+              title="Close (Esc)"
+              onClick={onClose}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M4 4l8 8M12 4l-8 8"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
             </button>
           </div>
         </div>
 
-        <div className="detail-body">
-          {detailQuery.isLoading && !detail ? (
-            <div className="ai-note">Loading ticket details...</div>
-          ) : !detail || !ticket ? (
+        {detailQuery.isLoading && !detail ? (
+          <div className="detail-loading-state">
+            <div className="detail-skeleton-title" />
+            <div className="detail-skeleton-line" />
+            <div className="detail-skeleton-line short" />
+            <span className="dash-muted">Loading ticket details...</span>
+          </div>
+        ) : !detail || !ticket ? (
+          <div className="detail-loading-state">
             <div className="offline-banner" role="alert">
               <span>Unable to load ticket details.</span>
               <button
@@ -368,95 +544,656 @@ export function TicketDetailPane({
                 Retry
               </button>
             </div>
-          ) : (
-            <>
-              {detailQuery.isError ? (
-                <div className="offline-banner" role="status">
-                  <span>
-                    Background refresh failed — showing last loaded ticket
-                    details.
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void detailQuery.refetch()}
-                  >
-                    Retry
-                  </button>
-                </div>
-              ) : null}
-
-              {stageError ? (
-                <div className="form-error" role="alert">
-                  {stageError}
-                </div>
-              ) : null}
-
-              {/* Active Stop Controls */}
-              {detail.stop_controls.length > 0 ? (
-                <section className="detail-section">
-                  <h3 className="detail-section-title">Active Stop Controls</h3>
-                  {detail.stop_controls.map((stop, idx) => (
-                    <div
-                      key={`${stop.scope}-${stop.target_id}-${idx}`}
-                      className="detail-row-card"
-                    >
-                      <div className="status-row">
-                        <span className="pill pill-stopped">
-                          {stop.scope === "goal" ? "Goal Stop" : "Ticket Stop"}
-                        </span>
-                        <span className="ticket-id">{stop.target_id}</span>
-                      </div>
-                      <span>{stop.reason}</span>
-                    </div>
-                  ))}
-                </section>
-              ) : null}
-
-              {/* Highlighted Blocker Card */}
-              {ticket.blocker ? (
-                <section className="blocker-box" aria-label="Blocker details">
-                  <div className="toolbar-row">
-                    <span className="blocker-key">BLOCKED</span>
+          </div>
+        ) : (
+          <form className="detail-form-shell" onSubmit={handleSave}>
+            <div className="detail-columns">
+              {/* Left Document Column */}
+              <div className="detail-main">
+                {detailQuery.isError ? (
+                  <div className="offline-banner" role="status">
+                    <span>
+                      Background refresh failed — showing last loaded ticket
+                      details.
+                    </span>
                     <button
                       type="button"
-                      className="btn btn-sm btn-warning"
-                      onClick={() =>
-                        onRequestStageChange(
-                          ticket,
-                          ticket.blocker!.prior_stage,
-                        )
-                      }
+                      className="btn btn-sm"
+                      onClick={() => void detailQuery.refetch()}
                     >
-                      Restore {formatStageLabel(ticket.blocker.prior_stage)}
+                      Retry
                     </button>
                   </div>
-                  <div className="blocker-row">
-                    <span className="blocker-key">Reason:</span>
-                    <span>{ticket.blocker.reason}</span>
-                  </div>
-                  <div className="blocker-row">
-                    <span className="blocker-key">Owner:</span>
-                    <span>{ticket.blocker.owner}</span>
-                  </div>
-                  <div className="blocker-row">
-                    <span className="blocker-key">Next Action:</span>
-                    <span>{ticket.blocker.next_action}</span>
-                  </div>
-                </section>
-              ) : null}
+                ) : null}
 
-              {/* Metadata & Editable Fields */}
-              <form className="detail-section" onSubmit={handleSave}>
-                <div className="toolbar-row">
-                  <h3 className="detail-section-title">Ticket Details</h3>
-                  <div className="status-row">
-                    <label htmlFor="detail-stage-select" className="ticket-id">
-                      Stage
-                    </label>
+                {stageError ? (
+                  <div className="form-error" role="alert">
+                    {stageError}
+                  </div>
+                ) : null}
+
+                {saveError ? (
+                  <div className="form-error" role="alert">
+                    {saveError}
+                  </div>
+                ) : null}
+
+                {/* Active Stop Controls */}
+                {detail.stop_controls.length > 0 ? (
+                  <section className="detail-alert-card tone-danger">
+                    <div className="detail-alert-head">
+                      <span className="pill pill-stopped">
+                        Active Stop Control
+                        {detail.stop_controls.length > 1 ? "s" : ""}
+                      </span>
+                    </div>
+                    {detail.stop_controls.map((stop, idx) => (
+                      <div
+                        key={`${stop.scope}-${stop.target_id}-${idx}`}
+                        className="detail-stop-row"
+                      >
+                        <strong>
+                          {stop.scope === "goal" ? "Project Stop" : "Ticket Stop"}:
+                        </strong>{" "}
+                        <span>{stop.reason}</span>
+                      </div>
+                    ))}
+                  </section>
+                ) : null}
+
+                {/* Highlighted Blocker Callout */}
+                {ticket.blocker ? (
+                  <section className="blocker-box detail-blocker-banner" aria-label="Blocker details">
+                    <div className="toolbar-row">
+                      <span className="blocker-key">Blocked</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-warning"
+                        onClick={() =>
+                          onRequestStageChange(
+                            ticket,
+                            ticket.blocker!.prior_stage,
+                          )
+                        }
+                      >
+                        Restore {formatStageLabel(ticket.blocker.prior_stage)}
+                      </button>
+                    </div>
+                    <div className="blocker-row">
+                      <span className="blocker-key">Reason</span>
+                      <span className="blocker-val">{ticket.blocker.reason}</span>
+                    </div>
+                    <div className="blocker-row">
+                      <span className="blocker-key">Owner</span>
+                      <span className="blocker-val">{ticket.blocker.owner}</span>
+                    </div>
+                    <div className="blocker-row">
+                      <span className="blocker-key">Next</span>
+                      <span className="blocker-val">
+                        {ticket.blocker.next_action}
+                      </span>
+                    </div>
+                  </section>
+                ) : null}
+
+                {/* Document-Style Inline Title */}
+                <div className="detail-doc-field">
+                  <label htmlFor="detail-title" className="sr-only">
+                    Title
+                  </label>
+                  <input
+                    id="detail-title"
+                    className="detail-title-input"
+                    type="text"
+                    placeholder="Ticket title"
+                    value={titleDraft}
+                    onChange={(e) => {
+                      editRevisionRef.current += 1;
+                      setTitleDraft(e.target.value);
+                      setDirtyState(true);
+                      setSaveMessage(null);
+                      setSaveError(null);
+                    }}
+                  />
+                </div>
+
+                {/* Clean Description Editor */}
+                <div className="detail-doc-field">
+                  <label htmlFor="detail-description" className="detail-field-label">
+                    Description
+                  </label>
+                  <textarea
+                    id="detail-description"
+                    className="field-textarea detail-desc-input"
+                    placeholder="Add context, acceptance criteria, or technical notes..."
+                    rows={4}
+                    value={descDraft}
+                    onChange={(e) => {
+                      editRevisionRef.current += 1;
+                      setDescDraft(e.target.value);
+                      setDirtyState(true);
+                      setSaveMessage(null);
+                      setSaveError(null);
+                    }}
+                  />
+                </div>
+
+                {/* Structured Activity & Context Tabs */}
+                <div className="detail-activity-block">
+                  <div className="detail-tabs" role="tablist" aria-label="Ticket context sections">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "overview"}
+                      className={`detail-tab${activeTab === "overview" ? " active" : ""}`}
+                      onClick={() => setActiveTab("overview")}
+                    >
+                      Overview
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "runs"}
+                      className={`detail-tab${activeTab === "runs" ? " active" : ""}`}
+                      onClick={() => setActiveTab("runs")}
+                    >
+                      Runs
+                      {detail.executions.length > 0 ? (
+                        <span className="detail-tab-count">
+                          {detail.executions.length}
+                        </span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "reviews"}
+                      className={`detail-tab${activeTab === "reviews" ? " active" : ""}`}
+                      onClick={() => setActiveTab("reviews")}
+                    >
+                      PR Reviews
+                      {detail.review_gates.length > 0 ? (
+                        <span className="detail-tab-count">
+                          {detail.review_gates.length}
+                        </span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "questions"}
+                      className={`detail-tab${activeTab === "questions" ? " active" : ""}`}
+                      onClick={() => setActiveTab("questions")}
+                    >
+                      Questions
+                      {detail.pending_questions.length > 0 ? (
+                        <span className="detail-tab-count">
+                          {detail.pending_questions.length}
+                        </span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === "children"}
+                      className={`detail-tab${activeTab === "children" ? " active" : ""}`}
+                      onClick={() => setActiveTab("children")}
+                    >
+                      Sub-tickets
+                      {detail.child_tickets.length > 0 ? (
+                        <span className="detail-tab-count">
+                          {detail.child_tickets.length}
+                        </span>
+                      ) : null}
+                    </button>
+                  </div>
+
+                  <div className="detail-tab-panel">
+                    {activeTab === "overview" && !hasAnyActivity ? (
+                      <div className="detail-empty-hint">
+                        No runs, pull request gates, questions, or sub-tickets
+                        recorded yet.
+                      </div>
+                    ) : null}
+
+                    {/* Execution Runs */}
+                    {(activeTab === "runs" ||
+                      (activeTab === "overview" &&
+                        detail.executions.length > 0)) ? (
+                      <section className="detail-sub-group">
+                        <h3 className="detail-section-title">
+                          Execution Runs ({detail.executions.length})
+                        </h3>
+                        {detail.executions.length === 0 ? (
+                          <div className="detail-empty-hint">
+                            No execution runs recorded for this ticket.
+                          </div>
+                        ) : (
+                          <div className="detail-card-list">
+                            {detail.executions.map((run) => (
+                              <div
+                                key={run.execution_id}
+                                className="detail-item-card"
+                              >
+                                <div className="detail-item-top">
+                                  <span className="ticket-assignee">
+                                    <span
+                                      className="ticket-agent-monogram"
+                                      aria-hidden="true"
+                                    >
+                                      {formatAgentInitials(run.agent_name)}
+                                    </span>
+                                    <strong className="detail-item-title">
+                                      {run.agent_name}
+                                    </strong>
+                                    <span className="dash-run-runtime-badge">
+                                      {formatRuntimeLabel(run.runtime)}
+                                    </span>
+                                  </span>
+                                  <span className={outcomePillClass(run.outcome)}>
+                                    {formatOutcomeLabel(run.outcome)}
+                                  </span>
+                                </div>
+                                <div className="detail-item-meta">
+                                  Started {formatRelativeTime(run.started_at)}
+                                </div>
+                                {run.hold_reason ? (
+                                  <div className="detail-hold-note">
+                                    {run.hold_reason}
+                                  </div>
+                                ) : null}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </section>
+                    ) : null}
+
+                    {/* Review Gates */}
+                    {(activeTab === "reviews" ||
+                      (activeTab === "overview" &&
+                        detail.review_gates.length > 0)) ? (
+                      <section className="detail-sub-group">
+                        <h3 className="detail-section-title">
+                          Review Gates ({detail.review_gates.length})
+                        </h3>
+                        {detail.review_gates.length === 0 ? (
+                          <div className="detail-empty-hint">
+                            No pull request review gates linked yet.
+                          </div>
+                        ) : (
+                          <div className="detail-card-list">
+                            {detail.review_gates.map((gate) => (
+                              <div
+                                key={`${gate.repository}#${gate.pr_number}`}
+                                className="detail-item-card"
+                              >
+                                <div className="detail-item-top">
+                                  <strong className="detail-item-title">
+                                    {gate.repository}#{gate.pr_number}
+                                  </strong>
+                                  <span
+                                    className={
+                                      gate.status === "approved"
+                                        ? "pill pill-done"
+                                        : gate.status === "changes_requested"
+                                          ? "pill pill-stopped"
+                                          : "pill pill-review"
+                                    }
+                                  >
+                                    {gate.status === "approved"
+                                      ? "Approved"
+                                      : gate.status === "changes_requested"
+                                        ? "Changes Requested"
+                                        : "Pending Approvals"}
+                                  </span>
+                                </div>
+                                <div className="detail-item-meta">
+                                  Commit {gate.head_sha.slice(0, 10)} (gen{" "}
+                                  {gate.head_generation}) · Approvals:{" "}
+                                  {gate.current_approvals}/
+                                  {gate.required_approvals}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </section>
+                    ) : null}
+
+                    {/* Clarification Questions */}
+                    {(activeTab === "questions" ||
+                      (activeTab === "overview" &&
+                        detail.pending_questions.length > 0)) ? (
+                      <section className="detail-sub-group">
+                        <h3 className="detail-section-title">
+                          Clarification Questions (
+                          {detail.pending_questions.length})
+                        </h3>
+                        {detail.pending_questions.length === 0 ? (
+                          <div className="detail-empty-hint">
+                            No questions linked to this ticket.
+                          </div>
+                        ) : (
+                          <div className="detail-card-list">
+                            {detail.pending_questions.map((q) => {
+                              const canResolveInline =
+                                q.status === "pending" &&
+                                Boolean(q.decision_card_id);
+                              const chosenOption =
+                                selectedOptionsByQuestion[q.id] ?? "";
+                              const isCustomSelected =
+                                q.options.length === 0 ||
+                                chosenOption === CUSTOM_ANSWER_OPTION;
+                              const noteText =
+                                answerNotesByQuestion[q.id] ?? "";
+                              const qError = questionErrorById[q.id] ?? null;
+                              const isSubmittingThis =
+                                resolveQuestionMutation.isPending &&
+                                resolveQuestionMutation.variables
+                                  ?.questionId === q.id;
+                              const canSubmitAnswer = isCustomSelected
+                                ? noteText.trim().length > 0
+                                : Boolean(chosenOption);
+
+                              return (
+                                <div key={q.id} className="detail-item-card">
+                                  <div className="detail-item-top">
+                                    <strong className="detail-item-title">
+                                      {q.question}
+                                    </strong>
+                                    <span
+                                      className={
+                                        q.status === "pending"
+                                          ? "pill pill-blocked"
+                                          : "pill pill-done"
+                                      }
+                                    >
+                                      {q.status === "pending"
+                                        ? "Pending"
+                                        : "Answered"}
+                                    </span>
+                                  </div>
+
+                                  {canResolveInline ? (
+                                    <div className="detail-question-actions">
+                                      {q.options.length > 0 ? (
+                                        <div
+                                          className="detail-option-list"
+                                          role="radiogroup"
+                                          aria-label={`Answer options for ${q.question}`}
+                                        >
+                                          {q.options.map((opt) => {
+                                            const isSelected =
+                                              chosenOption === opt;
+                                            return (
+                                              <button
+                                                key={opt}
+                                                type="button"
+                                                role="radio"
+                                                aria-checked={isSelected}
+                                                className={`detail-option-btn${isSelected ? " selected" : ""}`}
+                                                disabled={isSubmittingThis}
+                                                onClick={() => {
+                                                  setSelectedOptionsByQuestion(
+                                                    (prev) => ({
+                                                      ...prev,
+                                                      [q.id]: opt,
+                                                    }),
+                                                  );
+                                                  setQuestionErrorById(
+                                                    (prev) => ({
+                                                      ...prev,
+                                                      [q.id]: null,
+                                                    }),
+                                                  );
+                                                }}
+                                              >
+                                                <span
+                                                  className="detail-option-radio"
+                                                  aria-hidden="true"
+                                                />
+                                                <span>{opt}</span>
+                                              </button>
+                                            );
+                                          })}
+                                          <button
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={
+                                              chosenOption ===
+                                              CUSTOM_ANSWER_OPTION
+                                            }
+                                            className={`detail-option-btn${chosenOption === CUSTOM_ANSWER_OPTION ? " selected" : ""}`}
+                                            disabled={isSubmittingThis}
+                                            onClick={() => {
+                                              setSelectedOptionsByQuestion(
+                                                (prev) => ({
+                                                  ...prev,
+                                                  [q.id]: CUSTOM_ANSWER_OPTION,
+                                                }),
+                                              );
+                                              setQuestionErrorById((prev) => ({
+                                                ...prev,
+                                                [q.id]: null,
+                                              }));
+                                            }}
+                                          >
+                                            <span
+                                              className="detail-option-radio"
+                                              aria-hidden="true"
+                                            />
+                                            <span>Custom answer...</span>
+                                          </button>
+                                        </div>
+                                      ) : null}
+
+                                      {q.options.length === 0 || chosenOption ? (
+                                        <div className="detail-answer-bar">
+                                          <input
+                                            type="text"
+                                            className="field-input detail-answer-note"
+                                            aria-label={
+                                              isCustomSelected
+                                                ? `Custom answer for ${q.question}`
+                                                : `Note for ${q.question}`
+                                            }
+                                            placeholder={
+                                              isCustomSelected
+                                                ? "Type your custom answer..."
+                                                : "Optional note..."
+                                            }
+                                            value={noteText}
+                                            disabled={isSubmittingThis}
+                                            autoFocus={
+                                              chosenOption ===
+                                              CUSTOM_ANSWER_OPTION
+                                            }
+                                            onChange={(e) =>
+                                              setAnswerNotesByQuestion(
+                                                (prev) => ({
+                                                  ...prev,
+                                                  [q.id]: e.target.value,
+                                                }),
+                                              )
+                                            }
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Enter") {
+                                                e.preventDefault();
+                                                if (
+                                                  !isSubmittingThis &&
+                                                  canSubmitAnswer &&
+                                                  q.decision_card_id
+                                                ) {
+                                                  resolveQuestionMutation.mutate(
+                                                    {
+                                                      questionId: q.id,
+                                                      cardId:
+                                                        q.decision_card_id,
+                                                      selectedOption:
+                                                        isCustomSelected
+                                                          ? undefined
+                                                          : chosenOption,
+                                                      note:
+                                                        noteText.trim() ||
+                                                        undefined,
+                                                    },
+                                                  );
+                                                }
+                                              }
+                                            }}
+                                          />
+                                          <button
+                                            type="button"
+                                            className="btn btn-primary detail-answer-submit"
+                                            disabled={
+                                              isSubmittingThis ||
+                                              !canSubmitAnswer
+                                            }
+                                            onClick={() => {
+                                              if (!q.decision_card_id) return;
+                                              resolveQuestionMutation.mutate({
+                                                questionId: q.id,
+                                                cardId: q.decision_card_id,
+                                                selectedOption: isCustomSelected
+                                                  ? undefined
+                                                  : chosenOption,
+                                                note:
+                                                  noteText.trim() || undefined,
+                                              });
+                                            }}
+                                          >
+                                            {isSubmittingThis
+                                              ? "Submitting..."
+                                              : "Submit Answer"}
+                                          </button>
+                                        </div>
+                                      ) : null}
+
+                                      {qError ? (
+                                        <div
+                                          className="form-error"
+                                          role="alert"
+                                        >
+                                          {qError}
+                                        </div>
+                                      ) : null}
+
+                                      <div className="detail-question-foot">
+                                        <span className="detail-item-meta">
+                                          Select an option to answer and unblock
+                                          this ticket.
+                                        </span>
+                                        {onOpenInbox ? (
+                                          <button
+                                            type="button"
+                                            className="dash-text-link"
+                                            onClick={() => {
+                                              onClose();
+                                              onOpenInbox();
+                                            }}
+                                          >
+                                            Open in Inbox →
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      {q.options.length > 0 ? (
+                                        <div className="pill-group">
+                                          {q.options.map((opt) => (
+                                            <span key={opt} className="pill">
+                                              {opt}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      ) : null}
+                                      {q.answer ? (
+                                        <div className="detail-answer-recorded">
+                                          <span className="detail-answer-label">
+                                            Answer:
+                                          </span>{" "}
+                                          <span>{q.answer}</span>
+                                        </div>
+                                      ) : null}
+                                    </>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </section>
+                    ) : null}
+
+                    {/* Child Tickets */}
+                    {(activeTab === "children" ||
+                      (activeTab === "overview" &&
+                        detail.child_tickets.length > 0)) ? (
+                      <section className="detail-sub-group">
+                        <h3 className="detail-section-title">
+                          Sub-tickets ({detail.child_tickets.length})
+                        </h3>
+                        {detail.child_tickets.length === 0 ? (
+                          <div className="detail-empty-hint">
+                            No sub-tickets spawned.
+                          </div>
+                        ) : (
+                          <div className="detail-card-list">
+                            {detail.child_tickets.map((child) => (
+                              <button
+                                key={child.id}
+                                type="button"
+                                className="detail-child-row"
+                                onClick={() => onSelectTicket(child.id)}
+                              >
+                                <div className="detail-child-copy">
+                                  <span className="ticket-key">
+                                    {child.linear_issue_id ?? child.id}
+                                  </span>
+                                  <span className="detail-child-title">
+                                    {child.title}
+                                  </span>
+                                </div>
+                                <div className="detail-child-right">
+                                  <span className={stagePillClass(child.stage)}>
+                                    {formatStageLabel(child.stage)}
+                                  </span>
+                                  <span
+                                    className="dash-chevron"
+                                    aria-hidden="true"
+                                  >
+                                    ›
+                                  </span>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </section>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Properties Sidebar */}
+              <aside className="detail-props" aria-label="Ticket properties">
+                <div className="detail-prop-group">
+                  <label
+                    htmlFor="detail-stage-select"
+                    className="detail-prop-label"
+                  >
+                    Stage
+                  </label>
+                  <div className="detail-stage-control">
+                    <span
+                      className={`kanban-stage-dot stage-dot-${ticket.stage}`}
+                      aria-hidden="true"
+                    />
                     <select
                       id="detail-stage-select"
-                      className="field-select stage-select-compact"
+                      className="field-select detail-prop-select"
                       value={ticket.stage}
                       disabled={ticket.stage === "done"}
                       onChange={(e) =>
@@ -475,71 +1212,22 @@ export function TicketDetailPane({
                   </div>
                 </div>
 
-                {saveError ? (
-                  <div className="form-error" role="alert">
-                    {saveError}
-                  </div>
-                ) : null}
-                {saveMessage ? (
-                  <div className="pill pill-done">{saveMessage}</div>
-                ) : null}
-
-                <div className="form-field">
-                  <label htmlFor="detail-title">Title</label>
-                  <input
-                    id="detail-title"
-                    className="field-input"
-                    type="text"
-                    value={titleDraft}
-                    onChange={(e) => {
-                      editRevisionRef.current += 1;
-                      setTitleDraft(e.target.value);
-                      setDirtyState(true);
-                      setSaveMessage(null);
-                      setSaveError(null);
-                    }}
-                  />
-                </div>
-
-                <div className="form-field">
-                  <label htmlFor="detail-description">Description</label>
-                  <textarea
-                    id="detail-description"
-                    className="field-textarea"
-                    value={descDraft}
-                    onChange={(e) => {
-                      editRevisionRef.current += 1;
-                      setDescDraft(e.target.value);
-                      setDirtyState(true);
-                      setSaveMessage(null);
-                      setSaveError(null);
-                    }}
-                  />
-                </div>
-
-                <div className="detail-meta-grid">
-                  <div className="detail-meta-item">
-                    <span className="detail-meta-label">Project</span>
-                    <span className="ticket-id">{ticket.project_id}</span>
-                  </div>
-                  <div className="detail-meta-item">
-                    <span className="detail-meta-label">Goal</span>
-                    <span>{ticket.goal_title ?? ticket.goal_id}</span>
-                  </div>
-                  <div className="detail-meta-item">
-                    <span className="detail-meta-label">Kind</span>
-                    <span>{ticket.kind === "code" ? "Code" : "Non-Code"}</span>
-                  </div>
-                  <div className="detail-meta-item">
-                    <label
-                      htmlFor="detail-assignee"
-                      className="detail-meta-label"
-                    >
-                      Assigned Agent
-                    </label>
+                <div className="detail-prop-group">
+                  <label htmlFor="detail-assignee" className="detail-prop-label">
+                    Assigned Agent
+                  </label>
+                  <div className="detail-stage-control">
+                    {selectedAgentObj ? (
+                      <span
+                        className="ticket-agent-monogram"
+                        aria-hidden="true"
+                      >
+                        {formatAgentInitials(selectedAgentObj.name)}
+                      </span>
+                    ) : null}
                     <select
                       id="detail-assignee"
-                      className="field-select"
+                      className="field-select detail-prop-select"
                       value={agentDraft}
                       onChange={(e) => {
                         editRevisionRef.current += 1;
@@ -559,165 +1247,129 @@ export function TicketDetailPane({
                   </div>
                 </div>
 
-                <div className="toolbar-row">
-                  <span className="ticket-id">
+                <div className="detail-prop-divider" />
+
+                <div className="detail-prop-row">
+                  <span className="detail-prop-label">Product</span>
+                  <span className="detail-prop-value">
+                    {formatProjectLabel(ticket.project_id)}
+                  </span>
+                </div>
+
+                <div className="detail-prop-row">
+                  <span className="detail-prop-label">Project</span>
+                  <span className="detail-prop-value">
+                    {ticket.goal_title ?? ticket.goal_id}
+                  </span>
+                </div>
+
+                {ticket.kind === "non_code" ? (
+                  <div className="detail-prop-row">
+                    <span className="detail-prop-label">Completion</span>
+                    <span className="detail-prop-value">Verification only</span>
+                  </div>
+                ) : null}
+
+                <div className="detail-prop-row">
+                  <span className="detail-prop-label">Reference</span>
+                  {trackerIssueUrl ? (
+                    <a
+                      href={trackerIssueUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="detail-prop-value mono-ref detail-ref-link"
+                      title={`Open ${displayKey} in Linear (${ticket.id})`}
+                    >
+                      <span>{displayKey}</span>
+                      <svg
+                        width="11"
+                        height="11"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M6.25 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V9.75M9.25 2.5h4.25v4.25M13.5 2.5 7.5 8.5"
+                          stroke="currentColor"
+                          strokeWidth="1.45"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </a>
+                  ) : (
+                    <span
+                      className="detail-prop-value mono-ref"
+                      title={ticket.id}
+                    >
+                      {displayKey}
+                    </span>
+                  )}
+                </div>
+
+                <div className="detail-prop-divider" />
+
+                <div className="detail-prop-row">
+                  <span className="detail-prop-label">Created</span>
+                  <span className="detail-prop-value muted">
+                    {formatRelativeTime(ticket.created_at)}
+                  </span>
+                </div>
+
+                <div className="detail-prop-row">
+                  <span className="detail-prop-label">Updated</span>
+                  <span className="detail-prop-value muted">
+                    {formatRelativeTime(ticket.updated_at)}
+                  </span>
+                </div>
+              </aside>
+            </div>
+
+            {/* Sticky Footer Save Bar */}
+            <div className={`detail-footer${isDirty ? " is-dirty" : ""}`}>
+              <div className="detail-footer-status">
+                {saveMessage ? (
+                  <span className="pill pill-done">{saveMessage}</span>
+                ) : isDirty ? (
+                  <span className="detail-dirty-indicator">
+                    <span className="detail-dirty-dot" aria-hidden="true" />
+                    Unsaved changes
+                  </span>
+                ) : (
+                  <span className="dash-muted">
                     Updated {formatRelativeTime(ticket.updated_at)}
                   </span>
-                  <button
-                    type="submit"
-                    className="btn btn-sm btn-primary"
-                    disabled={isSavingActiveTicket}
+                )}
+              </div>
+              <div className="detail-footer-actions">
+                <button
+                  type="submit"
+                  className={`btn detail-save-btn${isDirty ? " is-dirty" : ""}`}
+                  disabled={isSavingActiveTicket}
+                >
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
                   >
+                    <path
+                      d="M3.25 8.5 6.5 11.75 12.75 4.75"
+                      stroke="currentColor"
+                      strokeWidth="1.65"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>
                     {isSavingActiveTicket ? "Saving..." : "Save Changes"}
-                  </button>
-                </div>
-              </form>
-
-              {/* Review Gates */}
-              <section className="detail-section">
-                <h3 className="detail-section-title">
-                  Review Gates ({detail.review_gates.length})
-                </h3>
-                {detail.review_gates.length === 0 ? (
-                  <span className="view-subtitle">
-                    No pull request review gates linked yet.
                   </span>
-                ) : (
-                  detail.review_gates.map((gate) => (
-                    <div
-                      key={`${gate.repository}#${gate.pr_number}`}
-                      className="detail-row-card"
-                    >
-                      <div className="toolbar-row">
-                        <strong>
-                          {gate.repository}#{gate.pr_number}
-                        </strong>
-                        <span
-                          className={
-                            gate.status === "approved"
-                              ? "pill pill-done"
-                              : gate.status === "changes_requested"
-                                ? "pill pill-stopped"
-                                : "pill pill-review"
-                          }
-                        >
-                          {gate.status === "approved"
-                            ? "Approved"
-                            : gate.status === "changes_requested"
-                              ? "Changes Requested"
-                              : "Pending Approvals"}
-                        </span>
-                      </div>
-                      <span className="ticket-id">
-                        Head {gate.head_sha.slice(0, 10)} (gen{" "}
-                        {gate.head_generation}) · Approvals:{" "}
-                        {gate.current_approvals}/{gate.required_approvals}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </section>
-
-              {/* Execution Runs */}
-              <section className="detail-section">
-                <h3 className="detail-section-title">
-                  Execution Runs ({detail.executions.length})
-                </h3>
-                {detail.executions.length === 0 ? (
-                  <span className="view-subtitle">
-                    No execution runs recorded for this ticket.
-                  </span>
-                ) : (
-                  detail.executions.map((run) => (
-                    <div key={run.execution_id} className="detail-row-card">
-                      <div className="toolbar-row">
-                        <span>
-                          <strong>{run.agent_name}</strong> ·{" "}
-                          {formatRuntimeLabel(run.runtime)}
-                        </span>
-                        <span className={outcomePillClass(run.outcome)}>
-                          {run.outcome}
-                        </span>
-                      </div>
-                      <span className="ticket-id">
-                        {run.execution_id} · started{" "}
-                        {formatRelativeTime(run.started_at)}
-                      </span>
-                      {run.hold_reason ? (
-                        <span className="view-subtitle">
-                          Hold: {run.hold_reason}
-                        </span>
-                      ) : null}
-                    </div>
-                  ))
-                )}
-              </section>
-
-              {/* Pending Questions */}
-              <section className="detail-section">
-                <h3 className="detail-section-title">
-                  Clarification Questions ({detail.pending_questions.length})
-                </h3>
-                {detail.pending_questions.length === 0 ? (
-                  <span className="view-subtitle">
-                    No questions linked to this ticket.
-                  </span>
-                ) : (
-                  detail.pending_questions.map((q) => (
-                    <div key={q.id} className="detail-row-card">
-                      <div className="toolbar-row">
-                        <strong>{q.question}</strong>
-                        <span
-                          className={
-                            q.status === "pending"
-                              ? "pill pill-blocked"
-                              : "pill"
-                          }
-                        >
-                          {q.status}
-                        </span>
-                      </div>
-                      {q.answer ? (
-                        <span className="view-subtitle">
-                          Answer: {q.answer}
-                        </span>
-                      ) : null}
-                    </div>
-                  ))
-                )}
-              </section>
-
-              {/* Child Tickets */}
-              <section className="detail-section">
-                <h3 className="detail-section-title">
-                  Child Tickets ({detail.child_tickets.length})
-                </h3>
-                {detail.child_tickets.length === 0 ? (
-                  <span className="view-subtitle">
-                    No child tickets spawned.
-                  </span>
-                ) : (
-                  detail.child_tickets.map((child) => (
-                    <button
-                      key={child.id}
-                      type="button"
-                      className="attention-item"
-                      onClick={() => onSelectTicket(child.id)}
-                    >
-                      <div>
-                        <div className="attention-item-title">{child.title}</div>
-                        <div className="attention-item-summary">{child.id}</div>
-                      </div>
-                      <span className={stagePillClass(child.stage)}>
-                        {formatStageLabel(child.stage)}
-                      </span>
-                    </button>
-                  ))
-                )}
-              </section>
-            </>
-          )}
-        </div>
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
       </aside>
     </>
   );

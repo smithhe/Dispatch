@@ -17,16 +17,18 @@ const NAV_ITEMS: readonly {
     | "/board"
     | "/inbox"
     | "/agents"
-    | "/goals"
+    | "/routines"
     | "/projects"
+    | "/products"
     | "/settings";
 }[] = [
   { id: "dashboard", label: "Dashboard", to: "/dashboard" },
   { id: "board", label: "Board", to: "/board" },
   { id: "inbox", label: "Inbox", to: "/inbox" },
   { id: "agents", label: "Agents & Teams", to: "/agents" },
-  { id: "goals", label: "Goals", to: "/goals" },
-  { id: "projects", label: "Projects", to: "/projects" },
+  { id: "schedules", label: "Routines", to: "/routines" },
+  { id: "goals", label: "Projects", to: "/projects" },
+  { id: "projects", label: "Products", to: "/products" },
   { id: "settings", label: "Settings", to: "/settings" },
 ];
 
@@ -72,43 +74,22 @@ export function ShellLayout() {
       <header className="topbar">
         <Link to="/dashboard" className="brand">
           <span className="brand-mark" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 16 16" fill="none">
-              <rect
-                x="2"
-                y="2"
-                width="5"
-                height="5"
-                rx="1.25"
-                fill="currentColor"
+            <svg width="30" height="30" viewBox="0 0 32 32" fill="none">
+              <path
+                d="M4.2 6.8 L6.8 4.2 H16.0 L20.0 6.2 L17.4 7.7 L15.2 6.8 H7.6 L7.1 7.3 V24.5 L7.6 25.0 H15.4 L22.8 20.8 V15.6 L25.8 11.8 V22.4 L16.2 27.8 H6.8 L4.2 25.2 Z"
+                fill="#8DA4BE"
               />
-              <rect
-                x="9"
-                y="2"
-                width="5"
-                height="5"
-                rx="1.25"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                opacity="0.7"
+              <path
+                d="M28.2 4.6 L14.4 16.2 L13.7 20.3 L16.6 17.7 Z"
+                fill="#3B72D9"
               />
-              <rect
-                x="2"
-                y="9"
-                width="5"
-                height="5"
-                rx="1.25"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                opacity="0.7"
+              <path
+                d="M28.2 4.6 L9.6 14.4 L14.4 16.2 Z"
+                fill="#6EA8FE"
               />
-              <rect
-                x="9"
-                y="9"
-                width="5"
-                height="5"
-                rx="1.25"
-                fill="currentColor"
-                opacity="0.45"
+              <path
+                d="M28.2 4.6 L16.1 17.2 L18.4 21.3 Z"
+                fill="#EEF5FF"
               />
             </svg>
           </span>

@@ -3,7 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatRelativeTime, formatRuntimeLabel } from "../lib/format";
+import {
+  formatAgentInitials,
+  formatOutcomeLabel,
+  formatRelativeTime,
+  formatRuntimeLabel,
+} from "../lib/format";
+import { useWorkspacePreferences } from "../lib/preferences";
 import {
   ALL_RUNTIMES,
   type OwnerAgentDetail,
@@ -24,10 +30,60 @@ function presenceBadgeClass(presence: OwnerAgentDetail["presence"]): string {
   }
 }
 
+function formatPresenceLabel(presence: OwnerAgentDetail["presence"]): string {
+  switch (presence) {
+    case "busy":
+      return "Busy";
+    case "idle":
+      return "Idle";
+    case "offline":
+      return "Offline";
+  }
+}
+
+function formatAvailabilityLabel(status: OwnerAgentStatus): string {
+  switch (status) {
+    case "active":
+      return "Active";
+    case "paused":
+      return "Paused";
+    case "disabled":
+      return "Disabled";
+  }
+}
+
+function formatRoleLabel(role: string): string {
+  const trimmed = role.trim();
+  if (!trimmed) return "Agent";
+  if (trimmed.toLowerCase() === "qa") return "QA";
+  return trimmed
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) =>
+      part.toLowerCase() === "qa"
+        ? "QA"
+        : part.charAt(0).toUpperCase() + part.slice(1),
+    )
+    .join(" ");
+}
+
+function formatElapsedCompact(startedAt?: string | null): string | null {
+  if (!startedAt) return null;
+  const ts = Date.parse(startedAt);
+  if (Number.isNaN(ts)) return null;
+  const mins = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
+  if (mins < 1) return "<1m";
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
 export function AgentsTeamsView() {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const [prefs] = useWorkspacePreferences();
 
   const agentsQuery = useQuery({
     queryKey: ["agents-teams"],
@@ -38,6 +94,8 @@ export function AgentsTeamsView() {
 
   // Inline runtime config editor state
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [editName, setEditName] = useState<string>("");
+  const [editRole, setEditRole] = useState<string>("");
   const [editRuntime, setEditRuntime] = useState<RuntimeKind>("codex");
   const [editHostId, setEditHostId] = useState<string>("");
   const [editAvailability, setEditAvailability] =
@@ -110,10 +168,21 @@ export function AgentsTeamsView() {
     setRosterError(null);
   }
 
+  function resolveInitialRole(rawRole: string): string {
+    const trimmed = rawRole.trim();
+    const matched = prefs.agentRoles.find(
+      (opt) => opt.toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (matched) return matched;
+    return trimmed ? formatRoleLabel(trimmed) : (prefs.agentRoles[0] ?? "Engineer");
+  }
+
   function startEditing(agent: OwnerAgentDetail) {
     editingSessionRef.current += 1;
     editingAgentIdRef.current = agent.id;
     setEditingAgentId(agent.id);
+    setEditName(agent.name);
+    setEditRole(resolveInitialRole(agent.role));
     setEditRuntime(agent.runtime);
     setEditHostId(agent.host_id ?? "");
     setEditAvailability(agent.status);
@@ -133,7 +202,9 @@ export function AgentsTeamsView() {
     mutationFn: (payload: {
       agent: OwnerAgentDetail;
       sessionId: number;
-      runtime_kind: RuntimeKind;
+      name?: string;
+      role?: string;
+      runtime_kind?: RuntimeKind;
       host_id?: string;
       clear_host_id: boolean;
       availability: OwnerAgentStatus;
@@ -143,6 +214,8 @@ export function AgentsTeamsView() {
       clear_profile: boolean;
     }) =>
       api.updateAgentConfig(payload.agent.id, {
+        name: payload.name,
+        role: payload.role,
         runtime_kind: payload.runtime_kind,
         host_id: payload.host_id,
         clear_host_id: payload.clear_host_id,
@@ -370,41 +443,89 @@ export function AgentsTeamsView() {
   }
 
   const data = agentsQuery.data;
-  const agentsById = new Map((data?.agents ?? []).map((a) => [a.id, a]));
+  const agents = data?.agents ?? [];
+  const teams = data?.teams ?? [];
+  const agentsById = new Map(agents.map((a) => [a.id, a]));
+  const busyCount = agents.filter((a) => a.presence === "busy").length;
+  const holdCount = agents.filter(
+    (a) => a.active_execution?.outcome === "unknown_hold",
+  ).length;
 
   return (
-    <>
-      <div className="view-header">
-        <div>
-          <h1 className="view-title">Agents &amp; Teams</h1>
-          <p className="view-subtitle">
-            Organization hierarchy, 3-runtime configuration (Antigravity, Codex,
-            CursorCloud), active execution pulse, and worker token rotation
-          </p>
+    <div className="agents-page">
+      <header className="agents-header">
+        <div className="agents-header-copy">
+          <span className="dash-eyebrow">Workspace</span>
+          <div className="agents-title-row">
+            <h1 className="dash-hero-title">Agents &amp; Teams</h1>
+            {data ? (
+              <span className="agents-count-meta">
+                {agents.length} {agents.length === 1 ? "agent" : "agents"} ·{" "}
+                {teams.length} {teams.length === 1 ? "team" : "teams"}
+                {busyCount > 0 ? ` · ${busyCount} busy` : ""}
+              </span>
+            ) : null}
+            {holdCount > 0 ? (
+              <span className="inbox-hold-flag">
+                {holdCount} {holdCount === 1 ? "hold" : "holds"}
+              </span>
+            ) : null}
+          </div>
         </div>
-        <div className="pill-group">
+
+        <div className="agents-header-actions">
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="dash-action-btn dash-action-primary"
             onClick={() => {
               rosterSessionRef.current += 1;
               setRosterError(null);
-              setRosterTargetTeamId(data?.teams[0]?.id ?? "");
-              setRosterTargetAgentId(data?.agents[0]?.id ?? "");
+              setRosterTargetTeamId(teams[0]?.id ?? "");
+              setRosterTargetAgentId(agents[0]?.id ?? "");
               setRosterModalOpen(true);
             }}
           >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8 3.25v9.5M3.25 8h9.5"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
             Request Roster Change
           </button>
           <button
             type="button"
-            className="btn btn-sm"
+            className={`dash-action-icon${agentsQuery.isFetching ? " is-spinning" : ""}`}
+            aria-label="Refresh"
+            title="Refresh agent roster"
             onClick={() => void agentsQuery.refetch()}
           >
-            Refresh
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"
+                stroke="currentColor"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
-      </div>
+      </header>
 
       {agentsQuery.isError && data ? (
         <div className="offline-banner" role="status">
@@ -424,23 +545,25 @@ export function AgentsTeamsView() {
 
       {rosterBanner ? (
         <div className="success-banner" role="status">
-          <span>
+          <span title={`Card ID: ${rosterBanner.cardId}`}>
             Roster request queued in Decision Inbox:{" "}
-            <strong>{rosterBanner.title}</strong> ({rosterBanner.cardId})
+            <strong>{rosterBanner.title}</strong>
           </span>
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => void navigate({ to: "/inbox" })}
           >
-            Open Inbox
+            Open Inbox →
           </button>
         </div>
       ) : null}
 
       {agentsQuery.isLoading && !data ? (
-        <section className="placeholder-card">
-          <p>Loading organization teams and persistent agent roster...</p>
+        <section className="inbox-empty-card">
+          <p className="inbox-empty-sub">
+            Loading organization teams and persistent agent roster...
+          </p>
         </section>
       ) : agentsQuery.isError && !data ? (
         <div className="offline-banner" role="status">
@@ -458,32 +581,51 @@ export function AgentsTeamsView() {
             Retry
           </button>
         </div>
-      ) : data && data.teams.length === 0 && data.agents.length === 0 ? (
-        <section className="placeholder-card">
-          <h2 className="dash-card-title">No Teams or Agents Configured</h2>
-          <p>
+      ) : data && teams.length === 0 && agents.length === 0 ? (
+        <section className="inbox-empty-card">
+          <h2 className="inbox-empty-title">No Teams or Agents Configured</h2>
+          <p className="inbox-empty-sub">
             Submit a roster change request to propose onboarding your first
             agent.
           </p>
         </section>
       ) : data ? (
-        <div className="stack-lg">
-          {data.teams.map((team) => {
-            const teamAgents = data.agents.filter((a) => a.team_id === team.id);
+        <div className="agents-teams-stack">
+          {teams.map((team) => {
+            const teamAgents = agents.filter((a) => a.team_id === team.id);
+            const teamBusy = teamAgents.filter(
+              (a) => a.presence === "busy",
+            ).length;
+            const teamIdle = teamAgents.filter(
+              (a) => a.presence === "idle",
+            ).length;
             return (
               <section
                 key={team.id}
-                className="dash-card"
+                className="agents-team-section"
                 aria-label={`Team ${team.name}`}
               >
-                <div className="dash-card-head">
-                  <div>
-                    <h2 className="dash-card-title">
-                      {team.name}{" "}
-                      <span className="ticket-id">({team.key})</span>
-                    </h2>
+                <div className="agents-team-head">
+                  <div className="agents-team-title-group">
+                    <h2 className="agents-team-title">{team.name}</h2>
+                    <span className="agents-team-key">{team.key}</span>
                   </div>
-                  <span className="pill">{teamAgents.length} agents</span>
+                  <div className="agents-team-stats">
+                    {teamBusy > 0 ? (
+                      <span className="agents-team-stat is-busy">
+                        {teamBusy} busy
+                      </span>
+                    ) : null}
+                    {teamIdle > 0 ? (
+                      <span className="agents-team-stat is-idle">
+                        {teamIdle} idle
+                      </span>
+                    ) : null}
+                    <span className="agents-team-total">
+                      {teamAgents.length}{" "}
+                      {teamAgents.length === 1 ? "agent" : "agents"}
+                    </span>
+                  </div>
                 </div>
 
                 {teamAgents.length === 0 ? (
@@ -498,74 +640,71 @@ export function AgentsTeamsView() {
                         : undefined;
                       const activeTokens = agent.tokens.filter((t) => t.active);
                       const isEditing = editingAgentId === agent.id;
+                      const isHold =
+                        agent.active_execution?.outcome === "unknown_hold";
+                      const elapsed = formatElapsedCompact(
+                        agent.active_execution?.started_at,
+                      );
 
                       return (
                         <article
                           key={agent.id}
-                          className="roster-card"
+                          className={`roster-card${
+                            isHold
+                              ? " roster-card-hold"
+                              : agent.presence === "busy"
+                                ? " roster-card-busy"
+                                : ""
+                          }`}
                           aria-label={`Agent ${agent.name}`}
                         >
-                          <div className="goal-card-head">
-                            <div>
-                              <div className="goal-title">{agent.name}</div>
-                              <div className="goal-meta">
-                                {agent.role} · <span className="ticket-id">{agent.id}</span>
+                          <div className="roster-card-head">
+                            <div className="roster-identity">
+                              <span
+                                className="roster-avatar"
+                                aria-hidden="true"
+                              >
+                                {formatAgentInitials(agent.name)}
+                                <span
+                                  className={`roster-presence-dot is-${
+                                    isHold ? "hold" : agent.presence
+                                  }`}
+                                />
+                              </span>
+                              <div className="roster-identity-copy">
+                                <div
+                                  className="roster-name"
+                                  title={`Agent ID: ${agent.id}`}
+                                >
+                                  {agent.name}
+                                </div>
+                                <div className="roster-role">
+                                  {formatRoleLabel(agent.role)}
+                                </div>
                               </div>
                             </div>
-                            <div className="pill-group">
-                              <span className="pill pill-review">
+                            <div className="roster-badges">
+                              <span className="roster-runtime-tag">
                                 {formatRuntimeLabel(agent.runtime)}
                               </span>
-                              <span className={presenceBadgeClass(agent.presence)}>
-                                {agent.presence}
+                              <span
+                                className={
+                                  isHold
+                                    ? "pill pill-stopped"
+                                    : presenceBadgeClass(agent.presence)
+                                }
+                              >
+                                {isHold
+                                  ? "Hold"
+                                  : formatPresenceLabel(agent.presence)}
                               </span>
                             </div>
-                          </div>
-
-                          <div className="roster-meta-list">
-                            <div>
-                              <strong>Availability:</strong> {agent.status}
-                            </div>
-                            <div>
-                              <strong>Reports to:</strong>{" "}
-                              {manager ? `${manager.name} (${manager.id})` : "Top-level"}
-                            </div>
-                            {agent.direct_report_ids.length > 0 ? (
-                              <div>
-                                <strong>Direct reports:</strong>{" "}
-                                {agent.direct_report_ids
-                                  .map(
-                                    (id) => agentsById.get(id)?.name ?? id,
-                                  )
-                                  .join(", ")}
-                              </div>
-                            ) : null}
-                            <div>
-                              <strong>Host:</strong>{" "}
-                              {agent.host_id ?? "unassigned"}
-                            </div>
-                            <div>
-                              <strong>Model / Profile:</strong>{" "}
-                              {agent.model ?? "default"} /{" "}
-                              {agent.profile ?? "standard"}
-                            </div>
-                            <div>
-                              <strong>Worker tokens:</strong>{" "}
-                              {activeTokens.length} active (
-                              {agent.tokens.length} total)
-                            </div>
-                            {agent.last_heartbeat_at ? (
-                              <div>
-                                <strong>Last heartbeat:</strong>{" "}
-                                {formatRelativeTime(agent.last_heartbeat_at)}
-                              </div>
-                            ) : null}
                           </div>
 
                           {agent.active_execution ? (
                             <button
                               type="button"
-                              className="attention-item"
+                              className={`roster-exec-card${isHold ? " is-hold" : ""}`}
                               onClick={() =>
                                 void navigate({
                                   to: "/board",
@@ -575,21 +714,175 @@ export function AgentsTeamsView() {
                                 })
                               }
                             >
-                              <div>
-                                <div className="attention-item-title">
-                                  Active: {agent.active_execution.ticket_title}
-                                </div>
-                                <div className="attention-item-summary">
-                                  {agent.active_execution.execution_id} ·{" "}
-                                  {agent.active_execution.outcome}
-                                </div>
+                              <div className="roster-exec-top">
+                                <span
+                                  className={`roster-exec-status${isHold ? " is-hold" : ""}`}
+                                >
+                                  <span
+                                    className="roster-exec-dot"
+                                    aria-hidden="true"
+                                  />
+                                  {formatOutcomeLabel(
+                                    agent.active_execution.outcome,
+                                  )}
+                                </span>
+                                <span className="roster-exec-right">
+                                  {elapsed ? (
+                                    <span className="roster-exec-elapsed">
+                                      {elapsed}
+                                    </span>
+                                  ) : null}
+                                  <span
+                                    className="roster-exec-arrow"
+                                    aria-hidden="true"
+                                  >
+                                    ↗
+                                  </span>
+                                </span>
                               </div>
-                              <span className="pill pill-running">Live</span>
+                              <div className="roster-exec-title">
+                                {agent.active_execution.ticket_title}
+                              </div>
+                              {agent.active_execution.hold_reason ? (
+                                <div className="roster-exec-hold-reason">
+                                  {agent.active_execution.hold_reason}
+                                </div>
+                              ) : null}
                             </button>
                           ) : null}
 
+                          <dl className="roster-props">
+                            <div className="roster-prop-row">
+                              <dt>Availability</dt>
+                              <dd
+                                className={`roster-prop-status is-${agent.status}`}
+                              >
+                                <span
+                                  className="roster-prop-dot"
+                                  aria-hidden="true"
+                                />
+                                {formatAvailabilityLabel(agent.status)}
+                              </dd>
+                            </div>
+                            <div className="roster-prop-row">
+                              <dt>Model</dt>
+                              <dd className={!agent.model ? "is-muted" : ""}>
+                                {agent.model ?? "Default"}
+                                {agent.profile ? ` · ${agent.profile}` : ""}
+                              </dd>
+                            </div>
+                            <div className="roster-prop-row">
+                              <dt>Host</dt>
+                              <dd
+                                className={
+                                  agent.host_id
+                                    ? "roster-spec-mono"
+                                    : "is-muted"
+                                }
+                              >
+                                {agent.host_id ?? "Unassigned"}
+                              </dd>
+                            </div>
+                            <div className="roster-prop-row">
+                              <dt>Worker tokens</dt>
+                              <dd
+                                className={
+                                  activeTokens.length === 0 ? "is-muted" : ""
+                                }
+                              >
+                                {activeTokens.length} active
+                                {agent.tokens.length > activeTokens.length
+                                  ? ` · ${agent.tokens.length} total`
+                                  : ""}
+                              </dd>
+                            </div>
+                            {agent.last_heartbeat_at ? (
+                              <div className="roster-prop-row">
+                                <dt>Heartbeat</dt>
+                                <dd className="roster-prop-time">
+                                  {formatRelativeTime(agent.last_heartbeat_at)}
+                                </dd>
+                              </div>
+                            ) : null}
+                            {manager ? (
+                              <div className="roster-prop-row">
+                                <dt>Reports to</dt>
+                                <dd>{manager.name}</dd>
+                              </div>
+                            ) : null}
+                            {agent.direct_report_ids.length > 0 ? (
+                              <div className="roster-prop-row">
+                                <dt>Direct reports</dt>
+                                <dd>
+                                  {agent.direct_report_ids
+                                    .map(
+                                      (id) => agentsById.get(id)?.name ?? id,
+                                    )
+                                    .join(", ")}
+                                </dd>
+                              </div>
+                            ) : null}
+                          </dl>
+
                           {isEditing ? (
                             <div className="inline-editor">
+                              <div className="form-row-2">
+                                <div className="form-field">
+                                  <label htmlFor={`name-${agent.id}`}>
+                                    Name
+                                  </label>
+                                  <input
+                                    id={`name-${agent.id}`}
+                                    className="field-input inbox-field-control"
+                                    value={editName}
+                                    onChange={(e) =>
+                                      setEditName(e.target.value)
+                                    }
+                                    placeholder="Agent display name"
+                                  />
+                                </div>
+                                <div className="form-field">
+                                  <div className="roster-label-row">
+                                    <label htmlFor={`role-${agent.id}`}>
+                                      Role
+                                    </label>
+                                    <button
+                                      type="button"
+                                      className="roster-inline-link"
+                                      onClick={() =>
+                                        void navigate({ to: "/settings" })
+                                      }
+                                    >
+                                      Edit list
+                                    </button>
+                                  </div>
+                                  <select
+                                    id={`role-${agent.id}`}
+                                    className="field-select inbox-field-control"
+                                    value={editRole}
+                                    onChange={(e) =>
+                                      setEditRole(e.target.value)
+                                    }
+                                  >
+                                    {(prefs.agentRoles.some(
+                                      (r) =>
+                                        r.toLowerCase() ===
+                                        editRole.toLowerCase(),
+                                    )
+                                      ? prefs.agentRoles
+                                      : [editRole, ...prefs.agentRoles]
+                                    ).map((roleOption) => (
+                                      <option
+                                        key={roleOption}
+                                        value={roleOption}
+                                      >
+                                        {roleOption}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+
                               <div className="form-row-2">
                                 <div className="form-field">
                                   <label htmlFor={`rt-${agent.id}`}>
@@ -597,8 +890,9 @@ export function AgentsTeamsView() {
                                   </label>
                                   <select
                                     id={`rt-${agent.id}`}
-                                    className="field-select"
+                                    className="field-select inbox-field-control"
                                     value={editRuntime}
+                                    disabled={Boolean(agent.active_execution)}
                                     onChange={(e) =>
                                       setEditRuntime(
                                         e.target.value as RuntimeKind,
@@ -618,7 +912,7 @@ export function AgentsTeamsView() {
                                   </label>
                                   <select
                                     id={`avail-${agent.id}`}
-                                    className="field-select"
+                                    className="field-select inbox-field-control"
                                     value={editAvailability}
                                     onChange={(e) =>
                                       setEditAvailability(
@@ -639,14 +933,24 @@ export function AgentsTeamsView() {
                                 </label>
                                 <input
                                   id={`host-${agent.id}`}
-                                  className="field-input"
+                                  className="field-input inbox-field-control"
                                   value={editHostId}
+                                  disabled={Boolean(agent.active_execution)}
                                   onChange={(e) =>
                                     setEditHostId(e.target.value)
                                   }
                                   placeholder="worker-host-01"
                                 />
                               </div>
+
+                              {agent.active_execution ? (
+                                <p className="roster-lock-hint">
+                                  Runtime and Host ID are locked while an
+                                  execution is active or on hold. Name,
+                                  availability, model, and profile can still be
+                                  updated.
+                                </p>
+                              ) : null}
 
                               <div className="form-row-2">
                                 <div className="form-field">
@@ -655,7 +959,7 @@ export function AgentsTeamsView() {
                                   </label>
                                   <input
                                     id={`model-${agent.id}`}
-                                    className="field-input"
+                                    className="field-input inbox-field-control"
                                     value={editModel}
                                     onChange={(e) =>
                                       setEditModel(e.target.value)
@@ -669,7 +973,7 @@ export function AgentsTeamsView() {
                                   </label>
                                   <input
                                     id={`profile-${agent.id}`}
-                                    className="field-input"
+                                    className="field-input inbox-field-control"
                                     value={editProfile}
                                     onChange={(e) =>
                                       setEditProfile(e.target.value)
@@ -685,24 +989,47 @@ export function AgentsTeamsView() {
                                 </div>
                               ) : null}
 
-                              <div className="pill-group">
+                              <div className="roster-editor-actions">
                                 <button
                                   type="button"
-                                  className="btn btn-primary btn-sm"
+                                  className="inbox-btn inbox-btn-primary roster-btn-sm"
                                   disabled={updateAgentMutation.isPending}
                                   onClick={() => {
+                                    const trimmedName = editName.trim();
+                                    if (!trimmedName) {
+                                      setEditError("Agent name cannot be empty.");
+                                      return;
+                                    }
+                                    const trimmedRole = editRole.trim();
+                                    setEditError(null);
+                                    const hasActiveExec = Boolean(
+                                      agent.active_execution,
+                                    );
                                     const trimmedHost = editHostId.trim();
                                     const trimmedModel = editModel.trim();
                                     const trimmedProfile = editProfile.trim();
                                     updateAgentMutation.mutate({
                                       agent,
                                       sessionId: editingSessionRef.current,
-                                      runtime_kind: editRuntime,
+                                      name:
+                                        trimmedName !== agent.name
+                                          ? trimmedName
+                                          : undefined,
+                                      role:
+                                        trimmedRole &&
+                                        trimmedRole.toLowerCase() !==
+                                          agent.role.trim().toLowerCase()
+                                          ? trimmedRole
+                                          : undefined,
+                                      runtime_kind: hasActiveExec
+                                        ? undefined
+                                        : editRuntime,
                                       host_id:
-                                        trimmedHost.length > 0
+                                        !hasActiveExec && trimmedHost.length > 0
                                           ? trimmedHost
                                           : undefined,
                                       clear_host_id:
+                                        !hasActiveExec &&
                                         trimmedHost.length === 0 &&
                                         Boolean(agent.host_id),
                                       availability: editAvailability,
@@ -727,7 +1054,7 @@ export function AgentsTeamsView() {
                                 </button>
                                 <button
                                   type="button"
-                                  className="btn btn-sm"
+                                  className="inbox-btn roster-btn-sm"
                                   onClick={cancelEditing}
                                 >
                                   Cancel
@@ -735,17 +1062,17 @@ export function AgentsTeamsView() {
                               </div>
                             </div>
                           ) : (
-                            <div className="pill-group">
+                            <div className="roster-card-footer">
                               <button
                                 type="button"
-                                className="btn btn-sm"
+                                className="roster-action-btn"
                                 onClick={() => startEditing(agent)}
                               >
                                 Edit Runtime Config
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-warning"
+                                className="roster-action-btn roster-action-token"
                                 onClick={() => openRotateModal(agent)}
                               >
                                 Rotate Worker Token
@@ -819,14 +1146,14 @@ export function AgentsTeamsView() {
                 <div className="modal-footer">
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="inbox-btn inbox-btn-primary"
                     onClick={() => void handleCopyToken()}
                   >
                     {copied ? "Copied!" : "Copy Token"}
                   </button>
                   <button
                     type="button"
-                    className="btn"
+                    className="inbox-btn"
                     onClick={closeRotateModal}
                   >
                     Done
@@ -838,8 +1165,8 @@ export function AgentsTeamsView() {
                 <div className="modal-body">
                   <p className="view-subtitle">
                     Rotating revokes all currently active worker tokens for{" "}
-                    <strong>{rotateTarget.id}</strong> and issues a single fresh
-                    short-lived bearer token.
+                    <strong>{rotateTarget.name}</strong> and issues a single
+                    fresh short-lived bearer token.
                   </p>
                   <div className="form-field">
                     <label htmlFor="rotate-token-label">
@@ -847,7 +1174,7 @@ export function AgentsTeamsView() {
                     </label>
                     <input
                       id="rotate-token-label"
-                      className="field-input"
+                      className="field-input inbox-field-control"
                       value={rotateLabel}
                       onChange={(e) => setRotateLabel(e.target.value)}
                       placeholder="e.g. primary-runner"
@@ -857,7 +1184,7 @@ export function AgentsTeamsView() {
                     <label htmlFor="rotate-token-ttl">TTL (hours)</label>
                     <input
                       id="rotate-token-ttl"
-                      className="field-input"
+                      className="field-input inbox-field-control"
                       type="number"
                       min={1}
                       max={720}
@@ -874,14 +1201,14 @@ export function AgentsTeamsView() {
                 <div className="modal-footer">
                   <button
                     type="button"
-                    className="btn"
+                    className="inbox-btn"
                     onClick={closeRotateModal}
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="btn btn-warning"
+                    className="inbox-btn inbox-btn-warning"
                     disabled={rotateTokenMutation.isPending}
                   >
                     Confirm Rotate
@@ -926,7 +1253,7 @@ export function AgentsTeamsView() {
                   <label htmlFor="roster-action">Action</label>
                   <select
                     id="roster-action"
-                    className="field-select"
+                    className="field-select inbox-field-control"
                     value={rosterAction}
                     onChange={(e) =>
                       setRosterAction(e.target.value as RosterChangeAction)
@@ -944,13 +1271,13 @@ export function AgentsTeamsView() {
                     <label htmlFor="roster-agent">Target agent</label>
                     <select
                       id="roster-agent"
-                      className="field-select"
+                      className="field-select inbox-field-control"
                       value={rosterTargetAgentId}
                       onChange={(e) => setRosterTargetAgentId(e.target.value)}
                     >
-                      {(data?.agents ?? []).map((a) => (
+                      {agents.map((a) => (
                         <option key={a.id} value={a.id}>
-                          {a.name} ({a.id})
+                          {a.name} ({formatRoleLabel(a.role)})
                         </option>
                       ))}
                     </select>
@@ -960,7 +1287,7 @@ export function AgentsTeamsView() {
                     <label htmlFor="roster-runtime">Runtime</label>
                     <select
                       id="roster-runtime"
-                      className="field-select"
+                      className="field-select inbox-field-control"
                       value={rosterRuntime}
                       onChange={(e) =>
                         setRosterRuntime(e.target.value as RuntimeKind)
@@ -982,7 +1309,7 @@ export function AgentsTeamsView() {
                     <label htmlFor="roster-name">Proposed name</label>
                     <input
                       id="roster-name"
-                      className="field-input"
+                      className="field-input inbox-field-control"
                       value={rosterProposedName}
                       onChange={(e) => setRosterProposedName(e.target.value)}
                       placeholder="e.g. QA Automation Runner"
@@ -992,7 +1319,7 @@ export function AgentsTeamsView() {
                     <label htmlFor="roster-role">Proposed role</label>
                     <input
                       id="roster-role"
-                      className="field-input"
+                      className="field-input inbox-field-control"
                       value={rosterProposedRole}
                       onChange={(e) => setRosterProposedRole(e.target.value)}
                       placeholder="e.g. qa-engineer"
@@ -1004,7 +1331,7 @@ export function AgentsTeamsView() {
                   <label htmlFor="roster-role">New role</label>
                   <input
                     id="roster-role"
-                    className="field-input"
+                    className="field-input inbox-field-control"
                     value={rosterProposedRole}
                     onChange={(e) => setRosterProposedRole(e.target.value)}
                     placeholder="e.g. staff-reviewer"
@@ -1013,16 +1340,16 @@ export function AgentsTeamsView() {
               ) : null}
 
               {(rosterAction === "hire" || rosterAction === "reassign") &&
-              (data?.teams.length ?? 0) > 0 ? (
+              teams.length > 0 ? (
                 <div className="form-field">
                   <label htmlFor="roster-team">Target team</label>
                   <select
                     id="roster-team"
-                    className="field-select"
+                    className="field-select inbox-field-control"
                     value={rosterTargetTeamId}
                     onChange={(e) => setRosterTargetTeamId(e.target.value)}
                   >
-                    {(data?.teams ?? []).map((t) => (
+                    {teams.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.name} ({t.key})
                       </option>
@@ -1035,7 +1362,7 @@ export function AgentsTeamsView() {
                 <label htmlFor="roster-justification">Justification</label>
                 <textarea
                   id="roster-justification"
-                  className="field-textarea"
+                  className="field-textarea inbox-note-input"
                   rows={3}
                   value={rosterJustification}
                   onChange={(e) => setRosterJustification(e.target.value)}
@@ -1052,14 +1379,14 @@ export function AgentsTeamsView() {
             <div className="modal-footer">
               <button
                 type="button"
-                className="btn"
+                className="inbox-btn"
                 onClick={closeRosterModal}
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="btn btn-primary"
+                className="inbox-btn inbox-btn-primary"
                 disabled={rosterMutation.isPending}
               >
                 Submit to Inbox
@@ -1068,6 +1395,6 @@ export function AgentsTeamsView() {
           </form>
         </div>
       ) : null}
-    </>
+    </div>
   );
 }

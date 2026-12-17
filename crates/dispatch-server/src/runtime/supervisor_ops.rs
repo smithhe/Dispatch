@@ -535,6 +535,36 @@ impl ExecutionSupervisor {
             .await
     }
 
+    /// Clears a durable `Stop Ticket` control so future dispatches on `ticket_id` may proceed.
+    /// Does not release active or held execution ownership locks.
+    pub async fn resume_ticket(
+        &self,
+        org_id: &OrgId,
+        ticket_id: &TicketId,
+    ) -> Result<bool, SupervisorError> {
+        let cleared_store = self.store.clear_ticket_stop(org_id, ticket_id).await?;
+        let cleared_lock = {
+            let mut state = self.state.lock().await;
+            state.locks.resume_ticket(ticket_id)
+        };
+        Ok(cleared_store || cleared_lock)
+    }
+
+    /// Clears a durable `Stop Goal` control so future dispatches under `goal_id` may proceed.
+    /// Does not release active or held execution ownership locks.
+    pub async fn resume_goal(
+        &self,
+        org_id: &OrgId,
+        goal_id: &GoalId,
+    ) -> Result<bool, SupervisorError> {
+        let cleared_store = self.store.clear_goal_stop(org_id, goal_id).await?;
+        let cleared_lock = {
+            let mut state = self.state.lock().await;
+            state.locks.resume_goal(goal_id)
+        };
+        Ok(cleared_store || cleared_lock)
+    }
+
     /// Re-probes all executions currently in [`ExecutionOutcome::UnknownHold`] or stranded in
     /// [`ExecutionOutcome::Cancelling`] and reconciles them to a confirmed terminal outcome
     /// (releasing ownership locks and adapter-local host/agent occupancy slots) ONLY once the
