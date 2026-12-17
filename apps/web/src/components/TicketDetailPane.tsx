@@ -69,6 +69,9 @@ export function TicketDetailPane({
   const [questionErrorById, setQuestionErrorById] = useState<
     Record<string, string | null>
   >({});
+  const [pendingQuestionCounts, setPendingQuestionCounts] = useState<
+    Record<string, number>
+  >({});
   const [titleDraft, setTitleDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const [agentDraft, setAgentDraft] = useState("");
@@ -292,6 +295,7 @@ export function TicketDetailPane({
 
   const resolveQuestionMutation = useMutation({
     mutationFn: (vars: {
+      ticketId: string;
       questionId: string;
       cardId: string;
       selectedOption?: string;
@@ -304,6 +308,10 @@ export function TicketDetailPane({
       }),
     onMutate: (vars) => {
       setQuestionErrorById((prev) => ({ ...prev, [vars.questionId]: null }));
+      setPendingQuestionCounts((prev) => ({
+        ...prev,
+        [vars.questionId]: (prev[vars.questionId] ?? 0) + 1,
+      }));
     },
     onSuccess: (_res, vars) => {
       setSelectedOptionsByQuestion((prev) => {
@@ -317,11 +325,9 @@ export function TicketDetailPane({
         return next;
       });
       setQuestionErrorById((prev) => ({ ...prev, [vars.questionId]: null }));
-      if (activeTicketIdRef.current) {
-        void queryClient.invalidateQueries({
-          queryKey: ["ticket-detail", activeTicketIdRef.current],
-        });
-      }
+      void queryClient.invalidateQueries({
+        queryKey: ["ticket-detail", vars.ticketId],
+      });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
@@ -334,6 +340,17 @@ export function TicketDetailPane({
             ? err.message
             : "Failed to submit answer for this question.",
       }));
+    },
+    onSettled: (_data, _err, vars) => {
+      setPendingQuestionCounts((prev) => {
+        const nextCount = (prev[vars.questionId] ?? 1) - 1;
+        if (nextCount <= 0) {
+          const next = { ...prev };
+          delete next[vars.questionId];
+          return next;
+        }
+        return { ...prev, [vars.questionId]: nextCount };
+      });
     },
   });
 
@@ -455,19 +472,50 @@ export function TicketDetailPane({
           </div>
 
           <div className="detail-head-actions">
-            {ticket ? (
-              detail?.stop_controls.some(
-                (stop) => stop.scope === "ticket" && stop.target_id === ticket.id,
-              ) && onResumeTicket ? (
-                <button
-                  type="button"
-                  className="proj-resume-btn"
-                  disabled={resumePending}
-                  onClick={() => onResumeTicket(ticket)}
-                >
-                  {resumePending ? "Resuming..." : "Resume Ticket"}
-                </button>
-              ) : (
+            {ticket ? (() => {
+              const directTicketStop =
+                detail?.stop_controls.find(
+                  (stop) =>
+                    stop.scope === "ticket" && stop.target_id === ticket.id,
+                ) ?? null;
+              const inheritedStop = !directTicketStop
+                ? (detail?.stop_controls.find(
+                    (stop) =>
+                      stop.scope !== "ticket" || stop.target_id !== ticket.id,
+                  ) ?? null)
+                : null;
+              if (directTicketStop && onResumeTicket) {
+                return (
+                  <button
+                    type="button"
+                    className="proj-resume-btn"
+                    disabled={resumePending}
+                    onClick={() => onResumeTicket(ticket)}
+                  >
+                    {resumePending ? "Resuming..." : "Resume Ticket"}
+                  </button>
+                );
+              }
+              if (ticket.stopped || inheritedStop) {
+                const label =
+                  inheritedStop?.scope === "goal"
+                    ? "Halted by project"
+                    : inheritedStop?.scope === "ticket"
+                      ? "Halted by parent ticket"
+                      : "Ticket halted";
+                return (
+                  <span
+                    className="pill pill-stopped"
+                    title={
+                      inheritedStop?.reason ??
+                      "Resume the owning project or parent ticket to clear this halt."
+                    }
+                  >
+                    {label}
+                  </span>
+                );
+              }
+              return (
                 <button
                   type="button"
                   className="btn btn-sm btn-danger"
@@ -475,8 +523,8 @@ export function TicketDetailPane({
                 >
                   Halt Ticket
                 </button>
-              )
-            ) : null}
+              );
+            })() : null}
             <button
               type="button"
               className="btn btn-sm btn-ghost detail-icon-btn"
@@ -889,9 +937,7 @@ export function TicketDetailPane({
                                 answerNotesByQuestion[q.id] ?? "";
                               const qError = questionErrorById[q.id] ?? null;
                               const isSubmittingThis =
-                                resolveQuestionMutation.isPending &&
-                                resolveQuestionMutation.variables
-                                  ?.questionId === q.id;
+                                (pendingQuestionCounts[q.id] ?? 0) > 0;
                               const canSubmitAnswer = isCustomSelected
                                 ? noteText.trim().length > 0
                                 : Boolean(chosenOption);
@@ -1027,6 +1073,7 @@ export function TicketDetailPane({
                                                 ) {
                                                   resolveQuestionMutation.mutate(
                                                     {
+                                                      ticketId: ticket.id,
                                                       questionId: q.id,
                                                       cardId:
                                                         q.decision_card_id,
@@ -1053,6 +1100,7 @@ export function TicketDetailPane({
                                             onClick={() => {
                                               if (!q.decision_card_id) return;
                                               resolveQuestionMutation.mutate({
+                                                ticketId: ticket.id,
                                                 questionId: q.id,
                                                 cardId: q.decision_card_id,
                                                 selectedOption: isCustomSelected

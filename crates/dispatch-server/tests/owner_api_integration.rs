@@ -3395,6 +3395,34 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         })
         .await;
 
+    let archived_blocked = TicketId::new("tkt_archived_blocked").unwrap();
+    let blocked_wf = TicketWorkflow::new_blocked_with_kind(
+        dispatch_core::BlockerState {
+            reason: "Stale blocker on cancelled goal".into(),
+            owner: "owner".into(),
+            next_action: "Ignore after cancellation".into(),
+            prior_stage: TicketStage::Ready,
+        },
+        TicketKind::Code,
+    )
+    .unwrap();
+    h.backend
+        .seed_ticket(TicketRecord {
+            id: archived_blocked.clone(),
+            org_id: h.org_a.clone(),
+            project_id: h.project_a.clone(),
+            goal_id: cancelled_goal.clone(),
+            parent_ticket_id: None,
+            linear_issue_id: None,
+            assigned_agent_id: None,
+            title: "Blocked ticket in cancelled goal".into(),
+            description: String::new(),
+            workflow: blocked_wf,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
     // 1. Default GET /api/v1/tickets excludes tickets from completed and cancelled goals.
     let (status, default_list) = send_json(
         &h.app,
@@ -3413,8 +3441,10 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         .collect();
     assert!(!default_ids.contains(&archived_done.as_str()));
     assert!(!default_ids.contains(&archived_backlog.as_str()));
+    assert!(!default_ids.contains(&archived_blocked.as_str()));
 
-    // 2. Dashboard stage_counts also excludes tickets from completed and cancelled goals.
+    // 2. Dashboard stage_counts, project ticket_counts, and blocked attention items all exclude
+    //    tickets from completed and cancelled goals.
     let (status, dashboard) = send_json(
         &h.app,
         Method::GET,
@@ -3433,6 +3463,23 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         .as_u64()
         .unwrap();
     assert_eq!(done_count, 0);
+    assert_eq!(dashboard["attention"]["blocked_tickets"], 1);
+    let attention_ids: Vec<&str> = dashboard["attention"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["ticket_id"].as_str())
+        .collect();
+    assert!(!attention_ids.contains(&archived_blocked.as_str()));
+    let proj_ticket_count = dashboard["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project_id"] == h.project_a.as_str())
+        .unwrap()["ticket_count"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(proj_ticket_count, default_ids.len() as u64);
 
     // 3. Explicit include_completed=true returns archived goal tickets.
     let (status, all_list) = send_json(

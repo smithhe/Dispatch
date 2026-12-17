@@ -56,20 +56,27 @@ export function applyWorkspaceTheme(theme: WorkspaceTheme): void {
   }
 }
 
+let inMemoryFallback: WorkspacePreferences | null = null;
+
+function clonePreferences(prefs: WorkspacePreferences): WorkspacePreferences {
+  return {
+    theme: prefs.theme,
+    showBacklogByDefault: prefs.showBacklogByDefault,
+    agentRoles: [...prefs.agentRoles],
+  };
+}
+
 export function readWorkspacePreferences(): WorkspacePreferences {
+  if (inMemoryFallback !== null) {
+    return clonePreferences(inMemoryFallback);
+  }
   if (typeof window === "undefined") {
-    return {
-      ...DEFAULT_WORKSPACE_PREFERENCES,
-      agentRoles: [...DEFAULT_AGENT_ROLES],
-    };
+    return clonePreferences(DEFAULT_WORKSPACE_PREFERENCES);
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) {
-      return {
-        ...DEFAULT_WORKSPACE_PREFERENCES,
-        agentRoles: [...DEFAULT_AGENT_ROLES],
-      };
+      return clonePreferences(DEFAULT_WORKSPACE_PREFERENCES);
     }
     const parsed = JSON.parse(raw) as Partial<WorkspacePreferences> | null;
     return {
@@ -78,10 +85,7 @@ export function readWorkspacePreferences(): WorkspacePreferences {
       agentRoles: normalizeAgentRoles(parsed?.agentRoles),
     };
   } catch {
-    return {
-      ...DEFAULT_WORKSPACE_PREFERENCES,
-      agentRoles: [...DEFAULT_AGENT_ROLES],
-    };
+    return clonePreferences(DEFAULT_WORKSPACE_PREFERENCES);
   }
 }
 
@@ -102,10 +106,18 @@ export function writeWorkspacePreferences(
   if (typeof window !== "undefined") {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      inMemoryFallback = null;
     } catch {
-      // Ignore storage quota or private-mode errors
+      // Storage unavailable (private mode or quota exceeded) — retain in-memory fallback
+      inMemoryFallback = clonePreferences(next);
     }
-    window.dispatchEvent(new CustomEvent(PREFS_EVENT, { detail: next }));
+    window.dispatchEvent(
+      new CustomEvent<WorkspacePreferences>(PREFS_EVENT, {
+        detail: clonePreferences(next),
+      }),
+    );
+  } else {
+    inMemoryFallback = clonePreferences(next);
   }
   return next;
 }
@@ -123,16 +135,29 @@ export function useWorkspacePreferences(): [
   }, [prefs.theme]);
 
   useEffect(() => {
-    function sync() {
+    function handlePrefsEvent(event: Event) {
+      const detail = (event as CustomEvent<WorkspacePreferences | undefined>)
+        .detail;
+      const latest = detail
+        ? clonePreferences(detail)
+        : readWorkspacePreferences();
+      applyWorkspaceTheme(latest.theme);
+      setPrefs(latest);
+    }
+    function handleStorageEvent(event: StorageEvent) {
+      if (event.key !== null && event.key !== STORAGE_KEY) {
+        return;
+      }
+      inMemoryFallback = null;
       const latest = readWorkspacePreferences();
       applyWorkspaceTheme(latest.theme);
       setPrefs(latest);
     }
-    window.addEventListener(PREFS_EVENT, sync);
-    window.addEventListener("storage", sync);
+    window.addEventListener(PREFS_EVENT, handlePrefsEvent);
+    window.addEventListener("storage", handleStorageEvent);
     return () => {
-      window.removeEventListener(PREFS_EVENT, sync);
-      window.removeEventListener("storage", sync);
+      window.removeEventListener(PREFS_EVENT, handlePrefsEvent);
+      window.removeEventListener("storage", handleStorageEvent);
     };
   }, []);
 

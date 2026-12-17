@@ -1176,11 +1176,14 @@ impl OwnerService {
                     resumed = resumed || cleared;
                 }
                 Err(err) => {
+                    let cleared_lock = supervisor.clear_goal_stop_lock(goal_id).await;
+                    resumed = resumed || cleared_lock;
                     tracing::warn!(
                         org_id = %org_id,
                         goal_id = %goal_id,
+                        cleared_lock,
                         error = %err,
-                        "ExecutionSupervisor::resume_goal failed after clearing durable stop"
+                        "ExecutionSupervisor::resume_goal store clear failed after durable stop clearance; released in-memory lock"
                     );
                 }
             }

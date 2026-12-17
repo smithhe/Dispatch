@@ -6017,6 +6017,7 @@
         },
         "security": [
           {
+            "csrf_token": [],
             "owner_cookie": []
           },
           {
@@ -7914,6 +7915,7 @@
         },
         "security": [
           {
+            "csrf_token": [],
             "owner_cookie": []
           },
           {

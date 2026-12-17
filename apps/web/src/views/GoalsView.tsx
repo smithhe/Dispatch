@@ -64,6 +64,22 @@ function formatEnvLabel(name: string, tier: string): string {
   return `${name} (${tier})`;
 }
 
+function formatCeilingHoursInput(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) {
+    return "";
+  }
+  const exact = secs / 3600;
+  const rounded2 = Number(exact.toFixed(2));
+  if (rounded2 > 0 && Math.round(rounded2 * 3600) === secs) {
+    return String(rounded2);
+  }
+  const floored4 = Math.floor(exact * 10000) / 10000;
+  if (floored4 > 0 && Math.round(floored4 * 3600) <= secs) {
+    return String(floored4);
+  }
+  return String(exact);
+}
+
 export function GoalsView() {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
@@ -92,6 +108,7 @@ export function GoalsView() {
   const [selectedEnvNames, setSelectedEnvNames] = useState<string[]>([]);
   const [selectedActions, setSelectedActions] = useState<ActionType[]>([]);
   const [goalMaxActiveHours, setGoalMaxActiveHours] = useState("");
+  const [useCeilingActiveSecs, setUseCeilingActiveSecs] = useState(false);
   const [goalMaxAttempts, setGoalMaxAttempts] = useState("");
   const [goalMaxReviewRounds, setGoalMaxReviewRounds] = useState("");
   const [goalFormError, setGoalFormError] = useState<string | null>(null);
@@ -101,6 +118,7 @@ export function GoalsView() {
   const [stopTarget, setStopTarget] = useState<OwnerGoalDetail | null>(null);
   const [stopReason, setStopReason] = useState("");
   const [stopError, setStopError] = useState<string | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const stopModalSessionRef = useRef(0);
 
@@ -122,6 +140,7 @@ export function GoalsView() {
       setSelectedEnvNames([]);
       setSelectedActions([]);
       setGoalMaxActiveHours("");
+      setUseCeilingActiveSecs(false);
       setGoalMaxAttempts("");
       setGoalMaxReviewRounds("");
     }
@@ -135,6 +154,7 @@ export function GoalsView() {
     setSelectedEnvNames([]);
     setSelectedActions([]);
     setGoalMaxActiveHours("");
+    setUseCeilingActiveSecs(false);
     setGoalMaxAttempts("");
     setGoalMaxReviewRounds("");
     setGoalTitle("");
@@ -187,6 +207,7 @@ export function GoalsView() {
     setSelectedEnvNames([]);
     setSelectedActions([]);
     setGoalMaxActiveHours("");
+    setUseCeilingActiveSecs(false);
     setGoalMaxAttempts("");
     setGoalMaxReviewRounds("");
     setGoalFormError(null);
@@ -237,6 +258,7 @@ export function GoalsView() {
       void queryClient.invalidateQueries({ queryKey: ["goals"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
     },
     onError: (err, variables) => {
       if (stopModalSessionRef.current !== variables.sessionId) {
@@ -250,17 +272,22 @@ export function GoalsView() {
 
   const resumeGoalMutation = useMutation({
     mutationFn: (goal: OwnerGoalDetail) => api.resumeGoal(goal.id),
+    onMutate: () => {
+      setResumeError(null);
+    },
     onSuccess: (_res, goal) => {
+      setResumeError(null);
       setStatusBanner(
         `Resumed project "${goal.title}" — new agent runs can start again.`,
       );
       void queryClient.invalidateQueries({ queryKey: ["goals"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
     },
     onError: (err) => {
       setStatusBanner(null);
-      setStopError(
+      setResumeError(
         err instanceof ApiError ? err.message : "Failed to resume project.",
       );
     },
@@ -306,7 +333,13 @@ export function GoalsView() {
       );
       return;
     }
-    const maxActiveSecs = Math.round(activeHoursNum * 3600);
+    const maxActiveSecs = useCeilingActiveSecs
+      ? selectedProject.goal_guardrails.max_active_secs
+      : Math.round(activeHoursNum * 3600);
+    if (maxActiveSecs < 1) {
+      setGoalFormError("Active time must be at least 1 second.");
+      return;
+    }
     if (maxActiveSecs > selectedProject.goal_guardrails.max_active_secs) {
       setGoalFormError(
         `Active time cannot exceed the product ceiling (${formatGuardrailDuration(selectedProject.goal_guardrails.max_active_secs)}).`,
@@ -439,6 +472,20 @@ export function GoalsView() {
             className="inbox-banner-dismiss"
             aria-label="Dismiss notification"
             onClick={() => setStatusBanner(null)}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
+      {resumeError ? (
+        <div className="error-banner" role="alert">
+          <span>{resumeError}</span>
+          <button
+            type="button"
+            className="inbox-banner-dismiss"
+            aria-label="Dismiss error"
+            onClick={() => setResumeError(null)}
           >
             ×
           </button>
@@ -1035,13 +1082,12 @@ export function GoalsView() {
                         type="button"
                         className="roster-inline-link"
                         onClick={() => {
-                          const maxHours = Number(
-                            (
-                              selectedProject.goal_guardrails.max_active_secs /
-                              3600
-                            ).toFixed(2),
+                          setGoalMaxActiveHours(
+                            formatCeilingHoursInput(
+                              selectedProject.goal_guardrails.max_active_secs,
+                            ),
                           );
-                          setGoalMaxActiveHours(String(maxHours));
+                          setUseCeilingActiveSecs(true);
                           setGoalMaxAttempts(
                             String(
                               selectedProject.goal_guardrails.max_attempts,
@@ -1066,18 +1112,19 @@ export function GoalsView() {
                         <input
                           id="goal-max-active-hours"
                           type="number"
-                          step="0.5"
-                          min="0.5"
+                          step="any"
+                          min="0"
                           max={
                             selectedProject.goal_guardrails.max_active_secs /
                             3600
                           }
                           className="field-input inbox-field-control"
                           value={goalMaxActiveHours}
-                          onChange={(e) =>
-                            setGoalMaxActiveHours(e.target.value)
-                          }
-                          placeholder={`Max ${Number((selectedProject.goal_guardrails.max_active_secs / 3600).toFixed(2))}`}
+                          onChange={(e) => {
+                            setUseCeilingActiveSecs(false);
+                            setGoalMaxActiveHours(e.target.value);
+                          }}
+                          placeholder={`Max ${formatCeilingHoursInput(selectedProject.goal_guardrails.max_active_secs)}`}
                         />
                       </div>
                       <div className="form-field">

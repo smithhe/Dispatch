@@ -339,7 +339,7 @@ pub async fn stop_ticket(
     path = "/api/v1/tickets/{ticket_id}/stop",
     tag = "owner",
     security(
-        ("owner_cookie" = []),
+        ("owner_cookie" = [], "csrf_token" = []),
         ("owner_bearer" = [])
     ),
     params(
@@ -814,7 +814,7 @@ pub async fn stop_goal(
     path = "/api/v1/goals/{goal_id}/stop",
     tag = "owner",
     security(
-        ("owner_cookie" = []),
+        ("owner_cookie" = [], "csrf_token" = []),
         ("owner_bearer" = [])
     ),
     params(

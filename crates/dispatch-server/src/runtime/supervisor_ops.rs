@@ -543,11 +543,15 @@ impl ExecutionSupervisor {
         ticket_id: &TicketId,
     ) -> Result<bool, SupervisorError> {
         let cleared_store = self.store.clear_ticket_stop(org_id, ticket_id).await?;
-        let cleared_lock = {
-            let mut state = self.state.lock().await;
-            state.locks.resume_ticket(ticket_id)
-        };
+        let cleared_lock = self.clear_ticket_stop_lock(ticket_id).await;
         Ok(cleared_store || cleared_lock)
+    }
+
+    /// Clears only the in-memory `Stop Ticket` lock without touching durable storage.
+    /// Callers must ensure the durable stop has already been cleared before calling this.
+    pub async fn clear_ticket_stop_lock(&self, ticket_id: &TicketId) -> bool {
+        let mut state = self.state.lock().await;
+        state.locks.resume_ticket(ticket_id)
     }
 
     /// Clears a durable `Stop Goal` control so future dispatches under `goal_id` may proceed.
@@ -558,11 +562,15 @@ impl ExecutionSupervisor {
         goal_id: &GoalId,
     ) -> Result<bool, SupervisorError> {
         let cleared_store = self.store.clear_goal_stop(org_id, goal_id).await?;
-        let cleared_lock = {
-            let mut state = self.state.lock().await;
-            state.locks.resume_goal(goal_id)
-        };
+        let cleared_lock = self.clear_goal_stop_lock(goal_id).await;
         Ok(cleared_store || cleared_lock)
+    }
+
+    /// Clears only the in-memory `Stop Goal` lock without touching durable storage.
+    /// Callers must ensure the durable stop has already been cleared before calling this.
+    pub async fn clear_goal_stop_lock(&self, goal_id: &GoalId) -> bool {
+        let mut state = self.state.lock().await;
+        state.locks.resume_goal(goal_id)
     }
 
     /// Re-probes all executions currently in [`ExecutionOutcome::UnknownHold`] or stranded in

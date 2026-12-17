@@ -492,32 +492,11 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     },
   });
 
-  const rawTickets = ticketsQuery.data?.tickets ?? [];
+  const tickets = ticketsQuery.data?.tickets ?? [];
   const projects = dashboardQuery.data?.projects ?? [];
   const goals = dashboardQuery.data?.active_goals ?? [];
   const agents = dashboardQuery.data?.agents ?? [];
   const savedViews = savedViewsQuery.data?.views ?? [];
-
-  const activeGoalIds = useMemo(
-    () => new Set(goals.map((g) => g.id)),
-    [goals],
-  );
-  const tickets = useMemo(() => {
-    if (
-      filters.includeCompleted ||
-      filters.goalId ||
-      !dashboardQuery.data
-    ) {
-      return rawTickets;
-    }
-    return rawTickets.filter((t) => activeGoalIds.has(t.goal_id));
-  }, [
-    rawTickets,
-    filters.includeCompleted,
-    filters.goalId,
-    dashboardQuery.data,
-    activeGoalIds,
-  ]);
 
   const effectiveActiveViewId = useMemo(() => {
     if (!activeViewId) return null;
@@ -1384,13 +1363,15 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                         >
                           Inspect
                         </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => setStopPromptTicket(ticket)}
-                        >
-                          Stop
-                        </button>
+                        {!ticket.stopped ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => setStopPromptTicket(ticket)}
+                          >
+                            Halt
+                          </button>
+                        ) : null}
                       </div>
                     </td>
                   </tr>

@@ -170,11 +170,10 @@ export function AgentsTeamsView() {
 
   function resolveInitialRole(rawRole: string): string {
     const trimmed = rawRole.trim();
-    const matched = prefs.agentRoles.find(
-      (opt) => opt.toLowerCase() === trimmed.toLowerCase(),
-    );
-    if (matched) return matched;
-    return trimmed ? formatRoleLabel(trimmed) : (prefs.agentRoles[0] ?? "Engineer");
+    if (trimmed) {
+      return trimmed;
+    }
+    return prefs.agentRoles[0] ?? "Engineer";
   }
 
   function startEditing(agent: OwnerAgentDetail) {
@@ -864,11 +863,7 @@ export function AgentsTeamsView() {
                                       setEditRole(e.target.value)
                                     }
                                   >
-                                    {(prefs.agentRoles.some(
-                                      (r) =>
-                                        r.toLowerCase() ===
-                                        editRole.toLowerCase(),
-                                    )
+                                    {(prefs.agentRoles.includes(editRole)
                                       ? prefs.agentRoles
                                       : [editRole, ...prefs.agentRoles]
                                     ).map((roleOption) => (
@@ -1017,8 +1012,7 @@ export function AgentsTeamsView() {
                                           : undefined,
                                       role:
                                         trimmedRole &&
-                                        trimmedRole.toLowerCase() !==
-                                          agent.role.trim().toLowerCase()
+                                        trimmedRole !== agent.role.trim()
                                           ? trimmedRole
                                           : undefined,
                                       runtime_kind: hasActiveExec

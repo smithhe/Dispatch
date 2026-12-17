@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { DispatchApiClient } from "./api/client";
+import { ApiError, type DispatchApiClient } from "./api/client";
 import { WorkspaceApiProvider } from "./api/workspace";
 import { App } from "./App";
 import { TicketDetailPane } from "./components/TicketDetailPane";
@@ -2625,4 +2625,148 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(await screen.findByText(/qa \(staging\)/)).toBeInTheDocument();
     projRender.unmount();
   }, 15_000);
+
+  it("handles council edge cases: tracker URL UUID rejection, exact guardrail ceilings, resume error banner, inherited ticket halts, and storage-unavailable prefs", async () => {
+    const user = userEvent.setup();
+
+    // 1. buildTrackerIssueUrl rejects Linear GraphQL UUIDs while accepting human keys and https URLs.
+    const { buildTrackerIssueUrl } = await import("./lib/format");
+    expect(buildTrackerIssueUrl("ENG-142")).toBe(
+      "https://linear.app/issue/ENG-142",
+    );
+    expect(buildTrackerIssueUrl("https://linear.app/acme/issue/ENG-142")).toBe(
+      "https://linear.app/acme/issue/ENG-142",
+    );
+    expect(
+      buildTrackerIssueUrl("550e8400-e29b-41d4-a716-446655440000"),
+    ).toBeNull();
+
+    // 2. GoalsView: non-half-hour / repeating-decimal product ceiling (2000s) submits exact max_active_secs,
+    //    and Resume Project failure surfaces at page level.
+    const { client } = createMockClient();
+    const baseProjects = await client.listProjects();
+    vi.mocked(client.listProjects).mockResolvedValue({
+      ...baseProjects,
+      projects: [
+        {
+          ...baseProjects.projects[0]!,
+          goal_guardrails: {
+            max_active_secs: 2000,
+            max_attempts: 4,
+            max_review_rounds: 2,
+          },
+        },
+      ],
+    });
+    const baseGoals = await client.listGoals();
+    vi.mocked(client.listGoals).mockResolvedValue({
+      ...baseGoals,
+      goals: [
+        {
+          ...baseGoals.goals[0]!,
+          stopped: true,
+        },
+      ],
+    });
+    vi.mocked(client.resumeGoal).mockRejectedValueOnce(
+      new ApiError(500, "internal_error", "Resume service unavailable"),
+    );
+
+    const goalsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const goalsRender = render(
+      <App apiClient={client} history={goalsHistory} />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Resume Project" }),
+    );
+    expect(
+      await screen.findByText("Resume service unavailable"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "+ New Project" }));
+    const goalDialog = await screen.findByRole("dialog");
+    await user.type(
+      within(goalDialog).getByLabelText("Title"),
+      "Exact Ceiling Project",
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Select all" }),
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Use Product ceiling" }),
+    );
+    await user.click(
+      within(goalDialog).getByRole("button", { name: "Create Project" }),
+    );
+    await waitFor(() => {
+      expect(client.createGoal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Exact Ceiling Project",
+          guardrails: {
+            max_active_secs: 2000,
+            max_attempts: 4,
+            max_review_rounds: 2,
+          },
+        }),
+      );
+    });
+    goalsRender.unmount();
+
+    // 3. TicketDetailPane: inherited project stop does not render Halt Ticket (prevents stacked stops).
+    const detailClient = createMockClient().client;
+    const baseDetail = await detailClient.getTicketDetail("tkt_active_1");
+    vi.mocked(detailClient.getTicketDetail).mockResolvedValueOnce({
+      ...baseDetail,
+      ticket: {
+        ...baseDetail.ticket,
+        stopped: true,
+      },
+      stop_controls: [
+        {
+          scope: "goal",
+          target_id: "goal_q2",
+          reason: "Project halted for audit",
+        },
+      ],
+    });
+    const boardHistory = createMemoryHistory({
+      initialEntries: ["/board?ticket=tkt_active_1"],
+    });
+    const boardRender = render(
+      <App apiClient={detailClient} history={boardHistory} />,
+    );
+    const pane = await screen.findByRole("complementary", {
+      name: "Ticket detail pane",
+    });
+    expect(
+      await within(pane).findByText("Halted by project"),
+    ).toBeInTheDocument();
+    expect(
+      within(pane).queryByRole("button", { name: "Halt Ticket" }),
+    ).not.toBeInTheDocument();
+    boardRender.unmount();
+
+    // 4. writeWorkspacePreferences retains updates in memory even when stale persisted data exists and setItem throws.
+    const { writeWorkspacePreferences, readWorkspacePreferences } =
+      await import("./lib/preferences");
+    writeWorkspacePreferences({ theme: "dark", showBacklogByDefault: false });
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("QuotaExceededError");
+      });
+    try {
+      const updated = writeWorkspacePreferences({ theme: "light" });
+      expect(updated.theme).toBe("light");
+      expect(readWorkspacePreferences().theme).toBe("light");
+      const merged = writeWorkspacePreferences({ showBacklogByDefault: true });
+      expect(merged.theme).toBe("light");
+      expect(merged.showBacklogByDefault).toBe(true);
+      expect(readWorkspacePreferences().theme).toBe("light");
+      expect(readWorkspacePreferences().showBacklogByDefault).toBe(true);
+    } finally {
+      setItemSpy.mockRestore();
+      writeWorkspacePreferences({ theme: "dark", showBacklogByDefault: false });
+    }
+  });
 });

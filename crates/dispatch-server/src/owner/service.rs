@@ -288,7 +288,9 @@ impl OwnerService {
         let mut goal_ticket_stats: HashMap<&GoalId, (u64, u64, u64, u64)> = HashMap::new();
         let mut project_ticket_counts: HashMap<&ProjectId, u64> = HashMap::new();
         for ticket in &tickets {
-            *project_ticket_counts.entry(&ticket.project_id).or_default() += 1;
+            if active_goal_ids.contains(&ticket.goal_id) {
+                *project_ticket_counts.entry(&ticket.project_id).or_default() += 1;
+            }
             let entry = goal_ticket_stats.entry(&ticket.goal_id).or_default();
             entry.0 += 1;
             match ticket.workflow.stage() {
@@ -390,6 +392,9 @@ impl OwnerService {
 
         let mut blocked_count = 0u64;
         for ticket in &tickets {
+            if !active_goal_ids.contains(&ticket.goal_id) {
+                continue;
+            }
             if let Some(blocker) = ticket.workflow.blocker() {
                 blocked_count += 1;
                 attention_items.push(AttentionItem {
@@ -1005,11 +1010,14 @@ impl OwnerService {
                     resumed = resumed || cleared;
                 }
                 Err(err) => {
+                    let cleared_lock = supervisor.clear_ticket_stop_lock(ticket_id).await;
+                    resumed = resumed || cleared_lock;
                     tracing::warn!(
                         org_id = %org_id,
                         ticket_id = %ticket_id,
+                        cleared_lock,
                         error = %err,
-                        "ExecutionSupervisor::resume_ticket failed after clearing durable stop"
+                        "ExecutionSupervisor::resume_ticket store clear failed after durable stop clearance; released in-memory lock"
                     );
                 }
             }
