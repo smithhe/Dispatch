@@ -3,13 +3,13 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, DecisionCard, ExecutionId, ExecutionRecord, GitCommitSha, GoalGuardrails,
-    GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, ProjectId, ProjectPolicy, PullRequestRef,
-    ReviewGate, SubtaskScope, TicketId,
+    Agent, AgentId, DecisionCard, ExecutionId, ExecutionRecord, GitCommitSha, OrgId, OrgRoster,
+    ProductId, ProductPolicy, ProjectGuardrails, ProjectId, ProjectScope, ProjectUsage,
+    PullRequestRef, ReviewGate, SubtaskScope, TicketId,
 };
 
 use crate::db::{
-    ArtifactReference, GoalRecord, PendingQuestionRecord, PersistedStopControls, TicketRecord,
+    ArtifactReference, PendingQuestionRecord, PersistedStopControls, ProjectRecord, TicketRecord,
 };
 
 use super::WorkerError;
@@ -60,29 +60,29 @@ pub trait WorkerBackend: Send + Sync {
         ticket_id: &TicketId,
     ) -> Result<Option<TicketRecord>, WorkerError>;
 
-    async fn get_goal(
-        &self,
-        org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalRecord>, WorkerError>;
-
-    async fn get_goal_guardrails(
-        &self,
-        org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalGuardrails>, WorkerError>;
-
-    async fn get_project_policy(
+    async fn get_project(
         &self,
         org_id: &OrgId,
         project_id: &ProjectId,
-    ) -> Result<Option<ProjectPolicy>, WorkerError>;
+    ) -> Result<Option<ProjectRecord>, WorkerError>;
 
-    async fn get_goal_scope(
+    async fn get_project_guardrails(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalScope>, WorkerError>;
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectGuardrails>, WorkerError>;
+
+    async fn get_product_policy(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+    ) -> Result<Option<ProductPolicy>, WorkerError>;
+
+    async fn get_project_scope(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectScope>, WorkerError>;
 
     async fn get_subtask_scope(
         &self,
@@ -110,9 +110,9 @@ pub trait WorkerBackend: Send + Sync {
     async fn record_progress(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         entry: WorkerProgressEntry,
-    ) -> Result<GoalUsage, WorkerError>;
+    ) -> Result<ProjectUsage, WorkerError>;
 
     async fn create_decision_card_and_question(
         &self,

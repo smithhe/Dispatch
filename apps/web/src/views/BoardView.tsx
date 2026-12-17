@@ -25,7 +25,7 @@ import { TicketDetailPane } from "../components/TicketDetailPane";
 import {
   formatAgentInitials,
   formatOutcomeLabel,
-  formatProjectLabel,
+  formatProductLabel,
   formatRuntimeLabel,
   formatStageLabel,
   outcomePillClass,
@@ -47,8 +47,8 @@ import {
 
 export interface BoardSearchParams {
   ticket?: string;
+  productId?: string;
   projectId?: string;
-  goalId?: string;
   agentId?: string;
   stage?: TicketStage;
   kind?: TicketKind;
@@ -61,8 +61,8 @@ function searchParamsToFilters(search: BoardSearchParams): BoardFilterState {
   const blockedOnly = Boolean(search.blockedOnly);
   return {
     ...EMPTY_BOARD_FILTERS,
+    productId: search.productId ?? "",
     projectId: search.projectId ?? "",
-    goalId: search.goalId ?? "",
     agentId: search.agentId ?? "",
     stage: blockedOnly ? "" : (search.stage ?? ""),
     kind: search.kind ?? "",
@@ -80,8 +80,8 @@ function filtersToSearchParams(
   const stage = blockedOnly ? undefined : filters.stage || undefined;
   return {
     ticket: ticket || undefined,
+    productId: filters.productId || undefined,
     projectId: filters.projectId || undefined,
-    goalId: filters.goalId || undefined,
     agentId: filters.agentId || undefined,
     stage,
     kind: filters.kind || undefined,
@@ -94,8 +94,8 @@ function filtersToSearchParams(
 function serializeBoardSearch(search: BoardSearchParams): string {
   return JSON.stringify([
     search.ticket ?? "",
+    search.productId ?? "",
     search.projectId ?? "",
-    search.goalId ?? "",
     search.agentId ?? "",
     search.stage ?? "",
     search.kind ?? "",
@@ -138,8 +138,8 @@ function savedViewMatches(
   const viewStage = viewBlockedOnly ? "" : (view.filters.stage ?? "");
   return (
     view.layout === layout &&
+    (view.filters.product_id ?? "") === filters.productId &&
     (view.filters.project_id ?? "") === filters.projectId &&
-    (view.filters.goal_id ?? "") === filters.goalId &&
     viewStage === filters.stage &&
     (view.filters.agent_id ?? "") === filters.agentId &&
     (view.filters.kind ?? "") === filters.kind &&
@@ -327,8 +327,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     queryFn: ({ signal }) =>
       api.listTickets(
         {
+          product_id: filters.productId || undefined,
           project_id: filters.projectId || undefined,
-          goal_id: filters.goalId || undefined,
           stage: filters.stage || undefined,
           agent_id: filters.agentId || undefined,
           kind: filters.kind || undefined,
@@ -444,8 +444,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
         name,
         layout,
         filters: {
+          product_id: filters.productId || undefined,
           project_id: filters.projectId || undefined,
-          goal_id: filters.goalId || undefined,
           stage: filters.stage || undefined,
           agent_id: filters.agentId || undefined,
           kind: filters.kind || undefined,
@@ -493,8 +493,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   });
 
   const tickets = ticketsQuery.data?.tickets ?? [];
-  const projects = dashboardQuery.data?.projects ?? [];
-  const goals = dashboardQuery.data?.active_goals ?? [];
+  const products = dashboardQuery.data?.products ?? [];
+  const projects = dashboardQuery.data?.active_projects ?? [];
   const agents = dashboardQuery.data?.agents ?? [];
   const savedViews = savedViewsQuery.data?.views ?? [];
 
@@ -537,8 +537,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
     setLayout(view.layout);
     const blockedOnly = Boolean(view.filters.blocked_only);
     const nextFilters: BoardFilterState = {
+      productId: view.filters.product_id ?? "",
       projectId: view.filters.project_id ?? "",
-      goalId: view.filters.goal_id ?? "",
       stage: blockedOnly ? "" : (view.filters.stage ?? ""),
       agentId: view.filters.agent_id ?? "",
       kind: view.filters.kind ?? "",
@@ -614,8 +614,8 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   );
 
   const hasActiveFilters =
+    Boolean(filters.productId) ||
     Boolean(filters.projectId) ||
-    Boolean(filters.goalId) ||
     Boolean(filters.stage) ||
     Boolean(filters.agentId) ||
     Boolean(filters.kind) ||
@@ -794,15 +794,15 @@ export function BoardView({ initialSearch }: BoardViewProps) {
             <select
               className="field-select"
               aria-label="Filter by product"
-              value={filters.projectId}
+              value={filters.productId}
               onChange={(e) =>
-                updateFilters({ ...filters, projectId: e.target.value })
+                updateFilters({ ...filters, productId: e.target.value })
               }
             >
               <option value="">All Products</option>
-              {projects.map((p) => (
-                <option key={p.project_id} value={p.project_id}>
-                  {formatProjectLabel(p.project_id)}
+              {products.map((p) => (
+                <option key={p.product_id} value={p.product_id}>
+                  {formatProductLabel(p.product_id)}
                 </option>
               ))}
             </select>
@@ -810,13 +810,13 @@ export function BoardView({ initialSearch }: BoardViewProps) {
             <select
               className="field-select"
               aria-label="Filter by project"
-              value={filters.goalId}
+              value={filters.projectId}
               onChange={(e) =>
-                updateFilters({ ...filters, goalId: e.target.value })
+                updateFilters({ ...filters, projectId: e.target.value })
               }
             >
               <option value="">All Projects</option>
-              {goals.map((g) => (
+              {projects.map((g) => (
                 <option key={g.id} value={g.id}>
                   {g.title}
                 </option>
@@ -1107,16 +1107,16 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                             {ticket.title}
                           </button>
 
-                          {ticket.goal_title ||
+                          {ticket.project_title ||
                           ticket.pending_question_count > 0 ||
                           ticket.child_ticket_count > 0 ? (
                             <div className="ticket-meta-line">
-                              {ticket.goal_title ? (
+                              {ticket.project_title ? (
                                 <span
                                   className="ticket-goal-label"
-                                  title={ticket.goal_title}
+                                  title={ticket.project_title}
                                 >
-                                  {ticket.goal_title}
+                                  {ticket.project_title}
                                 </span>
                               ) : null}
                               {ticket.pending_question_count > 0 ? (
@@ -1297,10 +1297,10 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                     </td>
                     <td>
                       <div className="list-project-name">
-                        {formatProjectLabel(ticket.project_id)}
+                        {formatProductLabel(ticket.product_id)}
                       </div>
                       <div className="list-goal-sub">
-                        {ticket.goal_title ?? ticket.goal_id}
+                        {ticket.project_title ?? ticket.project_id}
                       </div>
                     </td>
                     <td>

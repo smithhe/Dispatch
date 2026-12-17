@@ -1,7 +1,7 @@
 //! Persisted owner board saved views repository (`saved_views` table).
 
 use chrono::{DateTime, Utc};
-use dispatch_core::{AgentId, GoalId, OrgId, ProjectId, TicketKind, TicketStage};
+use dispatch_core::{AgentId, OrgId, ProductId, ProjectId, TicketKind, TicketStage};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use utoipa::ToSchema;
@@ -41,10 +41,10 @@ impl BoardLayoutMode {
 pub struct SavedViewFilters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub project_id: Option<ProjectId>,
+    pub product_id: Option<ProductId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub goal_id: Option<GoalId>,
+    pub project_id: Option<ProjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub stage: Option<TicketStage>,

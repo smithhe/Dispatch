@@ -11,12 +11,12 @@ use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, CredentialId, DecisionCardKind, ExecutionId, ExecutionOutcome,
-    ExecutionRecord, GoalId, GoalScope, GoalUsage, OrgId, Organization, PolicyScope, ProjectId,
-    ProjectPolicy, RepoIdentifier, RuntimeKind, SubtaskScope, TargetEnvironment, Team, TeamId,
-    TicketId, TicketKind, TicketStage, TicketWorkflow,
+    ExecutionRecord, OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectId,
+    ProjectScope, ProjectUsage, RepoIdentifier, RuntimeKind, SubtaskScope, TargetEnvironment, Team,
+    TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
 use dispatch_server::auth::WorkerPrincipal;
-use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
+use dispatch_server::db::{ProjectRecord, ProjectStatus, TicketRecord};
 use dispatch_server::init_writing_pipeline_from_map;
 use dispatch_server::linear_identities::{
     AgentDelegateUpdateResult, AgentIdentityEligibility, AgentIdentityGraphqlService,
@@ -526,8 +526,8 @@ async fn worker_service_refines_decision_inbox_questions_and_exempts_consultatio
     let backend = Arc::new(InMemoryWorkerBackend::new());
     let org_id = OrgId::new("org_writing").unwrap();
     let team_id = TeamId::new("team_eng").unwrap();
-    let project_id = ProjectId::new("proj_core").unwrap();
-    let goal_id = GoalId::new("goal_writing").unwrap();
+    let product_id = ProductId::new("prod_core").unwrap();
+    let project_id = ProjectId::new("project_writing").unwrap();
     let ticket_id = TicketId::new("tkt_writing01").unwrap();
     let worker_id = AgentId::new("agt_worker01").unwrap();
     let peer_id = AgentId::new("agt_peer01").unwrap();
@@ -588,33 +588,34 @@ async fn worker_service_refines_decision_inbox_questions_and_exempts_consultatio
         [ActionType::ReadRepo, ActionType::RunTests],
     )
     .unwrap();
-    let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
-    backend.seed_project_policy(project_policy.clone()).await;
+    let product_policy = ProductPolicy::new(org_id.clone(), product_id.clone(), scope.clone());
+    backend.seed_product_policy(product_policy.clone()).await;
 
     let now = Utc::now();
     backend
-        .seed_goal(GoalRecord {
-            id: goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
+            product_id: product_id.clone(),
             title: "Verify writing hooks".to_string(),
             description: "Ensure human cards refine while agent calls stay exempt".to_string(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await;
-    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope.clone()).unwrap();
-    backend.seed_goal_scope(goal_scope.clone()).await;
-    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope).unwrap();
+    let project_scope =
+        ProjectScope::derive(project_id.clone(), &product_policy, scope.clone()).unwrap();
+    backend.seed_project_scope(project_scope.clone()).await;
+    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &project_scope, scope).unwrap();
     backend.seed_subtask_scope(subtask_scope).await;
     backend
         .seed_ticket(TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(worker_id.clone()),
             linear_issue_id: None,
@@ -631,7 +632,7 @@ async fn worker_service_refines_decision_inbox_questions_and_exempts_consultatio
             ExecutionRecord::from_persisted(
                 exec_id.clone(),
                 org_id.clone(),
-                goal_id.clone(),
+                project_id.clone(),
                 ticket_id.clone(),
                 Vec::new(),
                 worker_id.clone(),
@@ -1309,8 +1310,8 @@ async fn worker_service_bounds_output_size_before_validation_and_caps_sync_escal
     let backend = Arc::new(InMemoryWorkerBackend::new());
     let org_id = OrgId::new("org_bounds").unwrap();
     let team_id = TeamId::new("team_bounds").unwrap();
-    let project_id = ProjectId::new("proj_bounds").unwrap();
-    let goal_id = GoalId::new("goal_bounds").unwrap();
+    let product_id = ProductId::new("prod_bounds").unwrap();
+    let project_id = ProjectId::new("project_bounds").unwrap();
     let ticket_id = TicketId::new("tkt_bounds01").unwrap();
     let worker_id = AgentId::new("agt_bounds01").unwrap();
     let exec_id = ExecutionId::new("exec_bounds01").unwrap();
@@ -1342,33 +1343,34 @@ async fn worker_service_bounds_output_size_before_validation_and_caps_sync_escal
         [ActionType::ReadRepo],
     )
     .unwrap();
-    let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
-    backend.seed_project_policy(project_policy.clone()).await;
+    let product_policy = ProductPolicy::new(org_id.clone(), product_id.clone(), scope.clone());
+    backend.seed_product_policy(product_policy.clone()).await;
 
     let now = Utc::now();
     backend
-        .seed_goal(GoalRecord {
-            id: goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
-            title: "Goal".to_string(),
+            product_id: product_id.clone(),
+            title: "Project".to_string(),
             description: "Desc".to_string(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await;
-    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope.clone()).unwrap();
-    backend.seed_goal_scope(goal_scope.clone()).await;
-    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope).unwrap();
+    let project_scope =
+        ProjectScope::derive(project_id.clone(), &product_policy, scope.clone()).unwrap();
+    backend.seed_project_scope(project_scope.clone()).await;
+    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &project_scope, scope).unwrap();
     backend.seed_subtask_scope(subtask_scope).await;
     backend
         .seed_ticket(TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(worker_id.clone()),
             linear_issue_id: None,
@@ -1385,7 +1387,7 @@ async fn worker_service_bounds_output_size_before_validation_and_caps_sync_escal
             ExecutionRecord::from_persisted(
                 exec_id.clone(),
                 org_id.clone(),
-                goal_id.clone(),
+                project_id.clone(),
                 ticket_id.clone(),
                 Vec::new(),
                 worker_id.clone(),
@@ -1789,8 +1791,8 @@ async fn near_max_note_len_question_preserves_trailing_code_block_on_fail_open()
     let backend = Arc::new(InMemoryWorkerBackend::new());
     let org_id = OrgId::new("org_tail").unwrap();
     let team_id = TeamId::new("team_tail").unwrap();
-    let project_id = ProjectId::new("proj_tail").unwrap();
-    let goal_id = GoalId::new("goal_tail").unwrap();
+    let product_id = ProductId::new("prod_tail").unwrap();
+    let project_id = ProjectId::new("project_tail").unwrap();
     let ticket_id = TicketId::new("tkt_tail01").unwrap();
     let worker_id = AgentId::new("agt_tail01").unwrap();
     let exec_id = ExecutionId::new("exec_tail01").unwrap();
@@ -1822,33 +1824,34 @@ async fn near_max_note_len_question_preserves_trailing_code_block_on_fail_open()
         [ActionType::ReadRepo],
     )
     .unwrap();
-    let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
-    backend.seed_project_policy(project_policy.clone()).await;
+    let product_policy = ProductPolicy::new(org_id.clone(), product_id.clone(), scope.clone());
+    backend.seed_product_policy(product_policy.clone()).await;
 
     let now = Utc::now();
     backend
-        .seed_goal(GoalRecord {
-            id: goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
-            title: "Goal".to_string(),
+            product_id: product_id.clone(),
+            title: "Project".to_string(),
             description: "Desc".to_string(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await;
-    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope.clone()).unwrap();
-    backend.seed_goal_scope(goal_scope.clone()).await;
-    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope).unwrap();
+    let project_scope =
+        ProjectScope::derive(project_id.clone(), &product_policy, scope.clone()).unwrap();
+    backend.seed_project_scope(project_scope.clone()).await;
+    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &project_scope, scope).unwrap();
     backend.seed_subtask_scope(subtask_scope).await;
     backend
         .seed_ticket(TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(worker_id.clone()),
             linear_issue_id: None,
@@ -1865,7 +1868,7 @@ async fn near_max_note_len_question_preserves_trailing_code_block_on_fail_open()
             ExecutionRecord::from_persisted(
                 exec_id.clone(),
                 org_id.clone(),
-                goal_id.clone(),
+                project_id.clone(),
                 ticket_id.clone(),
                 Vec::new(),
                 worker_id.clone(),
@@ -2071,8 +2074,8 @@ async fn ask_question_persists_card_on_caller_disconnect_and_redacts_explicit_ti
     let backend = Arc::new(InMemoryWorkerBackend::new());
     let org_id = OrgId::new("org_disc").unwrap();
     let team_id = TeamId::new("team_disc").unwrap();
-    let project_id = ProjectId::new("proj_disc").unwrap();
-    let goal_id = GoalId::new("goal_disc").unwrap();
+    let product_id = ProductId::new("prod_disc").unwrap();
+    let project_id = ProjectId::new("project_disc").unwrap();
     let ticket_id = TicketId::new("tkt_disc01").unwrap();
     let worker_id = AgentId::new("agt_disc01").unwrap();
     let exec_id = ExecutionId::new("exec_disc01").unwrap();
@@ -2104,33 +2107,34 @@ async fn ask_question_persists_card_on_caller_disconnect_and_redacts_explicit_ti
         [ActionType::ReadRepo],
     )
     .unwrap();
-    let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
-    backend.seed_project_policy(project_policy.clone()).await;
+    let product_policy = ProductPolicy::new(org_id.clone(), product_id.clone(), scope.clone());
+    backend.seed_product_policy(product_policy.clone()).await;
 
     let now = Utc::now();
     backend
-        .seed_goal(GoalRecord {
-            id: goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
-            title: "Goal".to_string(),
+            product_id: product_id.clone(),
+            title: "Project".to_string(),
             description: "Desc".to_string(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await;
-    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope.clone()).unwrap();
-    backend.seed_goal_scope(goal_scope.clone()).await;
-    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope).unwrap();
+    let project_scope =
+        ProjectScope::derive(project_id.clone(), &product_policy, scope.clone()).unwrap();
+    backend.seed_project_scope(project_scope.clone()).await;
+    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &project_scope, scope).unwrap();
     backend.seed_subtask_scope(subtask_scope).await;
     backend
         .seed_ticket(TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(worker_id.clone()),
             linear_issue_id: None,
@@ -2147,7 +2151,7 @@ async fn ask_question_persists_card_on_caller_disconnect_and_redacts_explicit_ti
             ExecutionRecord::from_persisted(
                 exec_id.clone(),
                 org_id.clone(),
-                goal_id.clone(),
+                project_id.clone(),
                 ticket_id.clone(),
                 Vec::new(),
                 worker_id.clone(),

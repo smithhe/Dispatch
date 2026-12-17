@@ -5,7 +5,7 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   formatAgentInitials,
-  formatProjectLabel,
+  formatProductLabel,
   formatRelativeTime,
 } from "../lib/format";
 
@@ -61,16 +61,16 @@ export function SchedulesView() {
     retry: false,
   });
 
-  const goalsQuery = useQuery({
-    queryKey: ["goals"],
-    queryFn: ({ signal }) => api.listGoals(undefined, signal),
+  const projectsQuery = useQuery({
+    queryKey: ["projects"],
+    queryFn: ({ signal }) => api.listProjects(undefined, signal),
     staleTime: 30_000,
     retry: false,
   });
 
-  const projectsQuery = useQuery({
-    queryKey: ["projects"],
-    queryFn: ({ signal }) => api.listProjects(undefined, signal),
+  const productsQuery = useQuery({
+    queryKey: ["products"],
+    queryFn: ({ signal }) => api.listProducts(undefined, signal),
     staleTime: 30_000,
     retry: false,
   });
@@ -83,8 +83,8 @@ export function SchedulesView() {
   });
 
   const [newRoutineOpen, setNewRoutineOpen] = useState(false);
+  const [routineProductId, setRoutineProductId] = useState("");
   const [routineProjectId, setRoutineProjectId] = useState("");
-  const [routineGoalId, setRoutineGoalId] = useState("");
   const [routineAgentId, setRoutineAgentId] = useState("");
   const [routineName, setRoutineName] = useState("");
   const [routineCron, setRoutineCron] = useState("0 9 * * 1-5");
@@ -97,28 +97,28 @@ export function SchedulesView() {
   const routineModalSessionRef = useRef(0);
   const toggleRoutineSeqRef = useRef(0);
 
+  const products = productsQuery.data?.products ?? [];
   const projects = projectsQuery.data?.projects ?? [];
-  const goals = goalsQuery.data?.goals ?? [];
   const routines = routinesQuery.data?.routines ?? [];
-  const goalsById = new Map(goals.map((g) => [g.id, g]));
+  const projectsById = new Map(projects.map((p) => [p.id, p]));
 
-  // Sync default product when `projects` finishes loading while `+ New Routine` is open.
+  // Sync default product when `products` finishes loading while `+ New Routine` is open.
   useEffect(() => {
-    const first = projects[0];
+    const first = products[0];
     if (!newRoutineOpen || !first) return;
     if (
-      !routineProjectId ||
-      !projects.some((p) => p.project_id === routineProjectId)
+      !routineProductId ||
+      !products.some((p) => p.product_id === routineProductId)
     ) {
-      setRoutineProjectId(first.project_id);
-      setRoutineGoalId("");
+      setRoutineProductId(first.product_id);
+      setRoutineProjectId("");
     }
-  }, [newRoutineOpen, projects, routineProjectId]);
+  }, [newRoutineOpen, products, routineProductId]);
 
   function openNewRoutineModal() {
     routineModalSessionRef.current += 1;
-    setRoutineProjectId(projects[0]?.project_id ?? "");
-    setRoutineGoalId("");
+    setRoutineProductId(products[0]?.product_id ?? "");
+    setRoutineProjectId("");
     setRoutineAgentId("");
     setRoutineName("");
     setRoutineCron("0 9 * * 1-5");
@@ -203,9 +203,9 @@ export function SchedulesView() {
   function handleRoutineSubmit(event: FormEvent) {
     event.preventDefault();
     setRoutineError(null);
-    const effectiveProjectId =
-      routineProjectId || projects[0]?.project_id || "";
-    if (!effectiveProjectId) {
+    const effectiveProductId =
+      routineProductId || products[0]?.product_id || "";
+    if (!effectiveProductId) {
       setRoutineError("Select a product first.");
       return;
     }
@@ -217,8 +217,8 @@ export function SchedulesView() {
       sessionId: routineModalSessionRef.current,
       body: {
         org_id: routinesQuery.data?.org_id,
-        project_id: effectiveProjectId,
-        goal_id: routineGoalId || undefined,
+        product_id: effectiveProductId,
+        project_id: routineProjectId || undefined,
         assigned_agent_id: routineAgentId || undefined,
         name: routineName.trim(),
         schedule_cron: routineCron.trim(),
@@ -347,8 +347,8 @@ export function SchedulesView() {
             </div>
           ) : null}
           {routines.map((routine) => {
-            const linkedGoal = routine.goal_id
-              ? goalsById.get(routine.goal_id)
+            const linkedProject = routine.project_id
+              ? projectsById.get(routine.project_id)
               : undefined;
             const cronSummary = formatCronSummary(routine.schedule_cron);
 
@@ -427,23 +427,23 @@ export function SchedulesView() {
                           strokeLinejoin="round"
                         />
                       </svg>
-                      <span>{formatProjectLabel(routine.project_id)}</span>
+                      <span>{formatProductLabel(routine.product_id)}</span>
                     </span>
 
-                    {linkedGoal ? (
+                    {linkedProject ? (
                       <button
                         type="button"
                         className="inbox-ctx-link"
                         onClick={() =>
                           void navigate({
                             to: "/board",
-                            search: { goalId: linkedGoal.id },
+                            search: { projectId: linkedProject.id },
                           })
                         }
                       >
                         <span className="inbox-ctx-key">Project</span>
                         <span className="inbox-ctx-val">
-                          {linkedGoal.title}
+                          {linkedProject.title}
                         </span>
                         <span className="inbox-ctx-arrow" aria-hidden="true">
                           ↗
@@ -505,19 +505,19 @@ export function SchedulesView() {
             <div className="modal-body">
               <div className="form-row-2">
                 <div className="form-field">
-                  <label htmlFor="routine-project">Product</label>
+                  <label htmlFor="routine-product">Product</label>
                   <select
-                    id="routine-project"
+                    id="routine-product"
                     className="field-select inbox-field-control"
-                    value={routineProjectId}
+                    value={routineProductId}
                     onChange={(e) => {
-                      setRoutineProjectId(e.target.value);
-                      setRoutineGoalId("");
+                      setRoutineProductId(e.target.value);
+                      setRoutineProjectId("");
                     }}
                   >
-                    {projects.map((p) => (
-                      <option key={p.project_id} value={p.project_id}>
-                        {formatProjectLabel(p.project_id)}
+                    {products.map((p) => (
+                      <option key={p.product_id} value={p.product_id}>
+                        {formatProductLabel(p.product_id)}
                       </option>
                     ))}
                   </select>
@@ -547,24 +547,24 @@ export function SchedulesView() {
 
               <div className="form-row-2">
                 <div className="form-field">
-                  <label htmlFor="routine-goal">Project (optional)</label>
+                  <label htmlFor="routine-project-select">Project (optional)</label>
                   <select
-                    id="routine-goal"
+                    id="routine-project-select"
                     className="field-select inbox-field-control"
-                    value={routineGoalId}
-                    onChange={(e) => setRoutineGoalId(e.target.value)}
+                    value={routineProjectId}
+                    onChange={(e) => setRoutineProjectId(e.target.value)}
                   >
                     <option value="">None</option>
-                    {goals
+                    {projects
                       .filter(
-                        (g) =>
-                          g.project_id === routineProjectId &&
-                          g.status !== "completed" &&
-                          g.status !== "cancelled",
+                        (p) =>
+                          p.product_id === routineProductId &&
+                          p.status !== "completed" &&
+                          p.status !== "cancelled",
                       )
-                      .map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.title}
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.title}
                         </option>
                       ))}
                   </select>

@@ -1,15 +1,16 @@
-//! Project policy, goal scope, and subtask scope repository.
+//! Product policy, project scope, and subtask scope repository.
 //!
 //! Persists explicit `org_id` foreign keys and normalized `(environment_name, environment_tier)`
 //! rows (`development`, `staging`, `production`), validates narrowing chains transactionally
-//! under deterministic top-down row locks (`project_policies` -> `goal_scopes` ->
+//! under deterministic top-down row locks (`product_policies` -> `project_scopes` ->
 //! `subtask_scopes`), and prevents parent updates from stranding existing child scopes.
 
 use std::collections::BTreeSet;
 
 use dispatch_core::{
-    ExecutionGuardrails, GoalGuardrails, GoalId, GoalScope, OrgId, PolicyError, PolicyScope,
-    ProjectId, ProjectPolicy, RepoIdentifier, SubtaskScope, TargetEnvironment, TicketId,
+    ExecutionGuardrails, OrgId, PolicyError, PolicyScope, ProductId, ProductPolicy,
+    ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, SubtaskScope, TargetEnvironment,
+    TicketId,
 };
 use sqlx::{PgPool, Row};
 
@@ -27,55 +28,55 @@ impl PolicyRepository {
         Self { pool }
     }
 
-    /// Inserts or updates a [`ProjectPolicy`] and its normalized environment tier rows atomically,
-    /// rejecting any narrowing that would invalidate existing child [`GoalScope`] rows.
-    pub async fn upsert_project_policy(&self, policy: &ProjectPolicy) -> Result<(), DbError> {
-        self.upsert_project_policy_with_auto_merge(policy, None)
+    /// Inserts or updates a [`ProductPolicy`] and its normalized environment tier rows atomically,
+    /// rejecting any narrowing that would invalidate existing child [`ProjectScope`] rows.
+    pub async fn upsert_product_policy(&self, policy: &ProductPolicy) -> Result<(), DbError> {
+        self.upsert_product_policy_with_auto_merge(policy, None)
             .await
     }
 
-    /// Inserts or updates a [`ProjectPolicy`], its normalized environment tier rows, and
+    /// Inserts or updates a [`ProductPolicy`], its normalized environment tier rows, and
     /// (optionally) `auto_merge_repositories` inside a single atomic transaction, rejecting any
-    /// narrowing that would invalidate existing child [`GoalScope`] rows.
-    pub async fn upsert_project_policy_with_auto_merge(
+    /// narrowing that would invalidate existing child [`ProjectScope`] rows.
+    pub async fn upsert_product_policy_with_auto_merge(
         &self,
-        policy: &ProjectPolicy,
+        policy: &ProductPolicy,
         auto_merge_repos: Option<&[String]>,
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
-        upsert_project_policy_with_auto_merge_in_tx(&mut tx, policy, auto_merge_repos).await?;
+        upsert_product_policy_with_auto_merge_in_tx(&mut tx, policy, auto_merge_repos).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub async fn get_project_policy(
+    pub async fn get_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-    ) -> Result<Option<ProjectPolicy>, DbError> {
+        product_id: &ProductId,
+    ) -> Result<Option<ProductPolicy>, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let policy = get_project_policy_in_tx(&mut tx, Some(org_id), project_id, false).await?;
+        let policy = get_product_policy_in_tx(&mut tx, Some(org_id), product_id, false).await?;
         tx.commit().await?;
         Ok(policy)
     }
 
-    pub async fn list_project_policies_for_org(
+    pub async fn list_product_policies_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<Vec<ProjectPolicy>, DbError> {
+    ) -> Result<Vec<ProductPolicy>, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
         let id_rows = sqlx::query(
             r#"
-            SELECT project_id
-            FROM project_policies
+            SELECT product_id
+            FROM product_policies
             WHERE org_id = $1
-            ORDER BY project_id ASC
+            ORDER BY product_id ASC
             "#,
         )
         .bind(org_id.as_str())
@@ -84,9 +85,9 @@ impl PolicyRepository {
 
         let mut policies = Vec::with_capacity(id_rows.len());
         for row in id_rows {
-            let project_id = ProjectId::new(row.try_get::<String, _>("project_id")?)?;
+            let product_id = ProductId::new(row.try_get::<String, _>("product_id")?)?;
             if let Some(policy) =
-                get_project_policy_in_tx(&mut tx, Some(org_id), &project_id, false).await?
+                get_product_policy_in_tx(&mut tx, Some(org_id), &product_id, false).await?
             {
                 policies.push(policy);
             }
@@ -95,63 +96,67 @@ impl PolicyRepository {
         Ok(policies)
     }
 
-    /// Inserts or updates a [`GoalScope`] after locking and verifying it narrows its authoritative
-    /// [`ProjectPolicy`] (`FOR SHARE`) and verifying existing direct top-level child
-    /// [`SubtaskScope`] rows still narrow the updated goal scope.
-    pub async fn upsert_goal_scope(&self, goal_scope: &GoalScope) -> Result<(), DbError> {
+    /// Inserts or updates a [`ProjectScope`] after locking and verifying it narrows its authoritative
+    /// [`ProductPolicy`] (`FOR SHARE`) and verifying existing direct top-level child
+    /// [`SubtaskScope`] rows still narrow the updated project scope.
+    pub async fn upsert_project_scope(&self, project_scope: &ProjectScope) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
-        upsert_goal_scope_in_tx(&mut tx, goal_scope).await?;
+        upsert_project_scope_in_tx(&mut tx, project_scope).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub async fn get_goal_scope(
+    pub async fn get_project_scope(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalScope>, DbError> {
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectScope>, DbError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let scope = get_goal_scope_in_tx(&mut tx, org_id, goal_id, false).await?;
+        let scope = get_project_scope_in_tx(&mut tx, org_id, project_id, false).await?;
         tx.commit().await?;
         Ok(scope)
     }
 
     /// Inserts or updates a [`SubtaskScope`] under deterministic top-down `FOR SHARE` locks
-    /// (`project_policies` -> `goal_scopes` -> ancestor `subtask_scopes` -> self -> direct child
+    /// (`product_policies` -> `project_scopes` -> ancestor `subtask_scopes` -> self -> direct child
     /// `subtask_scopes`), validating narrowing against both ancestors and existing direct children.
     pub async fn upsert_subtask_scope(&self, subtask_scope: &SubtaskScope) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        // Lock top-down: project_policies -> goal_scopes -> tickets -> ancestor subtask_scopes.
-        let project = get_project_policy_in_tx(&mut tx, None, subtask_scope.project_id(), true)
+        // Lock top-down: product_policies -> project_scopes -> tickets -> ancestor subtask_scopes.
+        let product = get_product_policy_in_tx(&mut tx, None, subtask_scope.product_id(), true)
             .await?
             .ok_or_else(|| DbError::NotFound {
-                entity: "project_policy",
-                id: subtask_scope.project_id().to_string(),
+                entity: "product_policy",
+                id: subtask_scope.product_id().to_string(),
             })?;
-        let goal_scope =
-            get_goal_scope_with_project_in_tx(&mut tx, subtask_scope.goal_id(), &project, true)
-                .await?
-                .ok_or_else(|| DbError::NotFound {
-                    entity: "goal_scope",
-                    id: subtask_scope.goal_id().to_string(),
-                })?;
+        let project_scope = get_project_scope_with_product_in_tx(
+            &mut tx,
+            subtask_scope.project_id(),
+            &product,
+            true,
+        )
+        .await?
+        .ok_or_else(|| DbError::NotFound {
+            entity: "project_scope",
+            id: subtask_scope.project_id().to_string(),
+        })?;
 
         let ticket_row = sqlx::query(
             r#"
             SELECT parent_ticket_id
             FROM tickets
-            WHERE id = $1 AND org_id = $2 AND project_id = $3 AND goal_id = $4
+            WHERE id = $1 AND org_id = $2 AND product_id = $3 AND project_id = $4
             FOR SHARE
             "#,
         )
         .bind(subtask_scope.ticket_id().as_str())
         .bind(subtask_scope.org_id().as_str())
+        .bind(subtask_scope.product_id().as_str())
         .bind(subtask_scope.project_id().as_str())
-        .bind(subtask_scope.goal_id().as_str())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(ticket_row) = ticket_row else {
@@ -175,16 +180,16 @@ impl PolicyRepository {
 
         if subtask_scope.parent_ticket_id().is_some() {
             // Lock and validate ancestors strictly top-down (root subtask -> immediate parent)
-            // using the already-locked `goal_scope`.
+            // using the already-locked `project_scope`.
             let parent_scope = load_locked_ancestor_chain_top_down(
                 &mut tx,
                 subtask_scope.ancestor_ticket_ids(),
-                &goal_scope,
+                &project_scope,
             )
             .await?;
             subtask_scope.validate_against_parent(&parent_scope)?;
         } else {
-            subtask_scope.validate_against_goal(&goal_scope)?;
+            subtask_scope.validate_against_project(&project_scope)?;
         }
 
         let ancestors: Vec<String> = subtask_scope
@@ -200,8 +205,8 @@ impl PolicyRepository {
             INSERT INTO subtask_scopes (
                 ticket_id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 parent_ticket_id,
                 ancestor_ticket_ids,
                 allowed_repositories,
@@ -215,14 +220,14 @@ impl PolicyRepository {
                 allowed_actions = EXCLUDED.allowed_actions,
                 updated_at = NOW()
             WHERE subtask_scopes.org_id = EXCLUDED.org_id
+              AND subtask_scopes.product_id = EXCLUDED.product_id
               AND subtask_scopes.project_id = EXCLUDED.project_id
-              AND subtask_scopes.goal_id = EXCLUDED.goal_id
             "#,
         )
         .bind(subtask_scope.ticket_id().as_str())
         .bind(subtask_scope.org_id().as_str())
+        .bind(subtask_scope.product_id().as_str())
         .bind(subtask_scope.project_id().as_str())
-        .bind(subtask_scope.goal_id().as_str())
         .bind(subtask_scope.parent_ticket_id().map(TicketId::as_str))
         .bind(&ancestors)
         .bind(&repos)
@@ -233,7 +238,7 @@ impl PolicyRepository {
 
         if res.rows_affected() == 0 {
             return Err(DbError::Conflict(format!(
-                "subtask scope `{}` org/project/goal binding mismatch",
+                "subtask scope `{}` org/product/project binding mismatch",
                 subtask_scope.ticket_id()
             )));
         }
@@ -316,42 +321,42 @@ impl PolicyRepository {
     }
 }
 
-pub(crate) async fn upsert_goal_scope_in_tx(
+pub(crate) async fn upsert_project_scope_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    goal_scope: &GoalScope,
+    project_scope: &ProjectScope,
 ) -> Result<(), DbError> {
-    let project = get_project_policy_in_tx(tx, None, goal_scope.project_id(), true)
+    let product = get_product_policy_in_tx(tx, None, project_scope.product_id(), true)
         .await?
         .ok_or_else(|| DbError::NotFound {
-            entity: "project_policy",
-            id: goal_scope.project_id().to_string(),
+            entity: "product_policy",
+            id: project_scope.product_id().to_string(),
         })?;
-    goal_scope.validate_against_project(&project)?;
+    project_scope.validate_against_product(&product)?;
 
-    let repos = encode_repos(goal_scope.scope());
-    let actions = encode_actions(goal_scope.scope());
+    let repos = encode_repos(project_scope.scope());
+    let actions = encode_actions(project_scope.scope());
 
     let res = sqlx::query(
         r#"
-        INSERT INTO goal_scopes (
-            goal_id,
-            org_id,
+        INSERT INTO project_scopes (
             project_id,
+            org_id,
+            product_id,
             allowed_repositories,
             allowed_actions
         )
         VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (goal_id) DO UPDATE SET
+        ON CONFLICT (project_id) DO UPDATE SET
             allowed_repositories = EXCLUDED.allowed_repositories,
             allowed_actions = EXCLUDED.allowed_actions,
             updated_at = NOW()
-        WHERE goal_scopes.org_id = EXCLUDED.org_id
-          AND goal_scopes.project_id = EXCLUDED.project_id
+        WHERE project_scopes.org_id = EXCLUDED.org_id
+          AND project_scopes.product_id = EXCLUDED.product_id
         "#,
     )
-    .bind(goal_scope.goal_id().as_str())
-    .bind(goal_scope.org_id().as_str())
-    .bind(goal_scope.project_id().as_str())
+    .bind(project_scope.project_id().as_str())
+    .bind(project_scope.org_id().as_str())
+    .bind(project_scope.product_id().as_str())
     .bind(&repos)
     .bind(&actions)
     .execute(&mut **tx)
@@ -360,28 +365,28 @@ pub(crate) async fn upsert_goal_scope_in_tx(
 
     if res.rows_affected() == 0 {
         return Err(DbError::Conflict(format!(
-            "goal scope `{}` org/project binding mismatch",
-            goal_scope.goal_id()
+            "project scope `{}` org/product binding mismatch",
+            project_scope.project_id()
         )));
     }
 
-    sqlx::query("DELETE FROM goal_scope_environments WHERE goal_id = $1")
-        .bind(goal_scope.goal_id().as_str())
+    sqlx::query("DELETE FROM project_scope_environments WHERE project_id = $1")
+        .bind(project_scope.project_id().as_str())
         .execute(&mut **tx)
         .await?;
 
-    for env in goal_scope.scope().environments() {
+    for env in project_scope.scope().environments() {
         sqlx::query(
             r#"
-            INSERT INTO goal_scope_environments (
-                goal_id,
+            INSERT INTO project_scope_environments (
+                project_id,
                 environment_name,
                 environment_tier
             )
             VALUES ($1, $2, $3)
             "#,
         )
-        .bind(goal_scope.goal_id().as_str())
+        .bind(project_scope.project_id().as_str())
         .bind(env.name())
         .bind(env.tier().as_str())
         .execute(&mut **tx)
@@ -389,22 +394,22 @@ pub(crate) async fn upsert_goal_scope_in_tx(
         .map_err(map_write_error)?;
     }
 
-    // Verify existing direct top-level subtasks still narrow the updated goal scope.
+    // Verify existing direct top-level subtasks still narrow the updated project scope.
     let child_subtasks = sqlx::query(
         r#"
         SELECT ticket_id, allowed_repositories, allowed_actions
         FROM subtask_scopes
         WHERE org_id = $1
-          AND project_id = $2
-          AND goal_id = $3
+          AND product_id = $2
+          AND project_id = $3
           AND parent_ticket_id IS NULL
         ORDER BY ticket_id ASC
         FOR SHARE
         "#,
     )
-    .bind(goal_scope.org_id().as_str())
-    .bind(goal_scope.project_id().as_str())
-    .bind(goal_scope.goal_id().as_str())
+    .bind(project_scope.org_id().as_str())
+    .bind(project_scope.product_id().as_str())
+    .bind(project_scope.project_id().as_str())
     .fetch_all(&mut **tx)
     .await?;
 
@@ -426,15 +431,15 @@ pub(crate) async fn upsert_goal_scope_in_tx(
             &env_rows,
             child_row.try_get::<Vec<String>, _>("allowed_actions")?,
         )?;
-        child_scope.validate_narrowing(goal_scope.scope())?;
+        child_scope.validate_narrowing(project_scope.scope())?;
     }
 
     Ok(())
 }
 
-pub(crate) async fn upsert_project_policy_with_auto_merge_in_tx(
+pub(crate) async fn upsert_product_policy_with_auto_merge_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    policy: &ProjectPolicy,
+    policy: &ProductPolicy,
     auto_merge_repos: Option<&[String]>,
 ) -> Result<(), DbError> {
     let repos = encode_repos(&policy.scope);
@@ -442,8 +447,8 @@ pub(crate) async fn upsert_project_policy_with_auto_merge_in_tx(
 
     let res = sqlx::query(
         r#"
-        INSERT INTO project_policies (
-            project_id,
+        INSERT INTO product_policies (
+            product_id,
             org_id,
             allowed_repositories,
             allowed_actions,
@@ -455,7 +460,7 @@ pub(crate) async fn upsert_project_policy_with_auto_merge_in_tx(
             max_review_rounds
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        ON CONFLICT (project_id) DO UPDATE SET
+        ON CONFLICT (product_id) DO UPDATE SET
             allowed_repositories = EXCLUDED.allowed_repositories,
             allowed_actions = EXCLUDED.allowed_actions,
             stall_timeout_secs = EXCLUDED.stall_timeout_secs,
@@ -465,63 +470,63 @@ pub(crate) async fn upsert_project_policy_with_auto_merge_in_tx(
             max_attempts = EXCLUDED.max_attempts,
             max_review_rounds = EXCLUDED.max_review_rounds,
             updated_at = NOW()
-        WHERE project_policies.org_id = EXCLUDED.org_id
+        WHERE product_policies.org_id = EXCLUDED.org_id
         "#,
     )
-    .bind(policy.project_id.as_str())
+    .bind(policy.product_id.as_str())
     .bind(policy.org_id.as_str())
     .bind(&repos)
     .bind(&actions)
     .bind(policy.execution_guardrails.stall_timeout_secs())
     .bind(policy.execution_guardrails.soft_checkpoint_secs())
     .bind(policy.execution_guardrails.hard_ceiling_secs())
-    .bind(policy.goal_guardrails.max_active_secs())
-    .bind(policy.goal_guardrails.max_attempts())
-    .bind(policy.goal_guardrails.max_review_rounds())
+    .bind(policy.project_guardrails.max_active_secs())
+    .bind(policy.project_guardrails.max_attempts())
+    .bind(policy.project_guardrails.max_review_rounds())
     .execute(&mut **tx)
     .await
     .map_err(map_write_error)?;
 
     if res.rows_affected() == 0 {
         return Err(DbError::Conflict(format!(
-            "project policy `{}` belongs to a different organization",
-            policy.project_id
+            "product policy `{}` belongs to a different organization",
+            policy.product_id
         )));
     }
 
     if let Some(auto_merge) = auto_merge_repos {
         sqlx::query(
             r#"
-            UPDATE project_policies
+            UPDATE product_policies
             SET auto_merge_repositories = $3, updated_at = NOW()
-            WHERE org_id = $1 AND project_id = $2
+            WHERE org_id = $1 AND product_id = $2
             "#,
         )
         .bind(policy.org_id.as_str())
-        .bind(policy.project_id.as_str())
+        .bind(policy.product_id.as_str())
         .bind(auto_merge)
         .execute(&mut **tx)
         .await
         .map_err(map_write_error)?;
     }
 
-    sqlx::query("DELETE FROM project_policy_environments WHERE project_id = $1")
-        .bind(policy.project_id.as_str())
+    sqlx::query("DELETE FROM product_policy_environments WHERE product_id = $1")
+        .bind(policy.product_id.as_str())
         .execute(&mut **tx)
         .await?;
 
     for env in policy.scope.environments() {
         sqlx::query(
             r#"
-            INSERT INTO project_policy_environments (
-                project_id,
+            INSERT INTO product_policy_environments (
+                product_id,
                 environment_name,
                 environment_tier
             )
             VALUES ($1, $2, $3)
             "#,
         )
-        .bind(policy.project_id.as_str())
+        .bind(policy.product_id.as_str())
         .bind(env.name())
         .bind(env.tier().as_str())
         .execute(&mut **tx)
@@ -529,33 +534,33 @@ pub(crate) async fn upsert_project_policy_with_auto_merge_in_tx(
         .map_err(map_write_error)?;
     }
 
-    // Verify existing child goal scopes still narrow the updated project policy (locking
+    // Verify existing child project scopes still narrow the updated product policy (locking
     // children in deterministic order after the parent row is exclusively locked).
-    let child_goal_rows = sqlx::query(
+    let child_project_rows = sqlx::query(
         r#"
-        SELECT goal_id, allowed_repositories, allowed_actions
-        FROM goal_scopes
-        WHERE org_id = $1 AND project_id = $2
-        ORDER BY goal_id ASC
+        SELECT project_id, allowed_repositories, allowed_actions
+        FROM project_scopes
+        WHERE org_id = $1 AND product_id = $2
+        ORDER BY project_id ASC
         FOR SHARE
         "#,
     )
     .bind(policy.org_id.as_str())
-    .bind(policy.project_id.as_str())
+    .bind(policy.product_id.as_str())
     .fetch_all(&mut **tx)
     .await?;
 
-    for child_row in child_goal_rows {
-        let child_goal_id: String = child_row.try_get("goal_id")?;
+    for child_row in child_project_rows {
+        let child_project_id: String = child_row.try_get("project_id")?;
         let env_rows = sqlx::query(
             r#"
             SELECT environment_name, environment_tier
-            FROM goal_scope_environments
-            WHERE goal_id = $1
+            FROM project_scope_environments
+            WHERE project_id = $1
             ORDER BY environment_name ASC
             "#,
         )
-        .bind(&child_goal_id)
+        .bind(&child_project_id)
         .fetch_all(&mut **tx)
         .await?;
         let child_scope = build_policy_scope(
@@ -569,15 +574,15 @@ pub(crate) async fn upsert_project_policy_with_auto_merge_in_tx(
     Ok(())
 }
 
-pub(crate) async fn get_project_policy_with_auto_merge_for_update_in_tx(
+pub(crate) async fn get_product_policy_with_auto_merge_for_update_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &OrgId,
-    project_id: &ProjectId,
-) -> Result<Option<(ProjectPolicy, Vec<String>)>, DbError> {
+    product_id: &ProductId,
+) -> Result<Option<(ProductPolicy, Vec<String>)>, DbError> {
     let row = sqlx::query(
         r#"
         SELECT
-            project_id,
+            product_id,
             org_id,
             allowed_repositories,
             allowed_actions,
@@ -588,13 +593,13 @@ pub(crate) async fn get_project_policy_with_auto_merge_for_update_in_tx(
             max_active_secs,
             max_attempts,
             max_review_rounds
-        FROM project_policies
-        WHERE org_id = $1 AND project_id = $2
+        FROM product_policies
+        WHERE org_id = $1 AND product_id = $2
         FOR UPDATE
         "#,
     )
     .bind(org_id.as_str())
-    .bind(project_id.as_str())
+    .bind(product_id.as_str())
     .fetch_optional(&mut **tx)
     .await?;
 
@@ -605,12 +610,12 @@ pub(crate) async fn get_project_policy_with_auto_merge_for_update_in_tx(
     let env_rows = sqlx::query(
         r#"
         SELECT environment_name, environment_tier
-        FROM project_policy_environments
-        WHERE project_id = $1
+        FROM product_policy_environments
+        WHERE product_id = $1
         ORDER BY environment_name ASC
         "#,
     )
-    .bind(project_id.as_str())
+    .bind(product_id.as_str())
     .fetch_all(&mut **tx)
     .await?;
 
@@ -624,7 +629,7 @@ pub(crate) async fn get_project_policy_with_auto_merge_for_update_in_tx(
         row.try_get("soft_checkpoint_secs")?,
         row.try_get("hard_ceiling_secs")?,
     )?;
-    let goal_guardrails = GoalGuardrails::new(
+    let project_guardrails = ProjectGuardrails::new(
         row.try_get("max_active_secs")?,
         row.try_get("max_attempts")?,
         row.try_get("max_review_rounds")?,
@@ -632,29 +637,29 @@ pub(crate) async fn get_project_policy_with_auto_merge_for_update_in_tx(
     let auto_merge_repos: Vec<String> = row.try_get("auto_merge_repositories")?;
 
     Ok(Some((
-        ProjectPolicy {
+        ProductPolicy {
             org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
-            project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+            product_id: ProductId::new(row.try_get::<String, _>("product_id")?)?,
             scope,
             execution_guardrails,
-            goal_guardrails,
+            project_guardrails,
         },
         auto_merge_repos,
     )))
 }
 
-pub(crate) async fn get_project_policy_in_tx(
+pub(crate) async fn get_product_policy_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: Option<&OrgId>,
-    project_id: &ProjectId,
+    product_id: &ProductId,
     for_share: bool,
-) -> Result<Option<ProjectPolicy>, DbError> {
+) -> Result<Option<ProductPolicy>, DbError> {
     let row = match (org_id, for_share) {
         (Some(org_id), true) => {
             sqlx::query(
                 r#"
                 SELECT
-                    project_id,
+                    product_id,
                     org_id,
                     allowed_repositories,
                     allowed_actions,
@@ -664,13 +669,13 @@ pub(crate) async fn get_project_policy_in_tx(
                     max_active_secs,
                     max_attempts,
                     max_review_rounds
-                FROM project_policies
-                WHERE org_id = $1 AND project_id = $2
+                FROM product_policies
+                WHERE org_id = $1 AND product_id = $2
                 FOR SHARE
                 "#,
             )
             .bind(org_id.as_str())
-            .bind(project_id.as_str())
+            .bind(product_id.as_str())
             .fetch_optional(&mut **tx)
             .await?
         }
@@ -678,7 +683,7 @@ pub(crate) async fn get_project_policy_in_tx(
             sqlx::query(
                 r#"
                 SELECT
-                    project_id,
+                    product_id,
                     org_id,
                     allowed_repositories,
                     allowed_actions,
@@ -688,12 +693,12 @@ pub(crate) async fn get_project_policy_in_tx(
                     max_active_secs,
                     max_attempts,
                     max_review_rounds
-                FROM project_policies
-                WHERE org_id = $1 AND project_id = $2
+                FROM product_policies
+                WHERE org_id = $1 AND product_id = $2
                 "#,
             )
             .bind(org_id.as_str())
-            .bind(project_id.as_str())
+            .bind(product_id.as_str())
             .fetch_optional(&mut **tx)
             .await?
         }
@@ -701,7 +706,7 @@ pub(crate) async fn get_project_policy_in_tx(
             sqlx::query(
                 r#"
                 SELECT
-                    project_id,
+                    product_id,
                     org_id,
                     allowed_repositories,
                     allowed_actions,
@@ -711,12 +716,12 @@ pub(crate) async fn get_project_policy_in_tx(
                     max_active_secs,
                     max_attempts,
                     max_review_rounds
-                FROM project_policies
-                WHERE project_id = $1
+                FROM product_policies
+                WHERE product_id = $1
                 FOR SHARE
                 "#,
             )
-            .bind(project_id.as_str())
+            .bind(product_id.as_str())
             .fetch_optional(&mut **tx)
             .await?
         }
@@ -724,7 +729,7 @@ pub(crate) async fn get_project_policy_in_tx(
             sqlx::query(
                 r#"
                 SELECT
-                    project_id,
+                    product_id,
                     org_id,
                     allowed_repositories,
                     allowed_actions,
@@ -734,11 +739,11 @@ pub(crate) async fn get_project_policy_in_tx(
                     max_active_secs,
                     max_attempts,
                     max_review_rounds
-                FROM project_policies
-                WHERE project_id = $1
+                FROM product_policies
+                WHERE product_id = $1
                 "#,
             )
-            .bind(project_id.as_str())
+            .bind(product_id.as_str())
             .fetch_optional(&mut **tx)
             .await?
         }
@@ -751,12 +756,12 @@ pub(crate) async fn get_project_policy_in_tx(
     let env_rows = sqlx::query(
         r#"
         SELECT environment_name, environment_tier
-        FROM project_policy_environments
-        WHERE project_id = $1
+        FROM product_policy_environments
+        WHERE product_id = $1
         ORDER BY environment_name ASC
         "#,
     )
-    .bind(project_id.as_str())
+    .bind(product_id.as_str())
     .fetch_all(&mut **tx)
     .await?;
 
@@ -771,54 +776,54 @@ pub(crate) async fn get_project_policy_in_tx(
         row.try_get("soft_checkpoint_secs")?,
         row.try_get("hard_ceiling_secs")?,
     )?;
-    let goal_guardrails = GoalGuardrails::new(
+    let project_guardrails = ProjectGuardrails::new(
         row.try_get("max_active_secs")?,
         row.try_get("max_attempts")?,
         row.try_get("max_review_rounds")?,
     )?;
 
-    Ok(Some(ProjectPolicy {
+    Ok(Some(ProductPolicy {
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
-        project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+        product_id: ProductId::new(row.try_get::<String, _>("product_id")?)?,
         scope,
         execution_guardrails,
-        goal_guardrails,
+        project_guardrails,
     }))
 }
 
-async fn get_goal_scope_with_project_in_tx(
+async fn get_project_scope_with_product_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    goal_id: &GoalId,
-    project: &ProjectPolicy,
+    project_id: &ProjectId,
+    product: &ProductPolicy,
     for_share: bool,
-) -> Result<Option<GoalScope>, DbError> {
+) -> Result<Option<ProjectScope>, DbError> {
     let sql = if for_share {
         r#"
         SELECT
-            goal_id,
-            org_id,
             project_id,
+            org_id,
+            product_id,
             allowed_repositories,
             allowed_actions
-        FROM goal_scopes
-        WHERE goal_id = $1
+        FROM project_scopes
+        WHERE project_id = $1
         FOR SHARE
         "#
     } else {
         r#"
         SELECT
-            goal_id,
-            org_id,
             project_id,
+            org_id,
+            product_id,
             allowed_repositories,
             allowed_actions
-        FROM goal_scopes
-        WHERE goal_id = $1
+        FROM project_scopes
+        WHERE project_id = $1
         "#
     };
 
     let row = sqlx::query(sql)
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .fetch_optional(&mut **tx)
         .await?;
 
@@ -829,28 +834,28 @@ async fn get_goal_scope_with_project_in_tx(
     let env_rows = sqlx::query(
         r#"
         SELECT environment_name, environment_tier
-        FROM goal_scope_environments
-        WHERE goal_id = $1
+        FROM project_scope_environments
+        WHERE project_id = $1
         ORDER BY environment_name ASC
         "#,
     )
-    .bind(goal_id.as_str())
+    .bind(project_id.as_str())
     .fetch_all(&mut **tx)
     .await?;
 
     let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
-    let project_id = ProjectId::new(row.try_get::<String, _>("project_id")?)?;
-    if project.org_id != org_id {
+    let product_id = ProductId::new(row.try_get::<String, _>("product_id")?)?;
+    if product.org_id != org_id {
         return Err(PolicyError::OrgMismatch {
-            expected: project.org_id.clone(),
+            expected: product.org_id.clone(),
             actual: org_id,
         }
         .into());
     }
-    if project.project_id != project_id {
-        return Err(PolicyError::ProjectMismatch {
-            expected: project.project_id.clone(),
-            actual: project_id,
+    if product.product_id != product_id {
+        return Err(PolicyError::ProductMismatch {
+            expected: product.product_id.clone(),
+            actual: product_id,
         }
         .into());
     }
@@ -861,43 +866,43 @@ async fn get_goal_scope_with_project_in_tx(
         row.try_get::<Vec<String>, _>("allowed_actions")?,
     )?;
 
-    Ok(Some(GoalScope::derive(
-        GoalId::new(row.try_get::<String, _>("goal_id")?)?,
-        project,
+    Ok(Some(ProjectScope::derive(
+        ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+        product,
         policy_scope,
     )?))
 }
 
-async fn get_goal_scope_in_tx(
+async fn get_project_scope_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &OrgId,
-    goal_id: &GoalId,
+    project_id: &ProjectId,
     for_share: bool,
-) -> Result<Option<GoalScope>, DbError> {
-    let project_row =
-        sqlx::query("SELECT project_id FROM goal_scopes WHERE org_id = $1 AND goal_id = $2")
+) -> Result<Option<ProjectScope>, DbError> {
+    let product_row =
+        sqlx::query("SELECT product_id FROM project_scopes WHERE org_id = $1 AND project_id = $2")
             .bind(org_id.as_str())
-            .bind(goal_id.as_str())
+            .bind(project_id.as_str())
             .fetch_optional(&mut **tx)
             .await?;
-    let Some(project_row) = project_row else {
+    let Some(product_row) = product_row else {
         return Ok(None);
     };
-    let project_id = ProjectId::new(project_row.try_get::<String, _>("project_id")?)?;
-    let project = get_project_policy_in_tx(tx, Some(org_id), &project_id, for_share)
+    let product_id = ProductId::new(product_row.try_get::<String, _>("product_id")?)?;
+    let product = get_product_policy_in_tx(tx, Some(org_id), &product_id, for_share)
         .await?
         .ok_or_else(|| DbError::NotFound {
-            entity: "project_policy",
-            id: project_id.to_string(),
+            entity: "product_policy",
+            id: product_id.to_string(),
         })?;
-    get_goal_scope_with_project_in_tx(tx, goal_id, &project, for_share).await
+    get_project_scope_with_product_in_tx(tx, project_id, &product, for_share).await
 }
 
 struct RawSubtaskRow {
     ticket_id: TicketId,
     org_id: OrgId,
+    product_id: ProductId,
     project_id: ProjectId,
-    goal_id: GoalId,
     parent_ticket_id: Option<TicketId>,
     ancestor_ticket_ids: Vec<TicketId>,
     scope: PolicyScope,
@@ -914,8 +919,8 @@ async fn fetch_subtask_row_in_tx(
         SELECT
             s.ticket_id,
             s.org_id,
+            s.product_id,
             s.project_id,
-            s.goal_id,
             s.parent_ticket_id,
             t.parent_ticket_id AS ticket_parent_ticket_id,
             s.ancestor_ticket_ids,
@@ -925,8 +930,8 @@ async fn fetch_subtask_row_in_tx(
         INNER JOIN tickets t
             ON t.id = s.ticket_id
            AND t.org_id = s.org_id
+           AND t.product_id = s.product_id
            AND t.project_id = s.project_id
-           AND t.goal_id = s.goal_id
         WHERE s.org_id = $1 AND s.ticket_id = $2
         FOR SHARE OF s
         "#
@@ -935,8 +940,8 @@ async fn fetch_subtask_row_in_tx(
         SELECT
             s.ticket_id,
             s.org_id,
+            s.product_id,
             s.project_id,
-            s.goal_id,
             s.parent_ticket_id,
             t.parent_ticket_id AS ticket_parent_ticket_id,
             s.ancestor_ticket_ids,
@@ -946,8 +951,8 @@ async fn fetch_subtask_row_in_tx(
         INNER JOIN tickets t
             ON t.id = s.ticket_id
            AND t.org_id = s.org_id
+           AND t.product_id = s.product_id
            AND t.project_id = s.project_id
-           AND t.goal_id = s.goal_id
         WHERE s.org_id = $1 AND s.ticket_id = $2
         "#
     };
@@ -1005,8 +1010,8 @@ async fn fetch_subtask_row_in_tx(
     Ok(Some(RawSubtaskRow {
         ticket_id: parsed_ticket_id,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        product_id: ProductId::new(row.try_get::<String, _>("product_id")?)?,
         project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
-        goal_id: GoalId::new(row.try_get::<String, _>("goal_id")?)?,
         parent_ticket_id,
         ancestor_ticket_ids,
         scope,
@@ -1014,15 +1019,15 @@ async fn fetch_subtask_row_in_tx(
 }
 
 /// Locks and reconstructs an ancestor chain strictly top-down (root subtask -> immediate parent)
-/// under `FOR SHARE` using an already-locked [`GoalScope`].
+/// under `FOR SHARE` using an already-locked [`ProjectScope`].
 async fn load_locked_ancestor_chain_top_down(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ancestor_ticket_ids: &[TicketId],
-    goal_scope: &GoalScope,
+    project_scope: &ProjectScope,
 ) -> Result<SubtaskScope, DbError> {
     let mut rows_top_down = Vec::with_capacity(ancestor_ticket_ids.len());
     for ancestor_id in ancestor_ticket_ids.iter().rev() {
-        let row = fetch_subtask_row_in_tx(tx, goal_scope.org_id(), ancestor_id, true)
+        let row = fetch_subtask_row_in_tx(tx, project_scope.org_id(), ancestor_id, true)
             .await?
             .ok_or_else(|| DbError::NotFound {
                 entity: "subtask_scope",
@@ -1030,7 +1035,7 @@ async fn load_locked_ancestor_chain_top_down(
             })?;
         rows_top_down.push(row);
     }
-    reconstruct_subtask_chain(rows_top_down, goal_scope)
+    reconstruct_subtask_chain(rows_top_down, project_scope)
 }
 
 async fn get_subtask_scope_in_tx(
@@ -1060,47 +1065,47 @@ async fn get_subtask_scope_in_tx(
     }
 
     chain_bottom_up.reverse();
-    let root_goal_id = chain_bottom_up[0].goal_id.clone();
-    let goal_scope = get_goal_scope_in_tx(tx, org_id, &root_goal_id, false)
+    let root_project_id = chain_bottom_up[0].project_id.clone();
+    let project_scope = get_project_scope_in_tx(tx, org_id, &root_project_id, false)
         .await?
         .ok_or_else(|| DbError::NotFound {
-            entity: "goal_scope",
-            id: root_goal_id.to_string(),
+            entity: "project_scope",
+            id: root_project_id.to_string(),
         })?;
 
     Ok(Some(reconstruct_subtask_chain(
         chain_bottom_up,
-        &goal_scope,
+        &project_scope,
     )?))
 }
 
 fn reconstruct_subtask_chain(
     rows_top_down: Vec<RawSubtaskRow>,
-    goal_scope: &GoalScope,
+    project_scope: &ProjectScope,
 ) -> Result<SubtaskScope, DbError> {
     let mut iter = rows_top_down.into_iter();
     let root = iter
         .next()
         .ok_or_else(|| DbError::InvalidData("empty subtask ancestor chain".to_string()))?;
 
-    if root.org_id != *goal_scope.org_id() {
+    if root.org_id != *project_scope.org_id() {
         return Err(PolicyError::OrgMismatch {
-            expected: goal_scope.org_id().clone(),
+            expected: project_scope.org_id().clone(),
             actual: root.org_id,
         }
         .into());
     }
-    if root.project_id != *goal_scope.project_id() {
-        return Err(PolicyError::ProjectMismatch {
-            expected: goal_scope.project_id().clone(),
-            actual: root.project_id,
+    if root.product_id != *project_scope.product_id() {
+        return Err(PolicyError::ProductMismatch {
+            expected: project_scope.product_id().clone(),
+            actual: root.product_id,
         }
         .into());
     }
-    if root.goal_id != *goal_scope.goal_id() {
-        return Err(PolicyError::GoalMismatch {
-            expected: goal_scope.goal_id().clone(),
-            actual: root.goal_id,
+    if root.project_id != *project_scope.project_id() {
+        return Err(PolicyError::ProjectMismatch {
+            expected: project_scope.project_id().clone(),
+            actual: root.project_id,
         }
         .into());
     }
@@ -1113,7 +1118,7 @@ fn reconstruct_subtask_chain(
         .into());
     }
 
-    let mut current = SubtaskScope::derive(root.ticket_id, goal_scope, root.scope)?;
+    let mut current = SubtaskScope::derive(root.ticket_id, project_scope, root.scope)?;
     for child in iter {
         if child.org_id != *current.org_id() {
             return Err(PolicyError::OrgMismatch {
@@ -1122,17 +1127,17 @@ fn reconstruct_subtask_chain(
             }
             .into());
         }
+        if child.product_id != *current.product_id() {
+            return Err(PolicyError::ProductMismatch {
+                expected: current.product_id().clone(),
+                actual: child.product_id,
+            }
+            .into());
+        }
         if child.project_id != *current.project_id() {
             return Err(PolicyError::ProjectMismatch {
                 expected: current.project_id().clone(),
                 actual: child.project_id,
-            }
-            .into());
-        }
-        if child.goal_id != *current.goal_id() {
-            return Err(PolicyError::GoalMismatch {
-                expected: current.goal_id().clone(),
-                actual: child.goal_id,
             }
             .into());
         }

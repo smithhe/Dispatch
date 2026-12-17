@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{
-    AgentId, ExecutionId, GoalId, HostId, OrgId, RuntimeKind, TerminalOutcome, TicketId,
+    AgentId, ExecutionId, HostId, OrgId, ProjectId, RuntimeKind, TerminalOutcome, TicketId,
 };
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
@@ -212,8 +212,8 @@ pub struct RuntimeLaunchRequest {
     pub idempotency_key: String,
     /// Organization owning the ticket and agent.
     pub org_id: OrgId,
-    /// Goal owning the ticket.
-    pub goal_id: GoalId,
+    /// Project owning the ticket.
+    pub project_id: ProjectId,
     /// Ticket bound 1:1 to this runtime session.
     pub ticket_id: TicketId,
     /// Persistent agent assigned to execute this run.
@@ -249,7 +249,7 @@ impl RuntimeLaunchRequest {
     pub fn new(
         execution_id: ExecutionId,
         org_id: OrgId,
-        goal_id: GoalId,
+        project_id: ProjectId,
         ticket_id: TicketId,
         agent_id: AgentId,
         host_id: Option<HostId>,
@@ -261,7 +261,7 @@ impl RuntimeLaunchRequest {
             execution_id,
             idempotency_key,
             org_id,
-            goal_id,
+            project_id,
             ticket_id,
             agent_id,
             host_id,
@@ -333,7 +333,7 @@ impl fmt::Debug for RuntimeLaunchRequest {
             .field("execution_id", &self.execution_id)
             .field("idempotency_key", &self.idempotency_key)
             .field("org_id", &self.org_id)
-            .field("goal_id", &self.goal_id)
+            .field("project_id", &self.project_id)
             .field("ticket_id", &self.ticket_id)
             .field("agent_id", &self.agent_id)
             .field("host_id", &self.host_id)

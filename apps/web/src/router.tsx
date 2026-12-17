@@ -10,8 +10,8 @@ import type { TicketKind, TicketStage } from "./types";
 import { AgentsTeamsView } from "./views/AgentsTeamsView";
 import { BoardView, type BoardSearchParams } from "./views/BoardView";
 import { DashboardView } from "./views/DashboardView";
-import { GoalsView } from "./views/GoalsView";
 import { InboxView } from "./views/InboxView";
+import { ProductsView } from "./views/ProductsView";
 import { ProjectsView } from "./views/ProjectsView";
 import { SchedulesView } from "./views/SchedulesView";
 import { SettingsView } from "./views/SettingsView";
@@ -71,8 +71,8 @@ const boardRoute = createRoute({
   path: "/board",
   validateSearch: (search: Record<string, unknown>): BoardSearchParams => ({
     ticket: parseOptionalString(search.ticket),
+    productId: parseOptionalString(search.productId),
     projectId: parseOptionalString(search.projectId),
-    goalId: parseOptionalString(search.goalId),
     agentId: parseOptionalString(search.agentId),
     stage: parseOptionalStage(search.stage),
     kind: parseOptionalKind(search.kind),
@@ -112,7 +112,7 @@ const goalsLegacyRoute = createRoute({
 const projectsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/projects",
-  component: GoalsView,
+  component: ProjectsView,
 });
 
 const routinesRoute = createRoute({
@@ -132,7 +132,7 @@ const schedulesLegacyRoute = createRoute({
 const productsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/products",
-  component: ProjectsView,
+  component: ProductsView,
 });
 
 const settingsRoute = createRoute({

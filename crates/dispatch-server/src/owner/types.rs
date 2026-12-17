@@ -3,15 +3,15 @@
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     ActionType, AgentId, AgentStatus, BlockerState, CredentialId, DecisionCardId,
-    ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, GoalGuardrailStatus,
-    GoalGuardrails, GoalId, GoalUsage, HostId, ObjectStoreBackend, OrgId, ProjectId, RuntimeKind,
-    Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome, TicketId, TicketKind,
-    TicketStage,
+    ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, HostId, ObjectStoreBackend,
+    OrgId, ProductId, ProjectGuardrailStatus, ProjectGuardrails, ProjectId, ProjectUsage,
+    RuntimeKind, Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome, TicketId,
+    TicketKind, TicketStage,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use crate::db::{BoardLayoutMode, GoalStatus, PendingQuestionStatus, SavedViewFilters};
+use crate::db::{BoardLayoutMode, PendingQuestionStatus, ProjectStatus, SavedViewFilters};
 
 /// Optional organization scope query parameter accepted by owner workspace endpoints.
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -29,12 +29,12 @@ pub struct TicketListQuery {
     /// Optional organization identifier. Defaults to the primary organization when omitted.
     #[param(value_type = Option<String>)]
     pub org_id: Option<String>,
+    /// Filter tickets belonging to a specific product.
+    #[param(value_type = Option<String>)]
+    pub product_id: Option<String>,
     /// Filter tickets belonging to a specific project.
     #[param(value_type = Option<String>)]
     pub project_id: Option<String>,
-    /// Filter tickets belonging to a specific goal.
-    #[param(value_type = Option<String>)]
-    pub goal_id: Option<String>,
     /// Filter tickets currently in a canonical workflow stage.
     pub stage: Option<TicketStage>,
     /// Filter tickets assigned to a specific agent.
@@ -44,8 +44,8 @@ pub struct TicketListQuery {
     pub kind: Option<TicketKind>,
     /// Restrict results to tickets in the `blocked` stage.
     pub blocked_only: Option<bool>,
-    /// Include tickets belonging to completed or cancelled goals.
-    /// Defaults to `false` unless an explicit `goal_id` filter is provided.
+    /// Include tickets belonging to completed or cancelled projects.
+    /// Defaults to `false` unless an explicit `project_id` filter is provided.
     pub include_completed: Option<bool>,
     /// Case-insensitive substring query matching ticket ID, title, description, or blocker details.
     pub q: Option<String>,
@@ -58,30 +58,30 @@ pub struct WorkspaceSearchQuery {
     /// Optional organization identifier. Defaults to the primary organization when omitted.
     #[param(value_type = Option<String>)]
     pub org_id: Option<String>,
-    /// Non-empty search text matched across tickets, goals, projects, and agents.
+    /// Non-empty search text matched across tickets, projects, products, and agents.
     pub q: Option<String>,
     /// Optional maximum number of matches returned per entity category (1..=50, default 20).
     #[param(minimum = 1, maximum = 50)]
     pub limit: Option<usize>,
 }
 
-/// Goal lifecycle status exposed in owner workspace API payloads.
+/// Project lifecycle status exposed in owner workspace API payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum OwnerGoalStatus {
+pub enum OwnerProjectStatus {
     Active,
     Paused,
     Completed,
     Cancelled,
 }
 
-impl From<GoalStatus> for OwnerGoalStatus {
-    fn from(value: GoalStatus) -> Self {
+impl From<ProjectStatus> for OwnerProjectStatus {
+    fn from(value: ProjectStatus) -> Self {
         match value {
-            GoalStatus::Active => Self::Active,
-            GoalStatus::Paused => Self::Paused,
-            GoalStatus::Completed => Self::Completed,
-            GoalStatus::Cancelled => Self::Cancelled,
+            ProjectStatus::Active => Self::Active,
+            ProjectStatus::Paused => Self::Paused,
+            ProjectStatus::Completed => Self::Completed,
+            ProjectStatus::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -181,10 +181,10 @@ pub struct AttentionItem {
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub project_id: Option<ProjectId>,
+    pub product_id: Option<ProductId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub goal_id: Option<GoalId>,
+    pub project_id: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub ticket_id: Option<TicketId>,
@@ -205,7 +205,7 @@ pub struct DashboardAttentionSummary {
     pub pending_questions: u64,
     pub active_holds: u64,
     pub stopped_tickets: u64,
-    pub stopped_goals: u64,
+    pub stopped_projects: u64,
     pub items: Vec<AttentionItem>,
 }
 
@@ -226,7 +226,7 @@ pub struct ActiveExecutionSummary {
     pub execution_id: ExecutionId,
     pub ticket_id: TicketId,
     pub ticket_title: String,
-    pub goal_id: GoalId,
+    pub project_id: ProjectId,
     pub agent_id: AgentId,
     pub agent_name: String,
     pub runtime: RuntimeKind,
@@ -252,17 +252,17 @@ pub struct AgentPulseSummary {
     pub active_executions: Vec<ActiveExecutionSummary>,
 }
 
-/// Active goal summary paired with guardrail ceilings and ticket completion progress.
+/// Active project summary paired with guardrail ceilings and ticket completion progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct DashboardGoalSummary {
-    pub id: GoalId,
-    pub project_id: ProjectId,
+pub struct DashboardProjectSummary {
+    pub id: ProjectId,
+    pub product_id: ProductId,
     pub title: String,
     pub description: String,
-    pub status: OwnerGoalStatus,
-    pub usage: GoalUsage,
-    pub guardrails: GoalGuardrails,
-    pub guardrail_status: GoalGuardrailStatus,
+    pub status: OwnerProjectStatus,
+    pub usage: ProjectUsage,
+    pub guardrails: ProjectGuardrails,
+    pub guardrail_status: ProjectGuardrailStatus,
     pub total_tickets: u64,
     pub done_tickets: u64,
     pub blocked_tickets: u64,
@@ -271,14 +271,14 @@ pub struct DashboardGoalSummary {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Project summary exposed for workspace navigation and filter selectors.
+/// Product summary exposed for workspace navigation and filter selectors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct OwnerProjectSummary {
-    pub project_id: ProjectId,
+pub struct OwnerProductSummary {
+    pub product_id: ProductId,
     pub allowed_repositories: Vec<String>,
     pub execution_guardrails: ExecutionGuardrails,
-    pub goal_guardrails: GoalGuardrails,
-    pub goal_count: u64,
+    pub project_guardrails: ProjectGuardrails,
+    pub project_count: u64,
     pub ticket_count: u64,
 }
 
@@ -307,9 +307,9 @@ pub struct DashboardResponse {
     pub org_name: Option<String>,
     pub attention: DashboardAttentionSummary,
     pub agent_pulse: AgentPulseSummary,
-    pub active_goals: Vec<DashboardGoalSummary>,
+    pub active_projects: Vec<DashboardProjectSummary>,
     pub stage_counts: Vec<StageCount>,
-    pub projects: Vec<OwnerProjectSummary>,
+    pub products: Vec<OwnerProductSummary>,
     pub agents: Vec<OwnerAgentSummary>,
 }
 
@@ -318,11 +318,11 @@ pub struct DashboardResponse {
 pub struct OwnerTicketSummary {
     pub id: TicketId,
     pub org_id: OrgId,
+    pub product_id: ProductId,
     pub project_id: ProjectId,
-    pub goal_id: GoalId,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub goal_title: Option<String>,
+    pub project_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub parent_ticket_id: Option<TicketId>,
@@ -371,8 +371,8 @@ pub struct TicketListResponse {
 pub struct CreateTicketRequest {
     #[serde(default)]
     pub org_id: Option<OrgId>,
+    pub product_id: ProductId,
     pub project_id: ProjectId,
-    pub goal_id: GoalId,
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -529,7 +529,7 @@ pub struct TicketReviewGateItem {
     pub status: ReviewGateStatusKind,
 }
 
-/// Active stop control affecting a ticket (either directly, via an ancestor ticket, or via its goal).
+/// Active stop control affecting a ticket (either directly, via an ancestor ticket, or via its project).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TicketStopControlItem {
     pub scope: StopScope,
@@ -552,26 +552,26 @@ pub struct OwnerTicketDetailResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SearchTicketHit {
     pub id: TicketId,
+    pub product_id: ProductId,
     pub project_id: ProjectId,
-    pub goal_id: GoalId,
     pub title: String,
     pub stage: TicketStage,
     pub kind: TicketKind,
 }
 
-/// Goal match returned by `GET /api/v1/search`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct SearchGoalHit {
-    pub id: GoalId,
-    pub project_id: ProjectId,
-    pub title: String,
-    pub status: OwnerGoalStatus,
-}
-
 /// Project match returned by `GET /api/v1/search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SearchProjectHit {
-    pub project_id: ProjectId,
+    pub id: ProjectId,
+    pub product_id: ProductId,
+    pub title: String,
+    pub status: OwnerProjectStatus,
+}
+
+/// Product match returned by `GET /api/v1/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SearchProductHit {
+    pub product_id: ProductId,
     pub allowed_repositories: Vec<String>,
 }
 
@@ -593,8 +593,8 @@ pub struct WorkspaceSearchResponse {
     pub org_id: Option<OrgId>,
     pub query: String,
     pub tickets: Vec<SearchTicketHit>,
-    pub goals: Vec<SearchGoalHit>,
     pub projects: Vec<SearchProjectHit>,
+    pub products: Vec<SearchProductHit>,
     pub agents: Vec<SearchAgentHit>,
 }
 
@@ -691,12 +691,12 @@ pub struct InboxListQuery {
     pub status: Option<InboxStatusFilter>,
     /// Filter by decision card kind.
     pub kind: Option<OwnerDecisionCardKind>,
+    /// Filter by product identifier.
+    #[param(value_type = Option<String>)]
+    pub product_id: Option<String>,
     /// Filter by project identifier.
     #[param(value_type = Option<String>)]
     pub project_id: Option<String>,
-    /// Filter by goal identifier.
-    #[param(value_type = Option<String>)]
-    pub goal_id: Option<String>,
 }
 
 /// Secret-free evidence or artifact reference rendered on a Decision Inbox card.
@@ -739,13 +739,13 @@ pub struct InboxResolutionSummary {
 pub struct InboxCardItem {
     pub id: DecisionCardId,
     pub org_id: OrgId,
-    pub project_id: ProjectId,
+    pub product_id: ProductId,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub goal_id: Option<GoalId>,
+    pub project_id: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub goal_title: Option<String>,
+    pub project_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub ticket_id: Option<TicketId>,
@@ -999,7 +999,7 @@ pub struct CreateRosterRequest {
     #[serde(default)]
     pub org_id: Option<OrgId>,
     #[serde(default)]
-    pub project_id: Option<ProjectId>,
+    pub product_id: Option<ProductId>,
     pub action: RosterChangeAction,
     #[serde(default)]
     pub target_agent_id: Option<AgentId>,
@@ -1021,42 +1021,42 @@ pub struct CreateRosterRequestResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Goals & Schedules (`/api/v1/goals*`, `/api/v1/routines*`)
+// Projects & Schedules (`/api/v1/projects*`, `/api/v1/routines*`)
 // ---------------------------------------------------------------------------
 
-/// Query filters for `GET /api/v1/goals`.
+/// Query filters for `GET /api/v1/projects`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-pub struct GoalListQuery {
+pub struct ProjectListQuery {
     #[param(value_type = Option<String>)]
     pub org_id: Option<String>,
     #[param(value_type = Option<String>)]
-    pub project_id: Option<String>,
-    pub status: Option<OwnerGoalStatus>,
+    pub product_id: Option<String>,
+    pub status: Option<OwnerProjectStatus>,
 }
 
-/// Effective policy scope summary rendered on Goals and Projects.
+/// Effective policy scope summary rendered on Projects and Products.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PolicyScopeSummary {
     pub allowed_repositories: Vec<String>,
     pub allowed_environments: Vec<TargetEnvironment>,
     pub allowed_actions: Vec<ActionType>,
-    pub inherited_from_project: bool,
+    pub inherited_from_product: bool,
 }
 
-/// Goal detail entry returned by `GET /api/v1/goals` and `POST /api/v1/goals`.
+/// Project detail entry returned by `GET /api/v1/projects` and `POST /api/v1/projects`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct OwnerGoalDetail {
-    pub id: GoalId,
+pub struct OwnerProjectDetail {
+    pub id: ProjectId,
     pub org_id: OrgId,
-    pub project_id: ProjectId,
+    pub product_id: ProductId,
     pub title: String,
     pub description: String,
-    pub status: OwnerGoalStatus,
+    pub status: OwnerProjectStatus,
     pub scope: PolicyScopeSummary,
-    pub usage: GoalUsage,
-    pub guardrails: GoalGuardrails,
-    pub guardrail_status: GoalGuardrailStatus,
+    pub usage: ProjectUsage,
+    pub guardrails: ProjectGuardrails,
+    pub guardrail_status: ProjectGuardrailStatus,
     pub total_tickets: u64,
     pub done_tickets: u64,
     pub blocked_tickets: u64,
@@ -1069,59 +1069,59 @@ pub struct OwnerGoalDetail {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Response returned by `GET /api/v1/goals`.
+/// Response returned by `GET /api/v1/projects`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct GoalListResponse {
+pub struct ProjectListResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub org_id: Option<OrgId>,
-    pub goals: Vec<OwnerGoalDetail>,
+    pub projects: Vec<OwnerProjectDetail>,
 }
 
-/// Request body for `POST /api/v1/goals`.
+/// Request body for `POST /api/v1/projects`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct CreateGoalRequest {
+pub struct CreateProjectRequest {
     #[serde(default)]
     pub org_id: Option<OrgId>,
-    pub project_id: ProjectId,
+    pub product_id: ProductId,
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional repository subset narrowing the project's `allowed_repositories`.
+    /// Optional repository subset narrowing the product's `allowed_repositories`.
     #[serde(default)]
     pub allowed_repositories: Option<Vec<String>>,
-    /// Optional environment subset narrowing the project's `allowed_environments`.
+    /// Optional environment subset narrowing the product's `allowed_environments`.
     #[serde(default)]
     pub allowed_environments: Option<Vec<TargetEnvironment>>,
-    /// Optional action subset narrowing the project's `allowed_actions`.
+    /// Optional action subset narrowing the product's `allowed_actions`.
     #[serde(default)]
     pub allowed_actions: Option<Vec<ActionType>>,
-    /// Optional guardrail ceiling (must not exceed the project's configured goal guardrails).
+    /// Optional guardrail ceiling (must not exceed the product's configured project guardrails).
     #[serde(default)]
-    pub guardrails: Option<GoalGuardrails>,
+    pub guardrails: Option<ProjectGuardrails>,
 }
 
-/// Request body for `POST /api/v1/goals/{goal_id}/stop`.
+/// Request body for `POST /api/v1/projects/{project_id}/stop`.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
-pub struct StopGoalRequest {
+pub struct StopProjectRequest {
     #[serde(default)]
     pub reason: Option<String>,
 }
 
-/// Response returned by `POST /api/v1/goals/{goal_id}/stop`.
+/// Response returned by `POST /api/v1/projects/{project_id}/stop`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct StopGoalResponse {
-    pub goal_id: GoalId,
+pub struct StopProjectResponse {
+    pub project_id: ProjectId,
     pub scope: StopScope,
     pub reason: String,
     pub affected_executions: u64,
     pub stopped_at: DateTime<Utc>,
 }
 
-/// Response returned by `DELETE /api/v1/goals/{goal_id}/stop`.
+/// Response returned by `DELETE /api/v1/projects/{project_id}/stop`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct ResumeGoalResponse {
-    pub goal_id: GoalId,
+pub struct ResumeProjectResponse {
+    pub project_id: ProjectId,
     pub resumed: bool,
     pub resumed_at: DateTime<Utc>,
 }
@@ -1131,10 +1131,10 @@ pub struct ResumeGoalResponse {
 pub struct OwnerRoutineItem {
     pub id: String,
     pub org_id: OrgId,
-    pub project_id: ProjectId,
+    pub product_id: ProductId,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub goal_id: Option<GoalId>,
+    pub project_id: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub assigned_agent_id: Option<AgentId>,
@@ -1169,9 +1169,9 @@ pub struct RoutineListResponse {
 pub struct CreateRoutineRequest {
     #[serde(default)]
     pub org_id: Option<OrgId>,
-    pub project_id: ProjectId,
+    pub product_id: ProductId,
     #[serde(default)]
-    pub goal_id: Option<GoalId>,
+    pub project_id: Option<ProjectId>,
     #[serde(default)]
     pub assigned_agent_id: Option<AgentId>,
     pub name: String,
@@ -1193,9 +1193,9 @@ pub struct UpdateRoutineRequest {
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
-    pub goal_id: Option<GoalId>,
+    pub project_id: Option<ProjectId>,
     #[serde(default)]
-    pub clear_goal_id: bool,
+    pub clear_project_id: bool,
     #[serde(default)]
     pub assigned_agent_id: Option<AgentId>,
     #[serde(default)]
@@ -1203,13 +1203,13 @@ pub struct UpdateRoutineRequest {
 }
 
 // ---------------------------------------------------------------------------
-// Projects & Settings (`/api/v1/projects*`, `/api/v1/settings*`)
+// Products & Settings (`/api/v1/products*`, `/api/v1/settings*`)
 // ---------------------------------------------------------------------------
 
-/// Detailed project policy returned by `GET /api/v1/projects` and `PATCH /api/v1/projects/{project_id}/policy`.
+/// Detailed product policy returned by `GET /api/v1/products` and `PATCH /api/v1/products/{product_id}/policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct OwnerProjectDetail {
-    pub project_id: ProjectId,
+pub struct OwnerProductDetail {
+    pub product_id: ProductId,
     pub org_id: OrgId,
     pub allowed_repositories: Vec<String>,
     /// Subset of `allowed_repositories` with explicit opt-in auto-merge enabled.
@@ -1217,23 +1217,23 @@ pub struct OwnerProjectDetail {
     pub allowed_environments: Vec<TargetEnvironment>,
     pub allowed_actions: Vec<ActionType>,
     pub execution_guardrails: ExecutionGuardrails,
-    pub goal_guardrails: GoalGuardrails,
-    pub goal_count: u64,
+    pub project_guardrails: ProjectGuardrails,
+    pub project_count: u64,
     pub ticket_count: u64,
 }
 
-/// Response returned by `GET /api/v1/projects`.
+/// Response returned by `GET /api/v1/products`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct ProjectListResponse {
+pub struct ProductListResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub org_id: Option<OrgId>,
-    pub projects: Vec<OwnerProjectDetail>,
+    pub products: Vec<OwnerProductDetail>,
 }
 
-/// Request body for `PATCH /api/v1/projects/{project_id}/policy`.
+/// Request body for `PATCH /api/v1/products/{product_id}/policy`.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
-pub struct UpdateProjectPolicyRequest {
+pub struct UpdateProductPolicyRequest {
     #[serde(default)]
     pub allowed_repositories: Option<Vec<String>>,
     /// Generic per-repository auto-merge opt-in list (must be a subset of `allowed_repositories`).
@@ -1246,7 +1246,7 @@ pub struct UpdateProjectPolicyRequest {
     #[serde(default)]
     pub execution_guardrails: Option<ExecutionGuardrails>,
     #[serde(default)]
-    pub goal_guardrails: Option<GoalGuardrails>,
+    pub project_guardrails: Option<ProjectGuardrails>,
 }
 
 /// Secret-free OIDC authentication status summary returned by `GET /api/v1/settings`.
@@ -1258,11 +1258,11 @@ pub struct OidcSettingsSummary {
     pub allowed_web_origins: Vec<String>,
 }
 
-/// Default execution & goal guardrails plus artifact retention summary.
+/// Default execution & project guardrails plus artifact retention summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GuardrailDefaultsSummary {
     pub execution_guardrails: ExecutionGuardrails,
-    pub goal_guardrails: GoalGuardrails,
+    pub project_guardrails: ProjectGuardrails,
     pub object_store_backend: ObjectStoreBackend,
     pub log_retention_days: u32,
 }
@@ -1345,9 +1345,9 @@ pub struct WorkspaceAiContextHint {
     #[serde(default)]
     pub ticket_id: Option<TicketId>,
     #[serde(default)]
-    pub goal_id: Option<GoalId>,
-    #[serde(default)]
     pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub product_id: Option<ProductId>,
     #[serde(default)]
     pub decision_card_id: Option<DecisionCardId>,
 }

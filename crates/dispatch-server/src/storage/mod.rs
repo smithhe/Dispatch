@@ -340,8 +340,8 @@ impl StoredArtifact {
         Ok(ArtifactReference {
             id: self.id.clone(),
             org_id: self.scope.org_id.clone(),
-            project_id: Some(self.scope.project_id.clone()),
-            goal_id: self.scope.goal_id.clone(),
+            product_id: Some(self.scope.product_id.clone()),
+            project_id: self.scope.project_id.clone(),
             ticket_id: self.scope.ticket_id.clone(),
             execution_id: self.scope.execution_id.clone(),
             kind: self.kind.as_str().to_string(),

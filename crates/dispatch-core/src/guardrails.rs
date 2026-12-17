@@ -46,18 +46,18 @@ impl TryFrom<RawExecutionGuardrails> for ExecutionGuardrails {
 }
 
 #[derive(Deserialize)]
-struct RawGoalGuardrails {
+struct RawProjectGuardrails {
     max_active_secs: i64,
     max_attempts: i32,
     max_review_rounds: i32,
 }
 
-/// Goal-wide default allowances before pausing to the Decision Inbox.
+/// Project-wide default allowances before pausing to the Decision Inbox.
 ///
 /// Uses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(try_from = "RawGoalGuardrails")]
-pub struct GoalGuardrails {
+#[serde(try_from = "RawProjectGuardrails")]
+pub struct ProjectGuardrails {
     /// Maximum active execution time across subtasks (default: 4h).
     max_active_secs: i64,
     /// Maximum scheduled execution attempts across subtasks (default: 15).
@@ -66,7 +66,7 @@ pub struct GoalGuardrails {
     max_review_rounds: i32,
 }
 
-impl Default for GoalGuardrails {
+impl Default for ProjectGuardrails {
     fn default() -> Self {
         Self {
             max_active_secs: 14_400,
@@ -76,10 +76,10 @@ impl Default for GoalGuardrails {
     }
 }
 
-impl TryFrom<RawGoalGuardrails> for GoalGuardrails {
+impl TryFrom<RawProjectGuardrails> for ProjectGuardrails {
     type Error = GuardrailError;
 
-    fn try_from(raw: RawGoalGuardrails) -> Result<Self, Self::Error> {
+    fn try_from(raw: RawProjectGuardrails) -> Result<Self, Self::Error> {
         Self::new(raw.max_active_secs, raw.max_attempts, raw.max_review_rounds)
     }
 }
@@ -94,37 +94,37 @@ pub enum ExecutionGuardrailStatus {
     HardCeilingReached,
 }
 
-/// Cumulative active usage recorded for a goal across all subtasks.
+/// Cumulative active usage recorded for a project across all subtasks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct GoalUsage {
+pub struct ProjectUsage {
     pub active_secs: i64,
     pub attempts: i32,
     pub review_rounds: i32,
 }
 
-/// Individual goal guardrail limit reached.
+/// Individual project guardrail limit reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum GoalLimitExceeded {
+pub enum ProjectLimitExceeded {
     MaxActiveSecs,
     MaxAttempts,
     MaxReviewRounds,
 }
 
-/// Result of evaluating cumulative goal usage against [`GoalGuardrails`].
+/// Result of evaluating cumulative project usage against [`ProjectGuardrails`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum GoalGuardrailStatus {
+pub enum ProjectGuardrailStatus {
     WithinAllowance,
-    Exceeded { reasons: Vec<GoalLimitExceeded> },
+    Exceeded { reasons: Vec<ProjectLimitExceeded> },
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GuardrailError {
     #[error("execution guardrail durations must be positive and ordered: stall < soft <= hard")]
     InvalidExecutionOrdering,
-    #[error("goal guardrail allowances must all be greater than zero")]
-    InvalidGoalAllowances,
+    #[error("project guardrail allowances must all be greater than zero")]
+    InvalidProjectAllowances,
     #[error("guardrail usage measurements must not be negative")]
     NegativeMeasurement,
 }
@@ -192,7 +192,7 @@ impl ExecutionGuardrails {
     }
 }
 
-impl GoalGuardrails {
+impl ProjectGuardrails {
     pub fn new(
         max_active_secs: i64,
         max_attempts: i32,
@@ -221,32 +221,32 @@ impl GoalGuardrails {
 
     pub fn validate(self) -> Result<(), GuardrailError> {
         if self.max_active_secs <= 0 || self.max_attempts <= 0 || self.max_review_rounds <= 0 {
-            return Err(GuardrailError::InvalidGoalAllowances);
+            return Err(GuardrailError::InvalidProjectAllowances);
         }
         Ok(())
     }
 
-    /// Evaluates cumulative goal usage against configured goal-wide allowances.
-    pub fn evaluate(self, usage: GoalUsage) -> Result<GoalGuardrailStatus, GuardrailError> {
+    /// Evaluates cumulative project usage against configured project-wide allowances.
+    pub fn evaluate(self, usage: ProjectUsage) -> Result<ProjectGuardrailStatus, GuardrailError> {
         if usage.active_secs < 0 || usage.attempts < 0 || usage.review_rounds < 0 {
             return Err(GuardrailError::NegativeMeasurement);
         }
 
         let mut reasons = Vec::new();
         if usage.active_secs >= self.max_active_secs {
-            reasons.push(GoalLimitExceeded::MaxActiveSecs);
+            reasons.push(ProjectLimitExceeded::MaxActiveSecs);
         }
         if usage.attempts >= self.max_attempts {
-            reasons.push(GoalLimitExceeded::MaxAttempts);
+            reasons.push(ProjectLimitExceeded::MaxAttempts);
         }
         if usage.review_rounds >= self.max_review_rounds {
-            reasons.push(GoalLimitExceeded::MaxReviewRounds);
+            reasons.push(ProjectLimitExceeded::MaxReviewRounds);
         }
 
         if reasons.is_empty() {
-            Ok(GoalGuardrailStatus::WithinAllowance)
+            Ok(ProjectGuardrailStatus::WithinAllowance)
         } else {
-            Ok(GoalGuardrailStatus::Exceeded { reasons })
+            Ok(ProjectGuardrailStatus::Exceeded { reasons })
         }
     }
 }
@@ -263,11 +263,13 @@ mod tests {
         assert_eq!(exec.hard_ceiling_secs(), 5_400);
         exec.validate().expect("default execution guardrails valid");
 
-        let goal = GoalGuardrails::default();
-        assert_eq!(goal.max_active_secs(), 14_400);
-        assert_eq!(goal.max_attempts(), 15);
-        assert_eq!(goal.max_review_rounds(), 3);
-        goal.validate().expect("default goal guardrails valid");
+        let project = ProjectGuardrails::default();
+        assert_eq!(project.max_active_secs(), 14_400);
+        assert_eq!(project.max_attempts(), 15);
+        assert_eq!(project.max_review_rounds(), 3);
+        project
+            .validate()
+            .expect("default project guardrails valid");
     }
 
     #[test]
@@ -281,12 +283,12 @@ mod tests {
             Err(GuardrailError::InvalidExecutionOrdering)
         );
         assert_eq!(
-            GoalGuardrails::new(14_400, 0, 3),
-            Err(GuardrailError::InvalidGoalAllowances)
+            ProjectGuardrails::new(14_400, 0, 3),
+            Err(GuardrailError::InvalidProjectAllowances)
         );
         assert_eq!(
-            GoalGuardrails::new(14_400, -1, 3),
-            Err(GuardrailError::InvalidGoalAllowances)
+            ProjectGuardrails::new(14_400, -1, 3),
+            Err(GuardrailError::InvalidProjectAllowances)
         );
 
         let bad_exec_json =
@@ -300,12 +302,13 @@ mod tests {
         let overflow_exec_json = r#"{"stall_timeout_secs":600,"soft_checkpoint_secs":2700,"hard_ceiling_secs":9223372036854775808}"#;
         assert!(serde_json::from_str::<ExecutionGuardrails>(overflow_exec_json).is_err());
 
-        let bad_goal_json = r#"{"max_active_secs":14400,"max_attempts":0,"max_review_rounds":3}"#;
-        assert!(serde_json::from_str::<GoalGuardrails>(bad_goal_json).is_err());
+        let bad_project_json =
+            r#"{"max_active_secs":14400,"max_attempts":0,"max_review_rounds":3}"#;
+        assert!(serde_json::from_str::<ProjectGuardrails>(bad_project_json).is_err());
 
-        let overflow_goal_json =
+        let overflow_project_json =
             r#"{"max_active_secs":14400,"max_attempts":2147483648,"max_review_rounds":3}"#;
-        assert!(serde_json::from_str::<GoalGuardrails>(overflow_goal_json).is_err());
+        assert!(serde_json::from_str::<ProjectGuardrails>(overflow_project_json).is_err());
     }
 
     #[test]
@@ -315,14 +318,14 @@ mod tests {
         let parsed: ExecutionGuardrails = serde_json::from_str(&json).expect("deserialize exec");
         assert_eq!(parsed, exec);
 
-        let goal = GoalGuardrails::default();
-        let json = serde_json::to_string(&goal).expect("serialize goal");
-        let parsed: GoalGuardrails = serde_json::from_str(&json).expect("deserialize goal");
-        assert_eq!(parsed, goal);
+        let project = ProjectGuardrails::default();
+        let json = serde_json::to_string(&project).expect("serialize project");
+        let parsed: ProjectGuardrails = serde_json::from_str(&json).expect("deserialize project");
+        assert_eq!(parsed, project);
     }
 
     #[test]
-    fn execution_and_goal_guardrail_evaluation_prioritizes_correctly() {
+    fn execution_and_project_guardrail_evaluation_prioritizes_correctly() {
         let exec = ExecutionGuardrails::default();
         assert_eq!(
             exec.evaluate(100, 1_000).expect("healthy"),
@@ -345,27 +348,29 @@ mod tests {
             Err(GuardrailError::NegativeMeasurement)
         );
 
-        let goal = GoalGuardrails::default();
+        let project = ProjectGuardrails::default();
         assert_eq!(
-            goal.evaluate(GoalUsage {
-                active_secs: 100,
-                attempts: 2,
-                review_rounds: 1,
-            })
-            .expect("within"),
-            GoalGuardrailStatus::WithinAllowance
+            project
+                .evaluate(ProjectUsage {
+                    active_secs: 100,
+                    attempts: 2,
+                    review_rounds: 1,
+                })
+                .expect("within"),
+            ProjectGuardrailStatus::WithinAllowance
         );
         assert_eq!(
-            goal.evaluate(GoalUsage {
-                active_secs: 14_400,
-                attempts: 15,
-                review_rounds: 2,
-            })
-            .expect("exceeded"),
-            GoalGuardrailStatus::Exceeded {
+            project
+                .evaluate(ProjectUsage {
+                    active_secs: 14_400,
+                    attempts: 15,
+                    review_rounds: 2,
+                })
+                .expect("exceeded"),
+            ProjectGuardrailStatus::Exceeded {
                 reasons: vec![
-                    GoalLimitExceeded::MaxActiveSecs,
-                    GoalLimitExceeded::MaxAttempts,
+                    ProjectLimitExceeded::MaxActiveSecs,
+                    ProjectLimitExceeded::MaxAttempts,
                 ],
             }
         );

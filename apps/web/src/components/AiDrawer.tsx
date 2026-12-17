@@ -249,11 +249,11 @@ export function AiDrawer({
   if (workspaceContext?.ticket_id) {
     contextTags.push(`ticket:${workspaceContext.ticket_id}`);
   }
-  if (workspaceContext?.goal_id) {
-    contextTags.push(`goal:${workspaceContext.goal_id}`);
-  }
   if (workspaceContext?.project_id) {
     contextTags.push(`project:${workspaceContext.project_id}`);
+  }
+  if (workspaceContext?.product_id) {
+    contextTags.push(`product:${workspaceContext.product_id}`);
   }
 
   return (
@@ -317,12 +317,12 @@ export function AiDrawer({
             <span>
               {dashboard.attention.blocked_tickets} blocked ·{" "}
               {dashboard.agent_pulse.busy} busy agents ·{" "}
-              {dashboard.active_goals.length} active projects ·{" "}
+              {dashboard.active_projects.length} active projects ·{" "}
               {dashboard.attention.total_attention_count} attention items.
             </span>
           ) : (
             <span>
-              Connect to dispatch-server for live blocker triage, goal drafting,
+              Connect to dispatch-server for live blocker triage, project drafting,
               and guardrail summaries.
             </span>
           )}
@@ -349,10 +349,10 @@ export function AiDrawer({
             <span>
               Project ceiling:{" "}
               {formatGuardrailDuration(
-                serverMeta.goal_guardrails.max_active_secs,
+                serverMeta.project_guardrails.max_active_secs,
               )}{" "}
-              active · {serverMeta.goal_guardrails.max_attempts} attempts ·{" "}
-              {serverMeta.goal_guardrails.max_review_rounds} review rounds.
+              active · {serverMeta.project_guardrails.max_attempts} attempts ·{" "}
+              {serverMeta.project_guardrails.max_review_rounds} review rounds.
             </span>
           </div>
         ) : null}

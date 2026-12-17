@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::{post, put};
 use chrono::{DateTime, TimeDelta, Utc};
 use dispatch_core::{
-    ConfigError, ExecutionId, GoalId, ObjectStoreBackend, ObjectStoreConfig, OrgId, ProjectId,
+    ConfigError, ExecutionId, ObjectStoreBackend, ObjectStoreConfig, OrgId, ProductId, ProjectId,
     Sha256Digest, TicketId,
 };
 use dispatch_server::storage::{
@@ -25,8 +25,8 @@ use tokio::sync::Mutex;
 fn sample_scope() -> ArtifactScope {
     ArtifactScope {
         org_id: OrgId::new("org_acme").unwrap(),
-        project_id: ProjectId::new("proj_dispatch").unwrap(),
-        goal_id: Some(GoalId::new("goal_1").unwrap()),
+        product_id: ProductId::new("prod_dispatch").unwrap(),
+        project_id: Some(ProjectId::new("project_1").unwrap()),
         ticket_id: Some(TicketId::new("tick_1").unwrap()),
         execution_id: Some(ExecutionId::new("exec_1").unwrap()),
     }
@@ -72,7 +72,7 @@ async fn memory_backend_round_trip_redaction_retention_and_reference_conversion(
 
     assert_eq!(
         stored_ev.object_key,
-        "artifacts/evidence/org_acme/proj_dispatch/decisions/art_dec_001/decision-plan.json"
+        "artifacts/evidence/org_acme/prod_dispatch/decisions/art_dec_001/decision-plan.json"
     );
     assert_eq!(
         stored_ev.retention_class,
@@ -111,8 +111,8 @@ async fn memory_backend_round_trip_redaction_retention_and_reference_conversion(
     assert_eq!(artifact_ref.id, "art_dec_001");
     assert_eq!(artifact_ref.org_id.as_str(), "org_acme");
     assert_eq!(
-        artifact_ref.project_id.as_ref().map(|p| p.as_str()),
-        Some("proj_dispatch")
+        artifact_ref.product_id.as_ref().map(|p| p.as_str()),
+        Some("prod_dispatch")
     );
     assert_eq!(artifact_ref.kind, "decisions");
     assert_eq!(artifact_ref.object_key, stored_ev.object_key);
@@ -166,7 +166,7 @@ async fn memory_backend_round_trip_redaction_retention_and_reference_conversion(
         .expect("put verbose log");
     assert_eq!(
         stored_log.object_key,
-        "artifacts/logs/org_acme/proj_dispatch/verbose_tool_log/art_log_001/tool-run.log"
+        "artifacts/logs/org_acme/prod_dispatch/verbose_tool_log/art_log_001/tool-run.log"
     );
     assert_eq!(
         stored_log.retention_class,
@@ -224,7 +224,7 @@ async fn local_backend_creates_dir_stores_redacted_bytes_and_cleans_up() {
 
     assert_eq!(
         stored.object_key,
-        "dispatch-dev/evidence/org_acme/proj_dispatch/reviews/art_rev_001/review.md"
+        "dispatch-dev/evidence/org_acme/prod_dispatch/reviews/art_rev_001/review.md"
     );
 
     // Inspect raw file on disk to guarantee secrets never touched disk.
@@ -463,7 +463,7 @@ async fn s3_backend_talks_to_local_mock_server_with_prefix_separation_and_zero_w
         let ev_put = &guard.put_requests[0];
         assert_eq!(
             ev_put.path,
-            "dispatch-b2-test/artifacts/evidence/org_acme/proj_dispatch/final_evidence/art_s3_ev/final.json"
+            "dispatch-b2-test/artifacts/evidence/org_acme/prod_dispatch/final_evidence/art_s3_ev/final.json"
         );
         assert!(
             ev_put
@@ -480,7 +480,7 @@ async fn s3_backend_talks_to_local_mock_server_with_prefix_separation_and_zero_w
         let log_put = &guard.put_requests[1];
         assert_eq!(
             log_put.path,
-            "dispatch-b2-test/artifacts/logs/org_acme/proj_dispatch/verbose_tool_log/art_s3_log/run.log"
+            "dispatch-b2-test/artifacts/logs/org_acme/prod_dispatch/verbose_tool_log/art_s3_log/run.log"
         );
         assert_eq!(
             log_put.content_type.as_deref(),
@@ -1253,8 +1253,8 @@ async fn rejects_uninspectable_binary_smuggling_size_bounds_and_path_traversal()
     // 8. Scope hierarchy violations rejected before upload.
     let bad_scope = ArtifactScope {
         org_id: OrgId::new("org_acme").unwrap(),
-        project_id: ProjectId::new("proj_dispatch").unwrap(),
-        goal_id: None,
+        product_id: ProductId::new("prod_dispatch").unwrap(),
+        project_id: None,
         ticket_id: Some(TicketId::new("tick_orphan").unwrap()),
         execution_id: None,
     };

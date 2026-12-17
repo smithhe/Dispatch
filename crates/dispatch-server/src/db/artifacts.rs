@@ -1,7 +1,7 @@
 //! Object-store artifact metadata reference repository.
 
 use chrono::{DateTime, Utc};
-use dispatch_core::{ExecutionId, GoalId, OrgId, ProjectId, Sha256Digest, TicketId};
+use dispatch_core::{ExecutionId, OrgId, ProductId, ProjectId, Sha256Digest, TicketId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -13,8 +13,8 @@ use super::{DbError, map_write_error};
 pub struct ArtifactReference {
     pub id: String,
     pub org_id: OrgId,
+    pub product_id: Option<ProductId>,
     pub project_id: Option<ProjectId>,
-    pub goal_id: Option<GoalId>,
     pub ticket_id: Option<TicketId>,
     pub execution_id: Option<ExecutionId>,
     pub kind: String,
@@ -43,8 +43,8 @@ impl ArtifactRepository {
             INSERT INTO artifact_references (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 ticket_id,
                 execution_id,
                 kind,
@@ -61,8 +61,8 @@ impl ArtifactRepository {
         )
         .bind(&artifact.id)
         .bind(artifact.org_id.as_str())
+        .bind(artifact.product_id.as_ref().map(ProductId::as_str))
         .bind(artifact.project_id.as_ref().map(ProjectId::as_str))
-        .bind(artifact.goal_id.as_ref().map(GoalId::as_str))
         .bind(artifact.ticket_id.as_ref().map(TicketId::as_str))
         .bind(artifact.execution_id.as_ref().map(ExecutionId::as_str))
         .bind(&artifact.kind)
@@ -87,7 +87,7 @@ impl ArtifactRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
@@ -110,7 +110,7 @@ impl ArtifactRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
@@ -133,7 +133,7 @@ impl ArtifactRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
@@ -157,7 +157,7 @@ impl ArtifactRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
@@ -192,13 +192,13 @@ fn map_artifact_row(row: &sqlx::postgres::PgRow) -> Result<ArtifactReference, Db
     Ok(ArtifactReference {
         id: row.try_get("id")?,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        product_id: row
+            .try_get::<Option<String>, _>("product_id")?
+            .map(ProductId::new)
+            .transpose()?,
         project_id: row
             .try_get::<Option<String>, _>("project_id")?
             .map(ProjectId::new)
-            .transpose()?,
-        goal_id: row
-            .try_get::<Option<String>, _>("goal_id")?
-            .map(GoalId::new)
             .transpose()?,
         ticket_id: row
             .try_get::<Option<String>, _>("ticket_id")?

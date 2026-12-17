@@ -840,7 +840,7 @@ impl SyncStore for InMemorySyncStore {
                 *run = ExecutionRecord::from_persisted(
                     run.execution_id().clone(),
                     run.org_id().clone(),
-                    run.goal_id().clone(),
+                    run.project_id().clone(),
                     run.ticket_id().clone(),
                     run.ancestor_ticket_ids().to_vec(),
                     run.agent_id().clone(),

@@ -7,12 +7,12 @@ use std::sync::Arc;
 use chrono::Utc;
 use dispatch_core::{
     ActionType, Agent, AgentId, ExecutionId, ExecutionOutcome, ExecutionRecord, GitCommitSha,
-    GoalId, GoalScope, GoalUsage, OrgId, Organization, PolicyScope, ProjectId, ProjectPolicy,
-    RepoIdentifier, RuntimeKind, ServerConfig, StopControl, StopScope, SubtaskScope,
+    OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectId, ProjectScope,
+    ProjectUsage, RepoIdentifier, RuntimeKind, ServerConfig, StopControl, StopScope, SubtaskScope,
     TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
 use dispatch_mcp::{DispatchMcpServer, McpConfig, serve_async_rw};
-use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
+use dispatch_server::db::{ProjectRecord, ProjectStatus, TicketRecord};
 use dispatch_server::storage::ArtifactStore;
 use dispatch_server::worker::InMemoryWorkerBackend;
 use dispatch_server::{AppState, build_router};
@@ -41,8 +41,8 @@ async fn start_loopback_dispatch_server() -> LoopbackServer {
 
     let org_id = OrgId::new("org_demo").unwrap();
     let team_id = TeamId::new("team_eng").unwrap();
-    let project_id = ProjectId::new("proj_core").unwrap();
-    let goal_id = GoalId::new("goal_mcp").unwrap();
+    let product_id = ProductId::new("prod_core").unwrap();
+    let project_id = ProjectId::new("project_mcp").unwrap();
     let ticket_id = TicketId::new("ticket_mcp").unwrap();
     let lead_id = AgentId::new("agent_lead").unwrap();
     let worker_id = AgentId::new("agent_worker").unwrap();
@@ -116,36 +116,36 @@ async fn start_loopback_dispatch_server() -> LoopbackServer {
         ],
     )
     .unwrap();
-    let policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
-    backend.seed_project_policy(policy.clone()).await;
+    let policy = ProductPolicy::new(org_id.clone(), product_id.clone(), scope.clone());
+    backend.seed_product_policy(policy.clone()).await;
 
     let now = Utc::now();
     backend
-        .seed_goal(GoalRecord {
-            id: goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
+            product_id: product_id.clone(),
             title: "MCP Bridge E2E".to_string(),
             description: "Verify stdio MCP tools".to_string(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await;
 
-    let goal_scope = GoalScope::derive(goal_id.clone(), &policy, scope.clone()).unwrap();
-    backend.seed_goal_scope(goal_scope.clone()).await;
+    let project_scope = ProjectScope::derive(project_id.clone(), &policy, scope.clone()).unwrap();
+    backend.seed_project_scope(project_scope.clone()).await;
 
-    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope).unwrap();
+    let subtask_scope = SubtaskScope::derive(ticket_id.clone(), &project_scope, scope).unwrap();
     backend.seed_subtask_scope(subtask_scope.clone()).await;
 
     backend
         .seed_ticket(TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(worker_id.clone()),
             linear_issue_id: None,
@@ -161,7 +161,7 @@ async fn start_loopback_dispatch_server() -> LoopbackServer {
     let exec_record = ExecutionRecord::from_persisted(
         execution_id,
         org_id.clone(),
-        goal_id.clone(),
+        project_id.clone(),
         ticket_id.clone(),
         Vec::new(),
         worker_id.clone(),
@@ -366,7 +366,7 @@ async fn stdio_mcp_end_to_end_exercises_all_eight_tools_and_schema_rejection() {
     )
     .await;
     let prog_payload = parse_tool_text_json(&read_frame(&mut reader).await);
-    assert_eq!(prog_payload["goal_usage"]["active_secs"], 60);
+    assert_eq!(prog_payload["project_usage"]["active_secs"], 60);
     assert_eq!(prog_payload["directives"]["should_stop"], false);
 
     // 6. Tool 4: dispatch_ask_question

@@ -17,8 +17,8 @@ import type {
   AgentsTeamsResponse,
   DashboardResponse,
   InboxCardItem,
-  OwnerGoalDetail,
   OwnerProjectDetail,
+  OwnerProductDetail,
   OwnerRoutineItem,
   OwnerSettingsResponse,
   OwnerTicketDetailResponse,
@@ -35,9 +35,9 @@ function createMockClient() {
     {
       id: "tkt_active_1",
       org_id: "org_demo",
-      project_id: "proj_core",
-      goal_id: "goal_1",
-      goal_title: "Ship Kanban Workspace",
+      product_id: "prod_core",
+      project_id: "proj_1",
+      project_title: "Ship Kanban Workspace",
       assigned_agent_id: "agent_codex",
       assigned_agent_name: "Codex Builder",
       assigned_agent_runtime: "codex",
@@ -55,9 +55,9 @@ function createMockClient() {
     {
       id: "tkt_blocked_1",
       org_id: "org_demo",
-      project_id: "proj_core",
-      goal_id: "goal_1",
-      goal_title: "Ship Kanban Workspace",
+      product_id: "prod_core",
+      project_id: "proj_1",
+      project_title: "Ship Kanban Workspace",
       assigned_agent_id: "agent_cursor",
       assigned_agent_name: "CursorCloud Reviewer",
       assigned_agent_runtime: "cursor_cloud",
@@ -95,9 +95,9 @@ function createMockClient() {
     {
       id: "card_inbox_1",
       org_id: "org_demo",
-      project_id: "proj_core",
-      goal_id: "goal_1",
-      goal_title: "Ship Kanban Workspace",
+      product_id: "prod_core",
+      project_id: "proj_1",
+      project_title: "Ship Kanban Workspace",
       ticket_id: "tkt_blocked_1",
       ticket_title: "Verify OIDC callback origins",
       ticket_stage: "blocked",
@@ -152,7 +152,7 @@ function createMockClient() {
           execution_id: "exec_1",
           ticket_id: "tkt_active_1",
           ticket_title: "Build owner workspace API",
-          goal_id: "goal_1",
+          project_id: "proj_1",
           agent_id: "agent_codex",
           agent_name: "Codex Builder",
           runtime: "codex",
@@ -198,11 +198,11 @@ function createMockClient() {
     ],
   };
 
-  let goalsState: OwnerGoalDetail[] = [
+  let projectsState: OwnerProjectDetail[] = [
     {
-      id: "goal_1",
+      id: "proj_1",
       org_id: "org_demo",
-      project_id: "proj_core",
+      product_id: "prod_core",
       title: "Ship Kanban Workspace",
       description: "End-to-end Atlas workspace",
       status: "active",
@@ -210,7 +210,7 @@ function createMockClient() {
         allowed_repositories: ["acme/dispatch"],
         allowed_environments: [{ name: "staging", tier: "staging" }],
         allowed_actions: ["read_repo", "open_pull_request"],
-        inherited_from_project: true,
+        inherited_from_product: true,
       },
       usage: { active_secs: 5400, attempts: 5, review_rounds: 1 },
       guardrails: {
@@ -233,8 +233,8 @@ function createMockClient() {
     {
       id: "rtn_1",
       org_id: "org_demo",
-      project_id: "proj_core",
-      goal_id: "goal_1",
+      product_id: "prod_core",
+      project_id: "proj_1",
       assigned_agent_id: "agent_codex",
       assigned_agent_name: "Codex Builder",
       name: "Weekday PR Audit",
@@ -246,9 +246,9 @@ function createMockClient() {
     },
   ];
 
-  let projectsState: OwnerProjectDetail[] = [
+  let productsState: OwnerProductDetail[] = [
     {
-      project_id: "proj_core",
+      product_id: "prod_core",
       org_id: "org_demo",
       allowed_repositories: ["acme/dispatch"],
       auto_merge_repositories: [],
@@ -259,12 +259,12 @@ function createMockClient() {
         soft_checkpoint_secs: 2700,
         hard_ceiling_secs: 5400,
       },
-      goal_guardrails: {
+      project_guardrails: {
         max_active_secs: 14400,
         max_attempts: 15,
         max_review_rounds: 3,
       },
-      goal_count: 1,
+      project_count: 1,
       ticket_count: 2,
     },
   ];
@@ -284,7 +284,7 @@ function createMockClient() {
         soft_checkpoint_secs: 2700,
         hard_ceiling_secs: 5400,
       },
-      goal_guardrails: {
+      project_guardrails: {
         max_active_secs: 14400,
         max_attempts: 15,
         max_review_rounds: 3,
@@ -331,7 +331,7 @@ function createMockClient() {
       pending_questions: 0,
       active_holds: 0,
       stopped_tickets: 0,
-      stopped_goals: 0,
+      stopped_projects: 0,
       items: [
         {
           id: "blocked:tkt_blocked_1",
@@ -340,8 +340,8 @@ function createMockClient() {
           title: "Verify OIDC callback origins",
           summary:
             "Awaiting OIDC redirect approval — Owner: owner · Next: Approve callback URI in Inbox",
-          project_id: "proj_core",
-          goal_id: "goal_1",
+          product_id: "prod_core",
+          project_id: "proj_1",
           ticket_id: "tkt_blocked_1",
         },
       ],
@@ -376,7 +376,7 @@ function createMockClient() {
           execution_id: "exec_1",
           ticket_id: "tkt_active_1",
           ticket_title: "Build owner workspace API",
-          goal_id: "goal_1",
+          project_id: "proj_1",
           agent_id: "agent_codex",
           agent_name: "Codex Builder",
           runtime: "codex",
@@ -385,10 +385,10 @@ function createMockClient() {
         },
       ],
     },
-    active_goals: [
+    active_projects: [
       {
-        id: "goal_1",
-        project_id: "proj_core",
+        id: "proj_1",
+        product_id: "prod_core",
         title: "Ship Kanban Workspace",
         description: "End-to-end Atlas workspace",
         status: "active",
@@ -415,21 +415,21 @@ function createMockClient() {
       { stage: "in_review", count: 0 },
       { stage: "done", count: 0 },
     ],
-    projects: [
+    products: [
       {
-        project_id: "proj_core",
+        product_id: "prod_core",
         allowed_repositories: ["acme/dispatch"],
         execution_guardrails: {
           stall_timeout_secs: 900,
           soft_checkpoint_secs: 2700,
           hard_ceiling_secs: 3600,
         },
-        goal_guardrails: {
+        project_guardrails: {
           max_active_secs: 14400,
           max_attempts: 15,
           max_review_rounds: 3,
         },
-        goal_count: 1,
+        project_count: 1,
         ticket_count: 2,
       },
     ],
@@ -504,9 +504,9 @@ function createMockClient() {
       const created: OwnerTicketSummary = {
         id: "tkt_new_99",
         org_id: "org_demo",
+        product_id: body.product_id,
         project_id: body.project_id,
-        goal_id: body.goal_id,
-        goal_title: "Ship Kanban Workspace",
+        project_title: "Ship Kanban Workspace",
         title: body.title,
         description: body.description ?? "",
         kind: body.kind ?? "code",
@@ -548,7 +548,7 @@ function createMockClient() {
         soft_checkpoint_secs: 2700,
         hard_ceiling_secs: 3600,
       },
-      goal_guardrails: {
+      project_guardrails: {
         max_active_secs: 14400,
         max_attempts: 15,
         max_review_rounds: 3,
@@ -633,14 +633,14 @@ function createMockClient() {
         .filter((t) => t.title.toLowerCase().includes(params.q.toLowerCase()))
         .map((t) => ({
           id: t.id,
+          product_id: t.product_id,
           project_id: t.project_id,
-          goal_id: t.goal_id,
           title: t.title,
           stage: t.stage,
           kind: t.kind,
         })),
-      goals: [],
       projects: [],
+      products: [],
       agents: [],
     })),
     listSavedViews: vi.fn(async () => ({
@@ -751,7 +751,7 @@ function createMockClient() {
         const newCard: InboxCardItem = {
           id: "card_roster_1",
           org_id: "org_demo",
-          project_id: "proj_core",
+          product_id: "prod_core",
           title: `Roster Request: ${body.action} ${body.proposed_name ?? body.target_agent_id ?? "agent"}`,
           kind: "plan_action_approval",
           status: "pending",
@@ -768,15 +768,15 @@ function createMockClient() {
         return { decision_card: newCard };
       },
     ),
-    listGoals: vi.fn<DispatchApiClient["listGoals"]>(async () => ({
+    listProjects: vi.fn<DispatchApiClient["listProjects"]>(async () => ({
       org_id: "org_demo",
-      goals: goalsState,
+      projects: projectsState,
     })),
-    createGoal: vi.fn<DispatchApiClient["createGoal"]>(async (body) => {
-      const created: OwnerGoalDetail = {
-        id: "goal_created_1",
+    createProject: vi.fn<DispatchApiClient["createProject"]>(async (body) => {
+      const created: OwnerProjectDetail = {
+        id: "proj_created_1",
         org_id: "org_demo",
-        project_id: body.project_id,
+        product_id: body.product_id,
         title: body.title,
         description: body.description ?? "",
         status: "active",
@@ -784,7 +784,7 @@ function createMockClient() {
           allowed_repositories: body.allowed_repositories ?? ["acme/dispatch"],
           allowed_environments: [{ name: "staging", tier: "staging" }],
           allowed_actions: body.allowed_actions ?? ["read_repo"],
-          inherited_from_project: !body.allowed_repositories,
+          inherited_from_product: !body.allowed_repositories,
         },
         usage: { active_secs: 0, attempts: 0, review_rounds: 0 },
         guardrails: {
@@ -801,12 +801,12 @@ function createMockClient() {
         created_at: now,
         updated_at: now,
       };
-      goalsState = [...goalsState, created];
+      projectsState = [...projectsState, created];
       return created;
     }),
-    stopGoal: vi.fn<DispatchApiClient["stopGoal"]>(async (goalId, body) => {
-      goalsState = goalsState.map((g) =>
-        g.id === goalId
+    stopProject: vi.fn<DispatchApiClient["stopProject"]>(async (projectId, body) => {
+      projectsState = projectsState.map((g) =>
+        g.id === projectId
           ? {
               ...g,
               stopped: true,
@@ -815,16 +815,16 @@ function createMockClient() {
           : g,
       );
       return {
-        goal_id: goalId,
-        scope: "goal",
+        project_id: projectId,
+        scope: "project",
         reason: body?.reason ?? "Stopped by owner",
         affected_executions: 1,
         stopped_at: now,
       };
     }),
-    resumeGoal: vi.fn<DispatchApiClient["resumeGoal"]>(async (goalId) => {
-      goalsState = goalsState.map((g) =>
-        g.id === goalId
+    resumeProject: vi.fn<DispatchApiClient["resumeProject"]>(async (projectId) => {
+      projectsState = projectsState.map((g) =>
+        g.id === projectId
           ? {
               ...g,
               stopped: false,
@@ -833,7 +833,7 @@ function createMockClient() {
           : g,
       );
       return {
-        goal_id: goalId,
+        project_id: projectId,
         resumed: true,
         resumed_at: now,
       };
@@ -846,8 +846,8 @@ function createMockClient() {
       const created: OwnerRoutineItem = {
         id: "rtn_created_1",
         org_id: "org_demo",
-        project_id: body.project_id,
-        goal_id: body.goal_id ?? undefined,
+        product_id: body.product_id,
+        project_id: body.project_id ?? undefined,
         assigned_agent_id: body.assigned_agent_id ?? undefined,
         name: body.name,
         schedule_cron: body.schedule_cron,
@@ -875,13 +875,13 @@ function createMockClient() {
         return updated;
       },
     ),
-    listProjects: vi.fn<DispatchApiClient["listProjects"]>(async () => ({
+    listProducts: vi.fn<DispatchApiClient["listProducts"]>(async () => ({
       org_id: "org_demo",
-      projects: projectsState,
+      products: productsState,
     })),
-    updateProjectPolicy: vi.fn<DispatchApiClient["updateProjectPolicy"]>(
-      async (projectId, body) => {
-        const existing = projectsState.find((p) => p.project_id === projectId)!;
+    updateProductPolicy: vi.fn<DispatchApiClient["updateProductPolicy"]>(
+      async (productId, body) => {
+        const existing = productsState.find((p) => p.product_id === productId)!;
         const updated = {
           ...existing,
           allowed_repositories:
@@ -892,8 +892,8 @@ function createMockClient() {
             body.allowed_environments ?? existing.allowed_environments,
           allowed_actions: body.allowed_actions ?? existing.allowed_actions,
         };
-        projectsState = projectsState.map((p) =>
-          p.project_id === projectId ? updated : p,
+        productsState = productsState.map((p) =>
+          p.product_id === productId ? updated : p,
         );
         return updated;
       },
@@ -964,9 +964,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(within(pulse).getByText("CursorCloud")).toBeInTheDocument();
     expect(within(pulse).getByText("Antigravity")).toBeInTheDocument();
 
-    // Active Goals is intentionally omitted from Dashboard (lives in /goals)
+    // Active Projects is intentionally omitted from Dashboard (lives in /projects)
     expect(
-      screen.queryByRole("region", { name: "Active Goals" }),
+      screen.queryByRole("region", { name: "Active Projects" }),
     ).not.toBeInTheDocument();
 
     // AI drawer starts closed by default; opening it renders formatted fractional
@@ -1128,8 +1128,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
         expect(createTicket).toHaveBeenCalledWith(
           expect.objectContaining({
             title: "Wire saved views toolbar",
-            project_id: "proj_core",
-            goal_id: "goal_1",
+            product_id: "prod_core",
+            project_id: "proj_1",
           }),
         );
       });
@@ -1153,7 +1153,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     );
 
     const history = createMemoryHistory({
-      initialEntries: ["/board?stage=in_progress&goalId=goal_1"],
+      initialEntries: ["/board?stage=in_progress&projectId=proj_1"],
     });
 
     const firstRender = render(<App apiClient={client} history={history} />);
@@ -1876,7 +1876,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders Goals & Schedules, creates a goal, triggers Stop Goal, and toggles a routine", async () => {
+  it("renders Projects & Routines, creates a project, triggers Stop Project, and toggles a routine", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
     const history = createMemoryHistory({ initialEntries: ["/projects"] });
@@ -1899,7 +1899,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       within(stopDialog).getByRole("button", { name: "Confirm Halt Project" }),
     );
     await waitFor(() => {
-      expect(client.stopGoal).toHaveBeenCalledWith("goal_1", {
+      expect(client.stopProject).toHaveBeenCalledWith("proj_1", {
         reason: "Freeze for release verification",
       });
     });
@@ -1909,7 +1909,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       await screen.findByRole("button", { name: "Resume Project" }),
     );
     await waitFor(() => {
-      expect(client.resumeGoal).toHaveBeenCalledWith("goal_1");
+      expect(client.resumeProject).toHaveBeenCalledWith("proj_1");
     });
 
     // Navigate to dedicated Routines view and pause routine
@@ -1926,7 +1926,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
   });
 
-  it("renders Projects policy editor with generic per-repo auto-merge toggle and saves updates", async () => {
+  it("renders Products policy editor with generic per-repo auto-merge toggle and saves updates", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
     const history = createMemoryHistory({ initialEntries: ["/products"] });
@@ -1943,8 +1943,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await user.click(screen.getByRole("button", { name: "Save Policy" }));
 
     await waitFor(() => {
-      expect(client.updateProjectPolicy).toHaveBeenCalledWith(
-        "proj_core",
+      expect(client.updateProductPolicy).toHaveBeenCalledWith(
+        "prod_core",
         expect.objectContaining({
           allowed_repositories: ["acme/dispatch"],
           auto_merge_repositories: ["acme/dispatch"],
@@ -2066,8 +2066,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
             title: "Enable OIDC redirects",
             summary:
               "Awaiting owner decision — Owner: owner · Next: Answer in Inbox",
-            project_id: "proj_core",
-            goal_id: "goal_1",
+            product_id: "prod_core",
+            project_id: "proj_1",
             ticket_id: "tkt_auth",
           },
           {
@@ -2076,8 +2076,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
             severity: "high",
             title: "Confirm OIDC callback policy",
             summary: "Pending owner decision card in Inbox.",
-            project_id: "proj_core",
-            goal_id: "goal_1",
+            product_id: "prod_core",
+            project_id: "proj_1",
             ticket_id: "tkt_auth",
             decision_card_id: "card_oidc",
           },
@@ -2087,8 +2087,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
             severity: "medium",
             title: "Allow preview wildcard origins?",
             summary: "Clarification requested by agent_agy",
-            project_id: "proj_core",
-            goal_id: "goal_1",
+            product_id: "prod_core",
+            project_id: "proj_1",
             ticket_id: "tkt_auth",
             decision_card_id: "card_oidc",
           },
@@ -2131,7 +2131,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
         {
           id: "card_hold_ui_1",
           org_id: "org_acme",
-          project_id: "proj_dispatch",
+          product_id: "prod_dispatch",
           title: "Unknown-outcome execution hold",
           kind: "escalation_hold_resolution",
           status: "pending",
@@ -2151,7 +2151,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       card: {
         id: "card_hold_ui_1",
         org_id: "org_acme",
-        project_id: "proj_dispatch",
+        product_id: "prod_dispatch",
         title: "Unknown-outcome execution hold",
         kind: "escalation_hold_resolution",
         status: "pending",
@@ -2270,7 +2270,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
     schedulesRender.unmount();
 
-    // 4. ProjectsView & SettingsView preserve saved edits without snapping back to stale props
+    // 4. ProductsView & SettingsView preserve saved edits without snapping back to stale props
     //    even if the post-save background refetch fails.
     const projHistory = createMemoryHistory({ initialEntries: ["/products"] });
     const projRender = render(<App apiClient={client} history={projHistory} />);
@@ -2280,8 +2280,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(autoMergeToggle).not.toBeChecked();
     await user.click(autoMergeToggle);
     expect(autoMergeToggle).toBeChecked();
-    // Make the post-save listProjects refetch fail to prove local state + cache stay updated.
-    vi.mocked(client.listProjects).mockRejectedValueOnce(
+    // Make the post-save listProducts refetch fail to prove local state + cache stay updated.
+    vi.mocked(client.listProducts).mockRejectedValueOnce(
       new Error("transient refetch failure"),
     );
     await user.click(screen.getByRole("button", { name: "Save Policy" }));
@@ -2293,11 +2293,11 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeChecked();
 
     // Edits made while a Save Policy PATCH is in flight must not be overwritten on resolution.
-    let resolveInFlightPolicy!: (updated: OwnerProjectDetail) => void;
-    const savedBase = (await client.listProjects()).projects[0]!;
-    vi.mocked(client.updateProjectPolicy).mockImplementationOnce(
+    let resolveInFlightPolicy!: (updated: OwnerProductDetail) => void;
+    const savedBase = (await client.listProducts()).products[0]!;
+    vi.mocked(client.updateProductPolicy).mockImplementationOnce(
       () =>
-        new Promise<OwnerProjectDetail>((resolve) => {
+        new Promise<OwnerProductDetail>((resolve) => {
           resolveInFlightPolicy = resolve;
         }),
     );
@@ -2362,65 +2362,65 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     settingsRender.unmount();
   });
 
-  it("enforces product-review UI safeguards: Goals scope sync, Rotate Token race/Escape/TTL, AiDrawer clear/retry, GlobalSearch blur-Escape, and Projects Enter", async () => {
+  it("enforces product-review UI safeguards: Projects scope sync, Rotate Token race/Escape/TTL, AiDrawer clear/retry, GlobalSearch blur-Escape, and Products Enter", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
     const { ApiError } = await import("./api/client");
 
-    // 1. GoalsView: opening + New Goal while listProjects is still pending syncs project/repos
+    // 1. ProjectsView: opening + New Project while listProducts is still pending syncs product/repos
     //    once loaded, never sends allowed_actions: [], validates narrowed repos, supports Escape,
     //    creates routines, and surfaces routine toggle errors.
-    const defaultProjects = await client.listProjects();
-    let resolveProjects!: (val: typeof defaultProjects) => void;
-    vi.mocked(client.listProjects).mockImplementationOnce(
+    const defaultProducts = await client.listProducts();
+    let resolveProducts!: (val: typeof defaultProducts) => void;
+    vi.mocked(client.listProducts).mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          resolveProjects = resolve;
+          resolveProducts = resolve;
         }),
     );
 
-    const goalsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
-    const goalsRender = render(
-      <App apiClient={client} history={goalsHistory} />,
+    const projectsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projectsRender = render(
+      <App apiClient={client} history={projectsHistory} />,
     );
     await user.click(
       await screen.findByRole("button", { name: "+ New Project" }),
     );
-    const goalDialog = await screen.findByRole("dialog", {
+    const projectDialog = await screen.findByRole("dialog", {
       name: "New Project",
     });
 
     // Resolve products AFTER modal is already open!
-    resolveProjects(defaultProjects);
+    resolveProducts(defaultProducts);
     await waitFor(() => {
-      expect(within(goalDialog).getByLabelText("Product")).toHaveValue(
-        "proj_core",
+      expect(within(projectDialog).getByLabelText("Product")).toHaveValue(
+        "prod_core",
       );
     });
 
-    await user.type(within(goalDialog).getByLabelText("Title"), "Harden Auth");
+    await user.type(within(projectDialog).getByLabelText("Title"), "Harden Auth");
     // Explicit scope & guardrails must be selected (never defaulted to all)
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Create Project" }),
+      within(projectDialog).getByRole("button", { name: "Create Project" }),
     );
     expect(
-      await within(goalDialog).findByText(
+      await within(projectDialog).findByText(
         "Select at least one repository for this project.",
       ),
     ).toBeInTheDocument();
 
-    await user.click(within(goalDialog).getByLabelText("acme/dispatch"));
-    await user.click(within(goalDialog).getByLabelText("read repo"));
+    await user.click(within(projectDialog).getByLabelText("acme/dispatch"));
+    await user.click(within(projectDialog).getByLabelText("read repo"));
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Use Product ceiling" }),
+      within(projectDialog).getByRole("button", { name: "Use Product ceiling" }),
     );
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Create Project" }),
+      within(projectDialog).getByRole("button", { name: "Create Project" }),
     );
     await waitFor(() => {
-      expect(client.createGoal).toHaveBeenCalledWith(
+      expect(client.createProject).toHaveBeenCalledWith(
         expect.objectContaining({
-          project_id: "proj_core",
+          product_id: "prod_core",
           title: "Harden Auth",
           allowed_repositories: ["acme/dispatch"],
           allowed_actions: ["read_repo"],
@@ -2465,7 +2465,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await waitFor(() => {
       expect(client.createRoutine).toHaveBeenCalledWith(
         expect.objectContaining({
-          project_id: "proj_core",
+          product_id: "prod_core",
           name: "Nightly Audit",
           schedule_cron: "0 9 * * 1-5",
           prompt_template: "Check open PRs",
@@ -2474,14 +2474,14 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
 
     vi.mocked(client.updateRoutine).mockRejectedValueOnce(
-      new ApiError(409, "conflict", "Goal is completed"),
+      new ApiError(409, "conflict", "Project is completed"),
     );
     const pauseButtons = await screen.findAllByRole("button", {
       name: "Pause",
     });
     await user.click(pauseButtons[0]!);
-    expect(await screen.findByText("Goal is completed")).toBeInTheDocument();
-    goalsRender.unmount();
+    expect(await screen.findByText("Project is completed")).toBeInTheDocument();
+    projectsRender.unmount();
 
     // 2. AgentsTeamsView: Rotate Token form TTL validation, Escape dismissal, and cross-agent
     //    stale response isolation.
@@ -2615,11 +2615,11 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
     boardRender.unmount();
 
-    // 5. ProjectsView: pressing Enter in the new environment input adds the environment pill.
+    // 5. ProductsView: pressing Enter in the new environment input adds the environment pill.
     const projHistory = createMemoryHistory({ initialEntries: ["/products"] });
     const projRender = render(<App apiClient={client} history={projHistory} />);
     const envInput = await screen.findByLabelText(
-      "New environment name for proj_core",
+      "New environment name for prod_core",
     );
     await user.type(envInput, "qa{Enter}");
     expect(await screen.findByText(/qa \(staging\)/)).toBeInTheDocument();
@@ -2644,16 +2644,16 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       buildTrackerIssueUrl("550e8400-e29b-41d4-a716-446655440000"),
     ).toBeNull();
 
-    // 2. GoalsView: non-half-hour / repeating-decimal product ceiling (2000s) submits exact max_active_secs,
+    // 2. ProjectsView: non-half-hour / repeating-decimal product ceiling (2000s) submits exact max_active_secs,
     //    and Resume Project failure surfaces at page level.
     const { client } = createMockClient();
-    const baseProjects = await client.listProjects();
-    vi.mocked(client.listProjects).mockResolvedValue({
-      ...baseProjects,
-      projects: [
+    const baseProducts = await client.listProducts();
+    vi.mocked(client.listProducts).mockResolvedValue({
+      ...baseProducts,
+      products: [
         {
-          ...baseProjects.projects[0]!,
-          goal_guardrails: {
+          ...baseProducts.products[0]!,
+          project_guardrails: {
             max_active_secs: 2000,
             max_attempts: 4,
             max_review_rounds: 2,
@@ -2661,23 +2661,23 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
         },
       ],
     });
-    const baseGoals = await client.listGoals();
-    vi.mocked(client.listGoals).mockResolvedValue({
-      ...baseGoals,
-      goals: [
+    const baseProjects = await client.listProjects();
+    vi.mocked(client.listProjects).mockResolvedValue({
+      ...baseProjects,
+      projects: [
         {
-          ...baseGoals.goals[0]!,
+          ...baseProjects.projects[0]!,
           stopped: true,
         },
       ],
     });
-    vi.mocked(client.resumeGoal).mockRejectedValueOnce(
+    vi.mocked(client.resumeProject).mockRejectedValueOnce(
       new ApiError(500, "internal_error", "Resume service unavailable"),
     );
 
-    const goalsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
-    const goalsRender = render(
-      <App apiClient={client} history={goalsHistory} />,
+    const projectsHistory = createMemoryHistory({ initialEntries: ["/projects"] });
+    const projectsRender = render(
+      <App apiClient={client} history={projectsHistory} />,
     );
     await user.click(
       await screen.findByRole("button", { name: "Resume Project" }),
@@ -2687,22 +2687,22 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "+ New Project" }));
-    const goalDialog = await screen.findByRole("dialog");
+    const projectDialog = await screen.findByRole("dialog");
     await user.type(
-      within(goalDialog).getByLabelText("Title"),
+      within(projectDialog).getByLabelText("Title"),
       "Exact Ceiling Project",
     );
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Select all" }),
+      within(projectDialog).getByRole("button", { name: "Select all" }),
     );
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Use Product ceiling" }),
+      within(projectDialog).getByRole("button", { name: "Use Product ceiling" }),
     );
     await user.click(
-      within(goalDialog).getByRole("button", { name: "Create Project" }),
+      within(projectDialog).getByRole("button", { name: "Create Project" }),
     );
     await waitFor(() => {
-      expect(client.createGoal).toHaveBeenCalledWith(
+      expect(client.createProject).toHaveBeenCalledWith(
         expect.objectContaining({
           title: "Exact Ceiling Project",
           guardrails: {
@@ -2713,7 +2713,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
         }),
       );
     });
-    goalsRender.unmount();
+    projectsRender.unmount();
 
     // 3. TicketDetailPane: inherited project stop does not render Halt Ticket (prevents stacked stops).
     const detailClient = createMockClient().client;
@@ -2726,8 +2726,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       },
       stop_controls: [
         {
-          scope: "goal",
-          target_id: "goal_q2",
+          scope: "project",
+          target_id: "proj_q2",
           reason: "Project halted for audit",
         },
       ],

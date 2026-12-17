@@ -119,7 +119,7 @@ pub struct CreateChildTicketParams {
     /// Optional agent identifier to assign the child ticket to (validated against org roster).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_agent_id: Option<String>,
-    /// Optional narrowed policy scope (must be a subset of the parent ticket/goal scope).
+    /// Optional narrowed policy scope (must be a subset of the parent ticket/project scope).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ToolPolicyScope>,
 }

@@ -166,10 +166,10 @@ impl DispatchMcpServer {
         ok_json_result(&response)
     }
 
-    /// Creates a bounded child ticket under the same org/project/goal with verified scope attenuation.
+    /// Creates a bounded child ticket under the same org/product/project with verified scope attenuation.
     #[tool(
         name = "dispatch_create_child_ticket",
-        description = "Creates a bounded child ticket under the same org, project, and goal while enforcing monotonic scope attenuation."
+        description = "Creates a bounded child ticket under the same org, product, and project while enforcing monotonic scope attenuation."
     )]
     pub async fn dispatch_create_child_ticket(
         &self,

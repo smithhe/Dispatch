@@ -5,7 +5,7 @@
 //!
 //! Supported modes (`--mode <mode>` or positional `<mode>`):
 //! - `local-mcp`: Starts an ephemeral loopback `dispatch-server`, provisions an organization,
-//!   agent, goal, ticket, execution, and real revocable worker bearer token, spawns `dispatch-mcp`
+//!   agent, project, ticket, execution, and real revocable worker bearer token, spawns `dispatch-mcp`
 //!   over stdio, exercises the full MCP tool lifecycle + live `Stop Ticket` directive check, and
 //!   verifies clean EOF shutdown.
 //! - `agy-live`: Opt-in live probe against a local `agy` CLI (`--agy-bin` / `AGY_BIN`), verifying

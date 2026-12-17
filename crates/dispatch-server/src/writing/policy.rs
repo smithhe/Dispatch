@@ -145,7 +145,7 @@ static ISSUE_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Z][A-Z0-9]{1,9}-\d+").expect("valid issue key regex"));
 
 static DISPATCH_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:tkt|crd|qst|cns|exec|goal|agt|org|prj|art)_[A-Za-z0-9_-]{4,}")
+    Regex::new(r"(?:tkt|crd|qst|cns|exec|prd|prj|agt|org|art)_[A-Za-z0-9_-]{4,}")
         .expect("valid dispatch id regex")
 });
 

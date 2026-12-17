@@ -28,16 +28,16 @@ pub use execution::{
     ExecutionError, ExecutionLocks, ExecutionRecord, ExecutionRequest, StopControl, StopReport,
 };
 pub use guardrails::{
-    ExecutionGuardrailStatus, ExecutionGuardrails, GoalGuardrailStatus, GoalGuardrails,
-    GoalLimitExceeded, GoalUsage, GuardrailError,
+    ExecutionGuardrailStatus, ExecutionGuardrails, GuardrailError, ProjectGuardrailStatus,
+    ProjectGuardrails, ProjectLimitExceeded, ProjectUsage,
 };
 pub use ids::{
-    AgentId, CredentialId, DecisionCardId, DigestError, ExecutionId, GitCommitSha, GoalId, HostId,
-    IdError, OrgId, ProjectId, ReviewId, Sha256Digest, TeamId, TicketId,
+    AgentId, CredentialId, DecisionCardId, DigestError, ExecutionId, GitCommitSha, HostId, IdError,
+    OrgId, ProductId, ProjectId, ReviewId, Sha256Digest, TeamId, TicketId,
 };
 pub use org::{Agent, AgentStatus, OrgRoster, Organization, RosterError, Team};
 pub use policy::{
-    EnvironmentTier, GoalScope, PolicyError, PolicyScope, ProjectPolicy, RepoIdentifier,
+    EnvironmentTier, PolicyError, PolicyScope, ProductPolicy, ProjectScope, RepoIdentifier,
     ScopeCheck, SubtaskScope, TargetEnvironment,
 };
 pub use review::{

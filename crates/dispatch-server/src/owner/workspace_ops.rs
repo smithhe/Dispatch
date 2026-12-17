@@ -1,19 +1,21 @@
 //! Extended owner workspace business logic: Decision Inbox, Agents & Teams,
-//! Goals & Routines, Projects & Settings, and grounded Workspace AI Chat.
+//! Projects & Routines, Products & Settings, and grounded Workspace AI Chat.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use dispatch_core::{
     ActionType, AgentId, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
-    DecisionResolution, GoalId, GoalScope, GoalUsage, OperatorId, OrgId, PolicyScope, ProjectId,
-    ProjectPolicy, RepoIdentifier, RuntimeKind, StopControl, StopScope, TeamId, TicketStage,
+    DecisionResolution, OperatorId, OrgId, PolicyScope, ProductId, ProductPolicy, ProjectId,
+    ProjectScope, ProjectUsage, RepoIdentifier, RuntimeKind, StopControl, StopScope, TeamId,
+    TicketStage,
 };
 use serde_json::{Value, json};
 
 use crate::auth::{AuthError, AuthService, OwnerPrincipal};
 use crate::db::{
-    ArtifactReference, GoalRecord, GoalStatus, LinearTeamStatusMapping, RoutineRecord, TicketRecord,
+    ArtifactReference, LinearTeamStatusMapping, ProjectRecord, ProjectStatus, RoutineRecord,
+    TicketRecord,
 };
 use crate::storage::Redactor;
 use crate::writing::WritingPipeline;
@@ -21,28 +23,28 @@ use crate::writing::WritingPipeline;
 use super::OwnerError;
 use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
-    AgentConfigMutation, DecisionCardRecord, DecisionCardResolutionPlan, ProjectPolicyMutation,
-    ResolveDecisionCardInput, RoutineMutation, effective_goal_guardrails, extract_card_options,
+    AgentConfigMutation, DecisionCardRecord, DecisionCardResolutionPlan, ProductPolicyMutation,
+    ResolveDecisionCardInput, RoutineMutation, effective_project_guardrails, extract_card_options,
     resolve_locked_decision_card,
 };
 use super::service::{
-    OwnerService, generate_random_hex_id, parse_optional_goal_id, parse_optional_project_id,
+    OwnerService, generate_random_hex_id, parse_optional_product_id, parse_optional_project_id,
     validate_non_empty_bounded,
 };
 use super::types::{
     ActiveExecutionSummary, AgentPresenceState, AgentWorkerTokenMetadata, AgentsTeamsResponse,
-    AiChatRole, CreateGoalRequest, CreateRosterRequest, CreateRosterRequestResponse,
-    CreateRoutineRequest, GoalListQuery, GoalListResponse, GuardrailDefaultsSummary, InboxCardItem,
-    InboxCardStatus, InboxEvidenceItem, InboxFollowUpQuestion, InboxListQuery, InboxListResponse,
+    AiChatRole, CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse,
+    CreateRoutineRequest, GuardrailDefaultsSummary, InboxCardItem, InboxCardStatus,
+    InboxEvidenceItem, InboxFollowUpQuestion, InboxListQuery, InboxListResponse,
     InboxResolutionAction, InboxResolutionSummary, InboxStatusFilter, LinearStageMappingEntry,
-    OidcSettingsSummary, OwnerAgentDetail, OwnerDecisionCardKind, OwnerGoalDetail,
+    OidcSettingsSummary, OwnerAgentDetail, OwnerDecisionCardKind, OwnerProductDetail,
     OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTeamItem, PolicyScopeSummary,
-    ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse, ResumeGoalResponse,
-    RosterChangeAction, RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse,
-    StopGoalRequest, StopGoalResponse, TeamLinearMappingsItem, UpdateAgentConfigRequest,
-    UpdateLinearMappingsRequest, UpdateProjectPolicyRequest, UpdateRoutineRequest,
-    WorkspaceAiChatRequest, WorkspaceAiChatResponse, WorkspaceAiChatStatus,
-    WritingPipelineStatusSummary,
+    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest,
+    ResolveInboxCardResponse, ResumeProjectResponse, RosterChangeAction, RotateAgentTokenRequest,
+    RotateAgentTokenResponse, RoutineListResponse, StopProjectRequest, StopProjectResponse,
+    TeamLinearMappingsItem, UpdateAgentConfigRequest, UpdateLinearMappingsRequest,
+    UpdateProductPolicyRequest, UpdateRoutineRequest, WorkspaceAiChatRequest,
+    WorkspaceAiChatResponse, WorkspaceAiChatStatus, WritingPipelineStatusSummary,
 };
 
 const MAX_SHORT_LABEL_LEN: usize = 128;
@@ -77,8 +79,8 @@ impl OwnerService {
             });
         };
 
+        let product_filter = parse_optional_product_id(query.product_id.as_deref())?;
         let project_filter = parse_optional_project_id(query.project_id.as_deref())?;
-        let goal_filter = parse_optional_goal_id(query.goal_id.as_deref())?;
         let status_filter = query.status.unwrap_or_default();
 
         let records = self.backend.list_decision_cards_for_org(&org_id).await?;
@@ -109,13 +111,13 @@ impl OwnerService {
             {
                 continue;
             }
-            if let Some(ref project_id) = project_filter
-                && rec.card.project_id() != project_id
+            if let Some(ref product_id) = product_filter
+                && rec.card.product_id() != product_id
             {
                 continue;
             }
-            if let Some(ref goal_id) = goal_filter
-                && rec.card.goal_id() != Some(goal_id)
+            if let Some(ref project_id) = project_filter
+                && rec.card.project_id() != Some(project_id)
             {
                 continue;
             }
@@ -354,7 +356,7 @@ impl OwnerService {
                     .copied()
                     .unwrap_or_else(|| run.record.ticket_id().as_str())
                     .to_string(),
-                goal_id: run.record.goal_id().clone(),
+                project_id: run.record.project_id().clone(),
                 agent_id: agent.id().clone(),
                 agent_name: agent.name().to_string(),
                 runtime: agent.runtime(),
@@ -626,24 +628,24 @@ impl OwnerService {
             "justification exceeds maximum length",
         )?;
 
-        let project_id =
-            match req.project_id {
+        let product_id =
+            match req.product_id {
                 Some(pid) => {
                     if self
                         .backend
-                        .get_project_policy(&org_id, &pid)
+                        .get_product_policy(&org_id, &pid)
                         .await?
                         .is_none()
                     {
-                        return Err(OwnerError::NotFound("project not found in organization"));
+                        return Err(OwnerError::NotFound("product not found in organization"));
                     }
                     pid
                 }
                 None => {
-                    let policies = self.backend.list_project_policies_for_org(&org_id).await?;
-                    policies.into_iter().next().map(|p| p.project_id).ok_or(
+                    let policies = self.backend.list_product_policies_for_org(&org_id).await?;
+                    policies.into_iter().next().map(|p| p.product_id).ok_or(
                         OwnerError::NotFound(
-                            "no project configured in organization for decision card routing",
+                            "no product configured in organization for decision card routing",
                         ),
                     )?
                 }
@@ -796,7 +798,7 @@ impl OwnerService {
         let card = DecisionCard::new(
             card_id.clone(),
             org_id.clone(),
-            project_id,
+            product_id,
             title,
             DecisionCardKind::PlanActionApproval {
                 summary: summary.clone(),
@@ -869,34 +871,40 @@ impl OwnerService {
     }
 
     // -----------------------------------------------------------------------
-    // 3. Goals & Schedules (`/api/v1/goals*`, `/api/v1/routines*`)
+    // 3. Projects & Schedules (`/api/v1/projects*`, `/api/v1/routines*`)
     // -----------------------------------------------------------------------
 
-    /// `GET /api/v1/goals`
-    pub async fn list_goals(&self, query: GoalListQuery) -> Result<GoalListResponse, OwnerError> {
+    /// `GET /api/v1/projects`
+    pub async fn list_projects(
+        &self,
+        query: ProjectListQuery,
+    ) -> Result<ProjectListResponse, OwnerError> {
         let Some((org_id, _)) = self.resolve_org(query.org_id.as_deref()).await? else {
-            return Ok(GoalListResponse {
+            return Ok(ProjectListResponse {
                 org_id: None,
-                goals: Vec::new(),
+                projects: Vec::new(),
             });
         };
 
-        let project_filter = parse_optional_project_id(query.project_id.as_deref())?;
-        let goals = self.backend.list_goals_for_org(&org_id).await?;
-        let policies = self.backend.list_project_policies_for_org(&org_id).await?;
-        let goal_scopes = self.backend.list_goal_scopes_for_org(&org_id).await?;
-        let goal_guardrails_map = self.backend.list_goal_guardrails_for_org(&org_id).await?;
+        let product_filter = parse_optional_product_id(query.product_id.as_deref())?;
+        let projects = self.backend.list_projects_for_org(&org_id).await?;
+        let policies = self.backend.list_product_policies_for_org(&org_id).await?;
+        let project_scopes = self.backend.list_project_scopes_for_org(&org_id).await?;
+        let project_guardrails_map = self
+            .backend
+            .list_project_guardrails_for_org(&org_id)
+            .await?;
         let tickets = self.backend.list_tickets_for_org(&org_id).await?;
         let stops = self.backend.list_stop_controls(&org_id).await?;
 
-        let policy_by_project: HashMap<&ProjectId, &ProjectPolicy> =
-            policies.iter().map(|p| (&p.project_id, p)).collect();
-        let stop_by_goal: HashMap<&GoalId, &StopControl> =
-            stops.goals.iter().map(|(id, ctrl)| (id, ctrl)).collect();
+        let policy_by_product: HashMap<&ProductId, &ProductPolicy> =
+            policies.iter().map(|p| (&p.product_id, p)).collect();
+        let stop_by_project: HashMap<&ProjectId, &StopControl> =
+            stops.projects.iter().map(|(id, ctrl)| (id, ctrl)).collect();
 
-        let mut ticket_stats: HashMap<&GoalId, (u64, u64, u64, u64)> = HashMap::new();
+        let mut ticket_stats: HashMap<&ProjectId, (u64, u64, u64, u64)> = HashMap::new();
         for t in &tickets {
-            let entry = ticket_stats.entry(&t.goal_id).or_default();
+            let entry = ticket_stats.entry(&t.project_id).or_default();
             entry.0 += 1;
             match t.workflow.stage() {
                 TicketStage::Done => entry.1 += 1,
@@ -907,57 +915,57 @@ impl OwnerService {
         }
 
         let mut out = Vec::new();
-        for goal in &goals {
-            if let Some(ref pid) = project_filter
-                && &goal.project_id != pid
+        for project in &projects {
+            if let Some(ref pid) = product_filter
+                && &project.product_id != pid
             {
                 continue;
             }
-            let status: super::types::OwnerGoalStatus = goal.status.into();
+            let status: super::types::OwnerProjectStatus = project.status.into();
             if let Some(status_filter) = query.status
                 && status != status_filter
             {
                 continue;
             }
 
-            let project_policy = policy_by_project.get(&goal.project_id).copied();
-            let project_ceiling = project_policy
-                .map(|p| p.goal_guardrails)
-                .unwrap_or(self.config.goal_guardrails);
-            let guardrails = effective_goal_guardrails(
-                goal_guardrails_map.get(&goal.id).copied(),
-                project_ceiling,
+            let product_policy = policy_by_product.get(&project.product_id).copied();
+            let product_ceiling = product_policy
+                .map(|p| p.project_guardrails)
+                .unwrap_or(self.config.project_guardrails);
+            let guardrails = effective_project_guardrails(
+                project_guardrails_map.get(&project.id).copied(),
+                product_ceiling,
             );
             let guardrail_status = guardrails
-                .evaluate(goal.usage)
+                .evaluate(project.usage)
                 .map_err(|_| OwnerError::Internal)?;
 
-            let scope = match goal_scopes.get(&goal.id) {
+            let scope = match project_scopes.get(&project.id) {
                 Some(gs) => scope_to_summary(gs.scope(), false),
-                None => match project_policy {
+                None => match product_policy {
                     Some(pp) => scope_to_summary(&pp.scope, true),
                     None => PolicyScopeSummary {
                         allowed_repositories: Vec::new(),
                         allowed_environments: Vec::new(),
                         allowed_actions: Vec::new(),
-                        inherited_from_project: true,
+                        inherited_from_product: true,
                     },
                 },
             };
 
             let (total_tickets, done_tickets, blocked_tickets, in_progress_tickets) =
-                ticket_stats.get(&goal.id).copied().unwrap_or_default();
-            let stop = stop_by_goal.get(&goal.id).copied();
+                ticket_stats.get(&project.id).copied().unwrap_or_default();
+            let stop = stop_by_project.get(&project.id).copied();
 
-            out.push(OwnerGoalDetail {
-                id: goal.id.clone(),
-                org_id: goal.org_id.clone(),
-                project_id: goal.project_id.clone(),
-                title: goal.title.clone(),
-                description: goal.description.clone(),
+            out.push(OwnerProjectDetail {
+                id: project.id.clone(),
+                org_id: project.org_id.clone(),
+                product_id: project.product_id.clone(),
+                title: project.title.clone(),
+                description: project.description.clone(),
                 status,
                 scope,
-                usage: goal.usage,
+                usage: project.usage,
                 guardrails,
                 guardrail_status,
                 total_tickets,
@@ -966,32 +974,35 @@ impl OwnerService {
                 in_progress_tickets,
                 stopped: stop.is_some(),
                 stop_reason: stop.map(|s| s.reason().to_string()),
-                created_at: goal.created_at,
-                updated_at: goal.updated_at,
+                created_at: project.created_at,
+                updated_at: project.updated_at,
             });
         }
 
-        Ok(GoalListResponse {
+        Ok(ProjectListResponse {
             org_id: Some(org_id),
-            goals: out,
+            projects: out,
         })
     }
 
-    /// `POST /api/v1/goals`
-    pub async fn create_goal(&self, req: CreateGoalRequest) -> Result<OwnerGoalDetail, OwnerError> {
+    /// `POST /api/v1/projects`
+    pub async fn create_project(
+        &self,
+        req: CreateProjectRequest,
+    ) -> Result<OwnerProjectDetail, OwnerError> {
         let org_id = self.resolve_required_org(req.org_id.as_ref()).await?;
 
         let title = validate_non_empty_bounded(
             &req.title,
             MAX_TITLE_LEN,
-            "goal title must not be empty",
-            "goal title exceeds maximum length",
+            "project title must not be empty",
+            "project title exceeds maximum length",
         )?;
         let description = match req.description {
             Some(raw) => {
                 if raw.len() > MAX_DESCRIPTION_LEN {
                     return Err(OwnerError::BadRequest(
-                        "goal description exceeds maximum length",
+                        "project description exceeds maximum length",
                     ));
                 }
                 raw
@@ -999,95 +1010,95 @@ impl OwnerService {
             None => String::new(),
         };
 
-        let project = self
+        let product = self
             .backend
-            .get_project_policy(&org_id, &req.project_id)
+            .get_product_policy(&org_id, &req.product_id)
             .await?
-            .ok_or(OwnerError::NotFound("project not found in organization"))?;
+            .ok_or(OwnerError::NotFound("product not found in organization"))?;
 
         if let Some(custom_guardrails) = req.guardrails
-            && (custom_guardrails.max_active_secs() > project.goal_guardrails.max_active_secs()
-                || custom_guardrails.max_attempts() > project.goal_guardrails.max_attempts()
+            && (custom_guardrails.max_active_secs() > product.project_guardrails.max_active_secs()
+                || custom_guardrails.max_attempts() > product.project_guardrails.max_attempts()
                 || custom_guardrails.max_review_rounds()
-                    > project.goal_guardrails.max_review_rounds())
+                    > product.project_guardrails.max_review_rounds())
         {
             return Err(OwnerError::BadRequest(
-                "goal guardrails cannot exceed the parent project's guardrail ceilings",
+                "project guardrails cannot exceed the parent product's guardrail ceilings",
             ));
         }
 
-        let goal_id =
-            GoalId::new(generate_random_hex_id("goal_")?).map_err(|_| OwnerError::Internal)?;
+        let project_id = ProjectId::new(generate_random_hex_id("project_")?)
+            .map_err(|_| OwnerError::Internal)?;
 
         let has_explicit_scope = req.allowed_repositories.is_some()
             || req.allowed_environments.is_some()
             || req.allowed_actions.is_some();
 
-        let goal_scope = if has_explicit_scope {
+        let project_scope = if has_explicit_scope {
             let repos: Vec<RepoIdentifier> = match req.allowed_repositories {
                 Some(raw_repos) => {
                     let mut parsed = Vec::with_capacity(raw_repos.len());
                     for raw in raw_repos {
                         let repo = RepoIdentifier::parse(raw.trim()).map_err(|_| {
-                            OwnerError::BadRequest("invalid repository identifier in goal scope")
+                            OwnerError::BadRequest("invalid repository identifier in project scope")
                         })?;
                         parsed.push(repo);
                     }
                     parsed
                 }
-                None => project.scope.repositories().iter().cloned().collect(),
+                None => product.scope.repositories().iter().cloned().collect(),
             };
             let envs = req
                 .allowed_environments
-                .unwrap_or_else(|| project.scope.environments().iter().cloned().collect());
+                .unwrap_or_else(|| product.scope.environments().iter().cloned().collect());
             let actions = req
                 .allowed_actions
-                .unwrap_or_else(|| project.scope.actions().iter().copied().collect());
+                .unwrap_or_else(|| product.scope.actions().iter().copied().collect());
 
             let requested_scope = PolicyScope::new(repos, envs, actions)
-                .map_err(|_| OwnerError::BadRequest("invalid goal policy scope"))?;
-            let derived = GoalScope::derive(goal_id.clone(), &project, requested_scope)
-                .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
+                .map_err(|_| OwnerError::BadRequest("invalid project policy scope"))?;
+            let derived = ProjectScope::derive(project_id.clone(), &product, requested_scope)
+                .map_err(|_| OwnerError::BadRequest("project scope cannot widen product policy"))?;
             Some(derived)
         } else {
             None
         };
 
         let now = Utc::now();
-        let goal_record = GoalRecord {
-            id: goal_id.clone(),
+        let project_record = ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: req.project_id.clone(),
+            product_id: req.product_id.clone(),
             title,
             description,
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         };
 
         self.backend
-            .create_goal_with_scope(&goal_record, goal_scope.as_ref(), req.guardrails)
+            .create_project_with_scope(&project_record, project_scope.as_ref(), req.guardrails)
             .await?;
 
-        let guardrails = effective_goal_guardrails(req.guardrails, project.goal_guardrails);
+        let guardrails = effective_project_guardrails(req.guardrails, product.project_guardrails);
         let guardrail_status = guardrails
-            .evaluate(goal_record.usage)
+            .evaluate(project_record.usage)
             .map_err(|_| OwnerError::Internal)?;
-        let scope = match goal_scope {
+        let scope = match project_scope {
             Some(ref gs) => scope_to_summary(gs.scope(), false),
-            None => scope_to_summary(&project.scope, true),
+            None => scope_to_summary(&product.scope, true),
         };
 
-        Ok(OwnerGoalDetail {
-            id: goal_record.id,
-            org_id: goal_record.org_id,
-            project_id: goal_record.project_id,
-            title: goal_record.title,
-            description: goal_record.description,
-            status: goal_record.status.into(),
+        Ok(OwnerProjectDetail {
+            id: project_record.id,
+            org_id: project_record.org_id,
+            product_id: project_record.product_id,
+            title: project_record.title,
+            description: project_record.description,
+            status: project_record.status.into(),
             scope,
-            usage: goal_record.usage,
+            usage: project_record.usage,
             guardrails,
             guardrail_status,
             total_tickets: 0,
@@ -1096,20 +1107,20 @@ impl OwnerService {
             in_progress_tickets: 0,
             stopped: false,
             stop_reason: None,
-            created_at: goal_record.created_at,
-            updated_at: goal_record.updated_at,
+            created_at: project_record.created_at,
+            updated_at: project_record.updated_at,
         })
     }
 
-    /// `POST /api/v1/goals/{goal_id}/stop`
-    pub async fn stop_goal(
+    /// `POST /api/v1/projects/{project_id}/stop`
+    pub async fn stop_project(
         &self,
         requested_org_id: Option<&str>,
-        goal_id: &GoalId,
-        req: StopGoalRequest,
-    ) -> Result<StopGoalResponse, OwnerError> {
+        project_id: &ProjectId,
+        req: StopProjectRequest,
+    ) -> Result<StopProjectResponse, OwnerError> {
         let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
-            return Err(OwnerError::NotFound("goal not found"));
+            return Err(OwnerError::NotFound("project not found"));
         };
 
         let reason = match req.reason.as_deref() {
@@ -1122,15 +1133,18 @@ impl OwnerService {
             None => "Stopped by workspace owner".to_string(),
         };
 
-        let control = StopControl::new(StopScope::Goal, reason.clone())
+        let control = StopControl::new(StopScope::Project, reason.clone())
             .map_err(|_| OwnerError::BadRequest("invalid stop reason"))?;
         let mut affected_executions = self
             .backend
-            .set_goal_stop(&org_id, goal_id, &control)
+            .set_project_stop(&org_id, project_id, &control)
             .await?;
 
         if let Some(ref supervisor) = self.supervisor {
-            match supervisor.stop_goal(&org_id, goal_id, reason.clone()).await {
+            match supervisor
+                .stop_project(&org_id, project_id, reason.clone())
+                .await
+            {
                 Ok(outcome) => {
                     let sup_affected = (outcome.confirmed_cancelled.len()
                         + outcome.entered_unknown_hold.len()
@@ -1141,56 +1155,56 @@ impl OwnerService {
                 Err(err) => {
                     tracing::warn!(
                         org_id = %org_id,
-                        goal_id = %goal_id,
+                        project_id = %project_id,
                         error = %err,
-                        "ExecutionSupervisor::stop_goal failed after durable stop persistence"
+                        "ExecutionSupervisor::stop_project failed after durable stop persistence"
                     );
                 }
             }
         }
 
-        Ok(StopGoalResponse {
-            goal_id: goal_id.clone(),
-            scope: StopScope::Goal,
+        Ok(StopProjectResponse {
+            project_id: project_id.clone(),
+            scope: StopScope::Project,
             reason,
             affected_executions,
             stopped_at: Utc::now(),
         })
     }
 
-    /// `DELETE /api/v1/goals/{goal_id}/stop`
-    pub async fn resume_goal(
+    /// `DELETE /api/v1/projects/{project_id}/stop`
+    pub async fn resume_project(
         &self,
         requested_org_id: Option<&str>,
-        goal_id: &GoalId,
-    ) -> Result<ResumeGoalResponse, OwnerError> {
+        project_id: &ProjectId,
+    ) -> Result<ResumeProjectResponse, OwnerError> {
         let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
-            return Err(OwnerError::NotFound("goal not found"));
+            return Err(OwnerError::NotFound("project not found"));
         };
 
-        let mut resumed = self.backend.clear_goal_stop(&org_id, goal_id).await?;
+        let mut resumed = self.backend.clear_project_stop(&org_id, project_id).await?;
 
         if let Some(ref supervisor) = self.supervisor {
-            match supervisor.resume_goal(&org_id, goal_id).await {
+            match supervisor.resume_project(&org_id, project_id).await {
                 Ok(cleared) => {
                     resumed = resumed || cleared;
                 }
                 Err(err) => {
-                    let cleared_lock = supervisor.clear_goal_stop_lock(goal_id).await;
+                    let cleared_lock = supervisor.clear_project_stop_lock(project_id).await;
                     resumed = resumed || cleared_lock;
                     tracing::warn!(
                         org_id = %org_id,
-                        goal_id = %goal_id,
+                        project_id = %project_id,
                         cleared_lock,
                         error = %err,
-                        "ExecutionSupervisor::resume_goal store clear failed after durable stop clearance; released in-memory lock"
+                        "ExecutionSupervisor::resume_project store clear failed after durable stop clearance; released in-memory lock"
                     );
                 }
             }
         }
 
-        Ok(ResumeGoalResponse {
-            goal_id: goal_id.clone(),
+        Ok(ResumeProjectResponse {
+            project_id: project_id.clone(),
             resumed,
             resumed_at: Utc::now(),
         })
@@ -1249,27 +1263,30 @@ impl OwnerService {
 
         if self
             .backend
-            .get_project_policy(&org_id, &req.project_id)
+            .get_product_policy(&org_id, &req.product_id)
             .await?
             .is_none()
         {
-            return Err(OwnerError::NotFound("project not found in organization"));
+            return Err(OwnerError::NotFound("product not found in organization"));
         }
 
-        if let Some(ref goal_id) = req.goal_id {
-            let goal = self
+        if let Some(ref project_id) = req.project_id {
+            let project = self
                 .backend
-                .get_goal(&org_id, goal_id)
+                .get_project(&org_id, project_id)
                 .await?
-                .ok_or(OwnerError::NotFound("goal not found in organization"))?;
-            if goal.project_id != req.project_id {
+                .ok_or(OwnerError::NotFound("project not found in organization"))?;
+            if project.product_id != req.product_id {
                 return Err(OwnerError::BadRequest(
-                    "goal does not belong to the specified project",
+                    "project does not belong to the specified product",
                 ));
             }
-            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+            if matches!(
+                project.status,
+                ProjectStatus::Completed | ProjectStatus::Cancelled
+            ) {
                 return Err(OwnerError::Conflict(
-                    "cannot attach routine to a completed or cancelled goal",
+                    "cannot attach routine to a completed or cancelled project",
                 ));
             }
         }
@@ -1290,8 +1307,8 @@ impl OwnerService {
         let record = RoutineRecord {
             id: generate_random_hex_id("rtn_")?,
             org_id,
+            product_id: req.product_id,
             project_id: req.project_id,
-            goal_id: req.goal_id,
             assigned_agent_id: req.assigned_agent_id,
             name,
             schedule_cron,
@@ -1319,9 +1336,9 @@ impl OwnerService {
         };
         validate_routine_id(routine_id)?;
 
-        if req.clear_goal_id && req.goal_id.is_some() {
+        if req.clear_project_id && req.project_id.is_some() {
             return Err(OwnerError::BadRequest(
-                "cannot set both goal_id and clear_goal_id",
+                "cannot set both project_id and clear_project_id",
             ));
         }
         if req.clear_assigned_agent_id && req.assigned_agent_id.is_some() {
@@ -1358,10 +1375,10 @@ impl OwnerService {
             schedule_cron,
             prompt_template,
             enabled: req.enabled,
-            goal_id: if req.clear_goal_id {
+            project_id: if req.clear_project_id {
                 Some(None)
             } else {
-                req.goal_id.map(Some)
+                req.project_id.map(Some)
             },
             assigned_agent_id: if req.clear_assigned_agent_id {
                 Some(None)
@@ -1392,42 +1409,42 @@ impl OwnerService {
     }
 
     // -----------------------------------------------------------------------
-    // 4. Projects & Settings (`/api/v1/projects*`, `/api/v1/settings*`)
+    // 4. Products & Settings (`/api/v1/products*`, `/api/v1/settings*`)
     // -----------------------------------------------------------------------
 
-    /// `GET /api/v1/projects`
-    pub async fn list_projects(
+    /// `GET /api/v1/products`
+    pub async fn list_products(
         &self,
         requested_org_id: Option<&str>,
-    ) -> Result<ProjectListResponse, OwnerError> {
+    ) -> Result<ProductListResponse, OwnerError> {
         let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
-            return Ok(ProjectListResponse {
+            return Ok(ProductListResponse {
                 org_id: None,
-                projects: Vec::new(),
+                products: Vec::new(),
             });
         };
 
-        let policies = self.backend.list_project_policies_for_org(&org_id).await?;
-        let auto_merge_map = self.backend.list_project_auto_merge_repos(&org_id).await?;
-        let goals = self.backend.list_goals_for_org(&org_id).await?;
+        let policies = self.backend.list_product_policies_for_org(&org_id).await?;
+        let auto_merge_map = self.backend.list_product_auto_merge_repos(&org_id).await?;
+        let projects = self.backend.list_projects_for_org(&org_id).await?;
         let tickets = self.backend.list_tickets_for_org(&org_id).await?;
 
-        let mut goal_counts: HashMap<&ProjectId, u64> = HashMap::new();
-        for g in &goals {
-            *goal_counts.entry(&g.project_id).or_default() += 1;
+        let mut project_counts: HashMap<&ProductId, u64> = HashMap::new();
+        for g in &projects {
+            *project_counts.entry(&g.product_id).or_default() += 1;
         }
-        let mut ticket_counts: HashMap<&ProjectId, u64> = HashMap::new();
+        let mut ticket_counts: HashMap<&ProductId, u64> = HashMap::new();
         for t in &tickets {
-            *ticket_counts.entry(&t.project_id).or_default() += 1;
+            *ticket_counts.entry(&t.product_id).or_default() += 1;
         }
 
-        let projects = policies
+        let products = policies
             .iter()
             .map(|p| {
                 let allowed_set: HashSet<&str> =
                     p.scope.repositories().iter().map(|r| r.as_str()).collect();
                 let mut auto_merge: Vec<String> = auto_merge_map
-                    .get(&p.project_id)
+                    .get(&p.product_id)
                     .cloned()
                     .unwrap_or_default()
                     .into_iter()
@@ -1435,8 +1452,8 @@ impl OwnerService {
                     .collect();
                 auto_merge.sort();
                 auto_merge.dedup();
-                OwnerProjectDetail {
-                    project_id: p.project_id.clone(),
+                OwnerProductDetail {
+                    product_id: p.product_id.clone(),
                     org_id: p.org_id.clone(),
                     allowed_repositories: p
                         .scope
@@ -1448,28 +1465,28 @@ impl OwnerService {
                     allowed_environments: p.scope.environments().iter().cloned().collect(),
                     allowed_actions: p.scope.actions().iter().copied().collect(),
                     execution_guardrails: p.execution_guardrails,
-                    goal_guardrails: p.goal_guardrails,
-                    goal_count: goal_counts.get(&p.project_id).copied().unwrap_or(0),
-                    ticket_count: ticket_counts.get(&p.project_id).copied().unwrap_or(0),
+                    project_guardrails: p.project_guardrails,
+                    project_count: project_counts.get(&p.product_id).copied().unwrap_or(0),
+                    ticket_count: ticket_counts.get(&p.product_id).copied().unwrap_or(0),
                 }
             })
             .collect();
 
-        Ok(ProjectListResponse {
+        Ok(ProductListResponse {
             org_id: Some(org_id),
-            projects,
+            products,
         })
     }
 
-    /// `PATCH /api/v1/projects/{project_id}/policy`
-    pub async fn update_project_policy(
+    /// `PATCH /api/v1/products/{product_id}/policy`
+    pub async fn update_product_policy(
         &self,
         requested_org_id: Option<&str>,
-        project_id: &ProjectId,
-        req: UpdateProjectPolicyRequest,
-    ) -> Result<OwnerProjectDetail, OwnerError> {
+        product_id: &ProductId,
+        req: UpdateProductPolicyRequest,
+    ) -> Result<OwnerProductDetail, OwnerError> {
         let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
-            return Err(OwnerError::NotFound("project not found"));
+            return Err(OwnerError::NotFound("product not found"));
         };
 
         let allowed_repositories = match req.allowed_repositories {
@@ -1488,28 +1505,28 @@ impl OwnerService {
             None => None,
         };
 
-        let mutation = ProjectPolicyMutation {
+        let mutation = ProductPolicyMutation {
             allowed_repositories,
             allowed_environments: req.allowed_environments,
             allowed_actions: req.allowed_actions,
             auto_merge_repositories: req.auto_merge_repositories,
             execution_guardrails: req.execution_guardrails,
-            goal_guardrails: req.goal_guardrails,
+            project_guardrails: req.project_guardrails,
         };
 
         let Some(_) = self
             .backend
-            .mutate_project_policy(&org_id, project_id, &mutation)
+            .mutate_product_policy(&org_id, product_id, &mutation)
             .await?
         else {
-            return Err(OwnerError::NotFound("project not found in organization"));
+            return Err(OwnerError::NotFound("product not found in organization"));
         };
 
-        let list = self.list_projects(Some(org_id.as_str())).await?;
-        list.projects
+        let list = self.list_products(Some(org_id.as_str())).await?;
+        list.products
             .into_iter()
-            .find(|p| &p.project_id == project_id)
-            .ok_or(OwnerError::NotFound("project not found"))
+            .find(|p| &p.product_id == product_id)
+            .ok_or(OwnerError::NotFound("product not found"))
     }
 
     /// `GET /api/v1/settings`
@@ -1532,7 +1549,7 @@ impl OwnerService {
         };
         let guardrail_defaults = GuardrailDefaultsSummary {
             execution_guardrails: self.config.execution_guardrails,
-            goal_guardrails: self.config.goal_guardrails,
+            project_guardrails: self.config.project_guardrails,
             object_store_backend: self.config.object_store.backend,
             log_retention_days: self.config.object_store.log_retention_days,
         };
@@ -1780,7 +1797,7 @@ impl OwnerService {
         context_lines.push(format!("Organization: {org_name} ({})", org_id.as_str()));
 
         let tickets = self.backend.list_tickets_for_org(&org_id).await?;
-        let goals = self.backend.list_goals_for_org(&org_id).await?;
+        let projects = self.backend.list_projects_for_org(&org_id).await?;
         let agents = self.backend.list_agents_for_org(&org_id).await?;
         let pending_cards = self.backend.list_pending_decision_cards(&org_id).await?;
         let blocked_count = tickets
@@ -1789,10 +1806,10 @@ impl OwnerService {
             .count();
 
         context_lines.push(format!(
-            "Workspace summary: {} tickets ({} blocked), {} goals, {} agents, {} pending inbox decisions.",
+            "Workspace summary: {} tickets ({} blocked), {} projects, {} agents, {} pending inbox decisions.",
             tickets.len(),
             blocked_count,
-            goals.len(),
+            projects.len(),
             agents.len(),
             pending_cards.len()
         ));
@@ -1802,13 +1819,13 @@ impl OwnerService {
         {
             grounded_entities.push(format!("ticket:{}", ticket.id.as_str()));
             context_lines.push(format!(
-                "Selected Ticket {}: '{}' (stage: {}, kind: {:?}, goal: {}, project: {})",
+                "Selected Ticket {}: '{}' (stage: {}, kind: {:?}, project: {}, product: {})",
                 ticket.id,
                 ticket.title,
                 ticket.workflow.stage().as_str(),
                 ticket.workflow.kind(),
-                ticket.goal_id,
-                ticket.project_id
+                ticket.project_id,
+                ticket.product_id
             ));
             if let Some(blocker) = ticket.workflow.blocker() {
                 context_lines.push(format!(
@@ -1825,25 +1842,25 @@ impl OwnerService {
             }
         }
 
-        if let Some(ref goal_id) = ctx_hint.goal_id
-            && let Some(goal) = self.backend.get_goal(&org_id, goal_id).await?
+        if let Some(ref project_id) = ctx_hint.project_id
+            && let Some(project) = self.backend.get_project(&org_id, project_id).await?
         {
-            grounded_entities.push(format!("goal:{}", goal.id.as_str()));
+            grounded_entities.push(format!("project:{}", project.id.as_str()));
             context_lines.push(format!(
-                "Selected Goal {}: '{}' (status: {:?}, active_secs: {}, attempts: {}, review_rounds: {})",
-                goal.id,
-                goal.title,
-                goal.status,
-                goal.usage.active_secs,
-                goal.usage.attempts,
-                goal.usage.review_rounds
+                "Selected Project {}: '{}' (status: {:?}, active_secs: {}, attempts: {}, review_rounds: {})",
+                project.id,
+                project.title,
+                project.status,
+                project.usage.active_secs,
+                project.usage.attempts,
+                project.usage.review_rounds
             ));
         }
 
-        if let Some(ref project_id) = ctx_hint.project_id
-            && let Some(policy) = self.backend.get_project_policy(&org_id, project_id).await?
+        if let Some(ref product_id) = ctx_hint.product_id
+            && let Some(policy) = self.backend.get_product_policy(&org_id, product_id).await?
         {
-            grounded_entities.push(format!("project:{}", policy.project_id.as_str()));
+            grounded_entities.push(format!("product:{}", policy.product_id.as_str()));
             let all_repos = policy.scope.repositories();
             let mut repos: Vec<String> = all_repos
                 .iter()
@@ -1857,8 +1874,8 @@ impl OwnerService {
                 ));
             }
             context_lines.push(format!(
-                "Selected Project {}: allowed_repositories=[{}]",
-                policy.project_id,
+                "Selected Product {}: allowed_repositories=[{}]",
+                policy.product_id,
                 repos.join(", ")
             ));
         }
@@ -1944,13 +1961,13 @@ impl OwnerService {
         &self,
         org_id: &OrgId,
     ) -> Result<InboxEnrichmentContext, OwnerError> {
-        let goals = self.backend.list_goals_for_org(org_id).await?;
+        let projects = self.backend.list_projects_for_org(org_id).await?;
         let tickets = self.backend.list_tickets_for_org(org_id).await?;
         let agents = self.backend.list_agents_for_org(org_id).await?;
         let artifacts = self.backend.list_artifacts_for_org(org_id).await?;
 
-        let goal_title_by_id: HashMap<GoalId, String> =
-            goals.into_iter().map(|g| (g.id, g.title)).collect();
+        let project_title_by_id: HashMap<ProjectId, String> =
+            projects.into_iter().map(|g| (g.id, g.title)).collect();
         let ticket_by_id: HashMap<dispatch_core::TicketId, TicketRecord> =
             tickets.into_iter().map(|t| (t.id.clone(), t)).collect();
         let agent_name_by_id: HashMap<AgentId, String> = agents
@@ -1969,7 +1986,7 @@ impl OwnerService {
         }
 
         Ok(InboxEnrichmentContext {
-            goal_title_by_id,
+            project_title_by_id,
             ticket_by_id,
             agent_name_by_id,
             artifacts_by_ticket,
@@ -1978,7 +1995,7 @@ impl OwnerService {
 }
 
 struct InboxEnrichmentContext {
-    goal_title_by_id: HashMap<GoalId, String>,
+    project_title_by_id: HashMap<ProjectId, String>,
     ticket_by_id: HashMap<dispatch_core::TicketId, TicketRecord>,
     agent_name_by_id: HashMap<AgentId, String>,
     artifacts_by_ticket: HashMap<dispatch_core::TicketId, Vec<ArtifactReference>>,
@@ -1996,9 +2013,9 @@ impl InboxEnrichmentContext {
         };
 
         let ticket = card.ticket_id().and_then(|id| self.ticket_by_id.get(id));
-        let goal_title = card
-            .goal_id()
-            .and_then(|id| self.goal_title_by_id.get(id).cloned());
+        let project_title = card
+            .project_id()
+            .and_then(|id| self.project_title_by_id.get(id).cloned());
         let requested_by_name = card
             .requested_by()
             .and_then(|id| self.agent_name_by_id.get(id).cloned());
@@ -2048,7 +2065,7 @@ impl InboxEnrichmentContext {
             } => (
                 format!("Guarded action `{action:?}` requires explicit human owner approval."),
                 redact_text_for_inbox(summary),
-                "Authorizes the proposed guarded action within project policy boundaries."
+                "Authorizes the proposed guarded action within product policy boundaries."
                     .to_string(),
                 "Approving unlocks execution of this plan; requesting changes pauses execution."
                     .to_string(),
@@ -2123,7 +2140,7 @@ impl InboxEnrichmentContext {
                     "Agent and ticket ownership locks remain held until explicitly reconciled."
                         .to_string()
                 } else {
-                    "Affects goal budget and continuation policy for linked tickets.".to_string()
+                    "Affects project budget and continuation policy for linked tickets.".to_string()
                 },
                 if *is_unknown_outcome_hold {
                     "Reconciling records the confirmed outcome and allows safe lock release."
@@ -2235,9 +2252,9 @@ impl InboxEnrichmentContext {
         InboxCardItem {
             id: card.id().clone(),
             org_id: card.org_id().clone(),
-            project_id: card.project_id().clone(),
-            goal_id: card.goal_id().cloned(),
-            goal_title,
+            product_id: card.product_id().clone(),
+            project_id: card.project_id().cloned(),
+            project_title,
             ticket_id: card.ticket_id().cloned(),
             ticket_title: ticket.map(|t| t.title.clone()),
             ticket_stage: ticket.map(|t| t.workflow.stage()),
@@ -2354,7 +2371,7 @@ fn scope_to_summary(scope: &PolicyScope, inherited: bool) -> PolicyScopeSummary 
             .collect(),
         allowed_environments: scope.environments().iter().cloned().collect(),
         allowed_actions: scope.actions().iter().copied().collect(),
-        inherited_from_project: inherited,
+        inherited_from_product: inherited,
     }
 }
 
@@ -2369,8 +2386,8 @@ fn routine_to_item(
     OwnerRoutineItem {
         id: record.id,
         org_id: record.org_id,
+        product_id: record.product_id,
         project_id: record.project_id,
-        goal_id: record.goal_id,
         assigned_agent_id: record.assigned_agent_id,
         assigned_agent_name,
         name: record.name,

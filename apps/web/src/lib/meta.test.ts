@@ -16,7 +16,7 @@ const VALID_META = {
     soft_checkpoint_secs: 2700,
     hard_ceiling_secs: 3600,
   },
-  goal_guardrails: {
+  project_guardrails: {
     max_active_secs: 14400,
     max_attempts: 15,
     max_review_rounds: 3,
@@ -49,22 +49,22 @@ describe("isServerMeta", () => {
       ).toBe(false);
     }
 
-    const goalKeys = [
+    const projectKeys = [
       "max_active_secs",
       "max_attempts",
       "max_review_rounds",
     ] as const;
-    for (const key of goalKeys) {
+    for (const key of projectKeys) {
       expect(
         isServerMeta({
           ...VALID_META,
-          goal_guardrails: { ...VALID_META.goal_guardrails, [key]: 0 },
+          project_guardrails: { ...VALID_META.project_guardrails, [key]: 0 },
         }),
       ).toBe(false);
       expect(
         isServerMeta({
           ...VALID_META,
-          goal_guardrails: { ...VALID_META.goal_guardrails, [key]: -1 },
+          project_guardrails: { ...VALID_META.project_guardrails, [key]: -1 },
         }),
       ).toBe(false);
     }

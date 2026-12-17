@@ -7,7 +7,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use dispatch_core::{AgentId, ExecutionId, GoalId, OrgId, RuntimeKind, TerminalOutcome, TicketId};
+use dispatch_core::{
+    AgentId, ExecutionId, OrgId, ProjectId, RuntimeKind, TerminalOutcome, TicketId,
+};
 use dispatch_server::auth::crypto::generate_public_id;
 use dispatch_server::runtime::{
     AntigravityAdapter, AntigravityAdapterConfig, CodexAdapter, CodexAdapterConfig,
@@ -282,7 +284,7 @@ pub(super) async fn run_agy_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<S
     let req = RuntimeLaunchRequest::new(
         exec_id.clone(),
         OrgId::new("org_probe").expect("org"),
-        GoalId::new("goal_probe").expect("goal"),
+        ProjectId::new("project_probe").expect("project"),
         TicketId::new(format!("ticket_{run_suffix}")).expect("ticket"),
         agent_id.clone(),
         None,
@@ -494,7 +496,7 @@ pub(super) async fn run_codex_live(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing
     let req = RuntimeLaunchRequest::new(
         ExecutionId::new(format!("exec_{suffix}")).expect("exec"),
         OrgId::new("org_probe").expect("org"),
-        GoalId::new("goal_probe").expect("goal"),
+        ProjectId::new("project_probe").expect("project"),
         TicketId::new(format!("ticket_{suffix}")).expect("ticket"),
         AgentId::new("agent_codex_probe").expect("agent"),
         None,
@@ -877,7 +879,7 @@ pub(super) async fn run_cursor_proof2(cli: &CliArgs) -> (ProofReport, Vec<Zeroiz
     let mut req = RuntimeLaunchRequest::new(
         ExecutionId::new(format!("exec_{suffix}")).expect("exec"),
         OrgId::new("org_probe").expect("org"),
-        GoalId::new("goal_probe").expect("goal"),
+        ProjectId::new("project_probe").expect("project"),
         TicketId::new(format!("ticket_{suffix}")).expect("ticket"),
         AgentId::new("agent_cursor_probe").expect("agent"),
         None,

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    ExecutionId, ExecutionLocks, ExecutionRecord, GoalId, GoalUsage, OrgId, StopControl, StopScope,
-    TicketId,
+    ExecutionId, ExecutionLocks, ExecutionRecord, OrgId, ProjectId, ProjectUsage, StopControl,
+    StopScope, TicketId,
 };
 use dispatch_server::runtime::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, ManualClock, PersistedRuntimeSession,
@@ -18,7 +18,7 @@ use dispatch_server::worker::{InMemoryWorkerBackend, WorkerBackend};
 
 /// Synchronizes durable runtime execution records and stop controls between
 /// [`dispatch_server::runtime::ExecutionSupervisor`] and [`dispatch_server::worker::WorkerService`]
-/// so `stop_ticket`, `stop_goal`, and `UnknownHold` transitions are immediately visible on
+/// so `stop_ticket`, `stop_project`, and `UnknownHold` transitions are immediately visible on
 /// `/api/v1/worker/tasks/{ticket_id}/*`.
 pub struct UnifiedTestStore {
     pub runtime: Arc<InMemoryExecutionRuntimeStore>,
@@ -106,26 +106,26 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
         Box::pin(async move { self.runtime.get_execution_run(org_id, execution_id).await })
     }
 
-    fn get_goal_usage<'life0, 'life1, 'life2, 'async_trait>(
+    fn get_project_usage<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         org_id: &'life1 OrgId,
-        goal_id: &'life2 GoalId,
-    ) -> Pin<Box<dyn Future<Output = Result<GoalUsage, RuntimeStoreError>> + Send + 'async_trait>>
+        project_id: &'life2 ProjectId,
+    ) -> Pin<Box<dyn Future<Output = Result<ProjectUsage, RuntimeStoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.runtime.get_goal_usage(org_id, goal_id).await })
+        Box::pin(async move { self.runtime.get_project_usage(org_id, project_id).await })
     }
 
-    fn record_goal_usage_delta<'life0, 'life1, 'life2, 'async_trait>(
+    fn record_project_usage_delta<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         org_id: &'life1 OrgId,
-        goal_id: &'life2 GoalId,
-        delta: GoalUsage,
-    ) -> Pin<Box<dyn Future<Output = Result<GoalUsage, RuntimeStoreError>> + Send + 'async_trait>>
+        project_id: &'life2 ProjectId,
+        delta: ProjectUsage,
+    ) -> Pin<Box<dyn Future<Output = Result<ProjectUsage, RuntimeStoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -135,24 +135,27 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
         Box::pin(async move {
             let updated = self
                 .runtime
-                .record_goal_usage_delta(org_id, goal_id, delta)
+                .record_project_usage_delta(org_id, project_id, delta)
                 .await?;
-            if let Ok(Some(mut goal)) = self.worker.get_goal(org_id, goal_id).await {
-                goal.usage.active_secs = goal.usage.active_secs.saturating_add(delta.active_secs);
-                goal.usage.attempts = goal.usage.attempts.saturating_add(delta.attempts);
-                goal.usage.review_rounds =
-                    goal.usage.review_rounds.saturating_add(delta.review_rounds);
-                goal.updated_at = self.clock.now_utc();
-                self.worker.seed_goal(goal).await;
+            if let Ok(Some(mut project)) = self.worker.get_project(org_id, project_id).await {
+                project.usage.active_secs =
+                    project.usage.active_secs.saturating_add(delta.active_secs);
+                project.usage.attempts = project.usage.attempts.saturating_add(delta.attempts);
+                project.usage.review_rounds = project
+                    .usage
+                    .review_rounds
+                    .saturating_add(delta.review_rounds);
+                project.updated_at = self.clock.now_utc();
+                self.worker.seed_project(project).await;
             }
             Ok(updated)
         })
     }
 
-    fn set_goal_stop<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+    fn set_project_stop<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         org_id: &'life1 OrgId,
-        goal_id: &'life2 GoalId,
+        project_id: &'life2 ProjectId,
         control: &'life3 StopControl,
     ) -> Pin<Box<dyn Future<Output = Result<u64, RuntimeStoreError>> + Send + 'async_trait>>
     where
@@ -163,19 +166,22 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let count = self.runtime.set_goal_stop(org_id, goal_id, control).await?;
+            let count = self
+                .runtime
+                .set_project_stop(org_id, project_id, control)
+                .await?;
             let _ = self
                 .worker
-                .set_goal_stop(org_id.clone(), goal_id.clone(), control.clone())
+                .set_project_stop(org_id.clone(), project_id.clone(), control.clone())
                 .await;
             Ok(count)
         })
     }
 
-    fn clear_goal_stop<'life0, 'life1, 'life2, 'async_trait>(
+    fn clear_project_stop<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         org_id: &'life1 OrgId,
-        goal_id: &'life2 GoalId,
+        project_id: &'life2 ProjectId,
     ) -> Pin<Box<dyn Future<Output = Result<bool, RuntimeStoreError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -184,8 +190,8 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let cleared = self.runtime.clear_goal_stop(org_id, goal_id).await?;
-            let _ = self.worker.clear_goal_stop(org_id, goal_id).await;
+            let cleared = self.runtime.clear_project_stop(org_id, project_id).await?;
+            let _ = self.worker.clear_project_stop(org_id, project_id).await;
             Ok(cleared)
         })
     }
@@ -237,7 +243,7 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
     fn active_stop_scope<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         org_id: &'life1 OrgId,
-        goal_id: &'life2 GoalId,
+        project_id: &'life2 ProjectId,
         ticket_id: &'life3 TicketId,
     ) -> Pin<
         Box<
@@ -253,7 +259,7 @@ impl ExecutionRuntimeStore for UnifiedTestStore {
     {
         Box::pin(async move {
             self.runtime
-                .active_stop_scope(org_id, goal_id, ticket_id)
+                .active_stop_scope(org_id, project_id, ticket_id)
                 .await
         })
     }

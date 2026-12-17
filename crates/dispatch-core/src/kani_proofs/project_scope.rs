@@ -1,7 +1,7 @@
 use crate::domain::ActionType;
 use crate::guardrails::{
-    ExecutionGuardrailStatus, ExecutionGuardrails, GoalGuardrailStatus, GoalGuardrails,
-    GoalLimitExceeded, GoalUsage, GuardrailError,
+    ExecutionGuardrailStatus, ExecutionGuardrails, GuardrailError, ProjectGuardrailStatus,
+    ProjectGuardrails, ProjectLimitExceeded, ProjectUsage,
 };
 use crate::policy::{EnvironmentTier, TargetEnvironment};
 
@@ -137,19 +137,19 @@ fn verify_execution_guardrails_symbolic_i64() {
     }
 }
 
-/// Direct production proof over `crates/dispatch-core/src/guardrails.rs::GoalGuardrails`
+/// Direct production proof over `crates/dispatch-core/src/guardrails.rs::ProjectGuardrails`
 /// across the full `i64` / `i32` domain.
 #[kani::proof]
 #[kani::unwind(5)]
-fn verify_goal_guardrails_symbolic_i64_i32() {
+fn verify_project_guardrails_symbolic_i64_i32() {
     let max_active: i64 = kani::any();
     let max_attempts: i32 = kani::any();
     let max_rounds: i32 = kani::any();
 
-    match GoalGuardrails::new(max_active, max_attempts, max_rounds) {
+    match ProjectGuardrails::new(max_active, max_attempts, max_rounds) {
         Ok(gg) => {
             assert!(max_active > 0 && max_attempts > 0 && max_rounds > 0);
-            let usage = GoalUsage {
+            let usage = ProjectUsage {
                 active_secs: kani::any(),
                 attempts: kani::any(),
                 review_rounds: kani::any(),
@@ -158,7 +158,7 @@ fn verify_goal_guardrails_symbolic_i64_i32() {
                 Err(GuardrailError::NegativeMeasurement) => {
                     assert!(usage.active_secs < 0 || usage.attempts < 0 || usage.review_rounds < 0);
                 }
-                Ok(GoalGuardrailStatus::WithinAllowance) => {
+                Ok(ProjectGuardrailStatus::WithinAllowance) => {
                     assert!(
                         usage.active_secs >= 0
                             && usage.active_secs < max_active
@@ -168,25 +168,25 @@ fn verify_goal_guardrails_symbolic_i64_i32() {
                             && usage.review_rounds < max_rounds
                     );
                 }
-                Ok(GoalGuardrailStatus::Exceeded { reasons }) => {
+                Ok(ProjectGuardrailStatus::Exceeded { reasons }) => {
                     assert!(!reasons.is_empty());
                     assert!(
-                        reasons.contains(&GoalLimitExceeded::MaxActiveSecs)
+                        reasons.contains(&ProjectLimitExceeded::MaxActiveSecs)
                             == (usage.active_secs >= max_active)
                     );
                     assert!(
-                        reasons.contains(&GoalLimitExceeded::MaxAttempts)
+                        reasons.contains(&ProjectLimitExceeded::MaxAttempts)
                             == (usage.attempts >= max_attempts)
                     );
                     assert!(
-                        reasons.contains(&GoalLimitExceeded::MaxReviewRounds)
+                        reasons.contains(&ProjectLimitExceeded::MaxReviewRounds)
                             == (usage.review_rounds >= max_rounds)
                     );
                 }
                 Err(_) => unreachable!(),
             }
         }
-        Err(GuardrailError::InvalidGoalAllowances) => {
+        Err(GuardrailError::InvalidProjectAllowances) => {
             assert!(max_active <= 0 || max_attempts <= 0 || max_rounds <= 0);
         }
         Err(_) => unreachable!(),
@@ -225,15 +225,15 @@ enum NarrowError {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GoalStatus {
+enum ProjectStatus {
     Active,
     Stopped,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct GoalRecord {
+struct ProjectRecord {
     org_id: u8,
-    status: GoalStatus,
+    status: ProjectStatus,
     scope: BitScope,
 }
 
@@ -334,30 +334,30 @@ fn any_org_scope() -> OrgBoundScope {
     }
 }
 
-fn can_dispatch_child(goal: GoalRecord, child: ChildDispatch) -> bool {
-    goal.status == GoalStatus::Active
-        && child.org_id == goal.org_id
-        && child.scope.validate_narrowing(goal.scope).is_ok()
+fn can_dispatch_child(project: ProjectRecord, child: ChildDispatch) -> bool {
+    project.status == ProjectStatus::Active
+        && child.org_id == project.org_id
+        && child.scope.validate_narrowing(project.scope).is_ok()
 }
 
-fn stop_goal(goal: GoalRecord) -> GoalRecord {
-    GoalRecord {
-        status: GoalStatus::Stopped,
-        ..goal
+fn stop_project(project: ProjectRecord) -> ProjectRecord {
+    ProjectRecord {
+        status: ProjectStatus::Stopped,
+        ..project
     }
 }
 
 #[kani::proof]
 #[kani::unwind(5)]
-fn verify_stop_goal_blocks_all_child_dispatches() {
+fn verify_stop_project_blocks_all_child_dispatches() {
     let org_id: u8 = kani::any::<u8>() & 0b11;
     let scope = any_scope();
-    let active_goal = GoalRecord {
+    let active_project = ProjectRecord {
         org_id,
-        status: GoalStatus::Active,
+        status: ProjectStatus::Active,
         scope,
     };
-    let stopped = stop_goal(active_goal);
+    let stopped = stop_project(active_project);
 
     // For ANY queued batch of child subtasks (even same-org narrowed ones), zero dispatches start once stopped.
     let mut started = 0usize;
@@ -375,14 +375,14 @@ fn verify_stop_goal_blocks_all_child_dispatches() {
     }
     assert!(started == 0);
 
-    // Non-vacuity witness: a same-org narrowed child under an Active goal IS dispatchable,
-    // stop_goal immediately blocks it, and a cross-org copy is blocked even while Active.
+    // Non-vacuity witness: a same-org narrowed child under an Active project IS dispatchable,
+    // stop_project immediately blocks it, and a cross-org copy is blocked even while Active.
     let narrowed_scope = scope.intersect(any_scope());
     let narrowed = ChildDispatch {
         org_id,
         scope: narrowed_scope,
     };
-    assert!(can_dispatch_child(active_goal, narrowed));
+    assert!(can_dispatch_child(active_project, narrowed));
     assert!(!can_dispatch_child(stopped, narrowed));
 
     let other_org = (org_id + 1) & 0b11;
@@ -390,52 +390,52 @@ fn verify_stop_goal_blocks_all_child_dispatches() {
         org_id: other_org,
         scope: narrowed_scope,
     };
-    assert!(!can_dispatch_child(active_goal, cross_org));
+    assert!(!can_dispatch_child(active_project, cross_org));
 }
 
 #[kani::proof]
 #[kani::unwind(5)]
 fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
-    let project = any_org_scope();
-    let goal_req = any_org_scope();
+    let product = any_org_scope();
+    let project_req = any_org_scope();
     let parent_sub_req = any_org_scope();
     let child_sub_req = any_org_scope();
 
     // Intersection (clamping) NEVER widens either operand and preserves matching environment tiers.
-    let clamped = project.scope.intersect(goal_req.scope);
-    assert!(clamped.is_subset_of(project.scope));
-    assert!(clamped.is_subset_of(goal_req.scope));
-    assert!(clamped.validate_narrowing(project.scope).is_ok());
-    assert!(clamped.validate_narrowing(goal_req.scope).is_ok());
+    let clamped = product.scope.intersect(project_req.scope);
+    assert!(clamped.is_subset_of(product.scope));
+    assert!(clamped.is_subset_of(project_req.scope));
+    assert!(clamped.validate_narrowing(product.scope).is_ok());
+    assert!(clamped.validate_narrowing(project_req.scope).is_ok());
 
     // Org mismatch or widening ANY axis (including tier spoofing on the same environment slot)
     // MUST be rejected fail-closed.
-    match goal_req.validate_narrowing(project) {
+    match project_req.validate_narrowing(product) {
         Ok(()) => {
-            assert!(goal_req.org_id == project.org_id);
-            assert!(goal_req.scope.is_subset_of(project.scope));
+            assert!(project_req.org_id == product.org_id);
+            assert!(project_req.scope.is_subset_of(product.scope));
         }
         Err(NarrowError::OrgMismatch) => {
-            assert!(goal_req.org_id != project.org_id);
+            assert!(project_req.org_id != product.org_id);
         }
         Err(NarrowError::ScopeWidened {
             unauth_repos,
             unauth_envs_mask,
             unauth_actions,
         }) => {
-            assert!(goal_req.org_id == project.org_id);
-            assert!(!goal_req.scope.is_subset_of(project.scope));
+            assert!(project_req.org_id == product.org_id);
+            assert!(!project_req.scope.is_subset_of(product.scope));
             assert!((unauth_repos | unauth_envs_mask) != 0 || unauth_actions != 0);
-            assert!(unauth_repos == (goal_req.scope.repos & !project.scope.repos));
-            assert!(unauth_envs_mask == goal_req.scope.unauth_envs_mask(project.scope));
-            assert!(unauth_actions == (goal_req.scope.actions & !project.scope.actions));
+            assert!(unauth_repos == (project_req.scope.repos & !product.scope.repos));
+            assert!(unauth_envs_mask == project_req.scope.unauth_envs_mask(product.scope));
+            assert!(unauth_actions == (project_req.scope.actions & !product.scope.actions));
         }
     }
 
     // Explicit tier-spoofing guard: same environment slot claimed under a different EnvironmentTier
     // is NEVER permitted by narrowing, even within the same organization.
-    let mut spoofed_scope = project.scope;
-    if let Some(existing_tier) = project.scope.env_tiers[0] {
+    let mut spoofed_scope = product.scope;
+    if let Some(existing_tier) = product.scope.env_tiers[0] {
         let different_tier = match existing_tier {
             EnvironmentTier::Development => EnvironmentTier::Production,
             EnvironmentTier::Staging => EnvironmentTier::Production,
@@ -443,11 +443,11 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
         };
         spoofed_scope.env_tiers[0] = Some(different_tier);
         let spoofed = OrgBoundScope {
-            org_id: project.org_id,
+            org_id: product.org_id,
             scope: spoofed_scope,
         };
         assert!(matches!(
-            spoofed.validate_narrowing(project),
+            spoofed.validate_narrowing(product),
             Err(NarrowError::ScopeWidened {
                 unauth_envs_mask,
                 ..
@@ -455,15 +455,15 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
         ));
     }
 
-    // Transitivity across Project -> Goal -> ParentSubtask -> ChildSubtask:
-    // if every decomposition edge narrows, leaf is guaranteed within goal and project with matching org_id.
-    if goal_req.validate_narrowing(project).is_ok()
-        && parent_sub_req.validate_narrowing(goal_req).is_ok()
+    // Transitivity across Product -> Project -> ParentSubtask -> ChildSubtask:
+    // if every decomposition edge narrows, leaf is guaranteed within project and product with matching org_id.
+    if project_req.validate_narrowing(product).is_ok()
+        && parent_sub_req.validate_narrowing(project_req).is_ok()
         && child_sub_req.validate_narrowing(parent_sub_req).is_ok()
     {
-        assert!(child_sub_req.org_id == project.org_id);
-        assert!(child_sub_req.scope.is_subset_of(goal_req.scope));
-        assert!(child_sub_req.scope.is_subset_of(project.scope));
-        assert!(child_sub_req.validate_narrowing(project).is_ok());
+        assert!(child_sub_req.org_id == product.org_id);
+        assert!(child_sub_req.scope.is_subset_of(project_req.scope));
+        assert!(child_sub_req.scope.is_subset_of(product.scope));
+        assert!(child_sub_req.validate_narrowing(product).is_ok());
     }
 }

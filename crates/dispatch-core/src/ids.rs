@@ -138,9 +138,9 @@ define_id!(
     "team ID"
 );
 define_id!(
-    /// Strongly typed project identifier.
-    ProjectId,
-    "project ID"
+    /// Strongly typed product identifier.
+    ProductId,
+    "product ID"
 );
 define_id!(
     /// Strongly typed persistent agent identifier.
@@ -148,9 +148,9 @@ define_id!(
     "agent ID"
 );
 define_id!(
-    /// Strongly typed goal identifier.
-    GoalId,
-    "goal ID"
+    /// Strongly typed project identifier.
+    ProjectId,
+    "project ID"
 );
 define_id!(
     /// Strongly typed ticket or subtask identifier.

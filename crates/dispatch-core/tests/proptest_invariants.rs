@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, CredentialId, EnvironmentTier, ExecutionError,
-    ExecutionId, ExecutionLocks, ExecutionOutcome, GitCommitSha, GoalId, GoalScope, HostId, OrgId,
-    OrgRoster, Organization, PolicyError, PolicyScope, ProjectId, ProjectPolicy, PullRequestRef,
-    RepoIdentifier, ReviewGate, ReviewGateBlockReason, ReviewGateDecision, ReviewGateError,
-    ReviewId, ReviewPolicy, ReviewRecord, ReviewVerdict, RosterError, RuntimeKind, ScopeCheck,
-    StopScope, SubtaskScope, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId,
+    ExecutionId, ExecutionLocks, ExecutionOutcome, GitCommitSha, HostId, OrgId, OrgRoster,
+    Organization, PolicyError, PolicyScope, ProductId, ProductPolicy, ProjectId, ProjectScope,
+    PullRequestRef, RepoIdentifier, ReviewGate, ReviewGateBlockReason, ReviewGateDecision,
+    ReviewGateError, ReviewId, ReviewPolicy, ReviewRecord, ReviewVerdict, RosterError, RuntimeKind,
+    ScopeCheck, StopScope, SubtaskScope, TargetEnvironment, Team, TeamId, TerminalOutcome,
+    TicketId,
 };
 use proptest::prelude::*;
 use proptest::sample::Index as SampleIndex;
@@ -29,7 +30,7 @@ fn stop_rank(stop: Option<StopScope>) -> u8 {
     match stop {
         None => 0,
         Some(StopScope::Ticket) => 1,
-        Some(StopScope::Goal) => 2,
+        Some(StopScope::Project) => 2,
     }
 }
 
@@ -98,7 +99,7 @@ fn arb_terminal() -> impl Strategy<Value = TerminalOutcome> {
 }
 
 fn arb_stop_scope() -> impl Strategy<Value = StopScope> {
-    prop_oneof![Just(StopScope::Ticket), Just(StopScope::Goal)]
+    prop_oneof![Just(StopScope::Ticket), Just(StopScope::Project)]
 }
 
 #[derive(Debug, Clone)]
@@ -124,11 +125,11 @@ enum ExecOp {
         exec_idx: SampleIndex,
         terminal: TerminalOutcome,
     },
-    StopGoal {
-        goal_idx: usize,
+    StopProject {
+        project_idx: usize,
     },
-    ResumeGoal {
-        goal_idx: usize,
+    ResumeProject {
+        project_idx: usize,
     },
     StopTicket {
         ticket_idx: usize,
@@ -161,8 +162,8 @@ fn arb_exec_op() -> impl Strategy<Value = ExecOp> {
             exec_idx,
             terminal,
         }),
-        1 => (0usize..2).prop_map(|goal_idx| ExecOp::StopGoal { goal_idx }),
-        1 => (0usize..2).prop_map(|goal_idx| ExecOp::ResumeGoal { goal_idx }),
+        1 => (0usize..2).prop_map(|project_idx| ExecOp::StopProject { project_idx }),
+        1 => (0usize..2).prop_map(|project_idx| ExecOp::ResumeProject { project_idx }),
         1 => (0usize..4).prop_map(|ticket_idx| ExecOp::StopTicket { ticket_idx }),
         1 => (0usize..4).prop_map(|ticket_idx| ExecOp::ResumeTicket { ticket_idx }),
     ]
@@ -171,7 +172,7 @@ fn arb_exec_op() -> impl Strategy<Value = ExecOp> {
 struct ExecutionFixture {
     roster: OrgRoster,
     agents: Vec<AgentId>,
-    goals: Vec<GoalId>,
+    projects: Vec<ProjectId>,
     tickets: Vec<TicketId>,
     subtasks: Vec<SubtaskScope>,
     foreign_subtask: SubtaskScope,
@@ -263,16 +264,16 @@ fn build_execution_fixture() -> ExecutionFixture {
         [ActionType::ReadRepo, ActionType::RunTests],
     )
     .unwrap();
-    let proj_a = ProjectPolicy::new(org_a, ProjectId::new("proj_a").unwrap(), base_scope.clone());
-    let proj_b = ProjectPolicy::new(org_b, ProjectId::new("proj_b").unwrap(), base_scope.clone());
+    let prod_a = ProductPolicy::new(org_a, ProductId::new("prod_a").unwrap(), base_scope.clone());
+    let prod_b = ProductPolicy::new(org_b, ProductId::new("prod_b").unwrap(), base_scope.clone());
 
-    let goal_0 = GoalId::new("goal_0").unwrap();
-    let goal_1 = GoalId::new("goal_1").unwrap();
-    let gs_0 = GoalScope::derive(goal_0.clone(), &proj_a, base_scope.clone()).unwrap();
-    let gs_1 = GoalScope::derive(goal_1.clone(), &proj_a, base_scope.clone()).unwrap();
-    let gs_foreign = GoalScope::derive(
-        GoalId::new("goal_foreign").unwrap(),
-        &proj_b,
+    let proj_0 = ProjectId::new("proj_0").unwrap();
+    let proj_1 = ProjectId::new("proj_1").unwrap();
+    let ps_0 = ProjectScope::derive(proj_0.clone(), &prod_a, base_scope.clone()).unwrap();
+    let ps_1 = ProjectScope::derive(proj_1.clone(), &prod_a, base_scope.clone()).unwrap();
+    let ps_foreign = ProjectScope::derive(
+        ProjectId::new("proj_foreign").unwrap(),
+        &prod_b,
         base_scope.clone(),
     )
     .unwrap();
@@ -282,14 +283,14 @@ fn build_execution_fixture() -> ExecutionFixture {
     let t2 = TicketId::new("ticket_2").unwrap();
     let t3 = TicketId::new("ticket_3").unwrap();
 
-    // t1 is a child of t0 under goal_0; t2 and t3 are top-level under goal_1.
-    let s0 = SubtaskScope::derive(t0.clone(), &gs_0, base_scope.clone()).unwrap();
+    // t1 is a child of t0 under proj_0; t2 and t3 are top-level under proj_1.
+    let s0 = SubtaskScope::derive(t0.clone(), &ps_0, base_scope.clone()).unwrap();
     let s1 = s0.narrow_child(t1.clone(), base_scope.clone()).unwrap();
-    let s2 = SubtaskScope::derive(t2.clone(), &gs_1, base_scope.clone()).unwrap();
-    let s3 = SubtaskScope::derive(t3.clone(), &gs_1, base_scope.clone()).unwrap();
+    let s2 = SubtaskScope::derive(t2.clone(), &ps_1, base_scope.clone()).unwrap();
+    let s3 = SubtaskScope::derive(t3.clone(), &ps_1, base_scope.clone()).unwrap();
     let s_foreign = SubtaskScope::derive(
         TicketId::new("ticket_foreign").unwrap(),
-        &gs_foreign,
+        &ps_foreign,
         base_scope,
     )
     .unwrap();
@@ -297,7 +298,7 @@ fn build_execution_fixture() -> ExecutionFixture {
     ExecutionFixture {
         roster,
         agents: vec![antigravity_a, antigravity_b, codex_1, cursor_1],
-        goals: vec![goal_0, goal_1],
+        projects: vec![proj_0, proj_1],
         tickets: vec![t0, t1, t2, t3],
         subtasks: vec![s0, s1, s2, s3],
         foreign_subtask: s_foreign,
@@ -306,7 +307,7 @@ fn build_execution_fixture() -> ExecutionFixture {
 
 #[derive(Debug, Clone)]
 struct ModelExec {
-    goal_id: GoalId,
+    project_id: ProjectId,
     ticket_id: TicketId,
     ancestor_ticket_ids: Vec<TicketId>,
     agent_id: AgentId,
@@ -316,7 +317,7 @@ struct ModelExec {
 #[derive(Debug, Default)]
 struct ExecutionModel {
     execs: BTreeMap<ExecutionId, ModelExec>,
-    stopped_goals: BTreeSet<GoalId>,
+    stopped_projects: BTreeSet<ProjectId>,
     stopped_tickets: BTreeSet<TicketId>,
     max_stop_rank: BTreeMap<ExecutionId, u8>,
 }
@@ -344,7 +345,7 @@ impl ExecutionModel {
         if cross_org || self.execs.contains_key(exec_id) {
             return false;
         }
-        if self.stopped_goals.contains(subtask.goal_id())
+        if self.stopped_projects.contains(subtask.project_id())
             || self.stopped_tickets.contains(subtask.ticket_id())
             || subtask
                 .ancestor_ticket_ids()
@@ -465,7 +466,7 @@ proptest! {
         let ExecutionFixture {
             roster,
             agents,
-            goals,
+            projects,
             tickets,
             subtasks,
             foreign_subtask,
@@ -512,7 +513,7 @@ proptest! {
                             model.execs.insert(
                                 id.clone(),
                                 ModelExec {
-                                    goal_id: subtask.goal_id().clone(),
+                                    project_id: subtask.project_id().clone(),
                                     ticket_id: subtask.ticket_id().clone(),
                                     ancestor_ticket_ids: subtask.ancestor_ticket_ids().to_vec(),
                                     agent_id: agent_id.clone(),
@@ -657,30 +658,30 @@ proptest! {
                         }
                     }
                 }
-                ExecOp::StopGoal { goal_idx } => {
-                    let goal_id = goals[goal_idx].clone();
+                ExecOp::StopProject { project_idx } => {
+                    let project_id = projects[project_idx].clone();
                     let expected_running: BTreeSet<ExecutionId> = model
                         .execs
                         .iter()
-                        .filter(|(_, e)| e.goal_id == goal_id && e.outcome == ExecutionOutcome::Running)
+                        .filter(|(_, e)| e.project_id == project_id && e.outcome == ExecutionOutcome::Running)
                         .map(|(id, _)| id.clone())
                         .collect();
                     let expected_cancelling: BTreeSet<ExecutionId> = model
                         .execs
                         .iter()
-                        .filter(|(_, e)| e.goal_id == goal_id && e.outcome == ExecutionOutcome::Cancelling)
+                        .filter(|(_, e)| e.project_id == project_id && e.outcome == ExecutionOutcome::Cancelling)
                         .map(|(id, _)| id.clone())
                         .collect();
                     let expected_held: BTreeSet<ExecutionId> = model
                         .execs
                         .iter()
-                        .filter(|(_, e)| e.goal_id == goal_id && e.outcome == ExecutionOutcome::UnknownHold)
+                        .filter(|(_, e)| e.project_id == project_id && e.outcome == ExecutionOutcome::UnknownHold)
                         .map(|(id, _)| id.clone())
                         .collect();
 
-                    let report = locks.stop_goal(goal_id.clone(), "operator stop").unwrap();
-                    model.stopped_goals.insert(goal_id.clone());
-                    prop_assert!(locks.is_goal_stopped(&goal_id));
+                    let report = locks.stop_project(project_id.clone(), "operator stop").unwrap();
+                    model.stopped_projects.insert(project_id.clone());
+                    prop_assert!(locks.is_project_stopped(&project_id));
                     prop_assert_eq!(
                         report.transitioned_to_cancelling.iter().cloned().collect::<BTreeSet<_>>(),
                         expected_running
@@ -699,18 +700,18 @@ proptest! {
                     }
                     for id in report.transitioned_to_cancelling.iter().chain(&report.already_cancelling).chain(&report.held_in_unknown) {
                         let rec = locks.execution(id).unwrap();
-                        prop_assert_eq!(rec.stop_requested(), Some(StopScope::Goal));
+                        prop_assert_eq!(rec.stop_requested(), Some(StopScope::Project));
                         let rank = stop_rank(rec.stop_requested());
                         let entry = model.max_stop_rank.entry(id.clone()).or_insert(0);
                         prop_assert!(rank >= *entry);
                         *entry = (*entry).max(rank);
                     }
                 }
-                ExecOp::ResumeGoal { goal_idx } => {
-                    let goal_id = &goals[goal_idx];
-                    locks.resume_goal(goal_id);
-                    model.stopped_goals.remove(goal_id);
-                    prop_assert!(!locks.is_goal_stopped(goal_id));
+                ExecOp::ResumeProject { project_idx } => {
+                    let project_id = &projects[project_idx];
+                    locks.resume_project(project_id);
+                    model.stopped_projects.remove(project_id);
+                    prop_assert!(!locks.is_project_stopped(project_id));
                     // Resuming never releases held locks.
                     for agent_id in &agents {
                         prop_assert_eq!(
@@ -796,8 +797,8 @@ proptest! {
 
     #[test]
     fn proptest_policy_scope_narrowing_tier_org_and_serde(
-        proj_scope in arb_policy_scope(),
-        goal_req in arb_policy_scope(),
+        prod_scope in arb_policy_scope(),
+        project_req in arb_policy_scope(),
         sub_req in arb_policy_scope(),
         child_req in arb_policy_scope(),
         probe_action_idx in 0usize..ActionType::ALL.len(),
@@ -806,72 +807,72 @@ proptest! {
     ) {
         let org_a = OrgId::new("org_alpha").unwrap();
         let org_b = OrgId::new("org_beta").unwrap();
-        let proj_id = ProjectId::new("proj_1").unwrap();
-        let project = ProjectPolicy::new(org_a.clone(), proj_id.clone(), proj_scope.clone());
-        let other_org_project = ProjectPolicy::new(org_b.clone(), proj_id, proj_scope.clone());
+        let proj_id = ProductId::new("prod_1").unwrap();
+        let product = ProductPolicy::new(org_a.clone(), proj_id.clone(), prod_scope.clone());
+        let other_org_project = ProductPolicy::new(org_b.clone(), proj_id, prod_scope.clone());
 
         // Intersection (clamping) is always a valid subset of both operands.
-        let clamped_goal = proj_scope.intersect(&goal_req);
-        prop_assert!(clamped_goal.is_subset_of(&proj_scope));
-        prop_assert!(clamped_goal.is_subset_of(&goal_req));
-        prop_assert!(clamped_goal.validate_narrowing(&proj_scope).is_ok());
+        let clamped_project = prod_scope.intersect(&project_req);
+        prop_assert!(clamped_project.is_subset_of(&prod_scope));
+        prop_assert!(clamped_project.is_subset_of(&project_req));
+        prop_assert!(clamped_project.validate_narrowing(&prod_scope).is_ok());
 
         // Direct narrowing check agrees with is_subset_of and reports exact unauthorized items.
-        match goal_req.validate_narrowing(&proj_scope) {
-            Ok(()) => prop_assert!(goal_req.is_subset_of(&proj_scope)),
+        match project_req.validate_narrowing(&prod_scope) {
+            Ok(()) => prop_assert!(project_req.is_subset_of(&prod_scope)),
             Err(PolicyError::ScopeWidened {
                 unauthorized_repositories,
                 unauthorized_environments,
                 unauthorized_actions,
             }) => {
-                prop_assert!(!goal_req.is_subset_of(&proj_scope));
+                prop_assert!(!project_req.is_subset_of(&prod_scope));
                 prop_assert_eq!(
                     unauthorized_repositories,
-                    goal_req.repositories().difference(proj_scope.repositories()).cloned().collect()
+                    project_req.repositories().difference(prod_scope.repositories()).cloned().collect()
                 );
                 prop_assert_eq!(
                     unauthorized_environments,
-                    goal_req.environments().difference(proj_scope.environments()).cloned().collect()
+                    project_req.environments().difference(prod_scope.environments()).cloned().collect()
                 );
                 prop_assert_eq!(
                     unauthorized_actions,
-                    goal_req.actions().difference(proj_scope.actions()).copied().collect()
+                    project_req.actions().difference(prod_scope.actions()).copied().collect()
                 );
             }
             Err(other) => prop_assert!(false, "unexpected error: {other:?}"),
         }
 
         // Valid multi-level derivation preserves org_id, narrowing transitivity, and serde round-trip.
-        let goal = GoalScope::derive(GoalId::new("goal_1").unwrap(), &project, clamped_goal).unwrap();
-        let clamped_sub = goal.scope().intersect(&sub_req);
-        let parent = SubtaskScope::derive(TicketId::new("t_parent").unwrap(), &goal, clamped_sub).unwrap();
+        let project = ProjectScope::derive(ProjectId::new("proj_1").unwrap(), &product, clamped_project).unwrap();
+        let clamped_sub = project.scope().intersect(&sub_req);
+        let parent = SubtaskScope::derive(TicketId::new("t_parent").unwrap(), &project, clamped_sub).unwrap();
         let clamped_child = parent.scope().intersect(&child_req);
         let child = parent.narrow_child(TicketId::new("t_child").unwrap(), clamped_child).unwrap();
 
-        prop_assert_eq!(goal.org_id(), &org_a);
+        prop_assert_eq!(project.org_id(), &org_a);
         prop_assert_eq!(parent.org_id(), &org_a);
         prop_assert_eq!(child.org_id(), &org_a);
-        prop_assert!(child.scope().is_subset_of(goal.scope()));
-        prop_assert!(child.scope().is_subset_of(&project.scope));
-        prop_assert!(goal.validate_against_project(&project).is_ok());
-        prop_assert!(parent.validate_against_goal(&goal).is_ok());
-        prop_assert!(child.validate_against_parent_and_goal(&parent, &goal).is_ok());
-        prop_assert!(child.validate_chain(&[&parent], &goal).is_ok());
+        prop_assert!(child.scope().is_subset_of(project.scope()));
+        prop_assert!(child.scope().is_subset_of(&product.scope));
+        prop_assert!(project.validate_against_product(&product).is_ok());
+        prop_assert!(parent.validate_against_project(&project).is_ok());
+        prop_assert!(child.validate_against_parent_and_project(&parent, &project).is_ok());
+        prop_assert!(child.validate_chain(&[&parent], &project).is_ok());
 
         // Cross-org validation fails closed.
         prop_assert_eq!(
-            goal.validate_against_project(&other_org_project),
+            project.validate_against_product(&other_org_project),
             Err(PolicyError::OrgMismatch {
                 expected: org_b,
                 actual: org_a,
             })
         );
 
-        // Serde round-trip for ProjectPolicy, GoalScope, SubtaskScope, and PolicyScope.
-        let proj_rt: ProjectPolicy = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
-        prop_assert_eq!(proj_rt, project);
-        let goal_rt: GoalScope = serde_json::from_str(&serde_json::to_string(&goal).unwrap()).unwrap();
-        prop_assert_eq!(goal_rt, goal);
+        // Serde round-trip for ProductPolicy, ProjectScope, SubtaskScope, and PolicyScope.
+        let proj_rt: ProductPolicy = serde_json::from_str(&serde_json::to_string(&product).unwrap()).unwrap();
+        prop_assert_eq!(proj_rt, product);
+        let project_rt: ProjectScope = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
+        prop_assert_eq!(project_rt, project);
         let child_rt: SubtaskScope = serde_json::from_str(&serde_json::to_string(&child).unwrap()).unwrap();
         prop_assert_eq!(child_rt, child);
 

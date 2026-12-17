@@ -18,11 +18,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dispatch_core::{
-    ActionType, Agent, AgentId, GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, Organization,
-    PolicyScope, ProjectId, ProjectPolicy, RepoIdentifier, RuntimeKind, ServerConfig, SubtaskScope,
-    TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
+    ActionType, Agent, AgentId, OrgId, OrgRoster, Organization, PolicyScope, ProductId,
+    ProductPolicy, ProjectId, ProjectScope, ProjectUsage, RepoIdentifier, RuntimeKind,
+    ServerConfig, SubtaskScope, TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage,
+    TicketWorkflow,
 };
-use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
+use dispatch_server::db::{ProjectRecord, ProjectStatus, TicketRecord};
 use dispatch_server::runtime::{
     AntigravityAdapter, AntigravityAdapterConfig, CodexAdapter, CodexAdapterConfig,
     CursorCloudAdapter, CursorCloudAdapterConfig, ExecutionSupervisor,
@@ -191,8 +192,8 @@ pub async fn spawn_mock_cursor_http(
 pub struct CrossCrateHarness {
     pub server_url: String,
     pub org_id: OrgId,
-    pub goal_id: GoalId,
-    pub goal_scope: GoalScope,
+    pub project_id: ProjectId,
+    pub project_scope: ProjectScope,
     pub roster: OrgRoster,
     pub agent_codex: AgentId,
     pub agent_cursor: AgentId,
@@ -229,8 +230,8 @@ impl CrossCrateHarness {
 
         let org_id = OrgId::new("org_proof").unwrap();
         let team_id = TeamId::new("team_eng").unwrap();
-        let project_id = ProjectId::new("proj_core").unwrap();
-        let goal_id = GoalId::new("goal_proof").unwrap();
+        let product_id = ProductId::new("prod_core").unwrap();
+        let project_id = ProjectId::new("project_proof").unwrap();
 
         let agent_codex = AgentId::new("agent_codex").unwrap();
         let agent_cursor = AgentId::new("agent_cursor").unwrap();
@@ -285,26 +286,29 @@ impl CrossCrateHarness {
 
         let repo = RepoIdentifier::parse("example-org/sample-repo").unwrap();
         let scope = PolicyScope::new([repo], [TargetEnvironment::development()], perms).unwrap();
-        let project_policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
-        let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope).unwrap();
+        let product_policy = ProductPolicy::new(org_id.clone(), product_id.clone(), scope.clone());
+        let project_scope =
+            ProjectScope::derive(project_id.clone(), &product_policy, scope).unwrap();
 
-        worker_backend.seed_project_policy(project_policy).await;
+        worker_backend.seed_product_policy(product_policy).await;
         worker_backend
-            .seed_goal(GoalRecord {
-                id: goal_id.clone(),
+            .seed_project(ProjectRecord {
+                id: project_id.clone(),
                 org_id: org_id.clone(),
-                project_id: project_id.clone(),
-                title: "Runtime Proof Harness Goal".to_string(),
+                product_id: product_id.clone(),
+                title: "Runtime Proof Harness Project".to_string(),
                 description: "Cross-crate runtime verification".to_string(),
-                status: GoalStatus::Active,
-                usage: GoalUsage::default(),
+                status: ProjectStatus::Active,
+                usage: ProjectUsage::default(),
                 created_at: anchor,
                 updated_at: anchor,
             })
             .await;
-        worker_backend.seed_goal_scope(goal_scope.clone()).await;
+        worker_backend
+            .seed_project_scope(project_scope.clone())
+            .await;
 
-        runtime_store.register_goal(org_id.clone(), goal_id.clone());
+        runtime_store.register_project(org_id.clone(), project_id.clone());
         for (aid, rt) in [
             (&agent_codex, RuntimeKind::Codex),
             (&agent_cursor, RuntimeKind::CursorCloud),
@@ -321,14 +325,15 @@ impl CrossCrateHarness {
                 RuntimeKind::Antigravity => agent_antigravity.clone(),
             };
             let sub =
-                SubtaskScope::derive(tid.clone(), &goal_scope, goal_scope.scope().clone()).unwrap();
+                SubtaskScope::derive(tid.clone(), &project_scope, project_scope.scope().clone())
+                    .unwrap();
             worker_backend.seed_subtask_scope(sub).await;
             worker_backend
                 .seed_ticket(TicketRecord {
                     id: tid.clone(),
                     org_id: org_id.clone(),
+                    product_id: product_id.clone(),
                     project_id: project_id.clone(),
-                    goal_id: goal_id.clone(),
                     parent_ticket_id: None,
                     assigned_agent_id: Some(assignee),
                     linear_issue_id: None,
@@ -343,7 +348,7 @@ impl CrossCrateHarness {
                     updated_at: anchor,
                 })
                 .await;
-            runtime_store.register_ticket(org_id.clone(), goal_id.clone(), tid, None);
+            runtime_store.register_ticket(org_id.clone(), project_id.clone(), tid, None);
         }
 
         let app_state = AppState::new(config)
@@ -460,8 +465,8 @@ impl CrossCrateHarness {
         Self {
             server_url: format!("http://{addr}"),
             org_id,
-            goal_id,
-            goal_scope,
+            project_id,
+            project_scope,
             roster,
             agent_codex,
             agent_cursor,
@@ -486,7 +491,7 @@ impl CrossCrateHarness {
 
     pub fn subtask(&self, ticket_str: &str) -> SubtaskScope {
         let tid = TicketId::new(ticket_str).unwrap();
-        SubtaskScope::derive(tid, &self.goal_scope, self.goal_scope.scope().clone()).unwrap()
+        SubtaskScope::derive(tid, &self.project_scope, self.project_scope.scope().clone()).unwrap()
     }
 
     pub fn agent_for(&self, runtime: RuntimeKind) -> &AgentId {
@@ -515,7 +520,7 @@ impl CrossCrateHarness {
         let mut req = dispatch_server::runtime::RuntimeLaunchRequest::new(
             execution_id,
             self.org_id.clone(),
-            self.goal_id.clone(),
+            self.project_id.clone(),
             ticket_id,
             self.agent_for(runtime).clone(),
             None,

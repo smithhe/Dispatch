@@ -9,15 +9,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardKind, ExecutionId, ExecutionRecord, GitCommitSha,
-    GoalGuardrails, GoalId, GoalScope, GoalUsage, HostId, OrgId, OrgRoster, PolicyScope, ProjectId,
-    ProjectPolicy, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
+    HostId, OrgId, OrgRoster, PolicyScope, ProductId, ProductPolicy, ProjectGuardrails, ProjectId,
+    ProjectScope, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
     ReviewRecord, SubtaskScope, TargetEnvironment, TicketId,
 };
 use sqlx::Row;
 use tokio::sync::{Notify, RwLock, futures::OwnedNotified};
 
 use crate::db::{
-    ArtifactReference, DbError, GoalRecord, PendingQuestionRecord, PersistedStopControls,
+    ArtifactReference, DbError, PendingQuestionRecord, PersistedStopControls, ProjectRecord,
     Repositories, TicketRecord, action_type_from_str, action_type_to_str,
     environment_tier_from_str, execution_outcome_from_str, map_write_error,
     review_verdict_from_str, stop_scope_from_str, ticket_kind_to_str,
@@ -38,7 +38,7 @@ const MAX_PROGRESS_IDEMPOTENCY_KEYS_PER_ORG: usize = 4_096;
 #[derive(Debug, Clone)]
 enum IdempotencyEntry {
     InFlight(Arc<Notify>),
-    Committed(GoalUsage),
+    Committed(ProjectUsage),
 }
 
 #[derive(Debug, Default)]
@@ -49,7 +49,7 @@ struct OrgIdempotencyBucket {
 
 enum IdempotencyAcquire {
     Acquired(IdempotencyGuard),
-    AlreadyCommitted(GoalUsage),
+    AlreadyCommitted(ProjectUsage),
     WaitForInFlight(Pin<Box<OwnedNotified>>),
 }
 
@@ -128,7 +128,7 @@ impl ProgressIdempotencyStore {
         org_id: &OrgId,
         ticket_id: &TicketId,
         key: &str,
-    ) -> Result<IdempotencyGuard, GoalUsage> {
+    ) -> Result<IdempotencyGuard, ProjectUsage> {
         loop {
             match self.try_acquire(org_id, ticket_id, key) {
                 IdempotencyAcquire::Acquired(guard) => return Ok(guard),
@@ -146,7 +146,7 @@ impl ProgressIdempotencyStore {
         ticket_id: &TicketId,
         key: &str,
         expected_notify: &Arc<Notify>,
-        usage: GoalUsage,
+        usage: ProjectUsage,
     ) {
         let notify_to_wake = {
             let mut guard = self
@@ -238,7 +238,7 @@ struct IdempotencyGuard {
 }
 
 impl IdempotencyGuard {
-    fn commit(mut self, usage: GoalUsage) {
+    fn commit(mut self, usage: ProjectUsage) {
         self.committed = true;
         self.store.finish_commit(
             &self.org_id,
@@ -336,7 +336,7 @@ impl ReportedElapsedCache {
 /// PostgreSQL [`WorkerBackend`] delegating reads/writes to [`Repositories`] and wrapping
 /// multi-table worker mutations in single PostgreSQL transactions.
 ///
-/// Durable `goals.active_secs` and `execution_runs.updated_at` are updated atomically in
+/// Durable `projects.active_secs` and `execution_runs.updated_at` are updated atomically in
 /// PostgreSQL without requiring new schema migrations; per-execution `reported_elapsed_secs` is
 /// tracked in-process alongside persisted `execution_runs.started_at` and pruned against
 /// `execution_runs` so completed runs are reclaimed without ever evicting live active executions.
@@ -479,32 +479,32 @@ impl WorkerBackend for PostgresWorkerBackend {
             .map_err(map_db_error)
     }
 
-    async fn get_goal(
+    async fn get_project(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalRecord>, WorkerError> {
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectRecord>, WorkerError> {
         self.repos
             .work()
-            .get_goal(org_id, goal_id)
+            .get_project(org_id, project_id)
             .await
             .map_err(map_db_error)
     }
 
-    async fn get_goal_guardrails(
+    async fn get_project_guardrails(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalGuardrails>, WorkerError> {
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectGuardrails>, WorkerError> {
         let row = sqlx::query(
             r#"
             SELECT max_active_secs, max_attempts, max_review_rounds
-            FROM goals
+            FROM projects
             WHERE org_id = $1 AND id = $2
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .fetch_optional(self.repos.pool())
         .await
         .map_err(|e| map_db_error(e.into()))?;
@@ -523,7 +523,7 @@ impl WorkerBackend for PostgresWorkerBackend {
             .map_err(|e| map_db_error(e.into()))?;
         match (max_active, max_attempts, max_review_rounds) {
             (Some(active), Some(attempts), Some(reviews)) => {
-                GoalGuardrails::new(active, attempts, reviews)
+                ProjectGuardrails::new(active, attempts, reviews)
                     .map(Some)
                     .map_err(|e| map_db_error(DbError::from(e)))
             }
@@ -531,26 +531,26 @@ impl WorkerBackend for PostgresWorkerBackend {
         }
     }
 
-    async fn get_project_policy(
+    async fn get_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-    ) -> Result<Option<ProjectPolicy>, WorkerError> {
+        product_id: &ProductId,
+    ) -> Result<Option<ProductPolicy>, WorkerError> {
         self.repos
             .policy()
-            .get_project_policy(org_id, project_id)
+            .get_product_policy(org_id, product_id)
             .await
             .map_err(map_db_error)
     }
 
-    async fn get_goal_scope(
+    async fn get_project_scope(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalScope>, WorkerError> {
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectScope>, WorkerError> {
         self.repos
             .policy()
-            .get_goal_scope(org_id, goal_id)
+            .get_project_scope(org_id, project_id)
             .await
             .map_err(map_db_error)
     }
@@ -575,7 +575,7 @@ impl WorkerBackend for PostgresWorkerBackend {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason,
                 reconciliation_note, started_at
             FROM execution_runs
@@ -644,9 +644,9 @@ impl WorkerBackend for PostgresWorkerBackend {
     async fn record_progress(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         entry: WorkerProgressEntry,
-    ) -> Result<GoalUsage, WorkerError> {
+    ) -> Result<ProjectUsage, WorkerError> {
         let idempotency_guard = if let Some(ref idempotency_key) = entry.idempotency_key {
             match self
                 .progress_idempotency
@@ -655,23 +655,23 @@ impl WorkerBackend for PostgresWorkerBackend {
             {
                 Ok(guard) => Some(guard),
                 Err(_committed_usage) => {
-                    // Leader has already committed; load fresh post-commit `GoalUsage` so we
+                    // Leader has already committed; load fresh post-commit `ProjectUsage` so we
                     // never return stale pre-commit `active_secs` or miss subsequent increments.
                     let row = sqlx::query(
                         r#"
                         SELECT active_secs, attempts, review_rounds
-                        FROM goals
+                        FROM projects
                         WHERE org_id = $1 AND id = $2
                         "#,
                     )
                     .bind(org_id.as_str())
-                    .bind(goal_id.as_str())
+                    .bind(project_id.as_str())
                     .fetch_optional(self.repos.pool())
                     .await
                     .map_err(|err| map_db_error(DbError::from(err)))?
                     .ok_or(WorkerError::NotFound)?;
 
-                    return Ok(GoalUsage {
+                    return Ok(ProjectUsage {
                         active_secs: row
                             .try_get("active_secs")
                             .map_err(|err| map_db_error(DbError::from(err)))?,
@@ -695,12 +695,12 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        // Lock and update `goals` BEFORE `execution_runs` to match the global
-        // `goals -> tickets -> execution_runs` lock hierarchy in `WorkRepository`
-        // (`set_goal_stop` / `set_ticket_stop`) and prevent AB-BA deadlocks (`40P01`).
+        // Lock and update `projects` BEFORE `execution_runs` to match the global
+        // `projects -> tickets -> execution_runs` lock hierarchy in `WorkRepository`
+        // (`set_project_stop` / `set_ticket_stop`) and prevent AB-BA deadlocks (`40P01`).
         let row = sqlx::query(
             r#"
-            UPDATE goals
+            UPDATE projects
             SET
                 active_secs = active_secs + $3,
                 updated_at = NOW()
@@ -709,14 +709,14 @@ impl WorkerBackend for PostgresWorkerBackend {
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .bind(entry.elapsed_secs_delta)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|err| map_db_error(map_write_error(err)))?
         .ok_or(WorkerError::NotFound)?;
 
-        let usage = GoalUsage {
+        let usage = ProjectUsage {
             active_secs: row
                 .try_get("active_secs")
                 .map_err(|err| map_db_error(DbError::from(err)))?,
@@ -831,8 +831,8 @@ impl WorkerBackend for PostgresWorkerBackend {
             INSERT INTO decision_cards (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 ticket_id,
                 requested_by,
                 title,
@@ -846,8 +846,8 @@ impl WorkerBackend for PostgresWorkerBackend {
         )
         .bind(card.id().as_str())
         .bind(card.org_id().as_str())
-        .bind(card.project_id().as_str())
-        .bind(card.goal_id().map(GoalId::as_str))
+        .bind(card.product_id().as_str())
+        .bind(card.project_id().map(ProjectId::as_str))
         .bind(card.ticket_id().map(TicketId::as_str))
         .bind(card.requested_by().map(AgentId::as_str))
         .bind(card.title())
@@ -864,8 +864,8 @@ impl WorkerBackend for PostgresWorkerBackend {
             INSERT INTO pending_questions (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 ticket_id,
                 execution_id,
                 decision_card_id,
@@ -884,8 +884,8 @@ impl WorkerBackend for PostgresWorkerBackend {
         )
         .bind(&question.id)
         .bind(question.org_id.as_str())
-        .bind(question.project_id.as_str())
-        .bind(question.goal_id.as_ref().map(GoalId::as_str))
+        .bind(question.product_id.as_str())
+        .bind(question.project_id.as_ref().map(ProjectId::as_str))
         .bind(question.ticket_id.as_ref().map(TicketId::as_str))
         .bind(question.execution_id.as_ref().map(ExecutionId::as_str))
         .bind(question.decision_card_id.as_ref().map(|id| id.as_str()))
@@ -921,59 +921,59 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        // Lock policy hierarchy strictly top-down (`project_policies` -> `goal_scopes` -> parent
+        // Lock policy hierarchy strictly top-down (`product_policies` -> `project_scopes` -> parent
         // `subtask_scopes`) and reload authoritative scopes so concurrent narrowing cannot race
         // with parent materialization or child scope creation.
-        let authoritative_goal_scope =
+        let authoritative_project_scope =
             if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
-                let proj_exists = sqlx::query(
+                let prod_exists = sqlx::query(
                     r#"
-                SELECT project_id
-                FROM project_policies
-                WHERE org_id = $1 AND project_id = $2
+                SELECT product_id
+                FROM product_policies
+                WHERE org_id = $1 AND product_id = $2
                 FOR SHARE
                 "#,
                 )
                 .bind(ticket.org_id.as_str())
-                .bind(ticket.project_id.as_str())
+                .bind(ticket.product_id.as_str())
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|err| map_db_error(DbError::from(err)))?;
-                if proj_exists.is_none() {
+                if prod_exists.is_none() {
                     return Err(WorkerError::ScopeViolation(
-                        "project policy does not exist for child ticket",
+                        "product policy does not exist for child ticket",
                     ));
                 }
 
-                let goal_scope = lock_and_load_goal_policy_scope(
+                let project_scope = lock_and_load_project_policy_scope(
                     &mut tx,
                     &ticket.org_id,
+                    &ticket.product_id,
                     &ticket.project_id,
-                    &ticket.goal_id,
                 )
                 .await?;
 
                 if let Some(parent_scope) = parent_subtask_scope_to_materialize {
                     parent_scope
                         .scope()
-                        .validate_narrowing(&goal_scope)
+                        .validate_narrowing(&project_scope)
                         .map_err(|_| {
                             WorkerError::ScopeViolation(
-                                "parent subtask scope widens beyond authoritative goal scope",
+                                "parent subtask scope widens beyond authoritative project scope",
                             )
                         })?;
                 }
                 if let Some(child_scope) = child_subtask_scope {
                     child_scope
                         .scope()
-                        .validate_narrowing(&goal_scope)
+                        .validate_narrowing(&project_scope)
                         .map_err(|_| {
                             WorkerError::ScopeViolation(
-                                "child ticket scope widens beyond authoritative goal scope",
+                                "child ticket scope widens beyond authoritative project scope",
                             )
                         })?;
                 }
-                Some(goal_scope)
+                Some(project_scope)
             } else {
                 None
             };
@@ -984,8 +984,8 @@ impl WorkerBackend for PostgresWorkerBackend {
             INSERT INTO tickets (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 parent_ticket_id,
                 assigned_agent_id,
                 linear_issue_id,
@@ -1005,8 +1005,8 @@ impl WorkerBackend for PostgresWorkerBackend {
         )
         .bind(ticket.id.as_str())
         .bind(ticket.org_id.as_str())
+        .bind(ticket.product_id.as_str())
         .bind(ticket.project_id.as_str())
-        .bind(ticket.goal_id.as_str())
         .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
         .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
         .bind(ticket.linear_issue_id.as_deref())
@@ -1036,8 +1036,8 @@ impl WorkerBackend for PostgresWorkerBackend {
                 INSERT INTO subtask_scopes (
                     ticket_id,
                     org_id,
+                    product_id,
                     project_id,
-                    goal_id,
                     parent_ticket_id,
                     ancestor_ticket_ids,
                     allowed_repositories,
@@ -1050,8 +1050,8 @@ impl WorkerBackend for PostgresWorkerBackend {
             )
             .bind(parent_scope.ticket_id().as_str())
             .bind(parent_scope.org_id().as_str())
+            .bind(parent_scope.product_id().as_str())
             .bind(parent_scope.project_id().as_str())
-            .bind(parent_scope.goal_id().as_str())
             .bind(parent_scope.parent_ticket_id().map(TicketId::as_str))
             .bind(&parent_ancestors)
             .bind(&parent_repos)
@@ -1076,12 +1076,12 @@ impl WorkerBackend for PostgresWorkerBackend {
                 .ok_or(WorkerError::Internal)?;
             let authoritative_parent_scope =
                 lock_and_load_subtask_policy_scope(&mut tx, &ticket.org_id, parent_id).await?;
-            if let Some(ref goal_scope) = authoritative_goal_scope {
+            if let Some(ref project_scope) = authoritative_project_scope {
                 authoritative_parent_scope
-                    .validate_narrowing(goal_scope)
+                    .validate_narrowing(project_scope)
                     .map_err(|_| {
                         WorkerError::ScopeViolation(
-                            "authoritative parent subtask scope widens beyond goal scope",
+                            "authoritative parent subtask scope widens beyond project scope",
                         )
                     })?;
             }
@@ -1107,8 +1107,8 @@ impl WorkerBackend for PostgresWorkerBackend {
                 INSERT INTO subtask_scopes (
                     ticket_id,
                     org_id,
+                    product_id,
                     project_id,
-                    goal_id,
                     parent_ticket_id,
                     ancestor_ticket_ids,
                     allowed_repositories,
@@ -1119,8 +1119,8 @@ impl WorkerBackend for PostgresWorkerBackend {
             )
             .bind(child_scope.ticket_id().as_str())
             .bind(child_scope.org_id().as_str())
+            .bind(child_scope.product_id().as_str())
             .bind(child_scope.project_id().as_str())
-            .bind(child_scope.goal_id().as_str())
             .bind(child_scope.parent_ticket_id().map(TicketId::as_str))
             .bind(&child_ancestors)
             .bind(&child_repos)
@@ -1366,39 +1366,39 @@ async fn insert_subtask_scope_environments(
     Ok(())
 }
 
-async fn lock_and_load_goal_policy_scope(
+async fn lock_and_load_project_policy_scope(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &OrgId,
+    product_id: &ProductId,
     project_id: &ProjectId,
-    goal_id: &GoalId,
 ) -> Result<PolicyScope, WorkerError> {
     let row = sqlx::query(
         r#"
         SELECT allowed_repositories, allowed_actions
-        FROM goal_scopes
-        WHERE org_id = $1 AND project_id = $2 AND goal_id = $3
+        FROM project_scopes
+        WHERE org_id = $1 AND product_id = $2 AND project_id = $3
         FOR SHARE
         "#,
     )
     .bind(org_id.as_str())
+    .bind(product_id.as_str())
     .bind(project_id.as_str())
-    .bind(goal_id.as_str())
     .fetch_optional(&mut **tx)
     .await
     .map_err(|err| map_db_error(DbError::from(err)))?
     .ok_or(WorkerError::ScopeViolation(
-        "goal scope does not exist for child ticket",
+        "project scope does not exist for child ticket",
     ))?;
 
     let env_rows = sqlx::query(
         r#"
         SELECT environment_name, environment_tier
-        FROM goal_scope_environments
-        WHERE goal_id = $1
+        FROM project_scope_environments
+        WHERE project_id = $1
         ORDER BY environment_name ASC
         "#,
     )
-    .bind(goal_id.as_str())
+    .bind(project_id.as_str())
     .fetch_all(&mut **tx)
     .await
     .map_err(|err| map_db_error(DbError::from(err)))?;
@@ -1492,7 +1492,7 @@ fn map_active_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionReco
     Ok(ExecutionRecord::from_persisted(
         ExecutionId::new(row.try_get::<String, _>("id")?)?,
         OrgId::new(row.try_get::<String, _>("org_id")?)?,
-        GoalId::new(row.try_get::<String, _>("goal_id")?)?,
+        ProjectId::new(row.try_get::<String, _>("project_id")?)?,
         TicketId::new(row.try_get::<String, _>("ticket_id")?)?,
         ancestors,
         AgentId::new(row.try_get::<String, _>("agent_id")?)?,
@@ -1650,7 +1650,7 @@ mod tests {
             .await
             .expect("waiter task joined")
             .expect("retry must acquire ownership after leader cancellation");
-        let committed_usage = GoalUsage {
+        let committed_usage = ProjectUsage {
             active_secs: 75,
             attempts: 1,
             review_rounds: 0,
@@ -1671,7 +1671,7 @@ mod tests {
                 .await
         });
         tokio::task::yield_now().await;
-        let expected_usage = GoalUsage {
+        let expected_usage = ProjectUsage {
             active_secs: 120,
             attempts: 1,
             review_rounds: 0,
@@ -1686,7 +1686,7 @@ mod tests {
                 .acquire_or_wait(&org_b, &ticket_b, &format!("noisy-{i}"))
                 .await
                 .expect("org_b key acquired");
-            g.commit(GoalUsage::default());
+            g.commit(ProjectUsage::default());
         }
         assert!(matches!(
             store.acquire_or_wait(&org_a, &ticket_a, "hb-cancel").await,

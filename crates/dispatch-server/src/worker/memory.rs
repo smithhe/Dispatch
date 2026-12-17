@@ -7,15 +7,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionRecord, GitCommitSha,
-    GoalGuardrails, GoalId, GoalScope, GoalUsage, OrgId, OrgRoster, Organization, ProjectId,
-    ProjectPolicy, PullRequestRef, RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope,
-    SubtaskScope, Team, TicketId,
+    OrgId, OrgRoster, Organization, ProductId, ProductPolicy, ProjectGuardrails, ProjectId,
+    ProjectScope, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, RosterError,
+    StopControl, StopScope, SubtaskScope, Team, TicketId,
 };
 use tokio::sync::RwLock;
 
 use crate::db::{
-    ArtifactReference, GoalRecord, PendingQuestionRecord, PendingQuestionStatus,
-    PersistedStopControls, TicketRecord,
+    ArtifactReference, PendingQuestionRecord, PendingQuestionStatus, PersistedStopControls,
+    ProjectRecord, TicketRecord,
 };
 
 use super::backend::{
@@ -55,14 +55,14 @@ impl OrgProgressIdempotency {
 #[derive(Default)]
 struct MemoryState {
     roster: OrgRoster,
-    project_policies: HashMap<(OrgId, ProjectId), ProjectPolicy>,
-    goals: HashMap<(OrgId, GoalId), GoalRecord>,
-    goal_scopes: HashMap<(OrgId, GoalId), GoalScope>,
-    goal_guardrails: HashMap<(OrgId, GoalId), GoalGuardrails>,
+    product_policies: HashMap<(OrgId, ProductId), ProductPolicy>,
+    projects: HashMap<(OrgId, ProjectId), ProjectRecord>,
+    project_scopes: HashMap<(OrgId, ProjectId), ProjectScope>,
+    project_guardrails: HashMap<(OrgId, ProjectId), ProjectGuardrails>,
     tickets: HashMap<(OrgId, TicketId), TicketRecord>,
     subtask_scopes: HashMap<(OrgId, TicketId), SubtaskScope>,
     executions: HashMap<(OrgId, ExecutionId), ActiveExecutionSnapshot>,
-    goal_stops: HashMap<(OrgId, GoalId), StopControl>,
+    project_stops: HashMap<(OrgId, ProjectId), StopControl>,
     ticket_stops: HashMap<(OrgId, TicketId), StopControl>,
     decision_cards: HashMap<(OrgId, DecisionCardId), DecisionCard>,
     pending_questions: HashMap<(OrgId, String), PendingQuestionRecord>,
@@ -102,41 +102,41 @@ impl InMemoryWorkerBackend {
         self.inner.write().await.roster.register_agent(agent)
     }
 
-    pub async fn seed_project_policy(&self, policy: ProjectPolicy) {
+    pub async fn seed_product_policy(&self, policy: ProductPolicy) {
         self.inner
             .write()
             .await
-            .project_policies
-            .insert((policy.org_id.clone(), policy.project_id.clone()), policy);
+            .product_policies
+            .insert((policy.org_id.clone(), policy.product_id.clone()), policy);
     }
 
-    pub async fn seed_goal(&self, goal: GoalRecord) {
+    pub async fn seed_project(&self, project: ProjectRecord) {
         self.inner
             .write()
             .await
-            .goals
-            .insert((goal.org_id.clone(), goal.id.clone()), goal);
+            .projects
+            .insert((project.org_id.clone(), project.id.clone()), project);
     }
 
-    pub async fn seed_goal_guardrails(
+    pub async fn seed_project_guardrails(
         &self,
         org_id: OrgId,
-        goal_id: GoalId,
-        guardrails: GoalGuardrails,
+        project_id: ProjectId,
+        guardrails: ProjectGuardrails,
     ) {
         self.inner
             .write()
             .await
-            .goal_guardrails
-            .insert((org_id, goal_id), guardrails);
+            .project_guardrails
+            .insert((org_id, project_id), guardrails);
     }
 
-    pub async fn seed_goal_scope(&self, scope: GoalScope) {
+    pub async fn seed_project_scope(&self, scope: ProjectScope) {
         self.inner
             .write()
             .await
-            .goal_scopes
-            .insert((scope.org_id().clone(), scope.goal_id().clone()), scope);
+            .project_scopes
+            .insert((scope.org_id().clone(), scope.project_id().clone()), scope);
     }
 
     pub async fn seed_ticket(&self, ticket: TicketRecord) {
@@ -190,29 +190,29 @@ impl InMemoryWorkerBackend {
         }
     }
 
-    pub async fn set_goal_stop(
+    pub async fn set_project_stop(
         &self,
         org_id: OrgId,
-        goal_id: GoalId,
+        project_id: ProjectId,
         control: StopControl,
     ) -> Result<(), WorkerError> {
-        if control.scope() != StopScope::Goal {
-            return Err(WorkerError::BadRequest("expected goal stop scope"));
+        if control.scope() != StopScope::Project {
+            return Err(WorkerError::BadRequest("expected project stop scope"));
         }
         self.inner
             .write()
             .await
-            .goal_stops
-            .insert((org_id, goal_id), control);
+            .project_stops
+            .insert((org_id, project_id), control);
         Ok(())
     }
 
-    pub async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> bool {
+    pub async fn clear_project_stop(&self, org_id: &OrgId, project_id: &ProjectId) -> bool {
         self.inner
             .write()
             .await
-            .goal_stops
-            .remove(&(org_id.clone(), goal_id.clone()))
+            .project_stops
+            .remove(&(org_id.clone(), project_id.clone()))
             .is_some()
     }
 
@@ -385,59 +385,59 @@ impl WorkerBackend for InMemoryWorkerBackend {
             .cloned())
     }
 
-    async fn get_goal(
-        &self,
-        org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalRecord>, WorkerError> {
-        Ok(self
-            .inner
-            .read()
-            .await
-            .goals
-            .get(&(org_id.clone(), goal_id.clone()))
-            .cloned())
-    }
-
-    async fn get_goal_guardrails(
-        &self,
-        org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalGuardrails>, WorkerError> {
-        Ok(self
-            .inner
-            .read()
-            .await
-            .goal_guardrails
-            .get(&(org_id.clone(), goal_id.clone()))
-            .copied())
-    }
-
-    async fn get_project_policy(
+    async fn get_project(
         &self,
         org_id: &OrgId,
         project_id: &ProjectId,
-    ) -> Result<Option<ProjectPolicy>, WorkerError> {
+    ) -> Result<Option<ProjectRecord>, WorkerError> {
         Ok(self
             .inner
             .read()
             .await
-            .project_policies
+            .projects
             .get(&(org_id.clone(), project_id.clone()))
             .cloned())
     }
 
-    async fn get_goal_scope(
+    async fn get_project_guardrails(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalScope>, WorkerError> {
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectGuardrails>, WorkerError> {
         Ok(self
             .inner
             .read()
             .await
-            .goal_scopes
-            .get(&(org_id.clone(), goal_id.clone()))
+            .project_guardrails
+            .get(&(org_id.clone(), project_id.clone()))
+            .copied())
+    }
+
+    async fn get_product_policy(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+    ) -> Result<Option<ProductPolicy>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .product_policies
+            .get(&(org_id.clone(), product_id.clone()))
+            .cloned())
+    }
+
+    async fn get_project_scope(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectScope>, WorkerError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .project_scopes
+            .get(&(org_id.clone(), project_id.clone()))
             .cloned())
     }
 
@@ -477,13 +477,13 @@ impl WorkerBackend for InMemoryWorkerBackend {
         org_id: &OrgId,
     ) -> Result<PersistedStopControls, WorkerError> {
         let guard = self.inner.read().await;
-        let mut goals: Vec<_> = guard
-            .goal_stops
+        let mut projects: Vec<_> = guard
+            .project_stops
             .iter()
             .filter(|((oid, _), _)| oid == org_id)
             .map(|((_, gid), ctrl)| (gid.clone(), ctrl.clone()))
             .collect();
-        goals.sort_by(|a, b| a.0.cmp(&b.0));
+        projects.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut tickets: Vec<_> = guard
             .ticket_stops
@@ -493,7 +493,7 @@ impl WorkerBackend for InMemoryWorkerBackend {
             .collect();
         tickets.sort_by(|a, b| a.0.cmp(&b.0));
 
-        Ok(PersistedStopControls { goals, tickets })
+        Ok(PersistedStopControls { projects, tickets })
     }
 
     async fn list_pending_questions_for_ticket(
@@ -519,9 +519,9 @@ impl WorkerBackend for InMemoryWorkerBackend {
     async fn record_progress(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         entry: WorkerProgressEntry,
-    ) -> Result<GoalUsage, WorkerError> {
+    ) -> Result<ProjectUsage, WorkerError> {
         let mut guard = self.inner.write().await;
         if let Some(ref key) = entry.idempotency_key
             && guard
@@ -529,25 +529,28 @@ impl WorkerBackend for InMemoryWorkerBackend {
                 .get(org_id)
                 .is_some_and(|bucket| bucket.contains(&entry.ticket_id, key))
         {
-            let Some(goal) = guard.goals.get(&(org_id.clone(), goal_id.clone())) else {
+            let Some(project) = guard.projects.get(&(org_id.clone(), project_id.clone())) else {
                 return Err(WorkerError::NotFound);
             };
-            return Ok(goal.usage);
+            return Ok(project.usage);
         }
-        let Some(goal) = guard.goals.get_mut(&(org_id.clone(), goal_id.clone())) else {
+        let Some(project) = guard
+            .projects
+            .get_mut(&(org_id.clone(), project_id.clone()))
+        else {
             return Err(WorkerError::NotFound);
         };
         if entry.elapsed_secs_delta > 0 {
-            goal.usage.active_secs = goal
+            project.usage.active_secs = project
                 .usage
                 .active_secs
                 .checked_add(entry.elapsed_secs_delta)
                 .ok_or(WorkerError::BadRequest(
-                    "elapsed_secs_delta overflows goal usage",
+                    "elapsed_secs_delta overflows project usage",
                 ))?;
-            goal.updated_at = entry.recorded_at;
+            project.updated_at = entry.recorded_at;
         }
-        let updated_usage = goal.usage;
+        let updated_usage = project.usage;
 
         if let Some(ref exec_id) = entry.execution_id
             && let Some(snap) = guard.executions.get_mut(&(org_id.clone(), exec_id.clone()))
@@ -597,34 +600,34 @@ impl WorkerBackend for InMemoryWorkerBackend {
             return Err(WorkerError::Conflict("child ticket already exists"));
         }
 
-        // Re-validate goal and parent narrowing under the write lock and never overwrite an
+        // Re-validate project and parent narrowing under the write lock and never overwrite an
         // existing parent scope (mirroring PostgreSQL `FOR SHARE` + `ON CONFLICT DO NOTHING`).
         if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
-            let goal_key = (ticket.org_id.clone(), ticket.goal_id.clone());
-            let authoritative_goal =
+            let project_key = (ticket.org_id.clone(), ticket.project_id.clone());
+            let authoritative_project =
                 guard
-                    .goal_scopes
-                    .get(&goal_key)
+                    .project_scopes
+                    .get(&project_key)
                     .ok_or(WorkerError::ScopeViolation(
-                        "goal scope does not exist for child ticket",
+                        "project scope does not exist for child ticket",
                     ))?;
             if let Some(parent_scope) = parent_subtask_scope_to_materialize {
                 parent_scope
                     .scope()
-                    .validate_narrowing(authoritative_goal.scope())
+                    .validate_narrowing(authoritative_project.scope())
                     .map_err(|_| {
                         WorkerError::ScopeViolation(
-                            "parent subtask scope widens beyond authoritative goal scope",
+                            "parent subtask scope widens beyond authoritative project scope",
                         )
                     })?;
             }
             if let Some(child_scope) = child_subtask_scope {
                 child_scope
                     .scope()
-                    .validate_narrowing(authoritative_goal.scope())
+                    .validate_narrowing(authoritative_project.scope())
                     .map_err(|_| {
                         WorkerError::ScopeViolation(
-                            "child ticket scope widens beyond authoritative goal scope",
+                            "child ticket scope widens beyond authoritative project scope",
                         )
                     })?;
                 if let Some(parent_id) = ticket.parent_ticket_id.as_ref() {
@@ -632,10 +635,10 @@ impl WorkerBackend for InMemoryWorkerBackend {
                     if let Some(existing_parent) = guard.subtask_scopes.get(&parent_key) {
                         existing_parent
                             .scope()
-                            .validate_narrowing(authoritative_goal.scope())
+                            .validate_narrowing(authoritative_project.scope())
                             .map_err(|_| {
                                 WorkerError::ScopeViolation(
-                                    "authoritative parent subtask scope widens beyond goal scope",
+                                    "authoritative parent subtask scope widens beyond project scope",
                                 )
                             })?;
                         child_scope

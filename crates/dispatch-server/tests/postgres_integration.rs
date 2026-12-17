@@ -15,12 +15,12 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, CredentialId, DecisionCard, DecisionCardId,
     DecisionCardKind, EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionLocks,
-    ExecutionOutcome, ExecutionRecord, GitCommitSha, GoalGuardrails, GoalId, GoalScope, GoalUsage,
-    HostId, OrgId, Organization, PolicyScope, ProjectId, ProjectPolicy, PullRequestRef,
-    RepoIdentifier, ReviewGate, ReviewGateDecision, ReviewId, ReviewPolicy, ReviewRecord,
-    ReviewVerdict, RuntimeKind, ServerConfig, Sha256Digest, StopControl, StopScope, SubtaskScope,
-    TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
-    TicketWorkflow,
+    ExecutionOutcome, ExecutionRecord, GitCommitSha, HostId, OrgId, Organization, PolicyScope,
+    ProductId, ProductPolicy, ProjectGuardrails, ProjectId, ProjectScope, ProjectUsage,
+    PullRequestRef, RepoIdentifier, ReviewGate, ReviewGateDecision, ReviewId, ReviewPolicy,
+    ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, Sha256Digest, StopControl, StopScope,
+    SubtaskScope, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind,
+    TicketStage, TicketWorkflow,
 };
 use dispatch_server::auth::crypto::{NATIVE_OWNER_TOKEN_PREFIX, hash_native_owner_token};
 use dispatch_server::auth::{
@@ -28,8 +28,8 @@ use dispatch_server::auth::{
     WorkerTokenRecord, WorkerTokenStore,
 };
 use dispatch_server::db::{
-    ArtifactReference, DbError, GoalRecord, GoalStatus, LinearTeamStatusMapping,
-    PendingQuestionRecord, PendingQuestionStatus, Repositories, RoutineRecord, TicketRecord,
+    ArtifactReference, DbError, LinearTeamStatusMapping, PendingQuestionRecord,
+    PendingQuestionStatus, ProjectRecord, ProjectStatus, Repositories, RoutineRecord, TicketRecord,
     run_migrations,
 };
 use dispatch_server::{AppState, build_router};
@@ -125,7 +125,7 @@ fn sha256_fill(hex_char: char) -> Sha256Digest {
     Sha256Digest::parse(hex_char.to_string().repeat(64)).expect("valid sha256")
 }
 
-fn sample_project_policy(org_id: &OrgId, project_id: &ProjectId) -> ProjectPolicy {
+fn sample_product_policy(org_id: &OrgId, product_id: &ProductId) -> ProductPolicy {
     let scope = PolicyScope::new(
         [
             RepoIdentifier::parse("example-org/dispatch").unwrap(),
@@ -148,12 +148,12 @@ fn sample_project_policy(org_id: &OrgId, project_id: &ProjectId) -> ProjectPolic
         ],
     )
     .unwrap();
-    ProjectPolicy {
+    ProductPolicy {
         org_id: org_id.clone(),
-        project_id: project_id.clone(),
+        product_id: product_id.clone(),
         scope,
         execution_guardrails: ExecutionGuardrails::new(300, 1_800, 3_600).unwrap(),
-        goal_guardrails: GoalGuardrails::new(7_200, 10, 4).unwrap(),
+        project_guardrails: ProjectGuardrails::new(7_200, 10, 4).unwrap(),
     }
 }
 
@@ -363,8 +363,8 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
 
     let org_a = OrgId::new("org_policy_a").unwrap();
     let org_b = OrgId::new("org_policy_b").unwrap();
-    let project_a = ProjectId::new("proj_policy_a").unwrap();
-    let goal_id = GoalId::new("goal_policy_1").unwrap();
+    let product_a = ProductId::new("prod_policy_a").unwrap();
+    let project_id = ProjectId::new("project_policy_1").unwrap();
     let parent_ticket = TicketId::new("ticket_parent").unwrap();
     let child_ticket = TicketId::new("ticket_child").unwrap();
 
@@ -379,35 +379,35 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
         .await
         .unwrap();
 
-    let project_policy = sample_project_policy(&org_a, &project_a);
+    let product_policy = sample_product_policy(&org_a, &product_a);
     repos
         .policy()
-        .upsert_project_policy(&project_policy)
+        .upsert_product_policy(&product_policy)
         .await
         .unwrap();
 
     let loaded_policy = repos
         .policy()
-        .get_project_policy(&org_a, &project_a)
+        .get_product_policy(&org_a, &product_a)
         .await
         .unwrap()
-        .expect("project policy exists");
-    assert_eq!(loaded_policy, project_policy);
+        .expect("product policy exists");
+    assert_eq!(loaded_policy, product_policy);
     assert!(
         repos
             .policy()
-            .get_project_policy(&org_b, &project_a)
+            .get_product_policy(&org_b, &product_a)
             .await
             .unwrap()
             .is_none()
     );
 
-    // Cross-org overwrite of existing project policy must fail closed.
-    let cross_org_policy = sample_project_policy(&org_b, &project_a);
+    // Cross-org overwrite of existing product policy must fail closed.
+    let cross_org_policy = sample_product_policy(&org_b, &product_a);
     assert!(matches!(
         repos
             .policy()
-            .upsert_project_policy(&cross_org_policy)
+            .upsert_product_policy(&cross_org_policy)
             .await,
         Err(DbError::Conflict(_))
     ));
@@ -415,23 +415,23 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
     let now = Utc::now();
     repos
         .work()
-        .create_goal(&GoalRecord {
-            id: goal_id.clone(),
+        .create_project(&ProjectRecord {
+            id: project_id.clone(),
             org_id: org_a.clone(),
-            project_id: project_a.clone(),
+            product_id: product_a.clone(),
             title: "Ship DB persistence".into(),
             description: "Persist policy scopes".into(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await
         .unwrap();
 
-    let goal_scope = GoalScope::derive(
-        goal_id.clone(),
-        &project_policy,
+    let project_scope = ProjectScope::derive(
+        project_id.clone(),
+        &product_policy,
         PolicyScope::new(
             [RepoIdentifier::parse("example-org/dispatch").unwrap()],
             [
@@ -449,19 +449,23 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
         .unwrap(),
     )
     .unwrap();
-    repos.policy().upsert_goal_scope(&goal_scope).await.unwrap();
+    repos
+        .policy()
+        .upsert_project_scope(&project_scope)
+        .await
+        .unwrap();
     assert_eq!(
         repos
             .policy()
-            .get_goal_scope(&org_a, &goal_id)
+            .get_project_scope(&org_a, &project_id)
             .await
             .unwrap(),
-        Some(goal_scope.clone())
+        Some(project_scope.clone())
     );
     assert!(
         repos
             .policy()
-            .get_goal_scope(&org_b, &goal_id)
+            .get_project_scope(&org_b, &project_id)
             .await
             .unwrap()
             .is_none()
@@ -472,8 +476,8 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
         .create_ticket(&TicketRecord {
             id: parent_ticket.clone(),
             org_id: org_a.clone(),
-            project_id: project_a.clone(),
-            goal_id: goal_id.clone(),
+            product_id: product_a.clone(),
+            project_id: project_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: None,
             linear_issue_id: None,
@@ -490,8 +494,8 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
         .create_ticket(&TicketRecord {
             id: child_ticket.clone(),
             org_id: org_a.clone(),
-            project_id: project_a.clone(),
-            goal_id: goal_id.clone(),
+            product_id: product_a.clone(),
+            project_id: project_id.clone(),
             parent_ticket_id: Some(parent_ticket.clone()),
             assigned_agent_id: None,
             linear_issue_id: None,
@@ -506,7 +510,7 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
 
     let parent_scope = SubtaskScope::derive(
         parent_ticket.clone(),
-        &goal_scope,
+        &project_scope,
         PolicyScope::new(
             [RepoIdentifier::parse("example-org/dispatch").unwrap()],
             [TargetEnvironment::new("staging-eu", EnvironmentTier::Staging).unwrap()],
@@ -561,32 +565,32 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
 
     // Direct SQL check confirming explicit environment_tier values were stored.
     let tiers: Vec<String> = sqlx::query_scalar(
-        "SELECT environment_tier FROM project_policy_environments WHERE project_id = $1 ORDER BY environment_tier",
+        "SELECT environment_tier FROM product_policy_environments WHERE product_id = $1 ORDER BY environment_tier",
     )
-    .bind(project_a.as_str())
+    .bind(product_a.as_str())
     .fetch_all(&db.pool)
     .await
     .unwrap();
     assert_eq!(tiers, vec!["development", "production", "staging"]);
 
-    // Narrowing parent ProjectPolicy in a way that invalidates existing GoalScope fails closed.
-    let narrowed_project = ProjectPolicy {
+    // Narrowing parent ProductPolicy in a way that invalidates existing ProjectScope fails closed.
+    let narrowed_product = ProductPolicy {
         scope: PolicyScope::new(
             [RepoIdentifier::parse("example-org/dispatch").unwrap()],
             [TargetEnvironment::new("dev-sandbox", EnvironmentTier::Development).unwrap()],
             [ActionType::ReadRepo],
         )
         .unwrap(),
-        ..project_policy.clone()
+        ..product_policy.clone()
     };
     assert!(matches!(
         repos
             .policy()
-            .upsert_project_policy(&narrowed_project)
+            .upsert_product_policy(&narrowed_product)
             .await,
         Err(DbError::Policy(_))
     ));
-    // Existing GoalScope and SubtaskScope remain readable after the rejected parent narrowing.
+    // Existing ProjectScope and SubtaskScope remain readable after the rejected parent narrowing.
     assert_eq!(
         repos
             .policy()
@@ -636,9 +640,9 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let org_id = OrgId::new("org_ops").unwrap();
     let other_org = OrgId::new("org_ops_other").unwrap();
     let team_id = TeamId::new("team_ops").unwrap();
-    let project_id = ProjectId::new("proj_ops").unwrap();
+    let product_id = ProductId::new("prod_ops").unwrap();
     let agent_id = AgentId::new("agent_ops").unwrap();
-    let goal_id = GoalId::new("goal_ops").unwrap();
+    let project_id = ProjectId::new("project_ops").unwrap();
     let ticket_id = TicketId::new("ticket_ops").unwrap();
 
     repos
@@ -675,19 +679,19 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         .unwrap();
     repos
         .policy()
-        .upsert_project_policy(&sample_project_policy(&org_id, &project_id))
+        .upsert_product_policy(&sample_product_policy(&org_id, &product_id))
         .await
         .unwrap();
     repos
         .work()
-        .create_goal(&GoalRecord {
-            id: goal_id.clone(),
+        .create_project(&ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
-            title: "Ops Goal".into(),
+            product_id: product_id.clone(),
+            title: "Ops Project".into(),
             description: "Track mappings and decisions".into(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
@@ -780,13 +784,13 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         Err(DbError::NotFound { entity: "team", .. })
     ));
 
-    // Goal atomic additive usage deltas and negative-delta rejection
+    // Project atomic additive usage deltas and negative-delta rejection
     let u1 = repos
         .work()
-        .record_goal_usage_delta(
+        .record_project_usage_delta(
             &org_id,
-            &goal_id,
-            GoalUsage {
+            &project_id,
+            ProjectUsage {
                 active_secs: 120,
                 attempts: 1,
                 review_rounds: 0,
@@ -794,14 +798,14 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         )
         .await
         .unwrap()
-        .expect("goal usage updated");
+        .expect("project usage updated");
     assert_eq!(u1.active_secs, 120);
     let u2 = repos
         .work()
-        .record_goal_usage_delta(
+        .record_project_usage_delta(
             &org_id,
-            &goal_id,
-            GoalUsage {
+            &project_id,
+            ProjectUsage {
                 active_secs: 30,
                 attempts: 2,
                 review_rounds: 1,
@@ -812,7 +816,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         .expect("second delta accumulated");
     assert_eq!(
         u2,
-        GoalUsage {
+        ProjectUsage {
             active_secs: 150,
             attempts: 3,
             review_rounds: 1,
@@ -821,10 +825,10 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     assert!(matches!(
         repos
             .work()
-            .record_goal_usage_delta(
+            .record_project_usage_delta(
                 &org_id,
-                &goal_id,
-                GoalUsage {
+                &project_id,
+                ProjectUsage {
                     active_secs: -1,
                     attempts: 0,
                     review_rounds: 0,
@@ -836,10 +840,10 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     assert!(
         repos
             .work()
-            .record_goal_usage_delta(
+            .record_project_usage_delta(
                 &other_org,
-                &goal_id,
-                GoalUsage {
+                &project_id,
+                ProjectUsage {
                     active_secs: 10,
                     attempts: 0,
                     review_rounds: 0,
@@ -854,8 +858,8 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let routine = RoutineRecord {
         id: "routine_nightly".into(),
         org_id: org_id.clone(),
-        project_id: project_id.clone(),
-        goal_id: Some(goal_id.clone()),
+        product_id: product_id.clone(),
+        project_id: Some(project_id.clone()),
         assigned_agent_id: Some(agent_id.clone()),
         name: "Nightly audit".into(),
         schedule_cron: "0 2 * * *".into(),
@@ -912,8 +916,8 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
         .create_ticket(&TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(agent_id.clone()),
             linear_issue_id: Some("lin_issue_1".into()),
@@ -1000,7 +1004,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let mut card = DecisionCard::new(
         card_id.clone(),
         org_id.clone(),
-        project_id.clone(),
+        product_id.clone(),
         "Approve Terraform plan",
         DecisionCardKind::InfraExactPlanApproval {
             summary: "Add read replica".into(),
@@ -1012,7 +1016,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     )
     .unwrap()
     .with_context(
-        Some(goal_id.clone()),
+        Some(project_id.clone()),
         Some(ticket_id.clone()),
         Some(agent_id.clone()),
     )
@@ -1032,7 +1036,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let mut tampered_card = DecisionCard::new(
         card_id.clone(),
         org_id.clone(),
-        project_id.clone(),
+        product_id.clone(),
         "Approve Terraform plan",
         DecisionCardKind::InfraExactPlanApproval {
             summary: "Add read replica".into(),
@@ -1044,7 +1048,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     )
     .unwrap()
     .with_context(
-        Some(goal_id.clone()),
+        Some(project_id.clone()),
         Some(ticket_id.clone()),
         Some(agent_id.clone()),
     )
@@ -1095,7 +1099,7 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     loaded_card
         .verify_infra_plan_approval(
             &org_id,
-            &project_id,
+            &product_id,
             &TargetEnvironment::new("prod-primary", EnvironmentTier::Production).unwrap(),
             &plan_sha,
         )
@@ -1105,8 +1109,8 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let self_answered_create = PendingQuestionRecord {
         id: "pq_self_create".into(),
         org_id: org_id.clone(),
-        project_id: project_id.clone(),
-        goal_id: Some(goal_id.clone()),
+        product_id: product_id.clone(),
+        project_id: Some(project_id.clone()),
         ticket_id: Some(ticket_id.clone()),
         execution_id: None,
         decision_card_id: Some(card_id.clone()),
@@ -1144,8 +1148,8 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let question = PendingQuestionRecord {
         id: "pq_1".into(),
         org_id: org_id.clone(),
-        project_id: project_id.clone(),
-        goal_id: Some(goal_id.clone()),
+        product_id: product_id.clone(),
+        project_id: Some(project_id.clone()),
         ticket_id: Some(ticket_id.clone()),
         execution_id: None,
         decision_card_id: Some(card_id),
@@ -1231,12 +1235,12 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
             .is_none()
     );
 
-    // Artifact with goal_id set but project_id NULL must fail CHECK (prevents MATCH SIMPLE FK bypass).
+    // Artifact with project_id set but product_id NULL must fail CHECK (prevents MATCH SIMPLE FK bypass).
     let invalid_artifact = ArtifactReference {
-        id: "art_no_project".into(),
+        id: "art_no_product".into(),
         org_id: org_id.clone(),
-        project_id: None,
-        goal_id: Some(goal_id.clone()),
+        product_id: None,
+        project_id: Some(project_id.clone()),
         ticket_id: None,
         execution_id: None,
         kind: "execution_log".into(),
@@ -1257,8 +1261,8 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let expired_artifact = ArtifactReference {
         id: "art_expired".into(),
         org_id: org_id.clone(),
+        product_id: Some(product_id.clone()),
         project_id: Some(project_id.clone()),
-        goal_id: Some(goal_id.clone()),
         ticket_id: Some(ticket_id.clone()),
         execution_id: None,
         kind: "execution_log".into(),
@@ -1273,8 +1277,8 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
     let live_artifact = ArtifactReference {
         id: "art_live".into(),
         org_id: org_id.clone(),
+        product_id: Some(product_id),
         project_id: Some(project_id),
-        goal_id: Some(goal_id),
         ticket_id: Some(ticket_id.clone()),
         execution_id: None,
         kind: "plan".into(),
@@ -1354,9 +1358,9 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
 
     let org_id = OrgId::new("org_exec").unwrap();
     let team_id = TeamId::new("team_exec").unwrap();
-    let project_id = ProjectId::new("proj_exec").unwrap();
-    let goal_active = GoalId::new("goal_exec_active").unwrap();
-    let goal_stopped = GoalId::new("goal_exec_stopped").unwrap();
+    let product_id = ProductId::new("prod_exec").unwrap();
+    let project_active = ProjectId::new("project_exec_active").unwrap();
+    let project_stopped = ProjectId::new("project_exec_stopped").unwrap();
     let t_root = TicketId::new("ticket_exec_root").unwrap();
     let t_child = TicketId::new("ticket_exec_child").unwrap();
     let t_free = TicketId::new("ticket_exec_free").unwrap();
@@ -1409,20 +1413,20 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         repos.roster().create_agent(&agent).await.unwrap();
     }
 
-    let policy = sample_project_policy(&org_id, &project_id);
-    repos.policy().upsert_project_policy(&policy).await.unwrap();
+    let policy = sample_product_policy(&org_id, &product_id);
+    repos.policy().upsert_product_policy(&policy).await.unwrap();
 
-    for gid in [&goal_active, &goal_stopped] {
+    for gid in [&project_active, &project_stopped] {
         repos
             .work()
-            .create_goal(&GoalRecord {
+            .create_project(&ProjectRecord {
                 id: gid.clone(),
                 org_id: org_id.clone(),
-                project_id: project_id.clone(),
-                title: format!("Goal {gid}"),
+                product_id: product_id.clone(),
+                title: format!("Project {gid}"),
                 description: String::new(),
-                status: GoalStatus::Active,
-                usage: GoalUsage::default(),
+                status: ProjectStatus::Active,
+                usage: ProjectUsage::default(),
                 created_at: now,
                 updated_at: now,
             })
@@ -1439,8 +1443,8 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             .create_ticket(&TicketRecord {
                 id: tid.clone(),
                 org_id: org_id.clone(),
-                project_id: project_id.clone(),
-                goal_id: goal_active.clone(),
+                product_id: product_id.clone(),
+                project_id: project_active.clone(),
                 parent_ticket_id: parent,
                 assigned_agent_id: None,
                 linear_issue_id: None,
@@ -1458,7 +1462,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let archived_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_archived_1").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_root.clone(),
         vec![],
         antigravity_a.clone(),
@@ -1479,7 +1483,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let active_hold = ExecutionRecord::from_persisted(
         ExecutionId::new("run_hold_1").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_free.clone(),
         vec![],
         antigravity_a.clone(),
@@ -1512,7 +1516,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let concurrent_host_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_concurrent_host").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_root.clone(),
         vec![],
         antigravity_b.clone(),
@@ -1531,7 +1535,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let concurrent_host_done = ExecutionRecord::from_persisted(
         concurrent_host_run.execution_id().clone(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_root.clone(),
         vec![],
         antigravity_b.clone(),
@@ -1554,7 +1558,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let conflict_ticket = ExecutionRecord::from_persisted(
         ExecutionId::new("run_conflict_ticket").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_free.clone(),
         vec![],
         codex_1.clone(),
@@ -1575,7 +1579,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let codex_run_root = ExecutionRecord::from_persisted(
         ExecutionId::new("run_codex_root").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_root.clone(),
         vec![],
         codex_1.clone(),
@@ -1594,7 +1598,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let conflict_agent = ExecutionRecord::from_persisted(
         ExecutionId::new("run_conflict_agent").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
         codex_1.clone(),
@@ -1615,7 +1619,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let agent_wrong_host = ExecutionRecord::from_persisted(
         ExecutionId::new("run_agent_wrong_host").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
         antigravity_b.clone(),
@@ -1643,7 +1647,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let paused_agent_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_paused_agent").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
         antigravity_b.clone(),
@@ -1672,7 +1676,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let codex_root_completed = ExecutionRecord::from_persisted(
         codex_run_root.execution_id().clone(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_root.clone(),
         vec![],
         codex_1.clone(),
@@ -1691,11 +1695,11 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             .unwrap()
     );
 
-    // 4b. Composite FK rejects an execution binding a ticket to a mismatched goal in the same org.
-    let wrong_goal_run = ExecutionRecord::from_persisted(
-        ExecutionId::new("run_wrong_goal").unwrap(),
+    // 4b. Composite FK rejects an execution binding a ticket to a mismatched project in the same org.
+    let wrong_project_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_wrong_project").unwrap(),
         org_id.clone(),
-        goal_stopped.clone(),
+        project_stopped.clone(),
         t_root.clone(),
         vec![],
         codex_1.clone(),
@@ -1707,7 +1711,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     )
     .unwrap();
     assert!(matches!(
-        repos.work().insert_execution_run(&wrong_goal_run).await,
+        repos.work().insert_execution_run(&wrong_project_run).await,
         Err(DbError::Conflict(_))
     ));
 
@@ -1716,7 +1720,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let truncated_child_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_truncated_child").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![],
         codex_1.clone(),
@@ -1738,7 +1742,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let extra_ancestor_root_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_extra_ancestor").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_root.clone(),
         vec![t_free.clone()],
         codex_1.clone(),
@@ -1760,7 +1764,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let valid_child_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_child_completed").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
         codex_1.clone(),
@@ -1781,7 +1785,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let stale_complete = ExecutionRecord::from_persisted(
         active_hold.execution_id().clone(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_free.clone(),
         vec![],
         antigravity_a.clone(),
@@ -1802,7 +1806,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let running_child = ExecutionRecord::from_persisted(
         ExecutionId::new("run_child_live").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
         codex_1.clone(),
@@ -1819,16 +1823,16 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
         .await
         .unwrap();
 
-    let affected_goal_stop = repos
+    let affected_project_stop = repos
         .work()
-        .set_goal_stop(
+        .set_project_stop(
             &org_id,
-            &goal_stopped,
-            &StopControl::new(StopScope::Goal, "halt stopped goal").unwrap(),
+            &project_stopped,
+            &StopControl::new(StopScope::Project, "halt stopped project").unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(affected_goal_stop, 0);
+    assert_eq!(affected_project_stop, 0);
 
     // Stopping parent ticket `t_root` transactionally transitions descendant `run_child_live`
     // from `Running` to `Cancelling` with `stop_requested = Ticket`.
@@ -1856,7 +1860,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let cancelled_child = ExecutionRecord::from_persisted(
         running_child.execution_id().clone(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
         codex_1.clone(),
@@ -1877,7 +1881,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let blocked_child_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_blocked_by_parent_stop").unwrap(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_child.clone(),
         vec![t_root.clone()],
         codex_1.clone(),
@@ -1900,7 +1904,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let active_only_locks = repos.work().rehydrate_execution_locks(false).await.unwrap();
     assert_eq!(active_only_locks.executions().count(), 1);
     assert_eq!(active_only_locks.active_executions().len(), 1);
-    assert!(active_only_locks.is_goal_stopped(&goal_stopped));
+    assert!(active_only_locks.is_project_stopped(&project_stopped));
     assert!(active_only_locks.is_ticket_stopped(&t_root));
     assert!(active_only_locks.is_ticket_stopped(&t_child));
 
@@ -1922,16 +1926,16 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     // Archived completed run on t_root did not lock t_root, while durable ticket stop on t_root
     // propagates to t_child via persisted `parent_ticket_id`.
     assert!(!locks.is_ticket_locked(&t_root));
-    assert!(locks.is_goal_stopped(&goal_stopped));
+    assert!(locks.is_project_stopped(&project_stopped));
     assert!(locks.is_ticket_stopped(&t_root));
     assert!(locks.is_ticket_stopped(&t_child));
 
-    // Clearing goal & ticket stops is org-scoped and removes active stop controls.
+    // Clearing project & ticket stops is org-scoped and removes active stop controls.
     let other_org = OrgId::new("org_exec_other").unwrap();
     assert!(
         !repos
             .work()
-            .clear_goal_stop(&other_org, &goal_stopped)
+            .clear_project_stop(&other_org, &project_stopped)
             .await
             .unwrap()
     );
@@ -1945,7 +1949,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     assert!(
         repos
             .work()
-            .clear_goal_stop(&org_id, &goal_stopped)
+            .clear_project_stop(&org_id, &project_stopped)
             .await
             .unwrap()
     );
@@ -1964,7 +1968,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
             .unwrap()
     );
     let after_clear = repos.work().rehydrate_execution_locks(false).await.unwrap();
-    assert!(!after_clear.is_goal_stopped(&goal_stopped));
+    assert!(!after_clear.is_project_stopped(&project_stopped));
     assert!(!after_clear.is_ticket_stopped(&t_root));
     assert!(!after_clear.is_ticket_stopped(&t_child));
 
@@ -1989,7 +1993,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let regress_running = ExecutionRecord::from_persisted(
         active_hold.execution_id().clone(),
         org_id.clone(),
-        goal_active.clone(),
+        project_active.clone(),
         t_free.clone(),
         vec![],
         antigravity_a.clone(),
@@ -2018,7 +2022,7 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     let fresh_run = ExecutionRecord::from_persisted(
         ExecutionId::new("run_after_reconcile").unwrap(),
         org_id,
-        goal_active,
+        project_active,
         t_free,
         vec![],
         antigravity_b,
@@ -2594,8 +2598,8 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
 
     let org = OrgId::new("org_lin_sync").unwrap();
     let team = TeamId::new("team_lin_sync").unwrap();
-    let project = ProjectId::new("proj_lin_sync").unwrap();
-    let goal = GoalId::new("goal_lin_sync").unwrap();
+    let product = ProductId::new("prod_lin_sync").unwrap();
+    let project = ProjectId::new("project_lin_sync").unwrap();
     let agent_id = AgentId::new("agt_lin_sync").unwrap();
     let parent_id = TicketId::new("tkt_lin_parent").unwrap();
     let child_id = TicketId::new("tkt_lin_child").unwrap();
@@ -2619,25 +2623,25 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
     .unwrap();
     roster.create_agent(&agent).await.unwrap();
 
-    let proj_policy = ProjectPolicy::new(
+    let prod_policy = ProductPolicy::new(
         org.clone(),
-        project.clone(),
+        product.clone(),
         PolicyScope::new(vec![], vec![], vec![ActionType::ReadRepo]).unwrap(),
     );
     policy_repo
-        .upsert_project_policy(&proj_policy)
+        .upsert_product_policy(&prod_policy)
         .await
         .unwrap();
 
     let now = Utc::now();
-    work.create_goal(&GoalRecord {
-        id: goal.clone(),
+    work.create_project(&ProjectRecord {
+        id: project.clone(),
         org_id: org.clone(),
-        project_id: project.clone(),
-        title: "Sync Goal".into(),
+        product_id: product.clone(),
+        title: "Sync Project".into(),
         description: String::new(),
-        status: GoalStatus::Active,
-        usage: GoalUsage::default(),
+        status: ProjectStatus::Active,
+        usage: ProjectUsage::default(),
         created_at: now,
         updated_at: now,
     })
@@ -2647,8 +2651,8 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
     work.create_ticket(&TicketRecord {
         id: parent_id.clone(),
         org_id: org.clone(),
+        product_id: product.clone(),
         project_id: project.clone(),
-        goal_id: goal.clone(),
         parent_ticket_id: None,
         assigned_agent_id: Some(agent_id.clone()),
         linear_issue_id: Some("lin-pg-parent".into()),
@@ -2663,8 +2667,8 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
     work.create_ticket(&TicketRecord {
         id: child_id.clone(),
         org_id: org.clone(),
+        product_id: product.clone(),
         project_id: project.clone(),
-        goal_id: goal.clone(),
         parent_ticket_id: Some(parent_id.clone()),
         assigned_agent_id: Some(agent_id.clone()),
         linear_issue_id: None,
@@ -2711,7 +2715,7 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
     let exec = ExecutionRecord::from_persisted(
         ExecutionId::new("exec_lin_child").unwrap(),
         org.clone(),
-        goal.clone(),
+        project.clone(),
         child_id.clone(),
         vec![parent_id.clone()],
         agent_id.clone(),
@@ -3165,13 +3169,13 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
     };
     let repos = db.repos();
 
-    // Seed Org A and Org B rosters, project policies, goals, scopes, tickets, and an active run.
+    // Seed Org A and Org B rosters, product policies, projects, scopes, tickets, and an active run.
     let org_a = OrgId::new("org_worker_a").unwrap();
     let org_b = OrgId::new("org_worker_b").unwrap();
     let team_a = TeamId::new("team_worker_a").unwrap();
     let team_b = TeamId::new("team_worker_b").unwrap();
-    let proj_a = ProjectId::new("proj_worker_a").unwrap();
-    let goal_a = GoalId::new("goal_worker_a").unwrap();
+    let prod_a = ProductId::new("prod_worker_a").unwrap();
+    let project_a = ProjectId::new("project_worker_a").unwrap();
     let ticket_a = TicketId::new("ticket_worker_a").unwrap();
     let lead_a = AgentId::new("agent_worker_lead_a").unwrap();
     let worker_a = AgentId::new("agent_worker_eng_a").unwrap();
@@ -3271,36 +3275,40 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         ],
     )
     .unwrap();
-    let policy = ProjectPolicy::new(org_a.clone(), proj_a.clone(), scope.clone());
-    repos.policy().upsert_project_policy(&policy).await.unwrap();
+    let policy = ProductPolicy::new(org_a.clone(), prod_a.clone(), scope.clone());
+    repos.policy().upsert_product_policy(&policy).await.unwrap();
 
     let now = Utc::now();
     repos
         .work()
-        .create_goal(&GoalRecord {
-            id: goal_a.clone(),
+        .create_project(&ProjectRecord {
+            id: project_a.clone(),
             org_id: org_a.clone(),
-            project_id: proj_a.clone(),
-            title: "Postgres Worker Goal".into(),
+            product_id: prod_a.clone(),
+            title: "Postgres Worker Project".into(),
             description: "End-to-end persistence verification".into(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await
         .unwrap();
 
-    let goal_scope = GoalScope::derive(goal_a.clone(), &policy, scope.clone()).unwrap();
-    repos.policy().upsert_goal_scope(&goal_scope).await.unwrap();
+    let project_scope = ProjectScope::derive(project_a.clone(), &policy, scope.clone()).unwrap();
+    repos
+        .policy()
+        .upsert_project_scope(&project_scope)
+        .await
+        .unwrap();
 
     repos
         .work()
         .create_ticket(&TicketRecord {
             id: ticket_a.clone(),
             org_id: org_a.clone(),
-            project_id: proj_a.clone(),
-            goal_id: goal_a.clone(),
+            product_id: prod_a.clone(),
+            project_id: project_a.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(worker_a.clone()),
             linear_issue_id: None,
@@ -3314,7 +3322,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         .await
         .unwrap();
 
-    let subtask_scope = SubtaskScope::derive(ticket_a.clone(), &goal_scope, scope).unwrap();
+    let subtask_scope = SubtaskScope::derive(ticket_a.clone(), &project_scope, scope).unwrap();
     repos
         .policy()
         .upsert_subtask_scope(&subtask_scope)
@@ -3324,7 +3332,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
     let exec_record = ExecutionRecord::from_persisted(
         exec_a.clone(),
         org_a.clone(),
-        goal_a.clone(),
+        project_a.clone(),
         ticket_a.clone(),
         Vec::new(),
         worker_a.clone(),
@@ -3408,7 +3416,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ctx["active_execution_id"], exec_a.as_str());
 
-    // 2. Progress persists goal active_secs in PostgreSQL.
+    // 2. Progress persists project active_secs in PostgreSQL.
     let (status, prog) = send(
         Method::POST,
         format!("/api/v1/worker/tasks/{ticket_a}/progress"),
@@ -3417,11 +3425,11 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(prog["goal_usage"]["active_secs"], 90);
+    assert_eq!(prog["project_usage"]["active_secs"], 90);
     assert_eq!(
         repos
             .work()
-            .get_goal(&org_a, &goal_a)
+            .get_project(&org_a, &project_a)
             .await
             .unwrap()
             .unwrap()
@@ -3499,26 +3507,26 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
             .is_some()
     );
 
-    // 5b. Concurrent goal scope narrowing TOCTOU guard in PostgresWorkerBackend:
-    //     Attempting to materialize a stale wider parent SubtaskScope after GoalScope was
+    // 5b. Concurrent project scope narrowing TOCTOU guard in PostgresWorkerBackend:
+    //     Attempting to materialize a stale wider parent SubtaskScope after ProjectScope was
     //     narrowed fails closed with ScopeViolation and rolls back the child ticket atomically.
     {
         use dispatch_server::worker::{PostgresWorkerBackend, WorkerBackend, WorkerError};
 
         let pg_worker_backend = PostgresWorkerBackend::new(repos.clone());
-        let race_goal_id = GoalId::new("goal_pg_race").unwrap();
+        let race_project_id = ProjectId::new("project_pg_race").unwrap();
         let race_parent_id = TicketId::new("tkt_pg_race_parent").unwrap();
         let race_child_id = TicketId::new("tkt_pg_race_child").unwrap();
         repos
             .work()
-            .create_goal(&GoalRecord {
-                id: race_goal_id.clone(),
+            .create_project(&ProjectRecord {
+                id: race_project_id.clone(),
                 org_id: org_a.clone(),
-                project_id: proj_a.clone(),
-                title: "PG race goal".into(),
+                product_id: prod_a.clone(),
+                title: "PG race project".into(),
                 description: String::new(),
-                status: GoalStatus::Active,
-                usage: GoalUsage::default(),
+                status: ProjectStatus::Active,
+                usage: ProjectUsage::default(),
                 created_at: now,
                 updated_at: now,
             })
@@ -3529,8 +3537,8 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
             .create_ticket(&TicketRecord {
                 id: race_parent_id.clone(),
                 org_id: org_a.clone(),
-                project_id: proj_a.clone(),
-                goal_id: race_goal_id.clone(),
+                product_id: prod_a.clone(),
+                project_id: race_project_id.clone(),
                 parent_ticket_id: None,
                 assigned_agent_id: Some(worker_a.clone()),
                 linear_issue_id: None,
@@ -3544,26 +3552,30 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
             .await
             .unwrap();
 
-        let wide_goal_scope =
-            GoalScope::derive(race_goal_id.clone(), &policy, policy.scope.clone()).unwrap();
+        let wide_project_scope =
+            ProjectScope::derive(race_project_id.clone(), &policy, policy.scope.clone()).unwrap();
         let narrow_policy_scope = PolicyScope::new(
             [repo.clone()],
             [TargetEnvironment::development()],
             [ActionType::ReadRepo],
         )
         .unwrap();
-        let narrowed_goal_scope =
-            GoalScope::derive(race_goal_id.clone(), &policy, narrow_policy_scope.clone()).unwrap();
+        let narrowed_project_scope = ProjectScope::derive(
+            race_project_id.clone(),
+            &policy,
+            narrow_policy_scope.clone(),
+        )
+        .unwrap();
         repos
             .policy()
-            .upsert_goal_scope(&narrowed_goal_scope)
+            .upsert_project_scope(&narrowed_project_scope)
             .await
             .unwrap();
 
         let stale_parent_scope = SubtaskScope::derive(
             race_parent_id.clone(),
-            &wide_goal_scope,
-            wide_goal_scope.scope().clone(),
+            &wide_project_scope,
+            wide_project_scope.scope().clone(),
         )
         .unwrap();
         let child_scope = stale_parent_scope
@@ -3572,8 +3584,8 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let race_child = TicketRecord {
             id: race_child_id.clone(),
             org_id: org_a.clone(),
-            project_id: proj_a.clone(),
-            goal_id: race_goal_id.clone(),
+            product_id: prod_a.clone(),
+            project_id: race_project_id.clone(),
             parent_ticket_id: Some(race_parent_id.clone()),
             assigned_agent_id: Some(worker_a.clone()),
             linear_issue_id: None,
@@ -3588,7 +3600,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let err = pg_worker_backend
             .create_child_ticket(&race_child, Some(&stale_parent_scope), Some(&child_scope))
             .await
-            .expect_err("stale parent scope wider than locked goal_scopes row must fail closed");
+            .expect_err("stale parent scope wider than locked project_scopes row must fail closed");
         assert!(matches!(err, WorkerError::ScopeViolation(_)));
         assert!(
             repos
@@ -3615,7 +3627,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let done_exec = ExecutionRecord::from_persisted(
             done_exec_id.clone(),
             org_a.clone(),
-            race_goal_id.clone(),
+            race_project_id.clone(),
             race_parent_id.clone(),
             Vec::new(),
             peer_a.clone(),
@@ -3630,7 +3642,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let first_usage = pg_worker_backend
             .record_progress(
                 &org_a,
-                &goal_a,
+                &project_a,
                 WorkerProgressEntry {
                     ticket_id: ticket_a.clone(),
                     execution_id: Some(exec_a.clone()),
@@ -3645,11 +3657,11 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
             .await
             .unwrap();
         // Replaying the same (org_id, execution_id, idempotency_key) must not double-count
-        // `goals.active_secs` or `reported_elapsed_secs`.
+        // `projects.active_secs` or `reported_elapsed_secs`.
         let replay_usage = pg_worker_backend
             .record_progress(
                 &org_a,
-                &goal_a,
+                &project_a,
                 WorkerProgressEntry {
                     ticket_id: ticket_a.clone(),
                     execution_id: Some(exec_a.clone()),
@@ -3667,7 +3679,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let done_usage = pg_worker_backend
             .record_progress(
                 &org_a,
-                &race_goal_id,
+                &race_project_id,
                 WorkerProgressEntry {
                     ticket_id: race_parent_id.clone(),
                     execution_id: Some(done_exec_id.clone()),
@@ -3686,7 +3698,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let completed_exec = ExecutionRecord::from_persisted(
             done_exec_id.clone(),
             org_a.clone(),
-            race_goal_id.clone(),
+            race_project_id.clone(),
             race_parent_id.clone(),
             Vec::new(),
             peer_a.clone(),
@@ -3723,7 +3735,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let post_completion_replay = pg_worker_backend
             .record_progress(
                 &org_a,
-                &race_goal_id,
+                &race_project_id,
                 WorkerProgressEntry {
                     ticket_id: race_parent_id.clone(),
                     execution_id: None,
@@ -3740,25 +3752,25 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         assert_eq!(post_completion_replay.active_secs, done_usage.active_secs);
 
         // 5d. Cancellation safety: aborting an in-flight `record_progress` future blocked on
-        //     `goals` releases `InFlight` via RAII Drop so a retry applies the delta cleanly.
+        //     `projects` releases `InFlight` via RAII Drop so a retry applies the delta cleanly.
         let mut lock_tx = db.pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM goals WHERE org_id = $1 AND id = $2 FOR UPDATE")
+        sqlx::query("SELECT id FROM projects WHERE org_id = $1 AND id = $2 FOR UPDATE")
             .bind(org_a.as_str())
-            .bind(race_goal_id.as_str())
+            .bind(race_project_id.as_str())
             .fetch_one(&mut *lock_tx)
             .await
             .unwrap();
 
         let cancel_backend = pg_worker_backend.clone();
         let cancel_org = org_a.clone();
-        let cancel_goal = race_goal_id.clone();
+        let cancel_project = race_project_id.clone();
         let cancel_ticket = race_parent_id.clone();
         let cancel_agent = peer_a.clone();
         let cancelled_task = tokio::spawn(async move {
             cancel_backend
                 .record_progress(
                     &cancel_org,
-                    &cancel_goal,
+                    &cancel_project,
                     WorkerProgressEntry {
                         ticket_id: cancel_ticket,
                         execution_id: None,
@@ -3780,7 +3792,7 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let retry_after_cancel = pg_worker_backend
             .record_progress(
                 &org_a,
-                &race_goal_id,
+                &race_project_id,
                 WorkerProgressEntry {
                     ticket_id: race_parent_id.clone(),
                     execution_id: None,
@@ -3798,9 +3810,9 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
 
         // 5e. Concurrent duplicate key awaits leader commit and never observes pre-commit usage.
         let mut lock_tx2 = db.pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM goals WHERE org_id = $1 AND id = $2 FOR UPDATE")
+        sqlx::query("SELECT id FROM projects WHERE org_id = $1 AND id = $2 FOR UPDATE")
             .bind(org_a.as_str())
-            .bind(race_goal_id.as_str())
+            .bind(race_project_id.as_str())
             .fetch_one(&mut *lock_tx2)
             .await
             .unwrap();
@@ -3810,8 +3822,8 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
         let b2 = pg_worker_backend.clone();
         let o1 = org_a.clone();
         let o2 = org_a.clone();
-        let g1 = race_goal_id.clone();
-        let g2 = race_goal_id.clone();
+        let g1 = race_project_id.clone();
+        let g2 = race_project_id.clone();
         let t1 = race_parent_id.clone();
         let t2 = race_parent_id.clone();
         let a1 = peer_a.clone();
@@ -3965,8 +3977,8 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     let org_id = OrgId::new("org_owner_pg").unwrap();
     let team_id = TeamId::new("team_owner_pg").unwrap();
     let agent_id = AgentId::new("agent_owner_pg").unwrap();
-    let project_id = ProjectId::new("proj_owner_pg").unwrap();
-    let goal_id = GoalId::new("goal_owner_pg").unwrap();
+    let product_id = ProductId::new("prod_owner_pg").unwrap();
+    let project_id = ProjectId::new("project_owner_pg").unwrap();
 
     repos
         .roster()
@@ -3995,9 +4007,9 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         .unwrap();
     repos
         .policy()
-        .upsert_project_policy(&ProjectPolicy {
+        .upsert_product_policy(&ProductPolicy {
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
+            product_id: product_id.clone(),
             scope: PolicyScope::new(
                 [RepoIdentifier::parse("acme/pg-dispatch").unwrap()],
                 [TargetEnvironment::new("dev", EnvironmentTier::Development).unwrap()],
@@ -4005,21 +4017,21 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             )
             .unwrap(),
             execution_guardrails: ExecutionGuardrails::default(),
-            goal_guardrails: GoalGuardrails::default(),
+            project_guardrails: ProjectGuardrails::default(),
         })
         .await
         .unwrap();
     let now = Utc::now();
     repos
         .work()
-        .create_goal(&GoalRecord {
-            id: goal_id.clone(),
+        .create_project(&ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
-            title: "PG Owner Goal".into(),
+            product_id: product_id.clone(),
+            title: "PG Owner Project".into(),
             description: "Backed by Postgres".into(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
@@ -4077,8 +4089,8 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         "/api/v1/tickets".into(),
         Some(json!({
             "org_id": org_id.as_str(),
+            "product_id": product_id.as_str(),
             "project_id": project_id.as_str(),
-            "goal_id": goal_id.as_str(),
             "title": "PG Kanban Ticket",
             "stage": "ready",
             "assigned_agent_id": agent_id.as_str()
@@ -4274,7 +4286,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             "org_id": org_id.as_str(),
             "name": "PG List View",
             "layout": "list",
-            "filters": { "blocked_only": false, "project_id": project_id.as_str() }
+            "filters": { "blocked_only": false, "product_id": product_id.as_str() }
         })),
     )
     .await;
@@ -4390,14 +4402,14 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // 3. Goals create (with scope narrowing + persisted per-goal guardrails) + Stop Goal + Routines.
-    let (status, new_goal) = send(
+    // 3. Projects create (with scope narrowing + persisted per-project guardrails) + Stop Project + Routines.
+    let (status, new_project) = send(
         Method::POST,
-        "/api/v1/goals".into(),
+        "/api/v1/projects".into(),
         Some(json!({
             "org_id": org_id.as_str(),
-            "project_id": project_id.as_str(),
-            "title": "PG Narrowed Goal",
+            "product_id": product_id.as_str(),
+            "title": "PG Narrowed Project",
             "allowed_actions": ["read_repo"],
             "guardrails": {
                 "max_active_secs": 3600,
@@ -4408,17 +4420,21 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let new_goal_id = new_goal["id"].as_str().unwrap().to_string();
+    let new_project_id = new_project["id"].as_str().unwrap().to_string();
 
-    // Confirm custom per-goal guardrails persist across GET /api/v1/goals in PostgreSQL.
-    let (status, pg_goals) =
-        send(Method::GET, format!("/api/v1/goals?org_id={org_id}"), None).await;
+    // Confirm custom per-project guardrails persist across GET /api/v1/projects in PostgreSQL.
+    let (status, pg_projects) = send(
+        Method::GET,
+        format!("/api/v1/projects?org_id={org_id}"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    let pg_narrowed = pg_goals["goals"]
+    let pg_narrowed = pg_projects["projects"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|g| g["id"] == new_goal_id.as_str())
+        .find(|g| g["id"] == new_project_id.as_str())
         .unwrap();
     assert_eq!(pg_narrowed["guardrails"]["max_active_secs"], 3600);
     assert_eq!(pg_narrowed["guardrails"]["max_attempts"], 6);
@@ -4430,7 +4446,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     let hold_run = ExecutionRecord::from_persisted(
         hold_exec_id.clone(),
         org_id.clone(),
-        goal_id.clone(),
+        project_id.clone(),
         TicketId::new(&ticket_id).unwrap(),
         Vec::new(),
         agent_id.clone(),
@@ -4447,7 +4463,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     let hold_card = DecisionCard::new(
         hold_card_id.clone(),
         org_id.clone(),
-        project_id.clone(),
+        product_id.clone(),
         "PG Unknown-Outcome Hold",
         DecisionCardKind::EscalationHoldResolution {
             execution_id: Some(hold_exec_id.clone()),
@@ -4457,7 +4473,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     )
     .unwrap()
     .with_context(
-        Some(goal_id.clone()),
+        Some(project_id.clone()),
         Some(TicketId::new(&ticket_id).unwrap()),
         None,
     )
@@ -4537,8 +4553,8 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         "/api/v1/tickets".into(),
         Some(json!({
             "org_id": org_id.as_str(),
+            "product_id": product_id.as_str(),
             "project_id": project_id.as_str(),
-            "goal_id": goal_id.as_str(),
             "title": "PG Multi-Card Blocked Ticket",
             "stage": "ready"
         })),
@@ -4568,7 +4584,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             &DecisionCard::new(
                 pg_card_a.clone(),
                 org_id.clone(),
-                project_id.clone(),
+                product_id.clone(),
                 "PG Plan Approval",
                 DecisionCardKind::PlanActionApproval {
                     summary: "Guarded plan".into(),
@@ -4578,7 +4594,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
                 },
             )
             .unwrap()
-            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .with_context(Some(project_id.clone()), Some(blk_tkt_id.clone()), None)
             .unwrap(),
         )
         .await
@@ -4589,7 +4605,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             &DecisionCard::new(
                 pg_card_b.clone(),
                 org_id.clone(),
-                project_id.clone(),
+                product_id.clone(),
                 "PG Clarification",
                 DecisionCardKind::ClarificationQuestion {
                     question: "Confirm scope?".into(),
@@ -4597,7 +4613,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
                 },
             )
             .unwrap()
-            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .with_context(Some(project_id.clone()), Some(blk_tkt_id.clone()), None)
             .unwrap(),
         )
         .await
@@ -4662,7 +4678,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             &DecisionCard::new(
                 pg_card_c.clone(),
                 org_id.clone(),
-                project_id.clone(),
+                product_id.clone(),
                 "PG Fresh Cycle Clarification",
                 DecisionCardKind::ClarificationQuestion {
                     question: "Proceed now?".into(),
@@ -4670,7 +4686,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
                 },
             )
             .unwrap()
-            .with_context(Some(goal_id.clone()), Some(blk_tkt_id.clone()), None)
+            .with_context(Some(project_id.clone()), Some(blk_tkt_id.clone()), None)
             .unwrap(),
         )
         .await
@@ -4684,21 +4700,21 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(pg_fresh_acc["ticket_unblocked"], true);
 
-    let (status, stopped_goal) = send(
+    let (status, stopped_project) = send(
         Method::POST,
-        format!("/api/v1/goals/{new_goal_id}/stop?org_id={org_id}"),
-        Some(json!({ "reason": "PG stop goal verification" })),
+        format!("/api/v1/projects/{new_project_id}/stop?org_id={org_id}"),
+        Some(json!({ "reason": "PG stop project verification" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(stopped_goal["scope"], "goal");
+    assert_eq!(stopped_project["scope"], "project");
 
     let (status, routine) = send(
         Method::POST,
         "/api/v1/routines".into(),
         Some(json!({
             "org_id": org_id.as_str(),
-            "project_id": project_id.as_str(),
+            "product_id": product_id.as_str(),
             "name": "PG Nightly Check",
             "schedule_cron": "0 3 * * *",
             "prompt_template": "Verify nightly builds"
@@ -4717,10 +4733,10 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(paused_routine["enabled"], false);
 
-    // 4. Projects policy update (scope narrowing conflict + generic auto_merge_repositories) + Settings + Linear mappings + AI chat.
+    // 4. Products policy update (scope narrowing conflict + generic auto_merge_repositories) + Settings + Linear mappings + AI chat.
     let (status, _) = send(
         Method::PATCH,
-        format!("/api/v1/projects/{project_id}/policy?org_id={org_id}"),
+        format!("/api/v1/products/{product_id}/policy?org_id={org_id}"),
         Some(json!({
             "allowed_repositories": ["acme/dispatch"],
             "auto_merge_repositories": ["acme/dispatch"]
@@ -4731,7 +4747,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
 
     let (status, proj) = send(
         Method::PATCH,
-        format!("/api/v1/projects/{project_id}/policy?org_id={org_id}"),
+        format!("/api/v1/products/{product_id}/policy?org_id={org_id}"),
         Some(json!({
             "allowed_repositories": ["acme/pg-dispatch", "acme/dispatch"],
             "auto_merge_repositories": ["acme/pg-dispatch"]
@@ -4776,7 +4792,7 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
         Some(json!({
             "org_id": org_id.as_str(),
             "message": "Summarize PG workspace status",
-            "context": { "route": "/goals", "goal_id": new_goal_id }
+            "context": { "route": "/projects", "project_id": new_project_id }
         })),
     )
     .await;

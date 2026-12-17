@@ -9,7 +9,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{
-    AgentId, ExecutionId, ExecutionOutcome, ExecutionRecord, GitCommitSha, GoalId, OrgId,
+    AgentId, ExecutionId, ExecutionOutcome, ExecutionRecord, GitCommitSha, OrgId, ProductId,
     ProjectId, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy, ReviewRecord,
     ReviewVerdict, StopControl, StopScope, TeamId, TicketId, TicketKind, TicketStage,
     TicketWorkflow, WorkflowError,
@@ -114,8 +114,8 @@ fn make_ticket(
     TicketRecord {
         id: TicketId::new(ticket_id).unwrap(),
         org_id: org_id.clone(),
+        product_id: ProductId::new("prod_1").unwrap(),
         project_id: ProjectId::new("proj_1").unwrap(),
-        goal_id: GoalId::new("goal_1").unwrap(),
         parent_ticket_id: None,
         assigned_agent_id: Some(AgentId::new("agt_1").unwrap()),
         linear_issue_id: linear_issue_id.map(str::to_string),
@@ -131,7 +131,7 @@ fn make_running_execution(org_id: &OrgId, exec_id: &str, ticket_id: &str) -> Exe
     ExecutionRecord::from_persisted(
         ExecutionId::new(exec_id).unwrap(),
         org_id.clone(),
-        GoalId::new("goal_1").unwrap(),
+        ProjectId::new("proj_1").unwrap(),
         TicketId::new(ticket_id).unwrap(),
         vec![],
         AgentId::new("agt_1").unwrap(),
@@ -2030,7 +2030,7 @@ async fn unmapped_canceled_state_deleted_issue_delegate_null_and_child_subtask_s
         ExecutionRecord::from_persisted(
             ExecutionId::new("exec_child").unwrap(),
             org.clone(),
-            GoalId::new("goal_1").unwrap(),
+            ProjectId::new("proj_1").unwrap(),
             child.id.clone(),
             vec![parent.id.clone()],
             AgentId::new("agt_1").unwrap(),
@@ -3164,7 +3164,7 @@ async fn unmapped_state_stops_subtree_at_any_stage_outage_reassignment_refreshes
     let child_exec = ExecutionRecord::from_persisted(
         ExecutionId::new("exec_child_sub").unwrap(),
         org.clone(),
-        GoalId::new("goal_1").unwrap(),
+        ProjectId::new("proj_1").unwrap(),
         child.id.clone(),
         vec![parent.id.clone()],
         AgentId::new("agent_1").unwrap(),
@@ -3977,7 +3977,7 @@ async fn reconcile_reassignment_delete_failure_retry_never_pushes_reverted_outag
     let terminal_exec = ExecutionRecord::from_persisted(
         ExecutionId::new("exec_r6_untracked_term").unwrap(),
         org.clone(),
-        GoalId::new("goal_1").unwrap(),
+        ProjectId::new("proj_1").unwrap(),
         tkt_untracked_term.id.clone(),
         vec![],
         AgentId::new("agent_1").unwrap(),

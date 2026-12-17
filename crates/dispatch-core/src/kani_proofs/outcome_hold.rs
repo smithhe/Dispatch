@@ -59,12 +59,12 @@ const fn stop_rank(stop: Option<StopScope>) -> u8 {
     match stop {
         None => 0,
         Some(StopScope::Ticket) => 1,
-        Some(StopScope::Goal) => 2,
+        Some(StopScope::Project) => 2,
     }
 }
 
 const fn upgrade_stop(current: Option<StopScope>, incoming: StopScope) -> Option<StopScope> {
-    if current.is_none() || matches!(incoming, StopScope::Goal) {
+    if current.is_none() || matches!(incoming, StopScope::Project) {
         Some(incoming)
     } else {
         current
@@ -175,7 +175,7 @@ fn any_stop_scope() -> StopScope {
     if kani::any::<bool>() {
         StopScope::Ticket
     } else {
-        StopScope::Goal
+        StopScope::Project
     }
 }
 
@@ -183,7 +183,7 @@ fn any_opt_stop_scope() -> Option<StopScope> {
     match kani::any::<u8>() % 3 {
         0 => None,
         1 => Some(StopScope::Ticket),
-        _ => Some(StopScope::Goal),
+        _ => Some(StopScope::Project),
     }
 }
 
@@ -205,7 +205,7 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
     assert!(rec.is_safe());
 
     // Arbitrary 4-step symbolic supervisor trace: safety & `stop_requested` monotonicity
-    // (`None <= Ticket <= Goal`) hold at every step.
+    // (`None <= Ticket <= Project`) hold at every step.
     let mut step = 0;
     while step < 4 {
         let prev = rec;
@@ -229,18 +229,18 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
     }
 
     // Critical trace: Running -> Cancelling(Ticket) -> TransportLost -> UnknownHold
-    // -> ReconcileFailed -> RequestCancel(Goal) -> AttemptAutoReplay stays Held with
-    // monotonic stop_requested == Some(StopScope::Goal).
+    // -> ReconcileFailed -> RequestCancel(Project) -> AttemptAutoReplay stays Held with
+    // monotonic stop_requested == Some(StopScope::Project).
     let trace = HoldRecord::running()
         .step(ExecEvent::RequestCancel(StopScope::Ticket))
         .step(ExecEvent::TransportLost)
         .step(ExecEvent::ReconcileFailed)
-        .step(ExecEvent::RequestCancel(StopScope::Goal))
+        .step(ExecEvent::RequestCancel(StopScope::Project))
         .step(ExecEvent::RequestCancel(StopScope::Ticket))
         .step(ExecEvent::AttemptAutoReplay);
     assert!(trace.outcome == ExecutionOutcome::UnknownHold);
     assert!(trace.ownership == Ownership::Held);
-    assert!(trace.stop_requested == Some(StopScope::Goal));
+    assert!(trace.stop_requested == Some(StopScope::Project));
     assert!(!trace.auto_replay_scheduled);
 }
 
@@ -255,16 +255,16 @@ fn verify_unknown_hold_direct_cancel_and_explicit_reconciliation() {
     };
 
     // Direct `request_cancel` on `UnknownHold` preserves `UnknownHold` + `Held` while
-    // monotonically recording or upgrading `stop_requested` (`None -> scope`, `Ticket -> Goal`,
-    // never downgrading `Goal` to `Ticket`).
+    // monotonically recording or upgrading `stop_requested` (`None -> scope`, `Ticket -> Project`,
+    // never downgrading `Project` to `Ticket`).
     let cancel_scope = any_stop_scope();
     let after_cancel = held.step(ExecEvent::RequestCancel(cancel_scope));
     assert!(after_cancel.outcome == ExecutionOutcome::UnknownHold);
     assert!(after_cancel.ownership == Ownership::Held);
     assert!(after_cancel.stop_requested.is_some());
     assert!(stop_rank(after_cancel.stop_requested) >= stop_rank(stop_before));
-    if stop_before == Some(StopScope::Goal) || cancel_scope == StopScope::Goal {
-        assert!(after_cancel.stop_requested == Some(StopScope::Goal));
+    if stop_before == Some(StopScope::Project) || cancel_scope == StopScope::Project {
+        assert!(after_cancel.stop_requested == Some(StopScope::Project));
     } else {
         assert!(after_cancel.stop_requested == Some(StopScope::Ticket));
     }

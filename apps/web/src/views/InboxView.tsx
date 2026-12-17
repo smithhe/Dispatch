@@ -5,7 +5,7 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   formatAgentInitials,
-  formatProjectLabel,
+  formatProductLabel,
   formatRelativeTime,
   formatStageLabel,
 } from "../lib/format";
@@ -461,7 +461,7 @@ export function InboxView() {
                       </span>
                     ) : null}
                     <span className="inbox-queue-product">
-                      {formatProjectLabel(card.project_id)}
+                      {formatProductLabel(card.product_id)}
                     </span>
                   </div>
                 </button>
@@ -532,23 +532,23 @@ export function InboxView() {
                         strokeLinejoin="round"
                       />
                     </svg>
-                    <span>{formatProjectLabel(activeCard.project_id)}</span>
+                    <span>{formatProductLabel(activeCard.product_id)}</span>
                   </span>
 
-                  {activeCard.goal_id ? (
+                  {activeCard.project_id ? (
                     <button
                       type="button"
                       className="inbox-ctx-link"
                       onClick={() =>
                         void navigate({
                           to: "/board",
-                          search: { goalId: activeCard.goal_id },
+                          search: { projectId: activeCard.project_id },
                         })
                       }
                     >
                       <span className="inbox-ctx-key">Project</span>
                       <span className="inbox-ctx-val">
-                        {activeCard.goal_title ?? activeCard.goal_id}
+                        {activeCard.project_title ?? activeCard.project_id}
                       </span>
                       <span className="inbox-ctx-arrow" aria-hidden="true">
                         ↗

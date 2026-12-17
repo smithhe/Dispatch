@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::domain::{ActionType, TerminalOutcome};
 use crate::ids::{
-    AgentId, DecisionCardId, ExecutionId, GoalId, OrgId, ProjectId, Sha256Digest, TicketId,
+    AgentId, DecisionCardId, ExecutionId, OrgId, ProductId, ProjectId, Sha256Digest, TicketId,
 };
 use crate::policy::{RepoIdentifier, TargetEnvironment};
 
@@ -41,10 +41,10 @@ pub enum DecisionError {
     },
     #[error("infra approval organization mismatch: expected {expected}, got {actual}")]
     OrgMismatch { expected: OrgId, actual: OrgId },
-    #[error("infra approval project mismatch: expected {expected}, got {actual}")]
-    ProjectMismatch {
-        expected: ProjectId,
-        actual: ProjectId,
+    #[error("infra approval product mismatch: expected {expected}, got {actual}")]
+    ProductMismatch {
+        expected: ProductId,
+        actual: ProductId,
     },
     #[error("infra approval environment mismatch: expected {expected}, got {actual}")]
     EnvironmentMismatch {
@@ -325,9 +325,9 @@ pub struct DecisionResolutionRecord {
 struct RawDecisionCard {
     id: DecisionCardId,
     org_id: OrgId,
-    project_id: ProjectId,
+    product_id: ProductId,
     #[serde(default)]
-    goal_id: Option<GoalId>,
+    project_id: Option<ProjectId>,
     #[serde(default)]
     ticket_id: Option<TicketId>,
     #[serde(default)]
@@ -344,8 +344,8 @@ struct RawDecisionCard {
 pub struct DecisionCard {
     id: DecisionCardId,
     org_id: OrgId,
-    project_id: ProjectId,
-    goal_id: Option<GoalId>,
+    product_id: ProductId,
+    project_id: Option<ProjectId>,
     ticket_id: Option<TicketId>,
     requested_by: Option<AgentId>,
     title: String,
@@ -357,8 +357,8 @@ impl TryFrom<RawDecisionCard> for DecisionCard {
     type Error = DecisionError;
 
     fn try_from(raw: RawDecisionCard) -> Result<Self, Self::Error> {
-        let mut card = Self::new(raw.id, raw.org_id, raw.project_id, raw.title, raw.kind)?;
-        card.goal_id = raw.goal_id;
+        let mut card = Self::new(raw.id, raw.org_id, raw.product_id, raw.title, raw.kind)?;
+        card.project_id = raw.project_id;
         card.ticket_id = raw.ticket_id;
         card.requested_by = raw.requested_by;
         if let Some(record) = raw.resolution {
@@ -373,7 +373,7 @@ impl DecisionCard {
     pub fn new(
         id: DecisionCardId,
         org_id: OrgId,
-        project_id: ProjectId,
+        product_id: ProductId,
         title: impl Into<String>,
         kind: DecisionCardKind,
     ) -> Result<Self, DecisionError> {
@@ -383,8 +383,8 @@ impl DecisionCard {
         Ok(Self {
             id,
             org_id,
-            project_id,
-            goal_id: None,
+            product_id,
+            project_id: None,
             ticket_id: None,
             requested_by: None,
             title,
@@ -393,20 +393,20 @@ impl DecisionCard {
         })
     }
 
-    /// Attaches goal, ticket, and requesting-agent context to a pending card.
+    /// Attaches project, ticket, and requesting-agent context to a pending card.
     ///
     /// Returns [`DecisionError::AlreadyResolved`] if called after resolution so requester
     /// attribution cannot be altered post-approval.
     pub fn with_context(
         mut self,
-        goal_id: Option<GoalId>,
+        project_id: Option<ProjectId>,
         ticket_id: Option<TicketId>,
         requested_by: Option<AgentId>,
     ) -> Result<Self, DecisionError> {
         if self.resolution.is_some() {
             return Err(DecisionError::AlreadyResolved(self.id));
         }
-        self.goal_id = goal_id;
+        self.project_id = project_id;
         self.ticket_id = ticket_id;
         self.requested_by = requested_by;
         Ok(self)
@@ -420,12 +420,12 @@ impl DecisionCard {
         &self.org_id
     }
 
-    pub fn project_id(&self) -> &ProjectId {
-        &self.project_id
+    pub fn product_id(&self) -> &ProductId {
+        &self.product_id
     }
 
-    pub fn goal_id(&self) -> Option<&GoalId> {
-        self.goal_id.as_ref()
+    pub fn project_id(&self) -> Option<&ProjectId> {
+        self.project_id.as_ref()
     }
 
     pub fn ticket_id(&self) -> Option<&TicketId> {
@@ -568,11 +568,11 @@ impl DecisionCard {
     }
 
     /// Verifies at execution time that this card grants exact-plan approval for the exact
-    /// `expected_org_id`, `expected_project_id`, `expected_environment`, and `actual_plan_sha256`.
+    /// `expected_org_id`, `expected_product_id`, `expected_environment`, and `actual_plan_sha256`.
     pub fn verify_infra_plan_approval(
         &self,
         expected_org_id: &OrgId,
-        expected_project_id: &ProjectId,
+        expected_product_id: &ProductId,
         expected_environment: &TargetEnvironment,
         actual_plan_sha256: &Sha256Digest,
     ) -> Result<(), DecisionError> {
@@ -601,10 +601,10 @@ impl DecisionCard {
                 actual: self.org_id.clone(),
             });
         }
-        if &self.project_id != expected_project_id {
-            return Err(DecisionError::ProjectMismatch {
-                expected: expected_project_id.clone(),
-                actual: self.project_id.clone(),
+        if &self.product_id != expected_product_id {
+            return Err(DecisionError::ProductMismatch {
+                expected: expected_product_id.clone(),
+                actual: self.product_id.clone(),
             });
         }
         if target_environment != expected_environment {
@@ -782,19 +782,19 @@ fn validate_optional_non_empty(
 mod tests {
     use super::*;
 
-    fn base_ids() -> (DecisionCardId, OrgId, ProjectId) {
+    fn base_ids() -> (DecisionCardId, OrgId, ProductId) {
         (
             DecisionCardId::new("card_1").unwrap(),
             OrgId::new("org_1").unwrap(),
-            ProjectId::new("proj_1").unwrap(),
+            ProductId::new("prod_1").unwrap(),
         )
     }
 
     #[test]
-    fn infra_exact_plan_approval_enforces_project_environment_and_sha_binding() {
-        let (id, org, proj) = base_ids();
+    fn infra_exact_plan_approval_enforces_product_environment_and_sha_binding() {
+        let (id, org, prod) = base_ids();
         let other_org = OrgId::new("org_other").unwrap();
-        let other_proj = ProjectId::new("proj_other").unwrap();
+        let other_proj = ProductId::new("prod_other").unwrap();
         let expected_sha = Sha256Digest::parse("a".repeat(64)).unwrap();
         let wrong_sha = Sha256Digest::parse("b".repeat(64)).unwrap();
 
@@ -803,7 +803,7 @@ mod tests {
             DecisionCard::new(
                 DecisionCardId::new("card_bypass").unwrap(),
                 org.clone(),
-                proj.clone(),
+                prod.clone(),
                 "Attempt plain infra approval",
                 DecisionCardKind::PlanActionApproval {
                     summary: "apply terraform".into(),
@@ -820,7 +820,7 @@ mod tests {
         let mut card = DecisionCard::new(
             id.clone(),
             org.clone(),
-            proj.clone(),
+            prod.clone(),
             "Apply staging network plan",
             DecisionCardKind::InfraExactPlanApproval {
                 summary: "Add private subnet route table".into(),
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(
             card.verify_infra_plan_approval(
                 &org,
-                &proj,
+                &prod,
                 &TargetEnvironment::staging(),
                 &expected_sha
             ),
@@ -882,13 +882,13 @@ mod tests {
             .unwrap();
         assert!(!card.is_pending());
 
-        // Execution-time check succeeds only for matching org, project, environment, AND exact SHA.
-        card.verify_infra_plan_approval(&org, &proj, &TargetEnvironment::staging(), &expected_sha)
-            .expect("exact org + project + env + sha passes");
+        // Execution-time check succeeds only for matching org, product, environment, AND exact SHA.
+        card.verify_infra_plan_approval(&org, &prod, &TargetEnvironment::staging(), &expected_sha)
+            .expect("exact org + product + env + sha passes");
         assert_eq!(
             card.verify_infra_plan_approval(
                 &other_org,
-                &proj,
+                &prod,
                 &TargetEnvironment::staging(),
                 &expected_sha
             ),
@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(
             card.verify_infra_plan_approval(
                 &org,
-                &proj,
+                &prod,
                 &TargetEnvironment::production(),
                 &expected_sha
             ),
@@ -916,13 +916,13 @@ mod tests {
                 &TargetEnvironment::staging(),
                 &expected_sha
             ),
-            Err(DecisionError::ProjectMismatch {
+            Err(DecisionError::ProductMismatch {
                 expected: other_proj,
-                actual: proj.clone(),
+                actual: prod.clone(),
             })
         );
         assert_eq!(
-            card.verify_infra_plan_approval(&org, &proj, &TargetEnvironment::staging(), &wrong_sha),
+            card.verify_infra_plan_approval(&org, &prod, &TargetEnvironment::staging(), &wrong_sha),
             Err(DecisionError::PlanShaMismatch {
                 expected: expected_sha,
                 actual: wrong_sha,
@@ -942,13 +942,13 @@ mod tests {
 
     #[test]
     fn clarification_plan_and_unknown_hold_cards_enforce_kind_specific_resolutions() {
-        let (id, org, proj) = base_ids();
+        let (id, org, prod) = base_ids();
 
         // Clarification card
         let mut clar = DecisionCard::new(
             id.clone(),
             org.clone(),
-            proj.clone(),
+            prod.clone(),
             "Choose API pagination style",
             DecisionCardKind::ClarificationQuestion {
                 question: "Cursor or offset pagination?".into(),
@@ -966,7 +966,7 @@ mod tests {
         let mut plan = DecisionCard::new(
             DecisionCardId::new("card_2").unwrap(),
             org.clone(),
-            proj.clone(),
+            prod.clone(),
             "Deploy staging build",
             DecisionCardKind::PlanActionApproval {
                 summary: "Deploy commit abc123 to staging".into(),
@@ -985,7 +985,7 @@ mod tests {
             DecisionCard::new(
                 DecisionCardId::new("card_bad").unwrap(),
                 org.clone(),
-                proj.clone(),
+                prod.clone(),
                 "Hold without exec id",
                 DecisionCardKind::EscalationHoldResolution {
                     execution_id: None,
@@ -999,7 +999,7 @@ mod tests {
         let mut hold = DecisionCard::new(
             DecisionCardId::new("card_3").unwrap(),
             org,
-            proj,
+            prod,
             "Reconcile lost worker execution",
             DecisionCardKind::EscalationHoldResolution {
                 execution_id: Some(ExecutionId::new("run_9").unwrap()),
@@ -1034,7 +1034,7 @@ mod tests {
             r#"{{
                 "id": "card_x",
                 "org_id": "org_1",
-                "project_id": "proj_1",
+                "product_id": "prod_1",
                 "title": "Apply infra",
                 "kind": {{
                     "kind": "infra_exact_plan_approval",
@@ -1058,7 +1058,7 @@ mod tests {
             r#"{{
                 "id": "card_y",
                 "org_id": "org_1",
-                "project_id": "proj_1",
+                "product_id": "prod_1",
                 "title": "Apply infra",
                 "kind": {{
                     "kind": "infra_exact_plan_approval",
@@ -1081,7 +1081,7 @@ mod tests {
             r#"{{
                 "id": "card_z",
                 "org_id": "org_1",
-                "project_id": "proj_1",
+                "product_id": "prod_1",
                 "requested_by": "agent_infra",
                 "title": "Apply infra",
                 "kind": {{
@@ -1101,12 +1101,12 @@ mod tests {
         assert!(serde_json::from_str::<DecisionCard>(&padded_self_json).is_err());
 
         // PlanActionApproval enforces required targets AND deploy-environment compatibility.
-        let (id, org, proj) = base_ids();
+        let (id, org, prod) = base_ids();
         assert_eq!(
             DecisionCard::new(
                 id.clone(),
                 org.clone(),
-                proj.clone(),
+                prod.clone(),
                 "Deploy without env",
                 DecisionCardKind::PlanActionApproval {
                     summary: "deploy".into(),
@@ -1124,7 +1124,7 @@ mod tests {
             DecisionCard::new(
                 id.clone(),
                 org.clone(),
-                proj.clone(),
+                prod.clone(),
                 "Staging deploy to prod",
                 DecisionCardKind::PlanActionApproval {
                     summary: "deploy".into(),
@@ -1142,7 +1142,7 @@ mod tests {
             DecisionCard::new(
                 id.clone(),
                 org.clone(),
-                proj.clone(),
+                prod.clone(),
                 "Prod deploy to staging",
                 DecisionCardKind::PlanActionApproval {
                     summary: "deploy".into(),
@@ -1164,7 +1164,7 @@ mod tests {
             DecisionCard::new(
                 id.clone(),
                 org.clone(),
-                proj.clone(),
+                prod.clone(),
                 "Staging deploy to live production tier",
                 DecisionCardKind::PlanActionApproval {
                     summary: "deploy".into(),
@@ -1184,7 +1184,7 @@ mod tests {
             r#"{{
                 "id": "card_bare_env",
                 "org_id": "org_1",
-                "project_id": "proj_1",
+                "product_id": "prod_1",
                 "title": "Apply infra",
                 "kind": {{
                     "kind": "infra_exact_plan_approval",
@@ -1198,12 +1198,12 @@ mod tests {
         assert!(serde_json::from_str::<DecisionCard>(&bare_env_json).is_err());
 
         // Valid infra card round-trips cleanly with flat resolution JSON.
-        let (id, org, proj) = base_ids();
+        let (id, org, prod) = base_ids();
         let sha = Sha256Digest::parse("c".repeat(64)).unwrap();
         let mut card = DecisionCard::new(
             id,
             org,
-            proj,
+            prod,
             "Apply prod plan",
             DecisionCardKind::InfraExactPlanApproval {
                 summary: "Rotate TLS cert".into(),
@@ -1268,7 +1268,7 @@ mod tests {
         let expired_with_actor = r#"{
             "id": "card_exp",
             "org_id": "org_1",
-            "project_id": "proj_1",
+            "product_id": "prod_1",
             "title": "Clarify",
             "kind": { "kind": "clarification_question", "question": "Which branch?" },
             "resolution": {

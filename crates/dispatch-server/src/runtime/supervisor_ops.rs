@@ -1,4 +1,4 @@
-//! Execution guardrail evaluation, honest `Stop Ticket` / `Stop Goal`, and `UnknownHold` /
+//! Execution guardrail evaluation, honest `Stop Ticket` / `Stop Project`, and `UnknownHold` /
 //! stranded `Cancelling` reconciliation operations on [`super::ExecutionSupervisor`].
 
 use std::collections::HashSet;
@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     ExecutionError, ExecutionGuardrailStatus, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GoalId, GoalLimitExceeded, GoalUsage, OrgId, RuntimeKind, StopControl, StopScope,
+    OrgId, ProjectId, ProjectLimitExceeded, ProjectUsage, RuntimeKind, StopControl, StopScope,
     TerminalOutcome, TicketId,
 };
 
@@ -61,7 +61,7 @@ fn non_empty_trimmed(opt: Option<String>, fallback: &str) -> String {
 
 fn merge_stop_scope(a: Option<StopScope>, b: Option<StopScope>) -> Option<StopScope> {
     match (a, b) {
-        (Some(StopScope::Goal), _) | (_, Some(StopScope::Goal)) => Some(StopScope::Goal),
+        (Some(StopScope::Project), _) | (_, Some(StopScope::Project)) => Some(StopScope::Project),
         (Some(StopScope::Ticket), _) | (_, Some(StopScope::Ticket)) => Some(StopScope::Ticket),
         (None, None) => None,
     }
@@ -80,7 +80,7 @@ fn with_upgraded_stop_scope(
     ExecutionRecord::from_persisted(
         rec.execution_id().clone(),
         rec.org_id().clone(),
-        rec.goal_id().clone(),
+        rec.project_id().clone(),
         rec.ticket_id().clone(),
         rec.ancestor_ticket_ids().to_vec(),
         rec.agent_id().clone(),
@@ -100,7 +100,7 @@ pub(super) fn build_terminal_candidate_record(
     ExecutionRecord::from_persisted(
         rec.execution_id().clone(),
         rec.org_id().clone(),
-        rec.goal_id().clone(),
+        rec.project_id().clone(),
         rec.ticket_id().clone(),
         rec.ancestor_ticket_ids().to_vec(),
         rec.agent_id().clone(),
@@ -151,11 +151,11 @@ impl ExecutionSupervisor {
             (
                 session.handle.clone(),
                 session.org_id.clone(),
-                session.goal_id.clone(),
+                session.project_id.clone(),
                 session.started_at,
                 session.last_activity_at,
                 session.next_checkpoint_secs,
-                state.locks.is_goal_stopped(&session.goal_id),
+                state.locks.is_project_stopped(&session.project_id),
                 state.locks.is_ticket_stopped(&session.handle.ticket_id),
             )
         };
@@ -163,11 +163,11 @@ impl ExecutionSupervisor {
         let (
             handle,
             org_id,
-            goal_id,
+            project_id,
             started_at,
             last_activity_at,
             next_checkpoint_secs,
-            goal_stopped_in_locks,
+            project_stopped_in_locks,
             ticket_stopped_in_locks,
         ) = snapshot;
 
@@ -262,15 +262,16 @@ impl ExecutionSupervisor {
 
                 let durable_stop = self
                     .store
-                    .active_stop_scope(&org_id, &goal_id, &handle.ticket_id)
+                    .active_stop_scope(&org_id, &project_id, &handle.ticket_id)
                     .await?;
-                let stop_scope = if goal_stopped_in_locks || durable_stop == Some(StopScope::Goal) {
-                    Some(StopScope::Goal)
-                } else if ticket_stopped_in_locks || durable_stop == Some(StopScope::Ticket) {
-                    Some(StopScope::Ticket)
-                } else {
-                    None
-                };
+                let stop_scope =
+                    if project_stopped_in_locks || durable_stop == Some(StopScope::Project) {
+                        Some(StopScope::Project)
+                    } else if ticket_stopped_in_locks || durable_stop == Some(StopScope::Ticket) {
+                        Some(StopScope::Ticket)
+                    } else {
+                        None
+                    };
 
                 if let Some(scope) = stop_scope {
                     let _ = self
@@ -297,21 +298,21 @@ impl ExecutionSupervisor {
                 // `launch_execution`'s post-increment check, evaluate `attempts > max_attempts`
                 // strictly so the final allowed attempt (`attempts == max_attempts`) is not
                 // spuriously killed at 45m.
-                let checkpoint_reasons = self.evaluate_active_goal_budget(updated_usage)?;
+                let checkpoint_reasons = self.evaluate_active_project_budget(updated_usage)?;
                 if !checkpoint_reasons.is_empty() {
                     self.state
                         .lock()
                         .await
-                        .emit(SupervisorEvent::GoalBudgetExhausted {
-                            goal_id: goal_id.clone(),
+                        .emit(SupervisorEvent::ProjectBudgetExhausted {
+                            project_id: project_id.clone(),
                             reasons: checkpoint_reasons.clone(),
                             usage: updated_usage,
                         });
                     let _ = self
                         .cancel_execution_honestly(
                             execution_id,
-                            StopScope::Goal,
-                            "goal guardrail budget exhausted at soft checkpoint",
+                            StopScope::Project,
+                            "project guardrail budget exhausted at soft checkpoint",
                             now,
                         )
                         .await?;
@@ -323,7 +324,7 @@ impl ExecutionSupervisor {
                             active_secs,
                             continued: false,
                             reason: format!(
-                                "goal budget exhausted at checkpoint: {checkpoint_reasons:?}"
+                                "project budget exhausted at checkpoint: {checkpoint_reasons:?}"
                             ),
                         });
                     return Ok(ExecutionGuardrailStatus::SoftCheckpointReached);
@@ -348,7 +349,8 @@ impl ExecutionSupervisor {
                         execution_id: execution_id.clone(),
                         active_secs,
                         continued: true,
-                        reason: "auto-continued within active stop and goal guardrails".to_string(),
+                        reason: "auto-continued within active stop and project guardrails"
+                            .to_string(),
                     });
                     has_session
                 };
@@ -407,7 +409,7 @@ impl ExecutionSupervisor {
         Ok(results)
     }
 
-    /// Retries any previously failed active-time [`GoalUsage`] deltas queued during terminal
+    /// Retries any previously failed active-time [`ProjectUsage`] deltas queued during terminal
     /// transitions or cancellations **first**, keeping all in-flight deltas visible in
     /// `SupervisorState::in_flight_usage_deltas` until committed or re-queued so concurrent
     /// checkpoint budget checks and rehydration never fail open. Advances `durable_accounted_at`
@@ -442,7 +444,7 @@ impl ExecutionSupervisor {
                     }
                     match self
                         .store
-                        .record_goal_usage_delta(&item.org_id, &item.goal_id, item.delta)
+                        .record_project_usage_delta(&item.org_id, &item.project_id, item.delta)
                         .await
                     {
                         Ok(_) => {
@@ -465,10 +467,10 @@ impl ExecutionSupervisor {
                             tracing::warn!(
                                 execution_id = %item.execution_id,
                                 org_id = %item.org_id,
-                                goal_id = %item.goal_id,
+                                project_id = %item.project_id,
                                 active_secs = item.delta.active_secs,
                                 error = %err,
-                                "retrying pending goal usage delta failed; retaining in retry queue"
+                                "retrying pending project usage delta failed; retaining in retry queue"
                             );
                             failed_executions.insert(item.execution_id.clone());
                             cursor += 1;
@@ -515,23 +517,27 @@ impl ExecutionSupervisor {
             .await
     }
 
-    /// Persists `Stop Goal`, cancels all affected active runs under `goal_id` across all runtimes,
+    /// Persists `Stop Project`, cancels all affected active runs under `project_id` across all runtimes,
     /// and transitions runs to `Cancelled` ONLY when confirmed stopped. Unconfirmed stops enter
     /// `UnknownHold` retaining ownership locks.
-    pub async fn stop_goal(
+    pub async fn stop_project(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         reason: impl Into<String>,
     ) -> Result<SupervisorStopOutcome, SupervisorError> {
-        let control = StopControl::new(StopScope::Goal, reason)?;
-        self.store.set_goal_stop(org_id, goal_id, &control).await?;
+        let control = StopControl::new(StopScope::Project, reason)?;
+        self.store
+            .set_project_stop(org_id, project_id, &control)
+            .await?;
 
         let report = {
             let mut state = self.state.lock().await;
-            state.locks.stop_goal(goal_id.clone(), control.reason())?
+            state
+                .locks
+                .stop_project(project_id.clone(), control.reason())?
         };
-        self.execute_stop_report(goal_id.to_string(), control, report)
+        self.execute_stop_report(project_id.to_string(), control, report)
             .await
     }
 
@@ -554,23 +560,23 @@ impl ExecutionSupervisor {
         state.locks.resume_ticket(ticket_id)
     }
 
-    /// Clears a durable `Stop Goal` control so future dispatches under `goal_id` may proceed.
+    /// Clears a durable `Stop Project` control so future dispatches under `project_id` may proceed.
     /// Does not release active or held execution ownership locks.
-    pub async fn resume_goal(
+    pub async fn resume_project(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
     ) -> Result<bool, SupervisorError> {
-        let cleared_store = self.store.clear_goal_stop(org_id, goal_id).await?;
-        let cleared_lock = self.clear_goal_stop_lock(goal_id).await;
+        let cleared_store = self.store.clear_project_stop(org_id, project_id).await?;
+        let cleared_lock = self.clear_project_stop_lock(project_id).await;
         Ok(cleared_store || cleared_lock)
     }
 
-    /// Clears only the in-memory `Stop Goal` lock without touching durable storage.
+    /// Clears only the in-memory `Stop Project` lock without touching durable storage.
     /// Callers must ensure the durable stop has already been cleared before calling this.
-    pub async fn clear_goal_stop_lock(&self, goal_id: &GoalId) -> bool {
+    pub async fn clear_project_stop_lock(&self, project_id: &ProjectId) -> bool {
         let mut state = self.state.lock().await;
-        state.locks.resume_goal(goal_id)
+        state.locks.resume_project(project_id)
     }
 
     /// Re-probes all executions currently in [`ExecutionOutcome::UnknownHold`] or stranded in
@@ -1037,7 +1043,7 @@ impl ExecutionSupervisor {
             {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) if attempt == 0 && err.is_stop_requested_conflict() => {
-                    // An external stop-control writer (e.g., linear sync Stop Ticket / Stop Goal)
+                    // An external stop-control writer (e.g., linear sync Stop Ticket / Stop Project)
                     // monotonically upgraded `stop_requested` in durable storage while in-memory
                     // `ExecutionLocks` still had a lower/absent stop scope. Reload the persisted
                     // row, monotonically upgrade `stop_requested` in memory and on our records,
@@ -1073,7 +1079,7 @@ impl ExecutionSupervisor {
                         ExecutionRecord::from_persisted(
                             persisted.execution_id().clone(),
                             persisted.org_id().clone(),
-                            persisted.goal_id().clone(),
+                            persisted.project_id().clone(),
                             persisted.ticket_id().clone(),
                             persisted.ancestor_ticket_ids().to_vec(),
                             persisted.agent_id().clone(),
@@ -1159,22 +1165,22 @@ impl ExecutionSupervisor {
         }
     }
 
-    pub(super) fn evaluate_active_goal_budget(
+    pub(super) fn evaluate_active_project_budget(
         &self,
-        usage: GoalUsage,
-    ) -> Result<Vec<GoalLimitExceeded>, dispatch_core::GuardrailError> {
+        usage: ProjectUsage,
+    ) -> Result<Vec<ProjectLimitExceeded>, dispatch_core::GuardrailError> {
         if usage.active_secs < 0 || usage.attempts < 0 || usage.review_rounds < 0 {
             return Err(dispatch_core::GuardrailError::NegativeMeasurement);
         }
         let mut reasons = Vec::new();
-        if usage.active_secs >= self.config.goal_guardrails.max_active_secs() {
-            reasons.push(GoalLimitExceeded::MaxActiveSecs);
+        if usage.active_secs >= self.config.project_guardrails.max_active_secs() {
+            reasons.push(ProjectLimitExceeded::MaxActiveSecs);
         }
-        if usage.attempts > self.config.goal_guardrails.max_attempts() {
-            reasons.push(GoalLimitExceeded::MaxAttempts);
+        if usage.attempts > self.config.project_guardrails.max_attempts() {
+            reasons.push(ProjectLimitExceeded::MaxAttempts);
         }
-        if usage.review_rounds >= self.config.goal_guardrails.max_review_rounds() {
-            reasons.push(GoalLimitExceeded::MaxReviewRounds);
+        if usage.review_rounds >= self.config.project_guardrails.max_review_rounds() {
+            reasons.push(ProjectLimitExceeded::MaxReviewRounds);
         }
         Ok(reasons)
     }
@@ -1423,7 +1429,7 @@ impl ExecutionSupervisor {
 
             // Account active time AFTER cancel dispatch using the winning confirmation timestamp;
             // if persistence fails transiently, enqueue the delta for retry so neither emergency
-            // cancellation nor goal budget accounting is lost.
+            // cancellation nor project budget accounting is lost.
             self.account_or_enqueue_active_time(execution_id, effective_now)
                 .await;
 
@@ -2009,12 +2015,12 @@ impl ExecutionSupervisor {
                 }
                 session.pending_delta_count += 1;
                 let org_id = session.org_id.clone();
-                let goal_id = session.goal_id.clone();
+                let project_id = session.project_id.clone();
                 state.pending_usage_deltas.push(PendingUsageDelta {
                     execution_id: execution_id.clone(),
                     org_id,
-                    goal_id,
-                    delta: GoalUsage {
+                    project_id,
+                    delta: ProjectUsage {
                         active_secs: delta_secs,
                         attempts: 0,
                         review_rounds: 0,
@@ -2023,17 +2029,21 @@ impl ExecutionSupervisor {
                 });
                 return;
             }
-            (session.org_id.clone(), session.goal_id.clone(), delta_secs)
+            (
+                session.org_id.clone(),
+                session.project_id.clone(),
+                delta_secs,
+            )
         };
-        let (org_id, goal_id, delta_secs) = snapshot;
-        let delta = GoalUsage {
+        let (org_id, project_id, delta_secs) = snapshot;
+        let delta = ProjectUsage {
             active_secs: delta_secs,
             attempts: 0,
             review_rounds: 0,
         };
         match self
             .store
-            .record_goal_usage_delta(&org_id, &goal_id, delta)
+            .record_project_usage_delta(&org_id, &project_id, delta)
             .await
         {
             Ok(_) => {
@@ -2061,7 +2071,7 @@ impl ExecutionSupervisor {
                 tracing::warn!(
                     execution_id = %execution_id,
                     org_id = %org_id,
-                    goal_id = %goal_id,
+                    project_id = %project_id,
                     active_secs = delta_secs,
                     error = %err,
                     "failed to persist active-time usage delta; queuing for retry"
@@ -2079,7 +2089,7 @@ impl ExecutionSupervisor {
                 state.pending_usage_deltas.push(PendingUsageDelta {
                     execution_id: execution_id.clone(),
                     org_id,
-                    goal_id,
+                    project_id,
                     delta,
                     accounted_through: now,
                 });
@@ -2091,7 +2101,7 @@ impl ExecutionSupervisor {
         &self,
         execution_id: &ExecutionId,
         now: DateTime<Utc>,
-    ) -> Result<GoalUsage, SupervisorError> {
+    ) -> Result<ProjectUsage, SupervisorError> {
         // Opportunistically drain any earlier queued deltas first so `pending_delta_count` drops
         // to zero before recording the current checkpoint interval.
         let has_pending = {
@@ -2113,7 +2123,7 @@ impl ExecutionSupervisor {
                 .map(|s| s.accounting_lock.clone())
         };
         let Some(accounting_lock) = accounting_lock else {
-            return Ok(GoalUsage::default());
+            return Ok(ProjectUsage::default());
         };
         let _acct_guard = accounting_lock.lock().await;
 
@@ -2127,11 +2137,11 @@ impl ExecutionSupervisor {
             let snapshot = {
                 let state = self.state.lock().await;
                 let Some(session) = state.sessions.get(execution_id) else {
-                    return Ok(GoalUsage::default());
+                    return Ok(ProjectUsage::default());
                 };
                 if session.pending_delta_count > 0 {
                     // Fail closed at soft checkpoint when earlier active-time usage deltas for this
-                    // execution could not be flushed durably: do NOT evaluate goal guardrails
+                    // execution could not be flushed durably: do NOT evaluate project guardrails
                     // against undercounted totals, do NOT advance `next_checkpoint_secs`, and do
                     // NOT reset `last_activity_at`.
                     return Err(RuntimeStoreError::Conflict(format!(
@@ -2141,15 +2151,15 @@ impl ExecutionSupervisor {
                     .into());
                 }
                 let delta = (now - session.last_accounted_at).num_seconds().max(0);
-                (session.org_id.clone(), session.goal_id.clone(), delta)
+                (session.org_id.clone(), session.project_id.clone(), delta)
             };
-            let (org_id, goal_id, delta_secs) = snapshot;
+            let (org_id, project_id, delta_secs) = snapshot;
             let mut updated = if delta_secs > 0 {
                 self.store
-                    .record_goal_usage_delta(
+                    .record_project_usage_delta(
                         &org_id,
-                        &goal_id,
-                        GoalUsage {
+                        &project_id,
+                        ProjectUsage {
                             active_secs: delta_secs,
                             attempts: 0,
                             review_rounds: 0,
@@ -2157,18 +2167,18 @@ impl ExecutionSupervisor {
                     )
                     .await?
             } else {
-                self.store.get_goal_usage(&org_id, &goal_id).await?
+                self.store.get_project_usage(&org_id, &project_id).await?
             };
 
             // Include any queued uncommitted deltas belonging to sibling executions under the same
-            // `(org_id, goal_id)` so goal-wide budget evaluation at checkpoint never fails open.
+            // `(org_id, project_id)` so project-wide budget evaluation at checkpoint never fails open.
             // Advance `durable_accounted_at` ONLY when `delta_secs > 0` committed AND no earlier
             // deltas remain pending for this execution so persisted watermarks never skip a gap or
             // lead `last_accounted_at`.
             let should_save = {
                 let mut state = self.state.lock().await;
                 for pending in state.all_uncommitted_deltas() {
-                    if pending.org_id == org_id && pending.goal_id == goal_id {
+                    if pending.org_id == org_id && pending.project_id == project_id {
                         updated.active_secs = updated
                             .active_secs
                             .saturating_add(pending.delta.active_secs);

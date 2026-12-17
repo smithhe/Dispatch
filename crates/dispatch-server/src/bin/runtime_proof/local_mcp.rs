@@ -11,11 +11,11 @@ use anyhow::{Context, bail};
 use chrono::Utc;
 use dispatch_core::{
     ActionType, Agent, AgentId, ExecutionId, ExecutionOutcome, ExecutionRecord, GitCommitSha,
-    GoalId, GoalScope, GoalUsage, OrgId, Organization, PolicyScope, ProjectId, ProjectPolicy,
-    RepoIdentifier, RuntimeKind, ServerConfig, StopControl, StopScope, SubtaskScope,
+    OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectId, ProjectScope,
+    ProjectUsage, RepoIdentifier, RuntimeKind, ServerConfig, StopControl, StopScope, SubtaskScope,
     TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
-use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
+use dispatch_server::db::{ProjectRecord, ProjectStatus, TicketRecord};
 use dispatch_server::storage::ArtifactStore;
 use dispatch_server::worker::InMemoryWorkerBackend;
 use dispatch_server::{AppState, build_router};
@@ -278,8 +278,8 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
 
         let org_id = OrgId::new("org_proof")?;
         let team_id = TeamId::new("team_eng")?;
-        let project_id = ProjectId::new("proj_proof")?;
-        let goal_id = GoalId::new("goal_proof")?;
+        let product_id = ProductId::new("prod_proof")?;
+        let project_id = ProjectId::new("project_proof")?;
         let ticket_id = TicketId::new("ticket_proof")?;
         let worker_id = AgentId::new("agent_worker")?;
         let execution_id = ExecutionId::new("exec_proof")?;
@@ -321,33 +321,33 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
 
         let repo = RepoIdentifier::parse("example-org/sample-repo")?;
         let scope = PolicyScope::new([repo], [TargetEnvironment::development()], perms)?;
-        let policy = ProjectPolicy::new(org_id.clone(), project_id.clone(), scope.clone());
-        let goal_scope = GoalScope::derive(goal_id.clone(), &policy, scope.clone())?;
-        let sub_scope = SubtaskScope::derive(ticket_id.clone(), &goal_scope, scope)?;
+        let policy = ProductPolicy::new(org_id.clone(), product_id.clone(), scope.clone());
+        let project_scope = ProjectScope::derive(project_id.clone(), &policy, scope.clone())?;
+        let sub_scope = SubtaskScope::derive(ticket_id.clone(), &project_scope, scope)?;
         let now = Utc::now();
 
-        backend.seed_project_policy(policy).await;
+        backend.seed_product_policy(policy).await;
         backend
-            .seed_goal(GoalRecord {
-                id: goal_id.clone(),
+            .seed_project(ProjectRecord {
+                id: project_id.clone(),
                 org_id: org_id.clone(),
-                project_id: project_id.clone(),
+                product_id: product_id.clone(),
                 title: "Local MCP Proof".to_string(),
                 description: "Verify stdio MCP bridge end-to-end".to_string(),
-                status: GoalStatus::Active,
-                usage: GoalUsage::default(),
+                status: ProjectStatus::Active,
+                usage: ProjectUsage::default(),
                 created_at: now,
                 updated_at: now,
             })
             .await;
-        backend.seed_goal_scope(goal_scope).await;
+        backend.seed_project_scope(project_scope).await;
         backend.seed_subtask_scope(sub_scope).await;
         backend
             .seed_ticket(TicketRecord {
                 id: ticket_id.clone(),
                 org_id: org_id.clone(),
-                project_id,
-                goal_id: goal_id.clone(),
+                product_id,
+                project_id: project_id.clone(),
                 parent_ticket_id: None,
                 assigned_agent_id: Some(worker_id.clone()),
                 linear_issue_id: None,
@@ -363,7 +363,7 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
                 ExecutionRecord::from_persisted(
                     execution_id,
                     org_id.clone(),
-                    goal_id,
+                    project_id,
                     ticket_id.clone(),
                     Vec::new(),
                     worker_id.clone(),
@@ -548,12 +548,12 @@ pub(super) async fn run_local_mcp(cli: &CliArgs) -> (ProofReport, Vec<Zeroizing<
             .call_tool("dispatch_report_progress", args.clone())
             .await?;
         let p2 = driver.call_tool("dispatch_report_progress", args).await?;
-        if p1["goal_usage"]["active_secs"] != json!(30)
-            || p2["goal_usage"]["active_secs"] != json!(30)
+        if p1["project_usage"]["active_secs"] != json!(30)
+            || p2["project_usage"]["active_secs"] != json!(30)
         {
             bail!("idempotency replay double-counted active_secs");
         }
-        Ok::<_, anyhow::Error>(json!({ "active_secs": p2["goal_usage"]["active_secs"] }))
+        Ok::<_, anyhow::Error>(json!({ "active_secs": p2["project_usage"]["active_secs"] }))
     }
     .await;
     record_or_abort!("mcp_progress_idempotency", t, res);

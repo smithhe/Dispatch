@@ -7,8 +7,8 @@ use thiserror::Error;
 use utoipa::ToSchema;
 
 use crate::domain::ActionType;
-use crate::guardrails::{ExecutionGuardrails, GoalGuardrails};
-use crate::ids::{GoalId, OrgId, ProjectId, TicketId};
+use crate::guardrails::{ExecutionGuardrails, ProjectGuardrails};
+use crate::ids::{OrgId, ProductId, ProjectId, TicketId};
 
 /// Errors returned by repository, environment, and policy scope boundary validation.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -39,13 +39,16 @@ pub enum PolicyError {
     },
     #[error("scope belongs to organization {actual}, expected {expected}")]
     OrgMismatch { expected: OrgId, actual: OrgId },
-    #[error("scope belongs to project {actual}, expected {expected}")]
+    #[error("scope belongs to product {actual}, expected {expected}")]
+    ProductMismatch {
+        expected: ProductId,
+        actual: ProductId,
+    },
+    #[error("subtask scope belongs to project {actual}, expected {expected}")]
     ProjectMismatch {
         expected: ProjectId,
         actual: ProjectId,
     },
-    #[error("subtask scope belongs to goal {actual}, expected {expected}")]
-    GoalMismatch { expected: GoalId, actual: GoalId },
     #[error("subtask {0} cannot declare itself as its own parent")]
     SelfParentSubtask(TicketId),
     #[error("subtask {ticket_id} expects parent ticket {expected:?}, got {actual:?}")]
@@ -474,87 +477,87 @@ impl PolicyScope {
     }
 }
 
-/// Top-level policy ceiling configured for a project within an organization.
+/// Top-level policy ceiling configured for a product within an organization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProjectPolicy {
+pub struct ProductPolicy {
     pub org_id: OrgId,
-    pub project_id: ProjectId,
+    pub product_id: ProductId,
     pub scope: PolicyScope,
     #[serde(default)]
     pub execution_guardrails: ExecutionGuardrails,
     #[serde(default)]
-    pub goal_guardrails: GoalGuardrails,
+    pub project_guardrails: ProjectGuardrails,
 }
 
-impl ProjectPolicy {
-    pub fn new(org_id: OrgId, project_id: ProjectId, scope: PolicyScope) -> Self {
+impl ProductPolicy {
+    pub fn new(org_id: OrgId, product_id: ProductId, scope: PolicyScope) -> Self {
         Self {
             org_id,
-            project_id,
+            product_id,
             scope,
             execution_guardrails: ExecutionGuardrails::default(),
-            goal_guardrails: GoalGuardrails::default(),
+            project_guardrails: ProjectGuardrails::default(),
         }
     }
 }
 
-/// Policy scope derived for a goal under a [`ProjectPolicy`].
+/// Policy scope derived for a project under a [`ProductPolicy`].
 ///
-/// Invariant: a goal's scope must always belong to the same organization and project and be a
-/// subset of (or equal to) its parent project's scope.
+/// Invariant: a project's scope must always belong to the same organization and product and be a
+/// subset of (or equal to) its parent product's scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct GoalScope {
+pub struct ProjectScope {
     org_id: OrgId,
-    goal_id: GoalId,
     project_id: ProjectId,
+    product_id: ProductId,
     scope: PolicyScope,
 }
 
-impl GoalScope {
-    /// Derives a validated goal scope that narrows (or matches) `project.scope`.
+impl ProjectScope {
+    /// Derives a validated project scope that narrows (or matches) `product.scope`.
     pub fn derive(
-        goal_id: GoalId,
-        project: &ProjectPolicy,
+        project_id: ProjectId,
+        product: &ProductPolicy,
         requested: PolicyScope,
     ) -> Result<Self, PolicyError> {
-        requested.validate_narrowing(&project.scope)?;
+        requested.validate_narrowing(&product.scope)?;
         Ok(Self {
-            org_id: project.org_id.clone(),
-            goal_id,
-            project_id: project.project_id.clone(),
+            org_id: product.org_id.clone(),
+            project_id,
+            product_id: product.product_id.clone(),
             scope: requested,
         })
     }
 
-    /// Re-validates this goal scope against a project policy (e.g. after deserialization or policy edits).
-    pub fn validate_against_project(&self, project: &ProjectPolicy) -> Result<(), PolicyError> {
-        if self.org_id != project.org_id {
+    /// Re-validates this project scope against a product policy (e.g. after deserialization or policy edits).
+    pub fn validate_against_product(&self, product: &ProductPolicy) -> Result<(), PolicyError> {
+        if self.org_id != product.org_id {
             return Err(PolicyError::OrgMismatch {
-                expected: project.org_id.clone(),
+                expected: product.org_id.clone(),
                 actual: self.org_id.clone(),
             });
         }
-        if self.project_id != project.project_id {
-            return Err(PolicyError::ProjectMismatch {
-                expected: project.project_id.clone(),
-                actual: self.project_id.clone(),
+        if self.product_id != product.product_id {
+            return Err(PolicyError::ProductMismatch {
+                expected: product.product_id.clone(),
+                actual: self.product_id.clone(),
             });
         }
-        self.scope.validate_narrowing(&project.scope)
+        self.scope.validate_narrowing(&product.scope)
     }
 
     pub fn org_id(&self) -> &OrgId {
         &self.org_id
     }
 
-    pub fn goal_id(&self) -> &GoalId {
-        &self.goal_id
-    }
-
     pub fn project_id(&self) -> &ProjectId {
         &self.project_id
+    }
+
+    pub fn product_id(&self) -> &ProductId {
+        &self.product_id
     }
 
     pub fn scope(&self) -> &PolicyScope {
@@ -567,15 +570,15 @@ impl GoalScope {
 struct RawSubtaskScope {
     org_id: OrgId,
     ticket_id: TicketId,
-    goal_id: GoalId,
     project_id: ProjectId,
+    product_id: ProductId,
     ancestor_ticket_ids: Vec<TicketId>,
     scope: PolicyScope,
 }
 
-/// Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].
+/// Policy scope derived for a ticket/subtask under a [`ProjectScope`] or parent [`SubtaskScope`].
 ///
-/// Invariant: decomposing work into subtasks preserves organization/project/goal binding and may
+/// Invariant: decomposing work into subtasks preserves organization/product/project binding and may
 /// narrow or preserve scope, never widen it. Nested subtasks retain their full
 /// `ancestor_ticket_ids` chain (ordered from immediate parent up to the top-level subtask). When
 /// restoring persisted subtasks, callers should use [`Self::validate_restored`] /
@@ -586,8 +589,8 @@ struct RawSubtaskScope {
 pub struct SubtaskScope {
     org_id: OrgId,
     ticket_id: TicketId,
-    goal_id: GoalId,
     project_id: ProjectId,
+    product_id: ProductId,
     ancestor_ticket_ids: Vec<TicketId>,
     scope: PolicyScope,
 }
@@ -606,8 +609,8 @@ impl TryFrom<RawSubtaskScope> for SubtaskScope {
         Ok(Self {
             org_id: raw.org_id,
             ticket_id: raw.ticket_id,
-            goal_id: raw.goal_id,
             project_id: raw.project_id,
+            product_id: raw.product_id,
             ancestor_ticket_ids: raw.ancestor_ticket_ids,
             scope: raw.scope,
         })
@@ -615,18 +618,18 @@ impl TryFrom<RawSubtaskScope> for SubtaskScope {
 }
 
 impl SubtaskScope {
-    /// Derives a validated top-level subtask scope that narrows (or matches) `goal.scope()`.
+    /// Derives a validated top-level subtask scope that narrows (or matches) `project.scope()`.
     pub fn derive(
         ticket_id: TicketId,
-        goal: &GoalScope,
+        project: &ProjectScope,
         requested: PolicyScope,
     ) -> Result<Self, PolicyError> {
-        requested.validate_narrowing(&goal.scope)?;
+        requested.validate_narrowing(&project.scope)?;
         Ok(Self {
-            org_id: goal.org_id.clone(),
+            org_id: project.org_id.clone(),
             ticket_id,
-            goal_id: goal.goal_id.clone(),
-            project_id: goal.project_id.clone(),
+            project_id: project.project_id.clone(),
+            product_id: project.product_id.clone(),
             ancestor_ticket_ids: Vec::new(),
             scope: requested,
         })
@@ -650,26 +653,26 @@ impl SubtaskScope {
         Ok(Self {
             org_id: self.org_id.clone(),
             ticket_id: child_ticket_id,
-            goal_id: self.goal_id.clone(),
             project_id: self.project_id.clone(),
+            product_id: self.product_id.clone(),
             ancestor_ticket_ids,
             scope: requested,
         })
     }
 
-    /// Re-validates a top-level (non-nested) subtask scope against its parent goal scope.
+    /// Re-validates a top-level (non-nested) subtask scope against its parent project scope.
     ///
     /// Nested subtasks with `parent_ticket_id().is_some()` are rejected here so callers cannot
     /// skip immediate-parent narrowing validation; use [`Self::validate_against_parent`],
-    /// [`Self::validate_against_parent_and_goal`], or [`Self::validate_chain`].
-    pub fn validate_against_goal(&self, goal: &GoalScope) -> Result<(), PolicyError> {
+    /// [`Self::validate_against_parent_and_project`], or [`Self::validate_chain`].
+    pub fn validate_against_project(&self, project: &ProjectScope) -> Result<(), PolicyError> {
         if let Some(parent_ticket_id) = self.parent_ticket_id() {
             return Err(PolicyError::RequiresParentSubtaskValidation {
                 ticket_id: self.ticket_id.clone(),
                 parent_ticket_id: parent_ticket_id.clone(),
             });
         }
-        self.validate_goal_binding(goal)
+        self.validate_project_binding(project)
     }
 
     /// Re-validates a nested subtask scope against its immediate parent [`SubtaskScope`].
@@ -680,16 +683,16 @@ impl SubtaskScope {
                 actual: self.org_id.clone(),
             });
         }
+        if self.product_id != parent.product_id {
+            return Err(PolicyError::ProductMismatch {
+                expected: parent.product_id.clone(),
+                actual: self.product_id.clone(),
+            });
+        }
         if self.project_id != parent.project_id {
             return Err(PolicyError::ProjectMismatch {
                 expected: parent.project_id.clone(),
                 actual: self.project_id.clone(),
-            });
-        }
-        if self.goal_id != parent.goal_id {
-            return Err(PolicyError::GoalMismatch {
-                expected: parent.goal_id.clone(),
-                actual: self.goal_id.clone(),
             });
         }
         let mut expected_ancestors = Vec::with_capacity(parent.ancestor_ticket_ids.len() + 1);
@@ -705,72 +708,72 @@ impl SubtaskScope {
         self.scope.validate_narrowing(&parent.scope)
     }
 
-    /// Re-validates a direct child subtask against both its top-level parent subtask and root goal.
+    /// Re-validates a direct child subtask against both its top-level parent subtask and root project.
     ///
     /// For multi-level nesting (depth >= 2), use [`Self::validate_chain`] so every ancestor edge
-    /// up to `goal` is verified.
-    pub fn validate_against_parent_and_goal(
+    /// up to `project` is verified.
+    pub fn validate_against_parent_and_project(
         &self,
         parent: &SubtaskScope,
-        goal: &GoalScope,
+        project: &ProjectScope,
     ) -> Result<(), PolicyError> {
         self.validate_against_parent(parent)?;
-        parent.validate_against_goal(goal)?;
-        self.validate_goal_binding(goal)
+        parent.validate_against_project(project)?;
+        self.validate_project_binding(project)
     }
 
     /// Re-validates a restored subtask against its authoritative persisted ancestor chain
     /// (ordered from immediate parent up to the top-level subtask; pass `&[]` only when the
-    /// authoritative ticket hierarchy confirms this ticket is top-level) and root [`GoalScope`].
+    /// authoritative ticket hierarchy confirms this ticket is top-level) and root [`ProjectScope`].
     ///
     /// Fails closed if a persisted payload tampered with `ancestor_ticket_ids` (including trying
     /// to clear `ancestor_ticket_ids` to `[]` for a nested ticket).
     pub fn validate_restored(
         &self,
         authoritative_ancestors: &[&SubtaskScope],
-        goal: &GoalScope,
+        project: &ProjectScope,
     ) -> Result<(), PolicyError> {
-        self.validate_chain(authoritative_ancestors, goal)
+        self.validate_chain(authoritative_ancestors, project)
     }
 
     /// Re-validates a nested subtask across its full ancestor chain (ordered from immediate parent
-    /// up to the top-level subtask) and root [`GoalScope`], verifying narrowing on every edge.
+    /// up to the top-level subtask) and root [`ProjectScope`], verifying narrowing on every edge.
     pub fn validate_chain(
         &self,
         ancestors: &[&SubtaskScope],
-        goal: &GoalScope,
+        project: &ProjectScope,
     ) -> Result<(), PolicyError> {
         if ancestors.is_empty() {
-            return self.validate_against_goal(goal);
+            return self.validate_against_project(project);
         }
         let mut current = self;
         for &parent in ancestors {
             current.validate_against_parent(parent)?;
             current = parent;
         }
-        current.validate_against_goal(goal)
+        current.validate_against_project(project)
     }
 
-    fn validate_goal_binding(&self, goal: &GoalScope) -> Result<(), PolicyError> {
-        if self.org_id != goal.org_id {
+    fn validate_project_binding(&self, project: &ProjectScope) -> Result<(), PolicyError> {
+        if self.org_id != project.org_id {
             return Err(PolicyError::OrgMismatch {
-                expected: goal.org_id.clone(),
+                expected: project.org_id.clone(),
                 actual: self.org_id.clone(),
             });
         }
-        if self.project_id != goal.project_id {
+        if self.product_id != project.product_id {
+            return Err(PolicyError::ProductMismatch {
+                expected: project.product_id.clone(),
+                actual: self.product_id.clone(),
+            });
+        }
+        if self.project_id != project.project_id {
             return Err(PolicyError::ProjectMismatch {
-                expected: goal.project_id.clone(),
+                expected: project.project_id.clone(),
                 actual: self.project_id.clone(),
             });
         }
-        if self.goal_id != goal.goal_id {
-            return Err(PolicyError::GoalMismatch {
-                expected: goal.goal_id.clone(),
-                actual: self.goal_id.clone(),
-            });
-        }
-        self.scope.validate_narrowing(&goal.scope)
+        self.scope.validate_narrowing(&project.scope)
     }
 
     pub fn org_id(&self) -> &OrgId {
@@ -790,12 +793,12 @@ impl SubtaskScope {
         &self.ancestor_ticket_ids
     }
 
-    pub fn goal_id(&self) -> &GoalId {
-        &self.goal_id
-    }
-
     pub fn project_id(&self) -> &ProjectId {
         &self.project_id
+    }
+
+    pub fn product_id(&self) -> &ProductId {
+        &self.product_id
     }
 
     pub fn scope(&self) -> &PolicyScope {
@@ -807,7 +810,7 @@ impl SubtaskScope {
 mod tests {
     use super::*;
 
-    fn sample_project_policy() -> ProjectPolicy {
+    fn sample_product_policy() -> ProductPolicy {
         let scope = PolicyScope::new(
             [
                 RepoIdentifier::parse("Acme/Dispatch").unwrap(),
@@ -827,9 +830,9 @@ mod tests {
             ],
         )
         .unwrap();
-        ProjectPolicy::new(
+        ProductPolicy::new(
             OrgId::new("org_acme").unwrap(),
-            ProjectId::new("proj_dispatch").unwrap(),
+            ProductId::new("prod_dispatch").unwrap(),
             scope,
         )
     }
@@ -869,13 +872,13 @@ mod tests {
     }
 
     #[test]
-    fn goal_and_subtask_decomposition_allows_narrowing_and_rejects_widening() {
-        let project = sample_project_policy();
+    fn project_and_subtask_decomposition_allows_narrowing_and_rejects_widening() {
+        let product = sample_product_policy();
 
-        // Goal narrows project scope to one repo, staging only, and PR actions.
-        let goal_scope = GoalScope::derive(
-            GoalId::new("goal_1").unwrap(),
-            &project,
+        // Project narrows product scope to one repo, staging only, and PR actions.
+        let project_scope = ProjectScope::derive(
+            ProjectId::new("proj_1").unwrap(),
+            &product,
             PolicyScope::new(
                 [RepoIdentifier::parse("acme/dispatch").unwrap()],
                 [TargetEnvironment::staging()],
@@ -888,12 +891,12 @@ mod tests {
             )
             .unwrap(),
         )
-        .expect("narrowed goal scope valid");
+        .expect("narrowed project scope valid");
 
         // Subtask narrows further to read + tests only.
         let subtask_scope = SubtaskScope::derive(
             TicketId::new("ticket_1").unwrap(),
-            &goal_scope,
+            &project_scope,
             PolicyScope::new(
                 [RepoIdentifier::parse("acme/dispatch").unwrap()],
                 [],
@@ -903,7 +906,7 @@ mod tests {
         )
         .expect("narrowed subtask scope valid");
 
-        // Nested child subtask cannot widen back to PushCode (even though goal allowed PushCode!).
+        // Nested child subtask cannot widen back to PushCode (even though project allowed PushCode!).
         let err = subtask_scope
             .narrow_child(
                 TicketId::new("ticket_1a").unwrap(),
@@ -924,7 +927,7 @@ mod tests {
             }
         );
 
-        // Restored nested subtask must be validated against its immediate parent, not just goal.
+        // Restored nested subtask must be validated against its immediate parent, not just project.
         let nested_child = subtask_scope
             .narrow_child(
                 TicketId::new("ticket_1b").unwrap(),
@@ -941,23 +944,23 @@ mod tests {
             Some(&TicketId::new("ticket_1").unwrap())
         );
         assert_eq!(
-            nested_child.validate_against_goal(&goal_scope),
+            nested_child.validate_against_project(&project_scope),
             Err(PolicyError::RequiresParentSubtaskValidation {
                 ticket_id: TicketId::new("ticket_1b").unwrap(),
                 parent_ticket_id: TicketId::new("ticket_1").unwrap(),
             })
         );
         nested_child
-            .validate_against_parent_and_goal(&subtask_scope, &goal_scope)
+            .validate_against_parent_and_project(&subtask_scope, &project_scope)
             .expect("parent-aware restore validation passes");
 
-        // Tampered restored child that widens back to PushCode (allowed by goal, denied by parent)
+        // Tampered restored child that widens back to PushCode (allowed by project, denied by parent)
         // is caught by validate_against_parent().
         let tampered_json = r#"{
             "org_id": "org_acme",
             "ticket_id": "ticket_1b",
-            "goal_id": "goal_1",
-            "project_id": "proj_dispatch",
+            "project_id": "proj_1",
+            "product_id": "prod_dispatch",
             "ancestor_ticket_ids": ["ticket_1"],
             "scope": {
                 "repositories": ["acme/dispatch"],
@@ -979,8 +982,8 @@ mod tests {
         let missing_ancestors_json = r#"{
             "org_id": "org_acme",
             "ticket_id": "ticket_1b",
-            "goal_id": "goal_1",
-            "project_id": "proj_dispatch",
+            "project_id": "proj_1",
+            "product_id": "prod_dispatch",
             "scope": {
                 "repositories": ["acme/dispatch"],
                 "environments": [],
@@ -991,8 +994,8 @@ mod tests {
 
         let missing_org_subtask_json = r#"{
             "ticket_id": "ticket_1b",
-            "goal_id": "goal_1",
-            "project_id": "proj_dispatch",
+            "project_id": "proj_1",
+            "product_id": "prod_dispatch",
             "ancestor_ticket_ids": [],
             "scope": {
                 "repositories": ["acme/dispatch"],
@@ -1002,34 +1005,34 @@ mod tests {
         }"#;
         assert!(serde_json::from_str::<SubtaskScope>(missing_org_subtask_json).is_err());
 
-        let missing_org_goal_json = r#"{
-            "goal_id": "goal_1",
-            "project_id": "proj_dispatch",
-            "scope": {
-                "repositories": ["acme/dispatch"],
-                "environments": [],
-                "actions": ["read_repo"]
-            }
-        }"#;
-        assert!(serde_json::from_str::<GoalScope>(missing_org_goal_json).is_err());
-
         let missing_org_project_json = r#"{
-            "project_id": "proj_dispatch",
+            "project_id": "proj_1",
+            "product_id": "prod_dispatch",
             "scope": {
                 "repositories": ["acme/dispatch"],
                 "environments": [],
                 "actions": ["read_repo"]
             }
         }"#;
-        assert!(serde_json::from_str::<ProjectPolicy>(missing_org_project_json).is_err());
+        assert!(serde_json::from_str::<ProjectScope>(missing_org_project_json).is_err());
+
+        let missing_org_product_json = r#"{
+            "product_id": "prod_dispatch",
+            "scope": {
+                "repositories": ["acme/dispatch"],
+                "environments": [],
+                "actions": ["read_repo"]
+            }
+        }"#;
+        assert!(serde_json::from_str::<ProductPolicy>(missing_org_product_json).is_err());
 
         // Tampered payload with emptied `ancestor_ticket_ids: []` is caught by `validate_restored`
         // when the caller supplies the authoritative persisted parent chain.
         let emptied_ancestors_json = r#"{
             "org_id": "org_acme",
             "ticket_id": "ticket_1b",
-            "goal_id": "goal_1",
-            "project_id": "proj_dispatch",
+            "project_id": "proj_1",
+            "product_id": "prod_dispatch",
             "ancestor_ticket_ids": [],
             "scope": {
                 "repositories": ["acme/dispatch"],
@@ -1039,7 +1042,7 @@ mod tests {
         }"#;
         let tampered_top: SubtaskScope = serde_json::from_str(emptied_ancestors_json).unwrap();
         assert_eq!(
-            tampered_top.validate_restored(&[&subtask_scope], &goal_scope),
+            tampered_top.validate_restored(&[&subtask_scope], &project_scope),
             Err(PolicyError::ParentSubtaskMismatch {
                 ticket_id: TicketId::new("ticket_1b").unwrap(),
                 expected: Some(TicketId::new("ticket_1").unwrap()),
@@ -1047,7 +1050,7 @@ mod tests {
             })
         );
 
-        // Multi-level ancestor chain validation verifies every edge up to the root goal.
+        // Multi-level ancestor chain validation verifies every edge up to the root project.
         let grandchild = nested_child
             .narrow_child(
                 TicketId::new("ticket_1c").unwrap(),
@@ -1060,7 +1063,7 @@ mod tests {
             )
             .expect("valid grandchild");
         assert!(matches!(
-            grandchild.validate_against_parent_and_goal(&nested_child, &goal_scope),
+            grandchild.validate_against_parent_and_project(&nested_child, &project_scope),
             Err(PolicyError::RequiresParentSubtaskValidation { .. })
         ));
         assert_eq!(
@@ -1071,7 +1074,7 @@ mod tests {
             ]
         );
         grandchild
-            .validate_chain(&[&nested_child, &subtask_scope], &goal_scope)
+            .validate_chain(&[&nested_child, &subtask_scope], &project_scope)
             .expect("full ancestor chain validates");
 
         // Self-parenting subtask is rejected on both narrow_child and deserialization.
@@ -1085,11 +1088,11 @@ mod tests {
             ))
         );
 
-        // Goal cannot widen into production, another repo, or ModifyInfrastructure.
+        // Project cannot widen into production, another repo, or ModifyInfrastructure.
         let bad_repo = RepoIdentifier::parse("acme/secrets").unwrap();
-        let err = GoalScope::derive(
-            GoalId::new("goal_2").unwrap(),
-            &project,
+        let err = ProjectScope::derive(
+            ProjectId::new("proj_2").unwrap(),
+            &product,
             PolicyScope::new(
                 [bad_repo.clone()],
                 [TargetEnvironment::production()],
@@ -1110,13 +1113,13 @@ mod tests {
 
     #[test]
     fn scope_authorizes_and_intersects_cleanly() {
-        let project = sample_project_policy();
+        let product = sample_product_policy();
         let allowed_check = ScopeCheck {
             action: ActionType::DeployStaging,
             repository: Some(RepoIdentifier::parse("acme/dispatch").unwrap()),
             environment: Some(TargetEnvironment::staging()),
         };
-        project.scope.authorizes(&allowed_check).expect("allowed");
+        product.scope.authorizes(&allowed_check).expect("allowed");
 
         let denied_env = ScopeCheck {
             action: ActionType::DeployStaging,
@@ -1124,7 +1127,7 @@ mod tests {
             environment: Some(TargetEnvironment::production()),
         };
         assert_eq!(
-            project.scope.authorizes(&denied_env),
+            product.scope.authorizes(&denied_env),
             Err(PolicyError::ActionEnvironmentMismatch {
                 action: ActionType::DeployStaging,
                 environment: TargetEnvironment::production(),
@@ -1138,11 +1141,11 @@ mod tests {
             environment: None,
         };
         assert_eq!(
-            project.scope.authorizes(&missing_repo),
+            product.scope.authorizes(&missing_repo),
             Err(PolicyError::MissingRepositoryTarget(ActionType::PushCode))
         );
         assert_eq!(
-            project.scope.authorizes(&ScopeCheck {
+            product.scope.authorizes(&ScopeCheck {
                 action: ActionType::RunTests,
                 repository: None,
                 environment: None,
@@ -1155,7 +1158,7 @@ mod tests {
             environment: None,
         };
         assert_eq!(
-            project.scope.authorizes(&missing_env),
+            product.scope.authorizes(&missing_env),
             Err(PolicyError::MissingEnvironmentTarget(
                 ActionType::DeployStaging
             ))
@@ -1319,25 +1322,25 @@ mod tests {
             [ActionType::ReadRepo, ActionType::ModifyInfrastructure],
         )
         .unwrap();
-        let intersection = project.scope.intersect(&other);
-        assert!(intersection.is_subset_of(&project.scope));
+        let intersection = product.scope.intersect(&other);
+        assert!(intersection.is_subset_of(&product.scope));
         assert!(intersection.is_subset_of(&other));
         assert_eq!(
             intersection.actions(),
             &BTreeSet::from([ActionType::ReadRepo])
         );
 
-        // PolicyScope, ProjectPolicy, and GoalScope reject unknown fields on deserialization.
+        // PolicyScope, ProductPolicy, and ProjectScope reject unknown fields on deserialization.
         assert!(serde_json::from_str::<PolicyScope>(r#"{"actions":[],"extra":true}"#).is_err());
         assert!(
-            serde_json::from_str::<ProjectPolicy>(
-                r#"{"org_id":"o1","project_id":"p1","scope":{},"extra":1}"#
+            serde_json::from_str::<ProductPolicy>(
+                r#"{"org_id":"o1","product_id":"p1","scope":{},"extra":1}"#
             )
             .is_err()
         );
         assert!(
-            serde_json::from_str::<GoalScope>(
-                r#"{"org_id":"o1","goal_id":"g1","project_id":"p1","scope":{},"extra":1}"#
+            serde_json::from_str::<ProjectScope>(
+                r#"{"org_id":"o1","project_id":"g1","product_id":"p1","scope":{},"extra":1}"#
             )
             .is_err()
         );
@@ -1345,57 +1348,57 @@ mod tests {
 
     #[test]
     fn org_id_binding_propagates_and_rejects_cross_org_narrowing_or_tampering() {
-        let project = sample_project_policy();
+        let product = sample_product_policy();
         let org_acme = OrgId::new("org_acme").unwrap();
         let org_other = OrgId::new("org_other").unwrap();
 
-        let goal = GoalScope::derive(
-            GoalId::new("goal_org").unwrap(),
-            &project,
-            project.scope.clone(),
+        let project = ProjectScope::derive(
+            ProjectId::new("project_org").unwrap(),
+            &product,
+            product.scope.clone(),
         )
         .unwrap();
-        assert_eq!(goal.org_id(), &org_acme);
-        goal.validate_against_project(&project).unwrap();
+        assert_eq!(project.org_id(), &org_acme);
+        project.validate_against_product(&product).unwrap();
 
         let parent = SubtaskScope::derive(
             TicketId::new("t_parent").unwrap(),
-            &goal,
-            project.scope.clone(),
+            &project,
+            product.scope.clone(),
         )
         .unwrap();
         assert_eq!(parent.org_id(), &org_acme);
-        parent.validate_against_goal(&goal).unwrap();
+        parent.validate_against_project(&project).unwrap();
 
         let child = parent
-            .narrow_child(TicketId::new("t_child").unwrap(), project.scope.clone())
+            .narrow_child(TicketId::new("t_child").unwrap(), product.scope.clone())
             .unwrap();
         assert_eq!(child.org_id(), &org_acme);
-        child.validate_chain(&[&parent], &goal).unwrap();
+        child.validate_chain(&[&parent], &project).unwrap();
 
-        // Cross-org ProjectPolicy rejects GoalScope belonging to a different org.
-        let other_project = ProjectPolicy::new(
+        // Cross-org ProductPolicy rejects ProjectScope belonging to a different org.
+        let other_product = ProductPolicy::new(
             org_other.clone(),
-            project.project_id.clone(),
-            project.scope.clone(),
+            product.product_id.clone(),
+            product.scope.clone(),
         );
         assert_eq!(
-            goal.validate_against_project(&other_project),
+            project.validate_against_product(&other_product),
             Err(PolicyError::OrgMismatch {
                 expected: org_other.clone(),
                 actual: org_acme.clone(),
             })
         );
 
-        // Cross-org GoalScope rejects SubtaskScope belonging to a different org.
-        let other_goal = GoalScope::derive(
-            GoalId::new("goal_org").unwrap(),
-            &other_project,
-            other_project.scope.clone(),
+        // Cross-org ProjectScope rejects SubtaskScope belonging to a different org.
+        let other_project = ProjectScope::derive(
+            ProjectId::new("project_org").unwrap(),
+            &other_product,
+            other_product.scope.clone(),
         )
         .unwrap();
         assert_eq!(
-            parent.validate_against_goal(&other_goal),
+            parent.validate_against_project(&other_project),
             Err(PolicyError::OrgMismatch {
                 expected: org_other.clone(),
                 actual: org_acme.clone(),
@@ -1406,8 +1409,8 @@ mod tests {
         let tampered_child_json = r#"{
             "org_id": "org_other",
             "ticket_id": "t_child",
-            "goal_id": "goal_org",
-            "project_id": "proj_dispatch",
+            "project_id": "project_org",
+            "product_id": "prod_dispatch",
             "ancestor_ticket_ids": ["t_parent"],
             "scope": {
                 "repositories": ["acme/dispatch"],

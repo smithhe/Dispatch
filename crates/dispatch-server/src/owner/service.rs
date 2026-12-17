@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use dispatch_core::{
-    Agent, AgentId, AgentStatus, ExecutionOutcome, GoalGuardrails, GoalId, OrgId, ProjectId,
+    Agent, AgentId, AgentStatus, ExecutionOutcome, OrgId, ProductId, ProjectGuardrails, ProjectId,
     ReviewGate, ReviewGateBlockReason, ReviewGateDecision, RuntimeKind, ServerConfig, StopControl,
     StopScope, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
@@ -14,8 +14,8 @@ use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 
 use crate::db::{
-    ExecutionRunRecord, GoalStatus, PendingQuestionStatus, PersistedStopControls, SavedViewRecord,
-    TicketRecord,
+    ExecutionRunRecord, PendingQuestionStatus, PersistedStopControls, ProjectStatus,
+    SavedViewRecord, TicketRecord,
 };
 use crate::runtime::ExecutionSupervisor;
 
@@ -24,10 +24,10 @@ use super::backend::{OwnerBackend, TicketMutation, TicketWorkflowMutation, Valid
 use super::types::{
     ActiveExecutionSummary, AgentPresenceState, AgentPulseSummary, AttentionItem,
     AttentionItemKind, AttentionSeverity, BlockerInput, CreateSavedViewRequest,
-    CreateTicketRequest, DashboardAttentionSummary, DashboardGoalSummary, DashboardResponse,
-    DeleteSavedViewResponse, OwnerAgentSummary, OwnerProjectSummary, OwnerTicketDetailResponse,
+    CreateTicketRequest, DashboardAttentionSummary, DashboardProjectSummary, DashboardResponse,
+    DeleteSavedViewResponse, OwnerAgentSummary, OwnerProductSummary, OwnerTicketDetailResponse,
     OwnerTicketSummary, ResumeTicketResponse, ReviewGateStatusKind, RuntimePulseSummary,
-    SavedViewItem, SavedViewListResponse, SearchAgentHit, SearchGoalHit, SearchProjectHit,
+    SavedViewItem, SavedViewListResponse, SearchAgentHit, SearchProductHit, SearchProjectHit,
     SearchTicketHit, StageCount, StopTicketRequest, StopTicketResponse, TicketExecutionItem,
     TicketListQuery, TicketListResponse, TicketPendingQuestionItem, TicketReviewGateItem,
     TicketStopControlItem, TransitionTicketStageRequest, UpdateTicketRequest, WorkspaceSearchQuery,
@@ -145,8 +145,8 @@ impl OwnerService {
         };
 
         let agents = self.backend.list_agents_for_org(&org_id).await?;
-        let policies = self.backend.list_project_policies_for_org(&org_id).await?;
-        let goals = self.backend.list_goals_for_org(&org_id).await?;
+        let policies = self.backend.list_product_policies_for_org(&org_id).await?;
+        let projects = self.backend.list_projects_for_org(&org_id).await?;
         let tickets = self.backend.list_tickets_for_org(&org_id).await?;
         let executions = self
             .backend
@@ -159,9 +159,10 @@ impl OwnerService {
         let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
         let ticket_by_id: HashMap<&TicketId, &TicketRecord> =
             tickets.iter().map(|t| (&t.id, t)).collect();
-        let policy_by_project: HashMap<&ProjectId, &dispatch_core::ProjectPolicy> =
-            policies.iter().map(|p| (&p.project_id, p)).collect();
-        let stopped_goal_ids: HashSet<&GoalId> = stops.goals.iter().map(|(id, _)| id).collect();
+        let policy_by_product: HashMap<&ProductId, &dispatch_core::ProductPolicy> =
+            policies.iter().map(|p| (&p.product_id, p)).collect();
+        let stopped_project_ids: HashSet<&ProjectId> =
+            stops.projects.iter().map(|(id, _)| id).collect();
         let stopped_ticket_ids: HashSet<&TicketId> =
             stops.tickets.iter().map(|(id, _)| id).collect();
 
@@ -187,7 +188,7 @@ impl OwnerService {
                     ticket_title: ticket
                         .map(|t| t.title.clone())
                         .unwrap_or_else(|| run.record.ticket_id().as_str().to_string()),
-                    goal_id: run.record.goal_id().clone(),
+                    project_id: run.record.project_id().clone(),
                     agent_id: run.record.agent_id().clone(),
                     agent_name: agent
                         .map(|a| a.name().to_string())
@@ -272,26 +273,26 @@ impl OwnerService {
             .filter_map(|rt| runtime_map.remove(&rt))
             .collect();
 
-        // Stage counts across active/paused goals so completed or cancelled work
+        // Stage counts across active/paused projects so completed or cancelled work
         // does not bloat live pipeline metrics.
-        let active_goal_ids: HashSet<&GoalId> = goals
+        let active_project_ids: HashSet<&ProjectId> = projects
             .iter()
-            .filter(|g| matches!(g.status, GoalStatus::Active | GoalStatus::Paused))
+            .filter(|g| matches!(g.status, ProjectStatus::Active | ProjectStatus::Paused))
             .map(|g| &g.id)
             .collect();
         let stage_counts = compute_stage_counts(
             tickets
                 .iter()
-                .filter(|t| active_goal_ids.contains(&t.goal_id)),
+                .filter(|t| active_project_ids.contains(&t.project_id)),
         );
 
-        let mut goal_ticket_stats: HashMap<&GoalId, (u64, u64, u64, u64)> = HashMap::new();
-        let mut project_ticket_counts: HashMap<&ProjectId, u64> = HashMap::new();
+        let mut project_ticket_stats: HashMap<&ProjectId, (u64, u64, u64, u64)> = HashMap::new();
+        let mut product_ticket_counts: HashMap<&ProductId, u64> = HashMap::new();
         for ticket in &tickets {
-            if active_goal_ids.contains(&ticket.goal_id) {
-                *project_ticket_counts.entry(&ticket.project_id).or_default() += 1;
+            if active_project_ids.contains(&ticket.project_id) {
+                *product_ticket_counts.entry(&ticket.product_id).or_default() += 1;
             }
-            let entry = goal_ticket_stats.entry(&ticket.goal_id).or_default();
+            let entry = project_ticket_stats.entry(&ticket.project_id).or_default();
             entry.0 += 1;
             match ticket.workflow.stage() {
                 TicketStage::Done => entry.1 += 1,
@@ -301,49 +302,57 @@ impl OwnerService {
             }
         }
 
-        let goal_guardrails_map = self.backend.list_goal_guardrails_for_org(&org_id).await?;
-        let mut project_goal_counts: HashMap<&ProjectId, u64> = HashMap::new();
-        let mut active_goals = Vec::new();
-        for goal in &goals {
-            *project_goal_counts.entry(&goal.project_id).or_default() += 1;
-            if goal.status != GoalStatus::Active && goal.status != GoalStatus::Paused {
+        let project_guardrails_map = self
+            .backend
+            .list_project_guardrails_for_org(&org_id)
+            .await?;
+        let mut product_project_counts: HashMap<&ProductId, u64> = HashMap::new();
+        let mut active_projects = Vec::new();
+        for project in &projects {
+            *product_project_counts
+                .entry(&project.product_id)
+                .or_default() += 1;
+            if project.status != ProjectStatus::Active && project.status != ProjectStatus::Paused {
                 continue;
             }
-            let project_ceiling: GoalGuardrails = policy_by_project
-                .get(&goal.project_id)
-                .map(|p| p.goal_guardrails)
-                .unwrap_or(self.config.goal_guardrails);
-            let guardrails = super::backend::effective_goal_guardrails(
-                goal_guardrails_map.get(&goal.id).copied(),
-                project_ceiling,
+            let product_ceiling: ProjectGuardrails = policy_by_product
+                .get(&project.product_id)
+                .map(|p| p.project_guardrails)
+                .unwrap_or(self.config.project_guardrails);
+            let guardrails = super::backend::effective_project_guardrails(
+                project_guardrails_map.get(&project.id).copied(),
+                product_ceiling,
             );
             let guardrail_status = guardrails
-                .evaluate(goal.usage)
+                .evaluate(project.usage)
                 .map_err(|_| OwnerError::Internal)?;
             let (total_tickets, done_tickets, blocked_tickets, in_progress_tickets) =
-                goal_ticket_stats.get(&goal.id).copied().unwrap_or_default();
-            active_goals.push(DashboardGoalSummary {
-                id: goal.id.clone(),
-                project_id: goal.project_id.clone(),
-                title: goal.title.clone(),
-                description: goal.description.clone(),
-                status: goal.status.into(),
-                usage: goal.usage,
+                project_ticket_stats
+                    .get(&project.id)
+                    .copied()
+                    .unwrap_or_default();
+            active_projects.push(DashboardProjectSummary {
+                id: project.id.clone(),
+                product_id: project.product_id.clone(),
+                title: project.title.clone(),
+                description: project.description.clone(),
+                status: project.status.into(),
+                usage: project.usage,
                 guardrails,
                 guardrail_status,
                 total_tickets,
                 done_tickets,
                 blocked_tickets,
                 in_progress_tickets,
-                stopped: stopped_goal_ids.contains(&goal.id),
-                updated_at: goal.updated_at,
+                stopped: stopped_project_ids.contains(&project.id),
+                updated_at: project.updated_at,
             });
         }
 
-        let projects: Vec<OwnerProjectSummary> = policies
+        let products: Vec<OwnerProductSummary> = policies
             .iter()
-            .map(|p| OwnerProjectSummary {
-                project_id: p.project_id.clone(),
+            .map(|p| OwnerProductSummary {
+                product_id: p.product_id.clone(),
                 allowed_repositories: p
                     .scope
                     .repositories()
@@ -351,10 +360,13 @@ impl OwnerService {
                     .map(|r| r.as_str().to_string())
                     .collect(),
                 execution_guardrails: p.execution_guardrails,
-                goal_guardrails: p.goal_guardrails,
-                goal_count: project_goal_counts.get(&p.project_id).copied().unwrap_or(0),
-                ticket_count: project_ticket_counts
-                    .get(&p.project_id)
+                project_guardrails: p.project_guardrails,
+                project_count: product_project_counts
+                    .get(&p.product_id)
+                    .copied()
+                    .unwrap_or(0),
+                ticket_count: product_ticket_counts
+                    .get(&p.product_id)
                     .copied()
                     .unwrap_or(0),
             })
@@ -381,8 +393,8 @@ impl OwnerService {
                         .hold_reason()
                         .unwrap_or("Requires explicit operator reconciliation before lock release.")
                         .to_string(),
-                    project_id: ticket.map(|t| t.project_id.clone()),
-                    goal_id: Some(run.record.goal_id().clone()),
+                    product_id: ticket.map(|t| t.product_id.clone()),
+                    project_id: Some(run.record.project_id().clone()),
                     ticket_id: Some(run.record.ticket_id().clone()),
                     decision_card_id: None,
                     created_at: Some(run.updated_at),
@@ -392,7 +404,7 @@ impl OwnerService {
 
         let mut blocked_count = 0u64;
         for ticket in &tickets {
-            if !active_goal_ids.contains(&ticket.goal_id) {
+            if !active_project_ids.contains(&ticket.project_id) {
                 continue;
             }
             if let Some(blocker) = ticket.workflow.blocker() {
@@ -406,8 +418,8 @@ impl OwnerService {
                         "{} — Owner: {} · Next: {}",
                         blocker.reason, blocker.owner, blocker.next_action
                     ),
+                    product_id: Some(ticket.product_id.clone()),
                     project_id: Some(ticket.project_id.clone()),
-                    goal_id: Some(ticket.goal_id.clone()),
                     ticket_id: Some(ticket.id.clone()),
                     decision_card_id: None,
                     created_at: Some(ticket.updated_at),
@@ -422,28 +434,29 @@ impl OwnerService {
                 severity: AttentionSeverity::High,
                 title: card.title().to_string(),
                 summary: "Pending owner decision card in Inbox.".to_string(),
-                project_id: Some(card.project_id().clone()),
-                goal_id: card.goal_id().cloned(),
+                product_id: Some(card.product_id().clone()),
+                project_id: card.project_id().cloned(),
                 ticket_id: card.ticket_id().cloned(),
                 decision_card_id: Some(card.id().clone()),
                 created_at: None,
             });
         }
 
-        for (goal_id, ctrl) in &stops.goals {
-            let goal = goals.iter().find(|g| &g.id == goal_id);
+        for (project_id, ctrl) in &stops.projects {
+            let project = projects.iter().find(|g| &g.id == project_id);
             attention_items.push(AttentionItem {
-                id: format!("stop_goal:{}", goal_id.as_str()),
+                id: format!("stop_project:{}", project_id.as_str()),
                 kind: AttentionItemKind::StopControl,
                 severity: AttentionSeverity::High,
                 title: format!(
-                    "Goal stopped: {}",
-                    goal.map(|g| g.title.as_str())
-                        .unwrap_or_else(|| goal_id.as_str())
+                    "Project stopped: {}",
+                    project
+                        .map(|g| g.title.as_str())
+                        .unwrap_or_else(|| project_id.as_str())
                 ),
                 summary: ctrl.reason().to_string(),
-                project_id: goal.map(|g| g.project_id.clone()),
-                goal_id: Some(goal_id.clone()),
+                product_id: project.map(|g| g.product_id.clone()),
+                project_id: Some(project_id.clone()),
                 ticket_id: None,
                 decision_card_id: None,
                 created_at: None,
@@ -461,8 +474,8 @@ impl OwnerService {
                     .as_ref()
                     .map(|a| format!("Clarification requested by {}", a.as_str()))
                     .unwrap_or_else(|| "Clarification question awaiting owner reply.".to_string()),
-                project_id: Some(question.project_id.clone()),
-                goal_id: question.goal_id.clone(),
+                product_id: Some(question.product_id.clone()),
+                project_id: question.project_id.clone(),
                 ticket_id: question.ticket_id.clone(),
                 decision_card_id: question.decision_card_id.clone(),
                 created_at: Some(question.created_at),
@@ -482,8 +495,8 @@ impl OwnerService {
                         .unwrap_or_else(|| ticket_id.as_str())
                 ),
                 summary: ctrl.reason().to_string(),
+                product_id: ticket.map(|t| t.product_id.clone()),
                 project_id: ticket.map(|t| t.project_id.clone()),
-                goal_id: ticket.map(|t| t.goal_id.clone()),
                 ticket_id: Some(ticket_id.clone()),
                 decision_card_id: None,
                 created_at: None,
@@ -497,7 +510,7 @@ impl OwnerService {
         });
 
         let stopped_tickets_count = stopped_ticket_ids.len() as u64;
-        let stopped_goals_count = stopped_goal_ids.len() as u64;
+        let stopped_projects_count = stopped_project_ids.len() as u64;
         let pending_decisions_count = decision_cards.len() as u64;
         let pending_questions_count = pending_questions.len() as u64;
         let total_attention_count = blocked_count
@@ -505,7 +518,7 @@ impl OwnerService {
             + pending_questions_count
             + active_holds
             + stopped_tickets_count
-            + stopped_goals_count;
+            + stopped_projects_count;
 
         attention_items.truncate(MAX_DASHBOARD_ATTENTION_ITEMS);
 
@@ -519,7 +532,7 @@ impl OwnerService {
                 pending_questions: pending_questions_count,
                 active_holds,
                 stopped_tickets: stopped_tickets_count,
-                stopped_goals: stopped_goals_count,
+                stopped_projects: stopped_projects_count,
                 items: attention_items,
             },
             agent_pulse: AgentPulseSummary {
@@ -531,9 +544,9 @@ impl OwnerService {
                 by_runtime,
                 active_executions,
             },
-            active_goals,
+            active_projects,
             stage_counts,
-            projects,
+            products,
             agents: agent_summaries,
         })
     }
@@ -552,12 +565,13 @@ impl OwnerService {
             });
         };
 
+        let product_filter = parse_optional_product_id(query.product_id.as_deref())?;
         let project_filter = parse_optional_project_id(query.project_id.as_deref())?;
-        let goal_filter = parse_optional_goal_id(query.goal_id.as_deref())?;
         let agent_filter = parse_optional_agent_id(query.agent_id.as_deref())?;
         let text_filter = normalize_optional_search_filter(query.q.as_deref())?;
         let blocked_only = query.blocked_only.unwrap_or(false);
-        let include_completed = query.include_completed.unwrap_or(false) || goal_filter.is_some();
+        let include_completed =
+            query.include_completed.unwrap_or(false) || project_filter.is_some();
 
         let all_tickets = self.backend.list_tickets_for_org(&org_id).await?;
         let ctx = self.load_ticket_enrichment(&org_id, &all_tickets).await?;
@@ -565,16 +579,16 @@ impl OwnerService {
         let mut filtered: Vec<OwnerTicketSummary> = all_tickets
             .iter()
             .filter(|ticket| {
-                if !include_completed && !ctx.active_goal_ids.contains(&ticket.goal_id) {
+                if !include_completed && !ctx.active_project_ids.contains(&ticket.project_id) {
+                    return false;
+                }
+                if let Some(ref product_id) = product_filter
+                    && &ticket.product_id != product_id
+                {
                     return false;
                 }
                 if let Some(ref project_id) = project_filter
                     && &ticket.project_id != project_id
-                {
-                    return false;
-                }
-                if let Some(ref goal_id) = goal_filter
-                    && &ticket.goal_id != goal_id
                 {
                     return false;
                 }
@@ -659,30 +673,33 @@ impl OwnerService {
         let workflow = TicketWorkflow::new_with_kind(initial_stage, kind)
             .map_err(|_| OwnerError::BadRequest("invalid initial ticket workflow"))?;
 
-        // Validate project and goal belong to org and match.
-        let project = self
+        // Validate product and project belong to org and match.
+        let product = self
             .backend
-            .get_project_policy(&org_id, &req.project_id)
+            .get_product_policy(&org_id, &req.product_id)
             .await?;
-        if project.is_none() {
-            return Err(OwnerError::NotFound("project not found in organization"));
+        if product.is_none() {
+            return Err(OwnerError::NotFound("product not found in organization"));
         }
 
-        let goal = self
+        let project = self
             .backend
-            .get_goal(&org_id, &req.goal_id)
+            .get_project(&org_id, &req.project_id)
             .await?
-            .ok_or(OwnerError::NotFound("goal not found in organization"))?;
-        if goal.project_id != req.project_id {
+            .ok_or(OwnerError::NotFound("project not found in organization"))?;
+        if project.product_id != req.product_id {
             return Err(OwnerError::BadRequest(
-                "goal does not belong to the specified project",
+                "project does not belong to the specified product",
             ));
         }
-        // Reject ticket creation against terminal goals (`Completed` / `Cancelled`).
-        // `Paused` goals remain open to owner backlog/ready planning (matching QuickAddModal).
-        if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+        // Reject ticket creation against terminal projects (`Completed` / `Cancelled`).
+        // `Paused` projects remain open to owner backlog/ready planning (matching QuickAddModal).
+        if matches!(
+            project.status,
+            ProjectStatus::Completed | ProjectStatus::Cancelled
+        ) {
             return Err(OwnerError::Conflict(
-                "cannot create tickets under a completed or cancelled goal",
+                "cannot create tickets under a completed or cancelled project",
             ));
         }
 
@@ -701,9 +718,9 @@ impl OwnerService {
                 .get_ticket(&org_id, parent_id)
                 .await?
                 .ok_or(OwnerError::NotFound("parent ticket not found"))?;
-            if parent.project_id != req.project_id || parent.goal_id != req.goal_id {
+            if parent.product_id != req.product_id || parent.project_id != req.project_id {
                 return Err(OwnerError::BadRequest(
-                    "parent ticket must belong to the same project and goal",
+                    "parent ticket must belong to the same product and project",
                 ));
             }
         }
@@ -713,8 +730,8 @@ impl OwnerService {
         let record = TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: req.product_id,
             project_id: req.project_id,
-            goal_id: req.goal_id,
             parent_ticket_id: req.parent_ticket_id,
             assigned_agent_id: req.assigned_agent_id,
             linear_issue_id: None,
@@ -1060,8 +1077,8 @@ impl OwnerService {
                 org_id: None,
                 query: trimmed_q,
                 tickets: Vec::new(),
-                goals: Vec::new(),
                 projects: Vec::new(),
+                products: Vec::new(),
                 agents: Vec::new(),
             });
         };
@@ -1077,49 +1094,49 @@ impl OwnerService {
             .take(limit)
             .map(|t| SearchTicketHit {
                 id: t.id,
+                product_id: t.product_id,
                 project_id: t.project_id,
-                goal_id: t.goal_id,
                 title: t.title,
                 stage: t.workflow.stage(),
                 kind: t.workflow.kind(),
             })
             .collect();
 
-        let goals: Vec<SearchGoalHit> = self
+        let projects: Vec<SearchProjectHit> = self
             .backend
-            .list_goals_for_org(&org_id)
+            .list_projects_for_org(&org_id)
             .await?
             .into_iter()
             .filter(|g| {
                 contains_ci(g.id.as_str(), &needle)
                     || contains_ci(&g.title, &needle)
                     || contains_ci(&g.description, &needle)
-                    || contains_ci(g.project_id.as_str(), &needle)
+                    || contains_ci(g.product_id.as_str(), &needle)
             })
             .take(limit)
-            .map(|g| SearchGoalHit {
+            .map(|g| SearchProjectHit {
                 id: g.id,
-                project_id: g.project_id,
+                product_id: g.product_id,
                 title: g.title,
                 status: g.status.into(),
             })
             .collect();
 
-        let projects: Vec<SearchProjectHit> = self
+        let products: Vec<SearchProductHit> = self
             .backend
-            .list_project_policies_for_org(&org_id)
+            .list_product_policies_for_org(&org_id)
             .await?
             .into_iter()
             .filter(|p| {
-                contains_ci(p.project_id.as_str(), &needle)
+                contains_ci(p.product_id.as_str(), &needle)
                     || p.scope
                         .repositories()
                         .iter()
                         .any(|r| contains_ci(r.as_str(), &needle))
             })
             .take(limit)
-            .map(|p| SearchProjectHit {
-                project_id: p.project_id,
+            .map(|p| SearchProductHit {
+                product_id: p.product_id,
                 allowed_repositories: p
                     .scope
                     .repositories()
@@ -1154,8 +1171,8 @@ impl OwnerService {
             org_id: Some(org_id),
             query: trimmed_q,
             tickets,
-            goals,
             projects,
+            products,
             agents,
         })
     }
@@ -1269,7 +1286,7 @@ impl OwnerService {
         all_tickets: &[TicketRecord],
     ) -> Result<TicketEnrichmentContext, OwnerError> {
         let agents = self.backend.list_agents_for_org(org_id).await?;
-        let goals = self.backend.list_goals_for_org(org_id).await?;
+        let projects = self.backend.list_projects_for_org(org_id).await?;
         let executions = self
             .backend
             .list_active_execution_runs_for_org(org_id)
@@ -1279,13 +1296,13 @@ impl OwnerService {
 
         let agent_by_id: HashMap<AgentId, Agent> =
             agents.into_iter().map(|a| (a.id().clone(), a)).collect();
-        let active_goal_ids: HashSet<GoalId> = goals
+        let active_project_ids: HashSet<ProjectId> = projects
             .iter()
-            .filter(|g| matches!(g.status, GoalStatus::Active | GoalStatus::Paused))
+            .filter(|g| matches!(g.status, ProjectStatus::Active | ProjectStatus::Paused))
             .map(|g| g.id.clone())
             .collect();
-        let goal_title_by_id: HashMap<GoalId, String> =
-            goals.into_iter().map(|g| (g.id, g.title)).collect();
+        let project_title_by_id: HashMap<ProjectId, String> =
+            projects.into_iter().map(|g| (g.id, g.title)).collect();
         let mut active_outcome_by_ticket: HashMap<TicketId, ExecutionOutcome> = HashMap::new();
         for run in &executions {
             if run.record.outcome().holds_ownership_lock() {
@@ -1312,19 +1329,20 @@ impl OwnerService {
                 parent_by_ticket.insert(t.id.clone(), parent_id.clone());
             }
         }
-        let stopped_goals: HashSet<GoalId> = stops.goals.iter().map(|(id, _)| id.clone()).collect();
+        let stopped_projects: HashSet<ProjectId> =
+            stops.projects.iter().map(|(id, _)| id.clone()).collect();
         let stopped_tickets: HashSet<TicketId> =
             stops.tickets.iter().map(|(id, _)| id.clone()).collect();
 
         Ok(TicketEnrichmentContext {
             agent_by_id,
-            active_goal_ids,
-            goal_title_by_id,
+            active_project_ids,
+            project_title_by_id,
             active_outcome_by_ticket,
             pending_question_count_by_ticket,
             child_count_by_ticket,
             parent_by_ticket,
-            stopped_goals,
+            stopped_projects,
             stopped_tickets,
             stops,
         })
@@ -1333,20 +1351,21 @@ impl OwnerService {
 
 struct TicketEnrichmentContext {
     agent_by_id: HashMap<AgentId, Agent>,
-    active_goal_ids: HashSet<GoalId>,
-    goal_title_by_id: HashMap<GoalId, String>,
+    active_project_ids: HashSet<ProjectId>,
+    project_title_by_id: HashMap<ProjectId, String>,
     active_outcome_by_ticket: HashMap<TicketId, ExecutionOutcome>,
     pending_question_count_by_ticket: HashMap<TicketId, u64>,
     child_count_by_ticket: HashMap<TicketId, u64>,
     parent_by_ticket: HashMap<TicketId, TicketId>,
-    stopped_goals: HashSet<GoalId>,
+    stopped_projects: HashSet<ProjectId>,
     stopped_tickets: HashSet<TicketId>,
     stops: PersistedStopControls,
 }
 
 impl TicketEnrichmentContext {
     fn is_ticket_stopped(&self, ticket: &TicketRecord) -> bool {
-        if self.stopped_goals.contains(&ticket.goal_id) || self.stopped_tickets.contains(&ticket.id)
+        if self.stopped_projects.contains(&ticket.project_id)
+            || self.stopped_tickets.contains(&ticket.id)
         {
             return true;
         }
@@ -1374,9 +1393,9 @@ impl TicketEnrichmentContext {
         OwnerTicketSummary {
             id: ticket.id.clone(),
             org_id: ticket.org_id.clone(),
+            product_id: ticket.product_id.clone(),
             project_id: ticket.project_id.clone(),
-            goal_id: ticket.goal_id.clone(),
-            goal_title: self.goal_title_by_id.get(&ticket.goal_id).cloned(),
+            project_title: self.project_title_by_id.get(&ticket.project_id).cloned(),
             parent_ticket_id: ticket.parent_ticket_id.clone(),
             assigned_agent_id: ticket.assigned_agent_id.clone(),
             assigned_agent_name: agent.map(|a| a.name().to_string()),
@@ -1416,7 +1435,7 @@ fn empty_dashboard() -> DashboardResponse {
             pending_questions: 0,
             active_holds: 0,
             stopped_tickets: 0,
-            stopped_goals: 0,
+            stopped_projects: 0,
             items: Vec::new(),
         },
         agent_pulse: AgentPulseSummary {
@@ -1438,9 +1457,9 @@ fn empty_dashboard() -> DashboardResponse {
                 .collect(),
             active_executions: Vec::new(),
         },
-        active_goals: Vec::new(),
+        active_projects: Vec::new(),
         stage_counts: empty_stage_counts(),
-        projects: Vec::new(),
+        products: Vec::new(),
         agents: Vec::new(),
     }
 }
@@ -1488,11 +1507,11 @@ fn collect_effective_stop_controls(
     stops: &PersistedStopControls,
 ) -> Vec<TicketStopControlItem> {
     let mut out = Vec::new();
-    for (goal_id, ctrl) in &stops.goals {
-        if goal_id == &ticket.goal_id {
+    for (project_id, ctrl) in &stops.projects {
+        if project_id == &ticket.project_id {
             out.push(TicketStopControlItem {
-                scope: StopScope::Goal,
-                target_id: goal_id.as_str().to_string(),
+                scope: StopScope::Project,
+                target_id: project_id.as_str().to_string(),
                 reason: ctrl.reason().to_string(),
             });
         }
@@ -1606,6 +1625,17 @@ fn validate_blocker_input(input: &BlockerInput) -> Result<ValidatedBlocker, Owne
     })
 }
 
+pub(super) fn parse_optional_product_id(
+    raw: Option<&str>,
+) -> Result<Option<ProductId>, OwnerError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => ProductId::new(s)
+            .map(Some)
+            .map_err(|_| OwnerError::BadRequest("invalid product_id filter")),
+        None => Ok(None),
+    }
+}
+
 pub(super) fn parse_optional_project_id(
     raw: Option<&str>,
 ) -> Result<Option<ProjectId>, OwnerError> {
@@ -1613,15 +1643,6 @@ pub(super) fn parse_optional_project_id(
         Some(s) => ProjectId::new(s)
             .map(Some)
             .map_err(|_| OwnerError::BadRequest("invalid project_id filter")),
-        None => Ok(None),
-    }
-}
-
-pub(super) fn parse_optional_goal_id(raw: Option<&str>) -> Result<Option<GoalId>, OwnerError> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => GoalId::new(s)
-            .map(Some)
-            .map_err(|_| OwnerError::BadRequest("invalid goal_id filter")),
         None => Ok(None),
     }
 }
@@ -1665,8 +1686,8 @@ fn ticket_matches_query(ticket: &TicketRecord, needle_lower: &str) -> bool {
     contains_ci(ticket.id.as_str(), needle_lower)
         || contains_ci(&ticket.title, needle_lower)
         || contains_ci(&ticket.description, needle_lower)
+        || contains_ci(ticket.product_id.as_str(), needle_lower)
         || contains_ci(ticket.project_id.as_str(), needle_lower)
-        || contains_ci(ticket.goal_id.as_str(), needle_lower)
         || ticket
             .linear_issue_id
             .as_deref()

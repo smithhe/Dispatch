@@ -35,8 +35,8 @@ pub use review::ReviewGateRepository;
 pub use roster::RosterRepository;
 pub use saved_views::{BoardLayoutMode, SavedViewFilters, SavedViewRecord, SavedViewRepository};
 pub use work::{
-    ExecutionRunRecord, GoalRecord, GoalStatus, PersistedStopControls, RoutineRecord, TicketRecord,
-    WorkRepository,
+    ExecutionRunRecord, PersistedStopControls, ProjectRecord, ProjectStatus, RoutineRecord,
+    TicketRecord, WorkRepository,
 };
 
 /// Embedded SQLx migrator for `crates/dispatch-server/migrations`.
@@ -428,14 +428,14 @@ pub(crate) fn execution_outcome_from_str(raw: &str) -> Result<ExecutionOutcome, 
 
 pub(crate) const fn stop_scope_to_str(scope: StopScope) -> &'static str {
     match scope {
-        StopScope::Goal => "goal",
+        StopScope::Project => "project",
         StopScope::Ticket => "ticket",
     }
 }
 
 pub(crate) fn stop_scope_from_str(raw: &str) -> Result<StopScope, DbError> {
     match raw {
-        "goal" => Ok(StopScope::Goal),
+        "project" => Ok(StopScope::Project),
         "ticket" => Ok(StopScope::Ticket),
         other => Err(DbError::InvalidData(format!(
             "unknown stop scope `{other}`"

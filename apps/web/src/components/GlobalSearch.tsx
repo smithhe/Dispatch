@@ -4,7 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
-  formatProjectLabel,
+  formatProductLabel,
   formatRuntimeLabel,
   formatStageLabel,
 } from "../lib/format";
@@ -86,8 +86,8 @@ export function GlobalSearch() {
   const hasResults =
     data !== undefined &&
     (data.tickets.length > 0 ||
-      data.goals.length > 0 ||
       data.projects.length > 0 ||
+      data.products.length > 0 ||
       data.agents.length > 0);
 
   function closeAndClear() {
@@ -195,48 +195,48 @@ export function GlobalSearch() {
                 </div>
               ) : null}
 
-              {data.goals.length > 0 ? (
+              {data.projects.length > 0 ? (
                 <div>
                   <div className="search-group-title">Projects</div>
-                  {data.goals.map((goal) => (
+                  {data.projects.map((project) => (
                     <button
-                      key={goal.id}
+                      key={project.id}
                       type="button"
                       className="search-result-btn"
                       onClick={() => {
                         closeAndClear();
                         void navigate({
                           to: "/board",
-                          search: { goalId: goal.id },
+                          search: { projectId: project.id },
                         });
                       }}
                     >
-                      <span>{goal.title}</span>
-                      <span className="search-result-meta">{goal.id}</span>
+                      <span>{project.title}</span>
+                      <span className="search-result-meta">{project.id}</span>
                     </button>
                   ))}
                 </div>
               ) : null}
 
-              {data.projects.length > 0 ? (
+              {data.products.length > 0 ? (
                 <div>
                   <div className="search-group-title">Products</div>
-                  {data.projects.map((project) => (
+                  {data.products.map((product) => (
                     <button
-                      key={project.project_id}
+                      key={product.product_id}
                       type="button"
                       className="search-result-btn"
                       onClick={() => {
                         closeAndClear();
                         void navigate({
                           to: "/board",
-                          search: { projectId: project.project_id },
+                          search: { productId: product.product_id },
                         });
                       }}
                     >
-                      <span>{formatProjectLabel(project.project_id)}</span>
+                      <span>{formatProductLabel(product.product_id)}</span>
                       <span className="search-result-meta">
-                        {project.allowed_repositories.length} repos
+                        {product.allowed_repositories.length} repos
                       </span>
                     </button>
                   ))}

@@ -1,4 +1,4 @@
-//! Goals, routines, tickets, execution runs, stop controls, and startup lock rehydration.
+//! Projects, routines, tickets, execution runs, stop controls, and startup lock rehydration.
 
 use std::collections::BTreeSet;
 
@@ -8,8 +8,9 @@ use dispatch_core::execution::{
 };
 use dispatch_core::{
     AgentId, AgentStatus, BlockerState, ExecutionError, ExecutionId, ExecutionLocks,
-    ExecutionOutcome, ExecutionRecord, GoalId, GoalUsage, GuardrailError, HostId, OrgId, ProjectId,
-    StopControl, StopScope, TicketId, TicketKind, TicketStage, TicketWorkflow, WorkflowError,
+    ExecutionOutcome, ExecutionRecord, GuardrailError, HostId, OrgId, ProductId, ProjectId,
+    ProjectUsage, StopControl, StopScope, TicketId, TicketKind, TicketStage, TicketWorkflow,
+    WorkflowError,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
@@ -22,7 +23,7 @@ use super::{
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GoalStatus {
+pub enum ProjectStatus {
     #[default]
     Active,
     Paused,
@@ -30,7 +31,7 @@ pub enum GoalStatus {
     Cancelled,
 }
 
-impl GoalStatus {
+impl ProjectStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
@@ -47,21 +48,21 @@ impl GoalStatus {
             "completed" => Ok(Self::Completed),
             "cancelled" => Ok(Self::Cancelled),
             other => Err(DbError::InvalidData(format!(
-                "unknown goal status `{other}`"
+                "unknown project status `{other}`"
             ))),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalRecord {
-    pub id: GoalId,
+pub struct ProjectRecord {
+    pub id: ProjectId,
     pub org_id: OrgId,
-    pub project_id: ProjectId,
+    pub product_id: ProductId,
     pub title: String,
     pub description: String,
-    pub status: GoalStatus,
-    pub usage: GoalUsage,
+    pub status: ProjectStatus,
+    pub usage: ProjectUsage,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -70,8 +71,8 @@ pub struct GoalRecord {
 pub struct RoutineRecord {
     pub id: String,
     pub org_id: OrgId,
-    pub project_id: ProjectId,
-    pub goal_id: Option<GoalId>,
+    pub product_id: ProductId,
+    pub project_id: Option<ProjectId>,
     pub assigned_agent_id: Option<AgentId>,
     pub name: String,
     pub schedule_cron: String,
@@ -87,8 +88,8 @@ pub struct RoutineRecord {
 pub struct TicketRecord {
     pub id: TicketId,
     pub org_id: OrgId,
+    pub product_id: ProductId,
     pub project_id: ProjectId,
-    pub goal_id: GoalId,
     pub parent_ticket_id: Option<TicketId>,
     pub assigned_agent_id: Option<AgentId>,
     pub linear_issue_id: Option<String>,
@@ -101,7 +102,7 @@ pub struct TicketRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersistedStopControls {
-    pub goals: Vec<(GoalId, StopControl)>,
+    pub projects: Vec<(ProjectId, StopControl)>,
     pub tickets: Vec<(TicketId, StopControl)>,
 }
 
@@ -128,13 +129,13 @@ impl WorkRepository {
         &self.pool
     }
 
-    pub async fn create_goal(&self, goal: &GoalRecord) -> Result<(), DbError> {
+    pub async fn create_project(&self, project: &ProjectRecord) -> Result<(), DbError> {
         sqlx::query(
             r#"
-            INSERT INTO goals (
+            INSERT INTO projects (
                 id,
                 org_id,
-                project_id,
+                product_id,
                 title,
                 description,
                 status,
@@ -147,52 +148,55 @@ impl WorkRepository {
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             "#,
         )
-        .bind(goal.id.as_str())
-        .bind(goal.org_id.as_str())
-        .bind(goal.project_id.as_str())
-        .bind(&goal.title)
-        .bind(&goal.description)
-        .bind(goal.status.as_str())
-        .bind(goal.usage.active_secs)
-        .bind(goal.usage.attempts)
-        .bind(goal.usage.review_rounds)
-        .bind(goal.created_at)
-        .bind(goal.updated_at)
+        .bind(project.id.as_str())
+        .bind(project.org_id.as_str())
+        .bind(project.product_id.as_str())
+        .bind(&project.title)
+        .bind(&project.description)
+        .bind(project.status.as_str())
+        .bind(project.usage.active_secs)
+        .bind(project.usage.attempts)
+        .bind(project.usage.review_rounds)
+        .bind(project.created_at)
+        .bind(project.updated_at)
         .execute(&self.pool)
         .await
         .map_err(map_write_error)?;
         Ok(())
     }
 
-    pub async fn get_goal(
+    pub async fn get_project(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalRecord>, DbError> {
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectRecord>, DbError> {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, title, description, status,
+                id, org_id, product_id, title, description, status,
                 active_secs, attempts, review_rounds, created_at, updated_at
-            FROM goals
+            FROM projects
             WHERE org_id = $1 AND id = $2
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
 
-        row.as_ref().map(map_goal_row).transpose()
+        row.as_ref().map(map_project_row).transpose()
     }
 
-    pub async fn list_goals_for_org(&self, org_id: &OrgId) -> Result<Vec<GoalRecord>, DbError> {
+    pub async fn list_projects_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ProjectRecord>, DbError> {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, title, description, status,
+                id, org_id, product_id, title, description, status,
                 active_secs, attempts, review_rounds, created_at, updated_at
-            FROM goals
+            FROM projects
             WHERE org_id = $1
             ORDER BY created_at ASC, id ASC
             "#,
@@ -201,24 +205,24 @@ impl WorkRepository {
         .fetch_all(&self.pool)
         .await?;
 
-        rows.iter().map(map_goal_row).collect()
+        rows.iter().map(map_project_row).collect()
     }
 
-    pub async fn update_goal_status(
+    pub async fn update_project_status(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-        status: GoalStatus,
+        project_id: &ProjectId,
+        status: ProjectStatus,
     ) -> Result<bool, DbError> {
         let res = sqlx::query(
             r#"
-            UPDATE goals
+            UPDATE projects
             SET status = $3, updated_at = NOW()
             WHERE org_id = $1 AND id = $2
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .bind(status.as_str())
         .execute(&self.pool)
         .await
@@ -226,20 +230,20 @@ impl WorkRepository {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Atomically adds non-negative cumulative usage deltas to a goal so concurrent completions
+    /// Atomically adds non-negative cumulative usage deltas to a project so concurrent completions
     /// cannot overwrite or regress guardrail usage counters.
-    pub async fn record_goal_usage_delta(
+    pub async fn record_project_usage_delta(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-        delta: GoalUsage,
-    ) -> Result<Option<GoalUsage>, DbError> {
+        project_id: &ProjectId,
+        delta: ProjectUsage,
+    ) -> Result<Option<ProjectUsage>, DbError> {
         if delta.active_secs < 0 || delta.attempts < 0 || delta.review_rounds < 0 {
             return Err(GuardrailError::NegativeMeasurement.into());
         }
         let row = sqlx::query(
             r#"
-            UPDATE goals
+            UPDATE projects
             SET
                 active_secs = active_secs + $3,
                 attempts = attempts + $4,
@@ -250,7 +254,7 @@ impl WorkRepository {
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .bind(delta.active_secs)
         .bind(delta.attempts)
         .bind(delta.review_rounds)
@@ -261,7 +265,7 @@ impl WorkRepository {
         let Some(row) = row else {
             return Ok(None);
         };
-        Ok(Some(GoalUsage {
+        Ok(Some(ProjectUsage {
             active_secs: row.try_get("active_secs")?,
             attempts: row.try_get("attempts")?,
             review_rounds: row.try_get("review_rounds")?,
@@ -274,8 +278,8 @@ impl WorkRepository {
             INSERT INTO routines (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 assigned_agent_id,
                 name,
                 schedule_cron,
@@ -291,8 +295,8 @@ impl WorkRepository {
         )
         .bind(&routine.id)
         .bind(routine.org_id.as_str())
-        .bind(routine.project_id.as_str())
-        .bind(routine.goal_id.as_ref().map(GoalId::as_str))
+        .bind(routine.product_id.as_str())
+        .bind(routine.project_id.as_ref().map(ProjectId::as_str))
         .bind(routine.assigned_agent_id.as_ref().map(AgentId::as_str))
         .bind(&routine.name)
         .bind(&routine.schedule_cron)
@@ -316,7 +320,7 @@ impl WorkRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, assigned_agent_id, name,
+                id, org_id, product_id, project_id, assigned_agent_id, name,
                 schedule_cron, prompt_template, enabled, last_run_at, next_run_at,
                 created_at, updated_at
             FROM routines
@@ -338,7 +342,7 @@ impl WorkRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, assigned_agent_id, name,
+                id, org_id, product_id, project_id, assigned_agent_id, name,
                 schedule_cron, prompt_template, enabled, last_run_at, next_run_at,
                 created_at, updated_at
             FROM routines
@@ -414,7 +418,7 @@ impl WorkRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                 linear_issue_id, title, description, kind, stage,
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
@@ -438,7 +442,7 @@ impl WorkRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                 linear_issue_id, title, description, kind, stage,
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
@@ -492,7 +496,7 @@ impl WorkRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                 linear_issue_id, title, description, kind, stage,
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
@@ -516,7 +520,7 @@ impl WorkRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                 linear_issue_id, title, description, kind, stage,
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
@@ -533,25 +537,25 @@ impl WorkRepository {
         rows.iter().map(map_ticket_row).collect()
     }
 
-    pub async fn list_tickets_for_goal(
+    pub async fn list_tickets_for_project(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
     ) -> Result<Vec<TicketRecord>, DbError> {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                 linear_issue_id, title, description, kind, stage,
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
             FROM tickets
-            WHERE org_id = $1 AND goal_id = $2
+            WHERE org_id = $1 AND project_id = $2
             ORDER BY created_at ASC, id ASC
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .fetch_all(&self.pool)
         .await?;
 
@@ -601,7 +605,7 @@ impl WorkRepository {
         let existing_row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                 linear_issue_id, title, description, kind, stage,
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
@@ -686,34 +690,34 @@ impl WorkRepository {
     }
 
     /// Inserts a new [`ExecutionRecord`] inside a transaction under deterministic top-down locks
-    /// (`goals` -> `tickets` -> `agents`), verifying:
+    /// (`projects` -> `tickets` -> `agents`), verifying:
     /// - `ancestor_ticket_ids` exactly matches the authoritative `tickets.parent_ticket_id` chain.
     /// - `agents.runtime_kind` validity, exact `host_id == agents.host_id` on active inserts,
     ///   and `agents.status == 'active'` for `Running` inserts.
-    /// - No active goal or ticket/ancestor `stop_controls` block a `Running` insert.
+    /// - No active project or ticket/ancestor `stop_controls` block a `Running` insert.
     /// - PostgreSQL partial unique indexes fail closed with [`DbError::ActiveExecutionConflict`] if
     ///   the agent or ticket already holds an active execution.
     pub async fn insert_execution_run(&self, record: &ExecutionRecord) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        // Lock goal first (`FOR SHARE`) so concurrent `set_goal_stop` (`FOR NO KEY UPDATE`)
+        // Lock project first (`FOR SHARE`) so concurrent `set_project_stop` (`FOR NO KEY UPDATE`)
         // strictly serializes with active run inserts.
-        let goal_exists = sqlx::query(
+        let project_exists = sqlx::query(
             r#"
             SELECT id
-            FROM goals
+            FROM projects
             WHERE org_id = $1 AND id = $2
             FOR SHARE
             "#,
         )
         .bind(record.org_id().as_str())
-        .bind(record.goal_id().as_str())
+        .bind(record.project_id().as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        if goal_exists.is_none() {
+        if project_exists.is_none() {
             return Err(DbError::Conflict(format!(
-                "goal `{}` does not exist under org `{}`",
-                record.goal_id(),
+                "project `{}` does not exist under org `{}`",
+                record.project_id(),
                 record.org_id()
             )));
         }
@@ -736,21 +740,21 @@ impl WorkRepository {
                 r#"
                 SELECT parent_ticket_id
                 FROM tickets
-                WHERE id = $1 AND org_id = $2 AND goal_id = $3
+                WHERE id = $1 AND org_id = $2 AND project_id = $3
                 FOR SHARE
                 "#,
             )
             .bind(current_id.as_str())
             .bind(record.org_id().as_str())
-            .bind(record.goal_id().as_str())
+            .bind(record.project_id().as_str())
             .fetch_optional(&mut *tx)
             .await?;
 
             let Some(row) = row else {
                 return Err(DbError::Conflict(format!(
-                    "ticket `{current_id}` does not exist under org `{}` and goal `{}`",
+                    "ticket `{current_id}` does not exist under org `{}` and project `{}`",
                     record.org_id(),
-                    record.goal_id()
+                    record.project_id()
                 )));
             };
             let parent = row
@@ -832,15 +836,15 @@ impl WorkRepository {
                 FROM stop_controls
                 WHERE org_id = $1
                   AND (
-                      (scope = 'goal' AND goal_id = $2)
+                      (scope = 'project' AND project_id = $2)
                       OR (scope = 'ticket' AND ticket_id = ANY($3))
                   )
-                ORDER BY CASE WHEN scope = 'goal' THEN 0 ELSE 1 END, id ASC
+                ORDER BY CASE WHEN scope = 'project' THEN 0 ELSE 1 END, id ASC
                 LIMIT 1
                 "#,
             )
             .bind(record.org_id().as_str())
-            .bind(record.goal_id().as_str())
+            .bind(record.project_id().as_str())
             .bind(&chain_ids)
             .fetch_optional(&mut *tx)
             .await?;
@@ -848,8 +852,8 @@ impl WorkRepository {
             if let Some(stop_row) = stop_row {
                 let scope = stop_scope_from_str(&stop_row.try_get::<String, _>("scope")?)?;
                 return match scope {
-                    StopScope::Goal => {
-                        Err(ExecutionError::GoalStopped(record.goal_id().clone()).into())
+                    StopScope::Project => {
+                        Err(ExecutionError::ProjectStopped(record.project_id().clone()).into())
                     }
                     StopScope::Ticket => {
                         let stopped_ticket = stop_row
@@ -875,7 +879,7 @@ impl WorkRepository {
             INSERT INTO execution_runs (
                 id,
                 org_id,
-                goal_id,
+                project_id,
                 ticket_id,
                 ancestor_ticket_ids,
                 agent_id,
@@ -891,7 +895,7 @@ impl WorkRepository {
         )
         .bind(record.execution_id().as_str())
         .bind(record.org_id().as_str())
-        .bind(record.goal_id().as_str())
+        .bind(record.project_id().as_str())
         .bind(record.ticket_id().as_str())
         .bind(&ancestors)
         .bind(record.agent_id().as_str())
@@ -918,14 +922,14 @@ impl WorkRepository {
     /// - Rejects regression from `Cancelling` or `UnknownHold` back to earlier states.
     /// - Requires explicit reconciliation (`reconciliation_note` + preserved `hold_reason`) when
     ///   transitioning out of `UnknownHold` to a terminal outcome.
-    /// - Enforces monotonic `stop_requested` (`None -> Some(Ticket/Goal)`, `Ticket -> Goal`).
+    /// - Enforces monotonic `stop_requested` (`None -> Some(Ticket/Project)`, `Ticket -> Project`).
     pub async fn update_execution_run(&self, record: &ExecutionRecord) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
 
         let existing_row = sqlx::query(
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
             WHERE org_id = $1 AND id = $2
@@ -942,7 +946,7 @@ impl WorkRepository {
         };
         let existing = map_execution_row(&existing_row)?;
 
-        if existing.goal_id() != record.goal_id()
+        if existing.project_id() != record.project_id()
             || existing.ticket_id() != record.ticket_id()
             || existing.agent_id() != record.agent_id()
             || existing.host_id() != record.host_id()
@@ -993,7 +997,7 @@ impl WorkRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
             WHERE org_id = $1 AND id = $2
@@ -1011,7 +1015,7 @@ impl WorkRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
             WHERE outcome IN ('running', 'cancelling', 'unknown_hold')
@@ -1032,7 +1036,7 @@ impl WorkRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
             WHERE org_id = $1 AND ticket_id = $2
@@ -1054,7 +1058,7 @@ impl WorkRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note,
                 started_at, updated_at, finished_at
             FROM execution_runs
@@ -1078,7 +1082,7 @@ impl WorkRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note,
                 started_at, updated_at, finished_at
             FROM execution_runs
@@ -1104,14 +1108,14 @@ impl WorkRepository {
     ) -> Result<bool, DbError> {
         let row = sqlx::query(
             r#"
-            WITH RECURSIVE subtree(id, goal_id) AS (
-                SELECT id, goal_id
+            WITH RECURSIVE subtree(id, project_id) AS (
+                SELECT id, project_id
                 FROM tickets
                 WHERE org_id = $1 AND id = $2
                 UNION
-                SELECT t.id, t.goal_id
+                SELECT t.id, t.project_id
                 FROM tickets t
-                INNER JOIN subtree s ON t.parent_ticket_id = s.id AND t.goal_id = s.goal_id
+                INNER JOIN subtree s ON t.parent_ticket_id = s.id AND t.project_id = s.project_id
                 WHERE t.org_id = $1
             )
             SELECT EXISTS (
@@ -1134,20 +1138,20 @@ impl WorkRepository {
         Ok(row.try_get::<bool, _>("has_active")?)
     }
 
-    /// Atomically persists a `Stop Goal` control and propagates it to all active executions under
-    /// `(org_id, goal_id)` (`Running -> Cancelling` with `stop_requested = 'goal'`, and upgrading
-    /// `Cancelling`/`UnknownHold` `stop_requested` monotonically to `'goal'`).
+    /// Atomically persists a `Stop Project` control and propagates it to all active executions under
+    /// `(org_id, project_id)` (`Running -> Cancelling` with `stop_requested = 'project'`, and upgrading
+    /// `Cancelling`/`UnknownHold` `stop_requested` monotonically to `'project'`).
     ///
     /// Returns the number of active execution rows affected.
-    pub async fn set_goal_stop(
+    pub async fn set_project_stop(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         control: &StopControl,
     ) -> Result<u64, DbError> {
-        if control.scope() != StopScope::Goal {
+        if control.scope() != StopScope::Project {
             return Err(ExecutionError::InvalidStopScope {
-                expected: StopScope::Goal,
+                expected: StopScope::Project,
                 actual: control.scope(),
             }
             .into());
@@ -1155,37 +1159,37 @@ impl WorkRepository {
 
         let mut tx = self.pool.begin().await?;
 
-        let goal_row = sqlx::query(
+        let project_row = sqlx::query(
             r#"
             SELECT id
-            FROM goals
+            FROM projects
             WHERE org_id = $1 AND id = $2
             FOR NO KEY UPDATE
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        if goal_row.is_none() {
+        if project_row.is_none() {
             return Err(DbError::NotFound {
-                entity: "goal",
-                id: goal_id.to_string(),
+                entity: "project",
+                id: project_id.to_string(),
             });
         }
 
         let res = sqlx::query(
             r#"
-            INSERT INTO stop_controls (org_id, scope, goal_id, reason)
-            VALUES ($1, 'goal', $2, $3)
-            ON CONFLICT (goal_id) WHERE scope = 'goal' DO UPDATE SET
+            INSERT INTO stop_controls (org_id, scope, project_id, reason)
+            VALUES ($1, 'project', $2, $3)
+            ON CONFLICT (project_id) WHERE scope = 'project' DO UPDATE SET
                 reason = EXCLUDED.reason,
                 updated_at = NOW()
             WHERE stop_controls.org_id = EXCLUDED.org_id
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .bind(control.reason())
         .execute(&mut *tx)
         .await
@@ -1193,7 +1197,7 @@ impl WorkRepository {
 
         if res.rows_affected() == 0 {
             return Err(DbError::Conflict(format!(
-                "goal stop control `{goal_id}` org mismatch"
+                "project stop control `{project_id}` org mismatch"
             )));
         }
 
@@ -1202,15 +1206,15 @@ impl WorkRepository {
             UPDATE execution_runs
             SET
                 outcome = CASE WHEN outcome = 'running' THEN 'cancelling' ELSE outcome END,
-                stop_requested = 'goal',
+                stop_requested = 'project',
                 updated_at = NOW()
             WHERE org_id = $1
-              AND goal_id = $2
+              AND project_id = $2
               AND outcome IN ('running', 'cancelling', 'unknown_hold')
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
@@ -1219,15 +1223,19 @@ impl WorkRepository {
         Ok(propagated.rows_affected())
     }
 
-    pub async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, DbError> {
+    pub async fn clear_project_stop(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<bool, DbError> {
         let res = sqlx::query(
             r#"
             DELETE FROM stop_controls
-            WHERE org_id = $1 AND scope = 'goal' AND goal_id = $2
+            WHERE org_id = $1 AND scope = 'project' AND project_id = $2
             "#,
         )
         .bind(org_id.as_str())
-        .bind(goal_id.as_str())
+        .bind(project_id.as_str())
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() > 0)
@@ -1236,7 +1244,7 @@ impl WorkRepository {
     /// Atomically persists a `Stop Ticket` control and propagates it to all active executions on
     /// `ticket_id` and its durable descendant subtree (`tickets.parent_ticket_id`), transitioning
     /// `Running -> Cancelling` with `stop_requested = 'ticket'` while never downgrading an
-    /// existing `'goal'` stop scope.
+    /// existing `'project'` stop scope.
     ///
     /// Returns the number of active execution rows affected.
     pub async fn set_ticket_stop(
@@ -1255,12 +1263,12 @@ impl WorkRepository {
 
         let mut tx = self.pool.begin().await?;
 
-        // Lock parent goal `FOR NO KEY UPDATE` first to serialize against concurrent
-        // `insert_execution_run` (`FOR SHARE` on `goals`) before taking the recursive subtree
+        // Lock parent project `FOR NO KEY UPDATE` first to serialize against concurrent
+        // `insert_execution_run` (`FOR SHARE` on `projects`) before taking the recursive subtree
         // snapshot, preventing both stale-subtree stop-bypass races and ticket lock-order deadlocks.
-        let goal_row = sqlx::query(
+        let project_row = sqlx::query(
             r#"
-            SELECT goal_id
+            SELECT project_id
             FROM tickets
             WHERE org_id = $1 AND id = $2
             "#,
@@ -1269,27 +1277,27 @@ impl WorkRepository {
         .bind(ticket_id.as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(goal_row) = goal_row else {
+        let Some(project_row) = project_row else {
             return Err(DbError::NotFound {
                 entity: "ticket",
                 id: ticket_id.to_string(),
             });
         };
-        let goal_id: String = goal_row.try_get("goal_id")?;
+        let project_id: String = project_row.try_get("project_id")?;
 
-        let goal_locked = sqlx::query(
+        let project_locked = sqlx::query(
             r#"
             SELECT id
-            FROM goals
+            FROM projects
             WHERE org_id = $1 AND id = $2
             FOR NO KEY UPDATE
             "#,
         )
         .bind(org_id.as_str())
-        .bind(&goal_id)
+        .bind(&project_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if goal_locked.is_none() {
+        if project_locked.is_none() {
             return Err(DbError::NotFound {
                 entity: "ticket",
                 id: ticket_id.to_string(),
@@ -1303,24 +1311,24 @@ impl WorkRepository {
             WITH RECURSIVE subtree(id) AS (
                 SELECT id
                 FROM tickets
-                WHERE org_id = $1 AND goal_id = $3 AND id = $2
+                WHERE org_id = $1 AND project_id = $3 AND id = $2
                 UNION
                 SELECT t.id
                 FROM tickets t
                 INNER JOIN subtree s ON t.parent_ticket_id = s.id
-                WHERE t.org_id = $1 AND t.goal_id = $3
+                WHERE t.org_id = $1 AND t.project_id = $3
             )
             SELECT t.id
             FROM tickets t
             INNER JOIN subtree s ON t.id = s.id
-            WHERE t.org_id = $1 AND t.goal_id = $3
+            WHERE t.org_id = $1 AND t.project_id = $3
             ORDER BY t.id ASC
             FOR NO KEY UPDATE OF t
             "#,
         )
         .bind(org_id.as_str())
         .bind(ticket_id.as_str())
-        .bind(&goal_id)
+        .bind(&project_id)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -1367,7 +1375,7 @@ impl WorkRepository {
                 stop_requested = COALESCE(stop_requested, 'ticket'),
                 updated_at = NOW()
             WHERE org_id = $1
-              AND goal_id = $4
+              AND project_id = $4
               AND (ticket_id = ANY($2) OR $3 = ANY(ancestor_ticket_ids))
               AND outcome IN ('running', 'cancelling', 'unknown_hold')
             "#,
@@ -1375,7 +1383,7 @@ impl WorkRepository {
         .bind(org_id.as_str())
         .bind(&subtree_ids)
         .bind(ticket_id.as_str())
-        .bind(&goal_id)
+        .bind(&project_id)
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
@@ -1408,7 +1416,7 @@ impl WorkRepository {
     ) -> Result<PersistedStopControls, DbError> {
         let rows = sqlx::query(
             r#"
-            SELECT scope, goal_id, ticket_id, reason
+            SELECT scope, project_id, ticket_id, reason
             FROM stop_controls
             WHERE org_id = $1
             ORDER BY id ASC
@@ -1422,7 +1430,7 @@ impl WorkRepository {
     }
 
     /// Rehydrates [`ExecutionLocks`] from a single `REPEATABLE READ READ ONLY` PostgreSQL
-    /// snapshot of agents, goals, tickets, active (or all) execution runs, and durable stop
+    /// snapshot of agents, projects, tickets, active (or all) execution runs, and durable stop
     /// controls.
     pub async fn rehydrate_execution_locks(
         &self,
@@ -1455,20 +1463,20 @@ impl WorkRepository {
             });
         }
 
-        let goal_rows = sqlx::query("SELECT id, org_id FROM goals ORDER BY id ASC")
+        let project_rows = sqlx::query("SELECT id, org_id FROM projects ORDER BY id ASC")
             .fetch_all(&mut *tx)
             .await?;
-        let mut goal_orgs = Vec::with_capacity(goal_rows.len());
-        for row in goal_rows {
-            goal_orgs.push((
-                GoalId::new(row.try_get::<String, _>("id")?)?,
+        let mut project_orgs = Vec::with_capacity(project_rows.len());
+        for row in project_rows {
+            project_orgs.push((
+                ProjectId::new(row.try_get::<String, _>("id")?)?,
                 OrgId::new(row.try_get::<String, _>("org_id")?)?,
             ));
         }
 
         let ticket_rows = sqlx::query(
             r#"
-            SELECT id, org_id, goal_id, parent_ticket_id
+            SELECT id, org_id, project_id, parent_ticket_id
             FROM tickets
             ORDER BY id ASC
             "#,
@@ -1480,7 +1488,7 @@ impl WorkRepository {
             tickets.push(PersistedTicketBinding {
                 ticket_id: TicketId::new(row.try_get::<String, _>("id")?)?,
                 org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
-                goal_id: GoalId::new(row.try_get::<String, _>("goal_id")?)?,
+                project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
                 parent_ticket_id: row
                     .try_get::<Option<String>, _>("parent_ticket_id")?
                     .map(TicketId::new)
@@ -1491,7 +1499,7 @@ impl WorkRepository {
         let exec_sql = if include_terminal_history {
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
             ORDER BY started_at ASC, id ASC
@@ -1499,7 +1507,7 @@ impl WorkRepository {
         } else {
             r#"
             SELECT
-                id, org_id, goal_id, ticket_id, ancestor_ticket_ids,
+                id, org_id, project_id, ticket_id, ancestor_ticket_ids,
                 agent_id, host_id, outcome, stop_requested, hold_reason, reconciliation_note
             FROM execution_runs
             WHERE outcome IN ('running', 'cancelling', 'unknown_hold')
@@ -1514,7 +1522,7 @@ impl WorkRepository {
 
         let stop_rows = sqlx::query(
             r#"
-            SELECT scope, goal_id, ticket_id, reason
+            SELECT scope, project_id, ticket_id, reason
             FROM stop_controls
             ORDER BY id ASC
             "#,
@@ -1527,10 +1535,10 @@ impl WorkRepository {
 
         Ok(ExecutionLocks::from_persisted(PersistedExecutionState {
             agents,
-            goal_orgs,
+            project_orgs,
             tickets,
             executions,
-            stopped_goals: stop_controls.goals,
+            stopped_projects: stop_controls.projects,
             stopped_tickets: stop_controls.tickets,
         })?)
     }
@@ -1609,9 +1617,9 @@ fn stop_scope_monotonic(existing: Option<StopScope>, next: Option<StopScope>) ->
         (None, _)
             | (
                 Some(StopScope::Ticket),
-                Some(StopScope::Ticket | StopScope::Goal)
+                Some(StopScope::Ticket | StopScope::Project)
             )
-            | (Some(StopScope::Goal), Some(StopScope::Goal))
+            | (Some(StopScope::Project), Some(StopScope::Project))
     )
 }
 
@@ -1696,15 +1704,15 @@ pub(crate) fn split_blocker(
     }
 }
 
-fn map_goal_row(row: &sqlx::postgres::PgRow) -> Result<GoalRecord, DbError> {
-    Ok(GoalRecord {
-        id: GoalId::new(row.try_get::<String, _>("id")?)?,
+fn map_project_row(row: &sqlx::postgres::PgRow) -> Result<ProjectRecord, DbError> {
+    Ok(ProjectRecord {
+        id: ProjectId::new(row.try_get::<String, _>("id")?)?,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
-        project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
+        product_id: ProductId::new(row.try_get::<String, _>("product_id")?)?,
         title: row.try_get("title")?,
         description: row.try_get("description")?,
-        status: GoalStatus::parse(&row.try_get::<String, _>("status")?)?,
-        usage: GoalUsage {
+        status: ProjectStatus::parse(&row.try_get::<String, _>("status")?)?,
+        usage: ProjectUsage {
             active_secs: row.try_get("active_secs")?,
             attempts: row.try_get("attempts")?,
             review_rounds: row.try_get("review_rounds")?,
@@ -1718,10 +1726,10 @@ fn map_routine_row(row: &sqlx::postgres::PgRow) -> Result<RoutineRecord, DbError
     Ok(RoutineRecord {
         id: row.try_get("id")?,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
-        project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
-        goal_id: row
-            .try_get::<Option<String>, _>("goal_id")?
-            .map(GoalId::new)
+        product_id: ProductId::new(row.try_get::<String, _>("product_id")?)?,
+        project_id: row
+            .try_get::<Option<String>, _>("project_id")?
+            .map(ProjectId::new)
             .transpose()?,
         assigned_agent_id: row
             .try_get::<Option<String>, _>("assigned_agent_id")?
@@ -1766,8 +1774,8 @@ pub(crate) fn map_ticket_row(row: &sqlx::postgres::PgRow) -> Result<TicketRecord
     Ok(TicketRecord {
         id: TicketId::new(row.try_get::<String, _>("id")?)?,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
+        product_id: ProductId::new(row.try_get::<String, _>("product_id")?)?,
         project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
-        goal_id: GoalId::new(row.try_get::<String, _>("goal_id")?)?,
         parent_ticket_id: row
             .try_get::<Option<String>, _>("parent_ticket_id")?
             .map(TicketId::new)
@@ -1796,8 +1804,8 @@ pub(crate) async fn insert_ticket_in_tx(
         INSERT INTO tickets (
             id,
             org_id,
+            product_id,
             project_id,
-            goal_id,
             parent_ticket_id,
             assigned_agent_id,
             linear_issue_id,
@@ -1817,8 +1825,8 @@ pub(crate) async fn insert_ticket_in_tx(
     )
     .bind(ticket.id.as_str())
     .bind(ticket.org_id.as_str())
+    .bind(ticket.product_id.as_str())
     .bind(ticket.project_id.as_str())
-    .bind(ticket.goal_id.as_str())
     .bind(ticket.parent_ticket_id.as_ref().map(TicketId::as_str))
     .bind(ticket.assigned_agent_id.as_ref().map(AgentId::as_str))
     .bind(ticket.linear_issue_id.as_deref())
@@ -1854,7 +1862,7 @@ fn map_execution_row(row: &sqlx::postgres::PgRow) -> Result<ExecutionRecord, DbE
     Ok(ExecutionRecord::from_persisted(
         ExecutionId::new(row.try_get::<String, _>("id")?)?,
         OrgId::new(row.try_get::<String, _>("org_id")?)?,
-        GoalId::new(row.try_get::<String, _>("goal_id")?)?,
+        ProjectId::new(row.try_get::<String, _>("project_id")?)?,
         TicketId::new(row.try_get::<String, _>("ticket_id")?)?,
         ancestors,
         AgentId::new(row.try_get::<String, _>("agent_id")?)?,
@@ -1888,13 +1896,17 @@ fn parse_stop_control_rows(
         let reason: String = row.try_get("reason")?;
         let control = StopControl::new(scope, reason)?;
         match scope {
-            StopScope::Goal => {
-                let goal_id = row
-                    .try_get::<Option<String>, _>("goal_id")?
-                    .ok_or_else(|| {
-                        DbError::InvalidData("goal stop control missing goal_id".to_string())
-                    })?;
-                controls.goals.push((GoalId::new(goal_id)?, control));
+            StopScope::Project => {
+                let project_id =
+                    row.try_get::<Option<String>, _>("project_id")?
+                        .ok_or_else(|| {
+                            DbError::InvalidData(
+                                "project stop control missing project_id".to_string(),
+                            )
+                        })?;
+                controls
+                    .projects
+                    .push((ProjectId::new(project_id)?, control));
             }
             StopScope::Ticket => {
                 let ticket_id =

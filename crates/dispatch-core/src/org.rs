@@ -126,7 +126,7 @@ struct RawOrganization {
     slug: String,
 }
 
-/// Top-level organization owning teams, projects, and persistent agents.
+/// Top-level organization owning teams, products, and persistent agents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawOrganization")]
 pub struct Organization {

@@ -162,12 +162,12 @@ describe("createApiClient", () => {
     });
 
     await client.listTickets({
-      project_id: "proj_1",
+      product_id: "prod_1",
       blocked_only: true,
       q: "oidc",
     });
     expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
-      "/api/v1/tickets?project_id=proj_1&blocked_only=true&q=oidc",
+      "/api/v1/tickets?product_id=prod_1&blocked_only=true&q=oidc",
     );
 
     await client.listTickets({
@@ -239,14 +239,14 @@ describe("createApiClient", () => {
       await expect(
         client.rotateAgentToken(badId, { ttl_secs: 3600 }),
       ).rejects.toBeInstanceOf(TypeError);
-      await expect(client.stopGoal(badId, {})).rejects.toBeInstanceOf(
+      await expect(client.stopProject(badId, {})).rejects.toBeInstanceOf(
         TypeError,
       );
       await expect(
         client.updateRoutine(badId, { enabled: false }),
       ).rejects.toBeInstanceOf(TypeError);
       await expect(
-        client.updateProjectPolicy(badId, {
+        client.updateProductPolicy(badId, {
           allowed_repositories: [],
           auto_merge_repositories: [],
           allowed_environments: [],

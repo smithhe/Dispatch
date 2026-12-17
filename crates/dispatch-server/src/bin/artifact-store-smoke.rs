@@ -15,7 +15,7 @@
 
 use anyhow::{Context, bail};
 use chrono::Utc;
-use dispatch_core::{ObjectStoreBackend, ObjectStoreConfig, OrgId, ProjectId};
+use dispatch_core::{ObjectStoreBackend, ObjectStoreConfig, OrgId, ProductId};
 use dispatch_server::auth::crypto::generate_public_id;
 use dispatch_server::linear_subscriptions::build_safe_env_filter;
 use dispatch_server::storage::{
@@ -156,9 +156,9 @@ async fn main() -> anyhow::Result<()> {
         ArtifactStore::from_config(&config).context("failed to initialize S3/B2 ArtifactStore")?;
 
     let run_id = generate_public_id("smoke_", 8).context("failed to generate smoke run ID")?;
-    let scope = ArtifactScope::for_project(
+    let scope = ArtifactScope::for_product(
         OrgId::new("org_smoke").expect("valid smoke org id"),
-        ProjectId::new("proj_smoke").expect("valid smoke project id"),
+        ProductId::new("prod_smoke").expect("valid smoke product id"),
     );
 
     // Clearly synthetic fake secret strings unique to this run (never printed).

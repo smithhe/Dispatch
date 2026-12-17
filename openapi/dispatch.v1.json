@@ -2,7 +2,7 @@
   "components": {
     "schemas": {
       "ActionType": {
-        "description": "Canonical action types governed by project policy scopes and agent permissions.",
+        "description": "Canonical action types governed by product policy scopes and agent permissions.",
         "enum": [
           "read_repo",
           "create_branch",
@@ -30,14 +30,14 @@
           "execution_id": {
             "$ref": "#/components/schemas/ExecutionId"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "hold_reason": {
             "type": "string"
           },
           "outcome": {
             "$ref": "#/components/schemas/ExecutionOutcome"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
           },
           "runtime": {
             "$ref": "#/components/schemas/RuntimeKind"
@@ -60,7 +60,7 @@
           "execution_id",
           "ticket_id",
           "ticket_title",
-          "goal_id",
+          "project_id",
           "agent_id",
           "agent_name",
           "runtime",
@@ -213,14 +213,14 @@
           "decision_card_id": {
             "$ref": "#/components/schemas/DecisionCardId"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "id": {
             "type": "string"
           },
           "kind": {
             "$ref": "#/components/schemas/AttentionItemKind"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -318,11 +318,11 @@
         ],
         "type": "string"
       },
-      "CreateGoalRequest": {
-        "description": "Request body for `POST /api/v1/goals`.",
+      "CreateProjectRequest": {
+        "description": "Request body for `POST /api/v1/projects`.",
         "properties": {
           "allowed_actions": {
-            "description": "Optional action subset narrowing the project's `allowed_actions`.",
+            "description": "Optional action subset narrowing the product's `allowed_actions`.",
             "items": {
               "$ref": "#/components/schemas/ActionType"
             },
@@ -332,7 +332,7 @@
             ]
           },
           "allowed_environments": {
-            "description": "Optional environment subset narrowing the project's `allowed_environments`.",
+            "description": "Optional environment subset narrowing the product's `allowed_environments`.",
             "items": {
               "$ref": "#/components/schemas/TargetEnvironment"
             },
@@ -342,7 +342,7 @@
             ]
           },
           "allowed_repositories": {
-            "description": "Optional repository subset narrowing the project's `allowed_repositories`.",
+            "description": "Optional repository subset narrowing the product's `allowed_repositories`.",
             "items": {
               "type": "string"
             },
@@ -360,8 +360,8 @@
           "guardrails": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GoalGuardrails",
-                "description": "Optional guardrail ceiling (must not exceed the project's configured goal guardrails)."
+                "$ref": "#/components/schemas/ProjectGuardrails",
+                "description": "Optional guardrail ceiling (must not exceed the product's configured project guardrails)."
               },
               {
                 "type": "null"
@@ -378,15 +378,15 @@
               }
             ]
           },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           },
           "title": {
             "type": "string"
           }
         },
         "required": [
-          "project_id",
+          "product_id",
           "title"
         ],
         "type": "object"
@@ -410,10 +410,10 @@
               }
             ]
           },
-          "project_id": {
+          "product_id": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/ProjectId"
+                "$ref": "#/components/schemas/ProductId"
               },
               {
                 "type": "null"
@@ -500,16 +500,6 @@
               "null"
             ]
           },
-          "goal_id": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/GoalId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "name": {
             "type": "string"
           },
@@ -523,8 +513,18 @@
               }
             ]
           },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
           "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "prompt_template": {
             "type": "string"
@@ -534,7 +534,7 @@
           }
         },
         "required": [
-          "project_id",
+          "product_id",
           "name",
           "schedule_cron",
           "prompt_template"
@@ -588,9 +588,6 @@
               "null"
             ]
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "kind": {
             "oneOf": [
               {
@@ -621,6 +618,9 @@
               }
             ]
           },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
           },
@@ -640,8 +640,8 @@
           }
         },
         "required": [
+          "product_id",
           "project_id",
-          "goal_id",
           "title"
         ],
         "type": "object"
@@ -694,7 +694,7 @@
             "minimum": 0,
             "type": "integer"
           },
-          "stopped_goals": {
+          "stopped_projects": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -717,13 +717,13 @@
           "pending_questions",
           "active_holds",
           "stopped_tickets",
-          "stopped_goals",
+          "stopped_projects",
           "items"
         ],
         "type": "object"
       },
-      "DashboardGoalSummary": {
-        "description": "Active goal summary paired with guardrail ceilings and ticket completion progress.",
+      "DashboardProjectSummary": {
+        "description": "Active project summary paired with guardrail ceilings and ticket completion progress.",
         "properties": {
           "blocked_tickets": {
             "format": "int64",
@@ -739,24 +739,24 @@
             "type": "integer"
           },
           "guardrail_status": {
-            "$ref": "#/components/schemas/GoalGuardrailStatus"
+            "$ref": "#/components/schemas/ProjectGuardrailStatus"
           },
           "guardrails": {
-            "$ref": "#/components/schemas/GoalGuardrails"
+            "$ref": "#/components/schemas/ProjectGuardrails"
           },
           "id": {
-            "$ref": "#/components/schemas/GoalId"
+            "$ref": "#/components/schemas/ProjectId"
           },
           "in_progress_tickets": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           },
           "status": {
-            "$ref": "#/components/schemas/OwnerGoalStatus"
+            "$ref": "#/components/schemas/OwnerProjectStatus"
           },
           "stopped": {
             "type": "boolean"
@@ -774,12 +774,12 @@
             "type": "string"
           },
           "usage": {
-            "$ref": "#/components/schemas/GoalUsage"
+            "$ref": "#/components/schemas/ProjectUsage"
           }
         },
         "required": [
           "id",
-          "project_id",
+          "product_id",
           "title",
           "description",
           "status",
@@ -798,9 +798,9 @@
       "DashboardResponse": {
         "description": "Response returned by `GET /api/v1/dashboard`.",
         "properties": {
-          "active_goals": {
+          "active_projects": {
             "items": {
-              "$ref": "#/components/schemas/DashboardGoalSummary"
+              "$ref": "#/components/schemas/DashboardProjectSummary"
             },
             "type": "array"
           },
@@ -822,9 +822,9 @@
           "org_name": {
             "type": "string"
           },
-          "projects": {
+          "products": {
             "items": {
-              "$ref": "#/components/schemas/OwnerProjectSummary"
+              "$ref": "#/components/schemas/OwnerProductSummary"
             },
             "type": "array"
           },
@@ -838,9 +838,9 @@
         "required": [
           "attention",
           "agent_pulse",
-          "active_goals",
+          "active_projects",
           "stage_counts",
-          "projects",
+          "products",
           "agents"
         ],
         "type": "object"
@@ -1038,162 +1038,11 @@
         "minLength": 40,
         "type": "string"
       },
-      "GoalGuardrailStatus": {
-        "description": "Result of evaluating cumulative goal usage against [`GoalGuardrails`].",
-        "oneOf": [
-          {
-            "properties": {
-              "status": {
-                "enum": [
-                  "within_allowance"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "status"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "reasons": {
-                "items": {
-                  "$ref": "#/components/schemas/GoalLimitExceeded"
-                },
-                "type": "array"
-              },
-              "status": {
-                "enum": [
-                  "exceeded"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "reasons",
-              "status"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "GoalGuardrails": {
-        "description": "Goal-wide default allowances before pausing to the Decision Inbox.\n\nUses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.",
-        "properties": {
-          "max_active_secs": {
-            "description": "Maximum active execution time across subtasks (default: 4h).",
-            "format": "int64",
-            "type": "integer"
-          },
-          "max_attempts": {
-            "description": "Maximum scheduled execution attempts across subtasks (default: 15).",
-            "format": "int32",
-            "type": "integer"
-          },
-          "max_review_rounds": {
-            "description": "Maximum unsuccessful review-and-fix rounds before escalation (default: 3).",
-            "format": "int32",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "max_active_secs",
-          "max_attempts",
-          "max_review_rounds"
-        ],
-        "type": "object"
-      },
-      "GoalId": {
-        "description": "Strongly typed goal identifier.",
-        "maxLength": 128,
-        "minLength": 1,
-        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
-        "type": "string"
-      },
-      "GoalLimitExceeded": {
-        "description": "Individual goal guardrail limit reached.",
-        "enum": [
-          "max_active_secs",
-          "max_attempts",
-          "max_review_rounds"
-        ],
-        "type": "string"
-      },
-      "GoalListResponse": {
-        "description": "Response returned by `GET /api/v1/goals`.",
-        "properties": {
-          "goals": {
-            "items": {
-              "$ref": "#/components/schemas/OwnerGoalDetail"
-            },
-            "type": "array"
-          },
-          "org_id": {
-            "$ref": "#/components/schemas/OrgId"
-          }
-        },
-        "required": [
-          "goals"
-        ],
-        "type": "object"
-      },
-      "GoalScope": {
-        "additionalProperties": false,
-        "description": "Policy scope derived for a goal under a [`ProjectPolicy`].\n\nInvariant: a goal's scope must always belong to the same organization and project and be a\nsubset of (or equal to) its parent project's scope.",
-        "properties": {
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
-          "org_id": {
-            "$ref": "#/components/schemas/OrgId"
-          },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
-          },
-          "scope": {
-            "$ref": "#/components/schemas/PolicyScope"
-          }
-        },
-        "required": [
-          "org_id",
-          "goal_id",
-          "project_id",
-          "scope"
-        ],
-        "type": "object"
-      },
-      "GoalUsage": {
-        "description": "Cumulative active usage recorded for a goal across all subtasks.",
-        "properties": {
-          "active_secs": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "attempts": {
-            "format": "int32",
-            "type": "integer"
-          },
-          "review_rounds": {
-            "format": "int32",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "active_secs",
-          "attempts",
-          "review_rounds"
-        ],
-        "type": "object"
-      },
       "GuardrailDefaultsSummary": {
-        "description": "Default execution & goal guardrails plus artifact retention summary.",
+        "description": "Default execution & project guardrails plus artifact retention summary.",
         "properties": {
           "execution_guardrails": {
             "$ref": "#/components/schemas/ExecutionGuardrails"
-          },
-          "goal_guardrails": {
-            "$ref": "#/components/schemas/GoalGuardrails"
           },
           "log_retention_days": {
             "format": "int32",
@@ -1202,11 +1051,14 @@
           },
           "object_store_backend": {
             "$ref": "#/components/schemas/ObjectStoreBackend"
+          },
+          "project_guardrails": {
+            "$ref": "#/components/schemas/ProjectGuardrails"
           }
         },
         "required": [
           "execution_guardrails",
-          "goal_guardrails",
+          "project_guardrails",
           "object_store_backend",
           "log_retention_days"
         ],
@@ -1264,12 +1116,6 @@
             },
             "type": "array"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
-          "goal_title": {
-            "type": "string"
-          },
           "id": {
             "$ref": "#/components/schemas/DecisionCardId"
           },
@@ -1294,8 +1140,14 @@
           "plan_sha256": {
             "$ref": "#/components/schemas/Sha256Digest"
           },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
+          },
+          "project_title": {
+            "type": "string"
           },
           "recommendation": {
             "type": "string"
@@ -1341,7 +1193,7 @@
         "required": [
           "id",
           "org_id",
-          "project_id",
+          "product_id",
           "title",
           "kind",
           "status",
@@ -1602,9 +1454,6 @@
           "execution_guardrails": {
             "$ref": "#/components/schemas/ExecutionGuardrails"
           },
-          "goal_guardrails": {
-            "$ref": "#/components/schemas/GoalGuardrails"
-          },
           "log_retention_days": {
             "format": "int32",
             "minimum": 0,
@@ -1615,6 +1464,9 @@
           },
           "oidc_configured": {
             "type": "boolean"
+          },
+          "project_guardrails": {
+            "$ref": "#/components/schemas/ProjectGuardrails"
           },
           "runtimes": {
             "items": {
@@ -1644,7 +1496,7 @@
           "object_store_backend",
           "log_retention_days",
           "execution_guardrails",
-          "goal_guardrails"
+          "project_guardrails"
         ],
         "type": "object"
       },
@@ -1836,105 +1688,6 @@
         ],
         "type": "string"
       },
-      "OwnerGoalDetail": {
-        "description": "Goal detail entry returned by `GET /api/v1/goals` and `POST /api/v1/goals`.",
-        "properties": {
-          "blocked_tickets": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "created_at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "description": {
-            "type": "string"
-          },
-          "done_tickets": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "guardrail_status": {
-            "$ref": "#/components/schemas/GoalGuardrailStatus"
-          },
-          "guardrails": {
-            "$ref": "#/components/schemas/GoalGuardrails"
-          },
-          "id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
-          "in_progress_tickets": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "org_id": {
-            "$ref": "#/components/schemas/OrgId"
-          },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
-          },
-          "scope": {
-            "$ref": "#/components/schemas/PolicyScopeSummary"
-          },
-          "status": {
-            "$ref": "#/components/schemas/OwnerGoalStatus"
-          },
-          "stop_reason": {
-            "type": "string"
-          },
-          "stopped": {
-            "type": "boolean"
-          },
-          "title": {
-            "type": "string"
-          },
-          "total_tickets": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "updated_at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "usage": {
-            "$ref": "#/components/schemas/GoalUsage"
-          }
-        },
-        "required": [
-          "id",
-          "org_id",
-          "project_id",
-          "title",
-          "description",
-          "status",
-          "scope",
-          "usage",
-          "guardrails",
-          "guardrail_status",
-          "total_tickets",
-          "done_tickets",
-          "blocked_tickets",
-          "in_progress_tickets",
-          "stopped",
-          "created_at",
-          "updated_at"
-        ],
-        "type": "object"
-      },
-      "OwnerGoalStatus": {
-        "description": "Goal lifecycle status exposed in owner workspace API payloads.",
-        "enum": [
-          "active",
-          "paused",
-          "completed",
-          "cancelled"
-        ],
-        "type": "string"
-      },
       "OwnerMeResponse": {
         "description": "Summary of the currently authenticated owner session.",
         "properties": {
@@ -1966,8 +1719,8 @@
         ],
         "type": "object"
       },
-      "OwnerProjectDetail": {
-        "description": "Detailed project policy returned by `GET /api/v1/projects` and `PATCH /api/v1/projects/{project_id}/policy`.",
+      "OwnerProductDetail": {
+        "description": "Detailed product policy returned by `GET /api/v1/products` and `PATCH /api/v1/products/{product_id}/policy`.",
         "properties": {
           "allowed_actions": {
             "items": {
@@ -1997,19 +1750,19 @@
           "execution_guardrails": {
             "$ref": "#/components/schemas/ExecutionGuardrails"
           },
-          "goal_count": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "project_count": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
-          "goal_guardrails": {
-            "$ref": "#/components/schemas/GoalGuardrails"
-          },
-          "org_id": {
-            "$ref": "#/components/schemas/OrgId"
-          },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
+          "project_guardrails": {
+            "$ref": "#/components/schemas/ProjectGuardrails"
           },
           "ticket_count": {
             "format": "int64",
@@ -2018,21 +1771,21 @@
           }
         },
         "required": [
-          "project_id",
+          "product_id",
           "org_id",
           "allowed_repositories",
           "auto_merge_repositories",
           "allowed_environments",
           "allowed_actions",
           "execution_guardrails",
-          "goal_guardrails",
-          "goal_count",
+          "project_guardrails",
+          "project_count",
           "ticket_count"
         ],
         "type": "object"
       },
-      "OwnerProjectSummary": {
-        "description": "Project summary exposed for workspace navigation and filter selectors.",
+      "OwnerProductSummary": {
+        "description": "Product summary exposed for workspace navigation and filter selectors.",
         "properties": {
           "allowed_repositories": {
             "items": {
@@ -2043,16 +1796,16 @@
           "execution_guardrails": {
             "$ref": "#/components/schemas/ExecutionGuardrails"
           },
-          "goal_count": {
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "project_count": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
-          "goal_guardrails": {
-            "$ref": "#/components/schemas/GoalGuardrails"
-          },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
+          "project_guardrails": {
+            "$ref": "#/components/schemas/ProjectGuardrails"
           },
           "ticket_count": {
             "format": "int64",
@@ -2061,14 +1814,113 @@
           }
         },
         "required": [
-          "project_id",
+          "product_id",
           "allowed_repositories",
           "execution_guardrails",
-          "goal_guardrails",
-          "goal_count",
+          "project_guardrails",
+          "project_count",
           "ticket_count"
         ],
         "type": "object"
+      },
+      "OwnerProjectDetail": {
+        "description": "Project detail entry returned by `GET /api/v1/projects` and `POST /api/v1/projects`.",
+        "properties": {
+          "blocked_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "done_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "guardrail_status": {
+            "$ref": "#/components/schemas/ProjectGuardrailStatus"
+          },
+          "guardrails": {
+            "$ref": "#/components/schemas/ProjectGuardrails"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "in_progress_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PolicyScopeSummary"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OwnerProjectStatus"
+          },
+          "stop_reason": {
+            "type": "string"
+          },
+          "stopped": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "total_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ProjectUsage"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "product_id",
+          "title",
+          "description",
+          "status",
+          "scope",
+          "usage",
+          "guardrails",
+          "guardrail_status",
+          "total_tickets",
+          "done_tickets",
+          "blocked_tickets",
+          "in_progress_tickets",
+          "stopped",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "OwnerProjectStatus": {
+        "description": "Project lifecycle status exposed in owner workspace API payloads.",
+        "enum": [
+          "active",
+          "paused",
+          "completed",
+          "cancelled"
+        ],
+        "type": "string"
       },
       "OwnerQuestionStatus": {
         "description": "Pending question status exposed in ticket detail payloads.",
@@ -2096,9 +1948,6 @@
           "enabled": {
             "type": "boolean"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "id": {
             "type": "string"
           },
@@ -2115,6 +1964,9 @@
           },
           "org_id": {
             "$ref": "#/components/schemas/OrgId"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -2133,7 +1985,7 @@
         "required": [
           "id",
           "org_id",
-          "project_id",
+          "product_id",
           "name",
           "schedule_cron",
           "prompt_template",
@@ -2283,12 +2135,6 @@
           "description": {
             "type": "string"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
-          "goal_title": {
-            "type": "string"
-          },
           "id": {
             "$ref": "#/components/schemas/TicketId"
           },
@@ -2309,8 +2155,14 @@
             "minimum": 0,
             "type": "integer"
           },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
+          },
+          "project_title": {
+            "type": "string"
           },
           "stage": {
             "$ref": "#/components/schemas/TicketStage"
@@ -2329,8 +2181,8 @@
         "required": [
           "id",
           "org_id",
+          "product_id",
           "project_id",
-          "goal_id",
           "title",
           "description",
           "kind",
@@ -2376,7 +2228,7 @@
         "type": "object"
       },
       "PolicyScopeSummary": {
-        "description": "Effective policy scope summary rendered on Goals and Projects.",
+        "description": "Effective policy scope summary rendered on Projects and Products.",
         "properties": {
           "allowed_actions": {
             "items": {
@@ -2396,7 +2248,7 @@
             },
             "type": "array"
           },
-          "inherited_from_project": {
+          "inherited_from_product": {
             "type": "boolean"
           }
         },
@@ -2404,7 +2256,98 @@
           "allowed_repositories",
           "allowed_environments",
           "allowed_actions",
-          "inherited_from_project"
+          "inherited_from_product"
+        ],
+        "type": "object"
+      },
+      "ProductId": {
+        "description": "Strongly typed product identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "ProductListResponse": {
+        "description": "Response returned by `GET /api/v1/products`.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "products": {
+            "items": {
+              "$ref": "#/components/schemas/OwnerProductDetail"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "products"
+        ],
+        "type": "object"
+      },
+      "ProjectGuardrailStatus": {
+        "description": "Result of evaluating cumulative project usage against [`ProjectGuardrails`].",
+        "oneOf": [
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "within_allowance"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reasons": {
+                "items": {
+                  "$ref": "#/components/schemas/ProjectLimitExceeded"
+                },
+                "type": "array"
+              },
+              "status": {
+                "enum": [
+                  "exceeded"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reasons",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ProjectGuardrails": {
+        "description": "Project-wide default allowances before pausing to the Decision Inbox.\n\nUses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.",
+        "properties": {
+          "max_active_secs": {
+            "description": "Maximum active execution time across subtasks (default: 4h).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_attempts": {
+            "description": "Maximum scheduled execution attempts across subtasks (default: 15).",
+            "format": "int32",
+            "type": "integer"
+          },
+          "max_review_rounds": {
+            "description": "Maximum unsuccessful review-and-fix rounds before escalation (default: 3).",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_active_secs",
+          "max_attempts",
+          "max_review_rounds"
         ],
         "type": "object"
       },
@@ -2413,6 +2356,15 @@
         "maxLength": 128,
         "minLength": 1,
         "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "ProjectLimitExceeded": {
+        "description": "Individual project guardrail limit reached.",
+        "enum": [
+          "max_active_secs",
+          "max_attempts",
+          "max_review_rounds"
+        ],
         "type": "string"
       },
       "ProjectListResponse": {
@@ -2430,6 +2382,54 @@
         },
         "required": [
           "projects"
+        ],
+        "type": "object"
+      },
+      "ProjectScope": {
+        "additionalProperties": false,
+        "description": "Policy scope derived for a project under a [`ProductPolicy`].\n\nInvariant: a project's scope must always belong to the same organization and product and be a\nsubset of (or equal to) its parent product's scope.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PolicyScope"
+          }
+        },
+        "required": [
+          "org_id",
+          "project_id",
+          "product_id",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "ProjectUsage": {
+        "description": "Cumulative active usage recorded for a project across all subtasks.",
+        "properties": {
+          "active_secs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "attempts": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "review_rounds": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active_secs",
+          "attempts",
+          "review_rounds"
         ],
         "type": "object"
       },
@@ -2498,11 +2498,11 @@
         ],
         "type": "object"
       },
-      "ResumeGoalResponse": {
-        "description": "Response returned by `DELETE /api/v1/goals/{goal_id}/stop`.",
+      "ResumeProjectResponse": {
+        "description": "Response returned by `DELETE /api/v1/projects/{project_id}/stop`.",
         "properties": {
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
           },
           "resumed": {
             "type": "boolean"
@@ -2513,7 +2513,7 @@
           }
         },
         "required": [
-          "goal_id",
+          "project_id",
           "resumed",
           "resumed_at"
         ],
@@ -2720,14 +2720,14 @@
           "blocked_only": {
             "type": "boolean"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "include_completed": {
             "type": "boolean"
           },
           "kind": {
             "$ref": "#/components/schemas/TicketKind"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -2825,32 +2825,8 @@
         ],
         "type": "object"
       },
-      "SearchGoalHit": {
-        "description": "Goal match returned by `GET /api/v1/search`.",
-        "properties": {
-          "id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
-          },
-          "status": {
-            "$ref": "#/components/schemas/OwnerGoalStatus"
-          },
-          "title": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "project_id",
-          "title",
-          "status"
-        ],
-        "type": "object"
-      },
-      "SearchProjectHit": {
-        "description": "Project match returned by `GET /api/v1/search`.",
+      "SearchProductHit": {
+        "description": "Product match returned by `GET /api/v1/search`.",
         "properties": {
           "allowed_repositories": {
             "items": {
@@ -2858,27 +2834,51 @@
             },
             "type": "array"
           },
-          "project_id": {
-            "$ref": "#/components/schemas/ProjectId"
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           }
         },
         "required": [
-          "project_id",
+          "product_id",
           "allowed_repositories"
+        ],
+        "type": "object"
+      },
+      "SearchProjectHit": {
+        "description": "Project match returned by `GET /api/v1/search`.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OwnerProjectStatus"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "product_id",
+          "title",
+          "status"
         ],
         "type": "object"
       },
       "SearchTicketHit": {
         "description": "Ticket match returned by `GET /api/v1/search`.",
         "properties": {
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "id": {
             "$ref": "#/components/schemas/TicketId"
           },
           "kind": {
             "$ref": "#/components/schemas/TicketKind"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -2892,8 +2892,8 @@
         },
         "required": [
           "id",
+          "product_id",
           "project_id",
-          "goal_id",
           "title",
           "stage",
           "kind"
@@ -2932,8 +2932,8 @@
         ],
         "type": "object"
       },
-      "StopGoalRequest": {
-        "description": "Request body for `POST /api/v1/goals/{goal_id}/stop`.",
+      "StopProjectRequest": {
+        "description": "Request body for `POST /api/v1/projects/{project_id}/stop`.",
         "properties": {
           "reason": {
             "type": [
@@ -2944,16 +2944,16 @@
         },
         "type": "object"
       },
-      "StopGoalResponse": {
-        "description": "Response returned by `POST /api/v1/goals/{goal_id}/stop`.",
+      "StopProjectResponse": {
+        "description": "Response returned by `POST /api/v1/projects/{project_id}/stop`.",
         "properties": {
           "affected_executions": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
           },
           "reason": {
             "type": "string"
@@ -2967,7 +2967,7 @@
           }
         },
         "required": [
-          "goal_id",
+          "project_id",
           "scope",
           "reason",
           "affected_executions",
@@ -2978,7 +2978,7 @@
       "StopScope": {
         "description": "Scope of an operator stop request.",
         "enum": [
-          "goal",
+          "project",
           "ticket"
         ],
         "type": "string"
@@ -3028,7 +3028,7 @@
         "type": "object"
       },
       "SubtaskScope": {
-        "description": "Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].\n\nInvariant: decomposing work into subtasks preserves organization/project/goal binding and may\nnarrow or preserve scope, never widen it. Nested subtasks retain their full\n`ancestor_ticket_ids` chain (ordered from immediate parent up to the top-level subtask). When\nrestoring persisted subtasks, callers should use [`Self::validate_restored`] /\n[`Self::validate_chain`] with the authoritative persisted parent chain rather than trusting\n`ancestor_ticket_ids` in isolation.",
+        "description": "Policy scope derived for a ticket/subtask under a [`ProjectScope`] or parent [`SubtaskScope`].\n\nInvariant: decomposing work into subtasks preserves organization/product/project binding and may\nnarrow or preserve scope, never widen it. Nested subtasks retain their full\n`ancestor_ticket_ids` chain (ordered from immediate parent up to the top-level subtask). When\nrestoring persisted subtasks, callers should use [`Self::validate_restored`] /\n[`Self::validate_chain`] with the authoritative persisted parent chain rather than trusting\n`ancestor_ticket_ids` in isolation.",
         "properties": {
           "ancestor_ticket_ids": {
             "items": {
@@ -3036,11 +3036,11 @@
             },
             "type": "array"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "org_id": {
             "$ref": "#/components/schemas/OrgId"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -3055,8 +3055,8 @@
         "required": [
           "org_id",
           "ticket_id",
-          "goal_id",
           "project_id",
+          "product_id",
           "ancestor_ticket_ids",
           "scope"
         ],
@@ -3324,7 +3324,7 @@
         "type": "string"
       },
       "TicketStopControlItem": {
-        "description": "Active stop control affecting a ticket (either directly, via an ancestor ticket, or via its goal).",
+        "description": "Active stop control affecting a ticket (either directly, via an ancestor ticket, or via its project).",
         "properties": {
           "reason": {
             "type": "string"
@@ -3479,8 +3479,8 @@
         ],
         "type": "object"
       },
-      "UpdateProjectPolicyRequest": {
-        "description": "Request body for `PATCH /api/v1/projects/{project_id}/policy`.",
+      "UpdateProductPolicyRequest": {
+        "description": "Request body for `PATCH /api/v1/products/{product_id}/policy`.",
         "properties": {
           "allowed_actions": {
             "items": {
@@ -3529,10 +3529,10 @@
               }
             ]
           },
-          "goal_guardrails": {
+          "project_guardrails": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GoalGuardrails"
+                "$ref": "#/components/schemas/ProjectGuardrails"
               },
               {
                 "type": "null"
@@ -3558,7 +3558,7 @@
           "clear_assigned_agent_id": {
             "type": "boolean"
           },
-          "clear_goal_id": {
+          "clear_project_id": {
             "type": "boolean"
           },
           "enabled": {
@@ -3567,20 +3567,20 @@
               "null"
             ]
           },
-          "goal_id": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/GoalId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "name": {
             "type": [
               "string",
               "null"
+            ]
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "prompt_template": {
@@ -3896,14 +3896,14 @@
       "WorkerDirectives": {
         "description": "Current stop, hold, and guardrail checkpoint directives observed by a worker.",
         "properties": {
-          "goal_guardrail_status": {
-            "$ref": "#/components/schemas/GoalGuardrailStatus"
-          },
           "hard_ceiling_reached": {
             "type": "boolean"
           },
           "hold_reason": {
             "type": "string"
+          },
+          "project_guardrail_status": {
+            "$ref": "#/components/schemas/ProjectGuardrailStatus"
           },
           "should_stop": {
             "description": "True when the worker must stop immediately due to a stop control, hold, or hard ceiling.",
@@ -3926,45 +3926,7 @@
           "should_stop",
           "soft_checkpoint_reached",
           "hard_ceiling_reached",
-          "goal_guardrail_status"
-        ],
-        "type": "object"
-      },
-      "WorkerGoalStatus": {
-        "description": "OpenAPI-friendly mirror of [`GoalStatus`].",
-        "enum": [
-          "active",
-          "paused",
-          "completed",
-          "cancelled"
-        ],
-        "type": "string"
-      },
-      "WorkerGoalSummary": {
-        "description": "Summary of the parent goal returned in worker task context.",
-        "properties": {
-          "description": {
-            "type": "string"
-          },
-          "id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
-          "status": {
-            "$ref": "#/components/schemas/WorkerGoalStatus"
-          },
-          "title": {
-            "type": "string"
-          },
-          "usage": {
-            "$ref": "#/components/schemas/GoalUsage"
-          }
-        },
-        "required": [
-          "id",
-          "title",
-          "description",
-          "status",
-          "usage"
+          "project_guardrail_status"
         ],
         "type": "object"
       },
@@ -4104,8 +4066,8 @@
           "execution_id": {
             "$ref": "#/components/schemas/ExecutionId"
           },
-          "goal_usage": {
-            "$ref": "#/components/schemas/GoalUsage"
+          "project_usage": {
+            "$ref": "#/components/schemas/ProjectUsage"
           },
           "recorded_at": {
             "format": "date-time",
@@ -4118,8 +4080,46 @@
         "required": [
           "ticket_id",
           "recorded_at",
-          "goal_usage",
+          "project_usage",
           "directives"
+        ],
+        "type": "object"
+      },
+      "WorkerProjectStatus": {
+        "description": "OpenAPI-friendly mirror of [`ProjectStatus`].",
+        "enum": [
+          "active",
+          "paused",
+          "completed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "WorkerProjectSummary": {
+        "description": "Summary of the parent project returned in worker task context.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkerProjectStatus"
+          },
+          "title": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ProjectUsage"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "status",
+          "usage"
         ],
         "type": "object"
       },
@@ -4229,7 +4229,7 @@
         "type": "string"
       },
       "WorkerStopDirective": {
-        "description": "Active stop control directive applying to a goal, ticket, or ancestor ticket.",
+        "description": "Active stop control directive applying to a project, ticket, or ancestor ticket.",
         "properties": {
           "reason": {
             "type": "string"
@@ -4266,20 +4266,20 @@
           "execution_guardrails": {
             "$ref": "#/components/schemas/ExecutionGuardrails"
           },
-          "goal": {
-            "$ref": "#/components/schemas/WorkerGoalSummary"
-          },
-          "goal_guardrails": {
-            "$ref": "#/components/schemas/GoalGuardrails"
-          },
-          "goal_scope": {
-            "$ref": "#/components/schemas/GoalScope"
-          },
           "pending_questions": {
             "items": {
               "$ref": "#/components/schemas/WorkerPendingQuestionSummary"
             },
             "type": "array"
+          },
+          "project": {
+            "$ref": "#/components/schemas/WorkerProjectSummary"
+          },
+          "project_guardrails": {
+            "$ref": "#/components/schemas/ProjectGuardrails"
+          },
+          "project_scope": {
+            "$ref": "#/components/schemas/ProjectScope"
           },
           "subtask_scope": {
             "$ref": "#/components/schemas/SubtaskScope"
@@ -4290,10 +4290,10 @@
         },
         "required": [
           "ticket",
-          "goal",
+          "project",
           "effective_scope",
           "execution_guardrails",
-          "goal_guardrails",
+          "project_guardrails",
           "directives"
         ],
         "type": "object"
@@ -4314,9 +4314,6 @@
           "description": {
             "type": "string"
           },
-          "goal_id": {
-            "$ref": "#/components/schemas/GoalId"
-          },
           "id": {
             "$ref": "#/components/schemas/TicketId"
           },
@@ -4335,6 +4332,9 @@
           "prior_stage": {
             "$ref": "#/components/schemas/TicketStage"
           },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
           },
@@ -4352,8 +4352,8 @@
         "required": [
           "id",
           "org_id",
+          "product_id",
           "project_id",
-          "goal_id",
           "title",
           "description",
           "kind",
@@ -4559,10 +4559,10 @@
               }
             ]
           },
-          "goal_id": {
+          "product_id": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/GoalId"
+                "$ref": "#/components/schemas/ProductId"
               },
               {
                 "type": "null"
@@ -4623,14 +4623,14 @@
             },
             "type": "array"
           },
-          "goals": {
-            "items": {
-              "$ref": "#/components/schemas/SearchGoalHit"
-            },
-            "type": "array"
-          },
           "org_id": {
             "$ref": "#/components/schemas/OrgId"
+          },
+          "products": {
+            "items": {
+              "$ref": "#/components/schemas/SearchProductHit"
+            },
+            "type": "array"
           },
           "projects": {
             "items": {
@@ -4651,8 +4651,8 @@
         "required": [
           "query",
           "tickets",
-          "goals",
           "projects",
+          "products",
           "agents"
         ],
         "type": "object"
@@ -4857,7 +4857,7 @@
                 }
               }
             },
-            "description": "Organization, project, team, or target agent not found"
+            "description": "Organization, product, team, or target agent not found"
           }
         },
         "security": [
@@ -5771,358 +5771,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`GET /api/v1/dashboard` — returns Attention Required counts & top items, Agent Pulse across\nDispatch's three runtimes, Active Goals with guardrail usage, and stage counts across the org.",
-        "tags": [
-          "owner"
-        ]
-      }
-    },
-    "/api/v1/goals": {
-      "get": {
-        "operationId": "list_goals",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "org_id",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "project_id",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "status",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/OwnerGoalStatus"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GoalListResponse"
-                }
-              }
-            },
-            "description": "Organization goals with scope inheritance and guardrail usage"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Invalid goal filter parameters"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Owner authentication required"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Requested organization not found"
-          }
-        },
-        "security": [
-          {
-            "owner_cookie": []
-          },
-          {
-            "owner_bearer": []
-          }
-        ],
-        "summary": "`GET /api/v1/goals` — lists goals with scope inheritance, guardrail usage, ticket counts,\nand active stop controls.",
-        "tags": [
-          "owner"
-        ]
-      },
-      "post": {
-        "operationId": "create_goal",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateGoalRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OwnerGoalDetail"
-                }
-              }
-            },
-            "description": "Goal created with validated policy scope"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Invalid goal payload or scope widening rejected"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Owner authentication required"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "CSRF verification failed"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Organization or project not found"
-          }
-        },
-        "security": [
-          {
-            "csrf_token": [],
-            "owner_cookie": []
-          },
-          {
-            "owner_bearer": []
-          }
-        ],
-        "summary": "`POST /api/v1/goals` — creates a manual goal validating scope narrowing and guardrail ceilings\nagainst the parent project policy.",
-        "tags": [
-          "owner"
-        ]
-      }
-    },
-    "/api/v1/goals/{goal_id}/stop": {
-      "delete": {
-        "operationId": "resume_goal",
-        "parameters": [
-          {
-            "description": "Target goal identifier",
-            "in": "path",
-            "name": "goal_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/GoalId"
-            }
-          },
-          {
-            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
-            "in": "query",
-            "name": "org_id",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResumeGoalResponse"
-                }
-              }
-            },
-            "description": "Project halt control cleared"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Invalid goal identifier"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Owner authentication required"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "CSRF verification failed"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Goal or organization not found"
-          }
-        },
-        "security": [
-          {
-            "csrf_token": [],
-            "owner_cookie": []
-          },
-          {
-            "owner_bearer": []
-          }
-        ],
-        "summary": "`DELETE /api/v1/goals/{goal_id}/stop` — clears a project halt control so new runs may start.",
-        "tags": [
-          "owner"
-        ]
-      },
-      "post": {
-        "operationId": "stop_goal",
-        "parameters": [
-          {
-            "description": "Goal identifier to stop",
-            "in": "path",
-            "name": "goal_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/GoalId"
-            }
-          },
-          {
-            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
-            "in": "query",
-            "name": "org_id",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StopGoalRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StopGoalResponse"
-                }
-              }
-            },
-            "description": "Goal stop control recorded and propagated"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Invalid goal identifier or stop reason"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Owner authentication required"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "CSRF verification failed"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Goal or organization not found"
-          }
-        },
-        "security": [
-          {
-            "csrf_token": [],
-            "owner_cookie": []
-          },
-          {
-            "owner_bearer": []
-          }
-        ],
-        "summary": "`POST /api/v1/goals/{goal_id}/stop` — triggers `Stop Goal` (`StopScope::Goal`), propagating\ncancellation atomically across all active executions under the goal.",
+        "summary": "`GET /api/v1/dashboard` — returns Attention Required counts & top items, Agent Pulse across\nDispatch's three runtimes, Active Projects with guardrail usage, and stage counts across the org.",
         "tags": [
           "owner"
         ]
@@ -6160,18 +5809,18 @@
             }
           },
           {
-            "description": "Filter by project identifier.",
+            "description": "Filter by product identifier.",
             "in": "query",
-            "name": "project_id",
+            "name": "product_id",
             "required": false,
             "schema": {
               "type": "string"
             }
           },
           {
-            "description": "Filter by goal identifier.",
+            "description": "Filter by project identifier.",
             "in": "query",
-            "name": "goal_id",
+            "name": "project_id",
             "required": false,
             "schema": {
               "type": "string"
@@ -6365,9 +6014,9 @@
         ]
       }
     },
-    "/api/v1/projects": {
+    "/api/v1/products": {
       "get": {
-        "operationId": "list_projects",
+        "operationId": "list_products",
         "parameters": [
           {
             "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
@@ -6384,11 +6033,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProjectListResponse"
+                  "$ref": "#/components/schemas/ProductListResponse"
                 }
               }
             },
-            "description": "Organization project policies"
+            "description": "Organization product policies"
           },
           "400": {
             "content": {
@@ -6429,23 +6078,23 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`GET /api/v1/projects` — lists project scope policies and per-repo auto-merge opt-in settings.",
+        "summary": "`GET /api/v1/products` — lists product scope policies and per-repo auto-merge opt-in settings.",
         "tags": [
           "owner"
         ]
       }
     },
-    "/api/v1/projects/{project_id}/policy": {
+    "/api/v1/products/{product_id}/policy": {
       "patch": {
-        "operationId": "update_project_policy",
+        "operationId": "update_product_policy",
         "parameters": [
           {
-            "description": "Project identifier whose policy will be updated",
+            "description": "Product identifier whose policy will be updated",
             "in": "path",
-            "name": "project_id",
+            "name": "product_id",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/ProjectId"
+              "$ref": "#/components/schemas/ProductId"
             }
           },
           {
@@ -6462,7 +6111,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/UpdateProjectPolicyRequest"
+                "$ref": "#/components/schemas/UpdateProductPolicyRequest"
               }
             }
           },
@@ -6473,11 +6122,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OwnerProjectDetail"
+                  "$ref": "#/components/schemas/OwnerProductDetail"
                 }
               }
             },
-            "description": "Updated project scope policy"
+            "description": "Updated product scope policy"
           },
           "400": {
             "content": {
@@ -6517,7 +6166,7 @@
                 }
               }
             },
-            "description": "Project or organization not found"
+            "description": "Product or organization not found"
           },
           "409": {
             "content": {
@@ -6527,7 +6176,7 @@
                 }
               }
             },
-            "description": "Policy narrowing would invalidate existing child goal scopes"
+            "description": "Policy narrowing would invalidate existing child project scopes"
           }
         },
         "security": [
@@ -6539,7 +6188,358 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`PATCH /api/v1/projects/{project_id}/policy` — updates a project's scope policy, guardrails,\nand generic per-repo auto-merge opt-in flags without stranding child goal scopes.",
+        "summary": "`PATCH /api/v1/products/{product_id}/policy` — updates a product's scope policy, guardrails,\nand generic per-repo auto-merge opt-in flags without stranding child project scopes.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/projects": {
+      "get": {
+        "operationId": "list_projects",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "product_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/OwnerProjectStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectListResponse"
+                }
+              }
+            },
+            "description": "Organization projects with scope inheritance and guardrail usage"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid project filter parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/projects` — lists projects with scope inheritance, guardrail usage, ticket counts,\nand active stop controls.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "create_project",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerProjectDetail"
+                }
+              }
+            },
+            "description": "Project created with validated policy scope"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid project payload or scope widening rejected"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization or product not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/projects` — creates a manual project validating scope narrowing and guardrail ceilings\nagainst the parent product policy.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/stop": {
+      "delete": {
+        "operationId": "resume_project",
+        "parameters": [
+          {
+            "description": "Target project identifier",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ProjectId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumeProjectResponse"
+                }
+              }
+            },
+            "description": "Project halt control cleared"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid project identifier"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Project or organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/projects/{project_id}/stop` — clears a project halt control so new runs may start.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "stop_project",
+        "parameters": [
+          {
+            "description": "Project identifier to stop",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ProjectId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StopProjectResponse"
+                }
+              }
+            },
+            "description": "Project stop control recorded and propagated"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid project identifier or stop reason"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Project or organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/projects/{project_id}/stop` — triggers `Stop Project` (`StopScope::Project`), propagating\ncancellation atomically across all active executions under the project.",
         "tags": [
           "owner"
         ]
@@ -6675,7 +6675,7 @@
                 }
               }
             },
-            "description": "Organization, project, or goal not found"
+            "description": "Organization, product, or project not found"
           },
           "409": {
             "content": {
@@ -6685,7 +6685,7 @@
                 }
               }
             },
-            "description": "Target goal is completed or cancelled"
+            "description": "Target project is completed or cancelled"
           }
         },
         "security": [
@@ -6785,7 +6785,7 @@
                 }
               }
             },
-            "description": "Routine, goal, or organization not found"
+            "description": "Routine, project, or organization not found"
           },
           "409": {
             "content": {
@@ -6795,7 +6795,7 @@
                 }
               }
             },
-            "description": "Routine references a completed or cancelled goal"
+            "description": "Routine references a completed or cancelled project"
           }
         },
         "security": [
@@ -7065,7 +7065,7 @@
             }
           },
           {
-            "description": "Non-empty search text matched across tickets, goals, projects, and agents.",
+            "description": "Non-empty search text matched across tickets, projects, products, and agents.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -7135,7 +7135,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`GET /api/v1/search` — searches tickets, goals, projects, and agents within the organization.",
+        "summary": "`GET /api/v1/search` — searches tickets, projects, products, and agents within the organization.",
         "tags": [
           "owner"
         ]
@@ -7325,18 +7325,18 @@
             }
           },
           {
-            "description": "Filter tickets belonging to a specific project.",
+            "description": "Filter tickets belonging to a specific product.",
             "in": "query",
-            "name": "project_id",
+            "name": "product_id",
             "required": false,
             "schema": {
               "type": "string"
             }
           },
           {
-            "description": "Filter tickets belonging to a specific goal.",
+            "description": "Filter tickets belonging to a specific project.",
             "in": "query",
-            "name": "goal_id",
+            "name": "project_id",
             "required": false,
             "schema": {
               "type": "string"
@@ -7379,7 +7379,7 @@
             }
           },
           {
-            "description": "Include tickets belonging to completed or cancelled goals.\nDefaults to `false` unless an explicit `goal_id` filter is provided.",
+            "description": "Include tickets belonging to completed or cancelled projects.\nDefaults to `false` unless an explicit `project_id` filter is provided.",
             "in": "query",
             "name": "include_completed",
             "required": false,
@@ -7513,7 +7513,7 @@
                 }
               }
             },
-            "description": "Organization, project, goal, or parent ticket not found"
+            "description": "Organization, product, project, or parent ticket not found"
           },
           "409": {
             "content": {
@@ -7523,7 +7523,7 @@
                 }
               }
             },
-            "description": "Target goal is completed or cancelled"
+            "description": "Target project is completed or cancelled"
           }
         },
         "security": [
@@ -8262,7 +8262,7 @@
                 }
               }
             },
-            "description": "Goal or parent ticket is currently stopped"
+            "description": "Project or parent ticket is currently stopped"
           }
         },
         "security": [
@@ -8270,7 +8270,7 @@
             "worker_bearer": []
           }
         ],
-        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/child-tickets` — creates a bounded child ticket under\nthe same organization, project, and goal while enforcing monotonic scope attenuation.",
+        "summary": "`POST /api/v1/worker/tasks/{ticket_id}/child-tickets` — creates a bounded child ticket under\nthe same organization, product, and project while enforcing monotonic scope attenuation.",
         "tags": [
           "worker"
         ]
@@ -8359,7 +8359,7 @@
                 }
               }
             },
-            "description": "Goal or ticket stop control is active"
+            "description": "Project or ticket stop control is active"
           }
         },
         "security": [
@@ -8620,7 +8620,7 @@
                 }
               }
             },
-            "description": "Goal/ticket is stopped or pull request gate is unbound or bound to another ticket"
+            "description": "Project/ticket is stopped or pull request gate is unbound or bound to another ticket"
           }
         },
         "security": [

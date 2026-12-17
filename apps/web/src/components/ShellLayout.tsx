@@ -26,9 +26,9 @@ const NAV_ITEMS: readonly {
   { id: "board", label: "Board", to: "/board" },
   { id: "inbox", label: "Inbox", to: "/inbox" },
   { id: "agents", label: "Agents & Teams", to: "/agents" },
-  { id: "schedules", label: "Routines", to: "/routines" },
-  { id: "goals", label: "Projects", to: "/projects" },
-  { id: "projects", label: "Products", to: "/products" },
+  { id: "routines", label: "Routines", to: "/routines" },
+  { id: "projects", label: "Projects", to: "/projects" },
+  { id: "products", label: "Products", to: "/products" },
   { id: "settings", label: "Settings", to: "/settings" },
 ];
 
@@ -201,13 +201,13 @@ export function ShellLayout() {
               typeof locationSearch?.ticket === "string"
                 ? locationSearch.ticket
                 : undefined,
-            goal_id:
-              typeof locationSearch?.goalId === "string"
-                ? locationSearch.goalId
-                : undefined,
             project_id:
               typeof locationSearch?.projectId === "string"
                 ? locationSearch.projectId
+                : undefined,
+            product_id:
+              typeof locationSearch?.productId === "string"
+                ? locationSearch.productId
                 : undefined,
           }}
         />
@@ -217,8 +217,8 @@ export function ShellLayout() {
         open={quickAddOpen}
         onClose={() => setQuickAddOpen(false)}
         orgId={dashboard?.org_id}
-        projects={dashboard?.projects ?? []}
-        goals={dashboard?.active_goals ?? []}
+        products={dashboard?.products ?? []}
+        projects={dashboard?.active_projects ?? []}
         agents={dashboard?.agents ?? []}
       />
     </div>

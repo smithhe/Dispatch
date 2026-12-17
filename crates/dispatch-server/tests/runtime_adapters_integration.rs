@@ -1,6 +1,6 @@
 //! Deterministic offline integration tests for all three runtime adapters (`Codex`,
-//! `CursorCloud`, `Antigravity`), execution & goal guardrails, disconnect recovery, startup
-//! rehydration, honest `Stop Ticket` / `Stop Goal` + `UnknownHold` reconciliation, and secret
+//! `CursorCloud`, `Antigravity`), execution & project guardrails, disconnect recovery, startup
+//! rehydration, honest `Stop Ticket` / `Stop Project` + `UnknownHold` reconciliation, and secret
 //! redaction / TLS enforcement.
 
 use std::collections::{BTreeSet, HashMap};
@@ -14,10 +14,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    ActionType, Agent, AgentId, ExecutionGuardrailStatus, ExecutionId, ExecutionOutcome, GoalId,
-    GoalLimitExceeded, GoalScope, GoalUsage, HostId, OrgId, OrgRoster, Organization, PolicyScope,
-    ProjectId, ProjectPolicy, RepoIdentifier, RuntimeKind, StopControl, StopScope, SubtaskScope,
-    Team, TeamId, TerminalOutcome, TicketId,
+    ActionType, Agent, AgentId, ExecutionGuardrailStatus, ExecutionId, ExecutionOutcome, HostId,
+    OrgId, OrgRoster, Organization, PolicyScope, ProductId, ProductPolicy, ProjectId,
+    ProjectLimitExceeded, ProjectScope, ProjectUsage, RepoIdentifier, RuntimeKind, StopControl,
+    StopScope, SubtaskScope, Team, TeamId, TerminalOutcome, TicketId,
 };
 use dispatch_server::runtime::{
     AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig, CheckpointAck, CodexAdapter,
@@ -45,8 +45,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 
 struct TestDomain {
     org_id: OrgId,
-    goal_id: GoalId,
-    goal_scope: GoalScope,
+    project_id: ProjectId,
+    project_scope: ProjectScope,
     roster: OrgRoster,
     agent_codex: AgentId,
     agent_cursor: AgentId,
@@ -57,8 +57,8 @@ impl TestDomain {
     fn new() -> Self {
         let org_id = OrgId::new("org-acme").unwrap();
         let team_id = TeamId::new("team-eng").unwrap();
-        let project_id = ProjectId::new("proj-core").unwrap();
-        let goal_id = GoalId::new("goal-1").unwrap();
+        let product_id = ProductId::new("proj-core").unwrap();
+        let project_id = ProjectId::new("project-1").unwrap();
 
         let agent_codex = AgentId::new("agent-codex").unwrap();
         let agent_cursor = AgentId::new("agent-cursor").unwrap();
@@ -135,13 +135,14 @@ impl TestDomain {
         actions.insert(ActionType::RunTests);
         let scope = PolicyScope::new(repos, BTreeSet::new(), actions).unwrap();
 
-        let project_policy = ProjectPolicy::new(org_id.clone(), project_id, scope.clone());
-        let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, scope).unwrap();
+        let product_policy = ProductPolicy::new(org_id.clone(), product_id, scope.clone());
+        let project_scope =
+            ProjectScope::derive(project_id.clone(), &product_policy, scope).unwrap();
 
         Self {
             org_id,
-            goal_id,
-            goal_scope,
+            project_id,
+            project_scope,
             roster,
             agent_codex,
             agent_cursor,
@@ -151,11 +152,16 @@ impl TestDomain {
 
     fn subtask(&self, ticket_str: &str) -> SubtaskScope {
         let ticket_id = TicketId::new(ticket_str).unwrap();
-        SubtaskScope::derive(ticket_id, &self.goal_scope, self.goal_scope.scope().clone()).unwrap()
+        SubtaskScope::derive(
+            ticket_id,
+            &self.project_scope,
+            self.project_scope.scope().clone(),
+        )
+        .unwrap()
     }
 
     fn register_store_fixtures(&self, store: &InMemoryExecutionRuntimeStore, tickets: &[&str]) {
-        store.register_goal(self.org_id.clone(), self.goal_id.clone());
+        store.register_project(self.org_id.clone(), self.project_id.clone());
         for (id, rt, host) in [
             (&self.agent_codex, RuntimeKind::Codex, None),
             (&self.agent_cursor, RuntimeKind::CursorCloud, None),
@@ -166,7 +172,7 @@ impl TestDomain {
         for t in tickets {
             store.register_ticket(
                 self.org_id.clone(),
-                self.goal_id.clone(),
+                self.project_id.clone(),
                 TicketId::new(*t).unwrap(),
                 None,
             );
@@ -581,7 +587,7 @@ async fn codex_ws_adapter_launch_idempotency_disconnect_reattach_and_cancel() {
     let req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-codex-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-1").unwrap(),
         domain.agent_codex.clone(),
         None,
@@ -688,7 +694,7 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
         RuntimeLaunchRequest::new(
             ExecutionId::new("exec-cursor-bridge-reject").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-c1").unwrap(),
             domain.agent_cursor.clone(),
             None,
@@ -708,7 +714,7 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
     let req = with_cursor_repo(RuntimeLaunchRequest::new(
         ExecutionId::new("exec-cursor-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-c1").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -739,7 +745,7 @@ async fn cursor_cloud_adapter_mcp_config_idempotency_no_redirects_and_honest_unk
     let redirect_req = with_cursor_repo(RuntimeLaunchRequest::new(
         ExecutionId::new("exec-cursor-redirect").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-c2").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -791,7 +797,7 @@ async fn antigravity_adapter_enforces_one_run_per_agent_grace_period_force_kill_
     let req1 = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-agy-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-a1").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -810,7 +816,7 @@ async fn antigravity_adapter_enforces_one_run_per_agent_grace_period_force_kill_
     let req2 = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-agy-2").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-a2").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -885,7 +891,7 @@ async fn antigravity_adapter_enforces_one_run_per_agent_grace_period_force_kill_
 
 // ---------------------------------------------------------------------------
 // 5. Execution guardrails: 10m stall, 45m soft checkpoint + auto-continue,
-//    stop-during-checkpoint, 90m hard ceiling, and goal caps (4h / 15 / 3)
+//    stop-during-checkpoint, 90m hard ceiling, and project caps (4h / 15 / 3)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -922,7 +928,7 @@ async fn supervisor_enforces_stall_soft_checkpoint_auto_continue_and_hard_ceilin
     let req_stall = RuntimeLaunchRequest::new(
         exec_stall.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_stall.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -973,7 +979,7 @@ async fn supervisor_enforces_stall_soft_checkpoint_auto_continue_and_hard_ceilin
     )));
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         600
@@ -986,7 +992,7 @@ async fn supervisor_enforces_stall_soft_checkpoint_auto_continue_and_hard_ceilin
     let req_long = RuntimeLaunchRequest::new(
         exec_long.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_long.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -1039,7 +1045,7 @@ async fn supervisor_enforces_stall_soft_checkpoint_auto_continue_and_hard_ceilin
     );
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         600 + 2700
@@ -1093,7 +1099,7 @@ async fn supervisor_enforces_stall_soft_checkpoint_auto_continue_and_hard_ceilin
     let req_ckpt_stop = RuntimeLaunchRequest::new(
         exec_ckpt_stop.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_ckpt_stop.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -1149,7 +1155,7 @@ async fn supervisor_enforces_stall_soft_checkpoint_auto_continue_and_hard_ceilin
 }
 
 #[tokio::test]
-async fn supervisor_fails_closed_before_launch_on_all_three_goal_guardrail_caps() {
+async fn supervisor_fails_closed_before_launch_on_all_three_project_guardrail_caps() {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
     domain.register_store_fixtures(&store, &["ticket-cap"]);
@@ -1175,37 +1181,41 @@ async fn supervisor_fails_closed_before_launch_on_all_three_goal_guardrail_caps(
     for (case_name, seeded_usage, expected_limit) in [
         (
             "4h active time cap",
-            GoalUsage {
+            ProjectUsage {
                 active_secs: 14_400,
                 attempts: 1,
                 review_rounds: 0,
             },
-            GoalLimitExceeded::MaxActiveSecs,
+            ProjectLimitExceeded::MaxActiveSecs,
         ),
         (
             "15 attempts cap",
-            GoalUsage {
+            ProjectUsage {
                 active_secs: 600,
                 attempts: 15,
                 review_rounds: 0,
             },
-            GoalLimitExceeded::MaxAttempts,
+            ProjectLimitExceeded::MaxAttempts,
         ),
         (
             "3 unsuccessful review rounds cap",
-            GoalUsage {
+            ProjectUsage {
                 active_secs: 600,
                 attempts: 3,
                 review_rounds: 3,
             },
-            GoalLimitExceeded::MaxReviewRounds,
+            ProjectLimitExceeded::MaxReviewRounds,
         ),
     ] {
-        store.seed_goal_usage(domain.org_id.clone(), domain.goal_id.clone(), seeded_usage);
+        store.seed_project_usage(
+            domain.org_id.clone(),
+            domain.project_id.clone(),
+            seeded_usage,
+        );
         let req = RuntimeLaunchRequest::new(
             ExecutionId::new(format!("exec-cap-{}", expected_limit as u8)).unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             sub.ticket_id().clone(),
             domain.agent_antigravity.clone(),
             None,
@@ -1217,13 +1227,13 @@ async fn supervisor_fails_closed_before_launch_on_all_three_goal_guardrail_caps(
             .await
             .expect_err(case_name);
         match err {
-            SupervisorError::GoalBudgetExhausted { reasons, .. } => {
+            SupervisorError::ProjectBudgetExhausted { reasons, .. } => {
                 assert!(
                     reasons.contains(&expected_limit),
                     "case {case_name}: {reasons:?}"
                 );
             }
-            other => panic!("expected GoalBudgetExhausted for {case_name}, got {other:?}"),
+            other => panic!("expected ProjectBudgetExhausted for {case_name}, got {other:?}"),
         }
         // Fail-closed: zero launches invoked and zero locks acquired!
         assert_eq!(transport.launched_specs().len(), 0);
@@ -1233,12 +1243,13 @@ async fn supervisor_fails_closed_before_launch_on_all_three_goal_guardrail_caps(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Honest Stop Ticket & Stop Goal across ALL 3 runtimes + UnknownHold +
+// 6. Honest Stop Ticket & Stop Project across ALL 3 runtimes + UnknownHold +
 //    Startup Rehydration + reconcile_unknown_holds()
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold_and_rehydration() {
+async fn honest_stop_ticket_and_stop_project_across_all_three_runtimes_unknown_hold_and_rehydration()
+ {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
     domain.register_store_fixtures(&store, &["ticket-codex", "ticket-cursor", "ticket-agy"]);
@@ -1295,7 +1306,7 @@ async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold
             RuntimeLaunchRequest::new(
                 exec_codex.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_codex.ticket_id().clone(),
                 domain.agent_codex.clone(),
                 None,
@@ -1316,7 +1327,7 @@ async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold
             with_cursor_repo(RuntimeLaunchRequest::new(
                 exec_cursor.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_cursor.ticket_id().clone(),
                 domain.agent_cursor.clone(),
                 None,
@@ -1337,7 +1348,7 @@ async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold
             RuntimeLaunchRequest::new(
                 exec_agy.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_agy.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -1382,7 +1393,7 @@ async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold
     assert!(!supervisor.is_ticket_locked(sub_agy.ticket_id()).await);
     assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
 
-    // 3) Partition CursorCloud so its stop cannot be confirmed, then trigger Stop Goal!
+    // 3) Partition CursorCloud so its stop cannot be confirmed, then trigger Stop Project!
     cursor_state
         .fail_stop_with_503
         .store(true, Ordering::SeqCst);
@@ -1390,14 +1401,14 @@ async fn honest_stop_ticket_and_stop_goal_across_all_three_runtimes_unknown_hold
         .fail_status_with_503
         .store(true, Ordering::SeqCst);
 
-    let goal_stop = supervisor
-        .stop_goal(&domain.org_id, &domain.goal_id, "operator stop goal")
+    let project_stop = supervisor
+        .stop_project(&domain.org_id, &domain.project_id, "operator stop project")
         .await
         .unwrap();
 
     // Codex confirmed stopped and released locks; CursorCloud entered UnknownHold and KEPT locks!
-    assert_eq!(goal_stop.confirmed_cancelled, vec![exec_codex.clone()]);
-    assert_eq!(goal_stop.entered_unknown_hold, vec![exec_cursor.clone()]);
+    assert_eq!(project_stop.confirmed_cancelled, vec![exec_codex.clone()]);
+    assert_eq!(project_stop.entered_unknown_hold, vec![exec_cursor.clone()]);
 
     assert!(!supervisor.is_ticket_locked(sub_codex.ticket_id()).await);
     assert!(!supervisor.is_agent_locked(&domain.agent_codex).await);
@@ -1519,7 +1530,7 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
     let bad_mcp_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-sec-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-sec").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -1563,7 +1574,7 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
     let req = with_cursor_repo(RuntimeLaunchRequest::new(
         ExecutionId::new("exec-redact-1").unwrap(),
         domain.org_id,
-        domain.goal_id,
+        domain.project_id,
         TicketId::new("ticket-redact").unwrap(),
         domain.agent_cursor,
         None,
@@ -1581,16 +1592,16 @@ async fn transport_tls_enforcement_and_secret_redaction_across_debug_and_errors(
 }
 
 #[tokio::test]
-async fn supervisor_halts_at_soft_checkpoint_when_goal_active_cap_becomes_exhausted() {
+async fn supervisor_halts_at_soft_checkpoint_when_project_active_cap_becomes_exhausted() {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
-    domain.register_store_fixtures(&store, &["ticket-goal-cap-ckpt"]);
+    domain.register_store_fixtures(&store, &["ticket-project-cap-ckpt"]);
     // Seed 3h 40m (13,200s) active time: below 4h (14,400s) so launch succeeds,
-    // but adding 45m (2,700s) at soft checkpoint crosses the 4h goal budget!
-    store.seed_goal_usage(
+    // but adding 45m (2,700s) at soft checkpoint crosses the 4h project budget!
+    store.seed_project_usage(
         domain.org_id.clone(),
-        domain.goal_id.clone(),
-        GoalUsage {
+        domain.project_id.clone(),
+        ProjectUsage {
             active_secs: 13_200,
             attempts: 1,
             review_rounds: 0,
@@ -1615,12 +1626,12 @@ async fn supervisor_halts_at_soft_checkpoint_when_goal_active_cap_becomes_exhaus
     )
     .unwrap();
 
-    let sub = domain.subtask("ticket-goal-cap-ckpt");
-    let exec_id = ExecutionId::new("exec-goal-cap-ckpt").unwrap();
+    let sub = domain.subtask("ticket-project-cap-ckpt");
+    let exec_id = ExecutionId::new("exec-project-cap-ckpt").unwrap();
     let req = RuntimeLaunchRequest::new(
         exec_id.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -1651,7 +1662,7 @@ async fn supervisor_halts_at_soft_checkpoint_when_goal_active_cap_becomes_exhaus
     );
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         13_200 + 2_700
@@ -1659,8 +1670,8 @@ async fn supervisor_halts_at_soft_checkpoint_when_goal_active_cap_becomes_exhaus
     let events = supervisor.events().await;
     assert!(events.iter().any(|ev| matches!(
         ev,
-        SupervisorEvent::GoalBudgetExhausted { reasons, .. }
-            if reasons.contains(&GoalLimitExceeded::MaxActiveSecs)
+        SupervisorEvent::ProjectBudgetExhausted { reasons, .. }
+            if reasons.contains(&ProjectLimitExceeded::MaxActiveSecs)
     )));
     assert!(events.iter().any(|ev| matches!(
         ev,
@@ -1688,7 +1699,7 @@ async fn antigravity_std_process_transport_launches_probes_and_force_kills_real_
     let req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-std-proc-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-std-proc").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -1756,7 +1767,7 @@ async fn cursor_cloud_enforces_bounded_response_body_limit() {
     let req = with_cursor_repo(RuntimeLaunchRequest::new(
         ExecutionId::new("exec-oversize-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-oversize").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -1829,7 +1840,7 @@ async fn stall_timeout_with_unconfirmed_stop_holds_in_unknown_hold_until_reconci
     let req = RuntimeLaunchRequest::new(
         exec_id.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -1942,7 +1953,7 @@ async fn std_process_transport_clears_env_drains_large_output_and_kills_process_
     let req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-pgroup-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-pgroup").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -2030,7 +2041,7 @@ async fn rejects_session_id_path_traversal_extra_env_overrides_and_contradictory
         let req = RuntimeLaunchRequest::new(
             ExecutionId::new("exec-env-bad").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-env-bad").unwrap(),
             domain.agent_cursor.clone(),
             None,
@@ -2047,7 +2058,7 @@ async fn rejects_session_id_path_traversal_extra_env_overrides_and_contradictory
     let mut bad_key_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-key-bad").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-key-bad").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -2188,7 +2199,7 @@ async fn codex_ws_adapter_skips_string_id_server_requests_without_desync() {
     let req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-codex-strid").unwrap(),
         domain.org_id,
-        domain.goal_id,
+        domain.project_id,
         TicketId::new("ticket-codex-strid").unwrap(),
         domain.agent_codex,
         None,
@@ -2235,14 +2246,14 @@ async fn supervisor_rolls_back_on_usage_error_preserves_timers_on_rehydration_an
     )
     .unwrap();
 
-    // 1) Transient DB error on `record_goal_usage_delta` during launch rolls back locks cleanly.
+    // 1) Transient DB error on `record_project_usage_delta` during launch rolls back locks cleanly.
     store.fail_next_usage_delta();
     let sub_rb = domain.subtask("ticket-rollback");
     let exec_rb = ExecutionId::new("exec-rollback-1").unwrap();
     let req_rb = RuntimeLaunchRequest::new(
         exec_rb.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_rb.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -2274,7 +2285,7 @@ async fn supervisor_rolls_back_on_usage_error_preserves_timers_on_rehydration_an
     let req_term = RuntimeLaunchRequest::new(
         exec_term.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_term.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -2307,7 +2318,7 @@ async fn supervisor_rolls_back_on_usage_error_preserves_timers_on_rehydration_an
     let req_reh = RuntimeLaunchRequest::new(
         exec_reh.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_reh.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -2363,7 +2374,7 @@ async fn supervisor_rolls_back_on_usage_error_preserves_timers_on_rehydration_an
     let req_blip = RuntimeLaunchRequest::new(
         exec_blip.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_blip.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -2505,7 +2516,7 @@ async fn supervisor_cancels_in_flight_launch_race_and_enforces_unsupported_check
     let req_race = RuntimeLaunchRequest::new(
         exec_race.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_race.ticket_id().clone(),
         domain.agent_codex.clone(),
         None,
@@ -2552,7 +2563,7 @@ async fn supervisor_cancels_in_flight_launch_race_and_enforces_unsupported_check
     let req_unsup = RuntimeLaunchRequest::new(
         exec_unsup.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_unsup.ticket_id().clone(),
         domain.agent_codex.clone(),
         None,
@@ -2571,7 +2582,7 @@ async fn supervisor_cancels_in_flight_launch_race_and_enforces_unsupported_check
     let mut colliding_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-other-1").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_other.ticket_id().clone(),
         domain.agent_codex.clone(),
         None,
@@ -2658,7 +2669,7 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
     let req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-bounded-stdin").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-bounded-stdin").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -2706,7 +2717,7 @@ async fn std_process_transport_handles_newline_free_stdout_wedged_stdin_and_rest
     let restart_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-std-restart").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-std-restart").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -2804,7 +2815,7 @@ async fn codex_ws_post_send_malformed_frame_is_ambiguous_while_rpc_error_rolls_b
     let req_ambig = RuntimeLaunchRequest::new(
         exec_ambig.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_ambig.ticket_id().clone(),
         domain.agent_codex.clone(),
         None,
@@ -2904,7 +2915,7 @@ async fn codex_ws_post_send_malformed_frame_is_ambiguous_while_rpc_error_rolls_b
     let req_err = RuntimeLaunchRequest::new(
         exec_err.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_err.ticket_id().clone(),
         domain.agent_codex.clone(),
         None,
@@ -2969,7 +2980,7 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     let req_save = RuntimeLaunchRequest::new(
         exec_save.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_save.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -3002,7 +3013,7 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     let req_fb = RuntimeLaunchRequest::new(
         exec_fb.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_fb.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -3052,10 +3063,10 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
         .unwrap();
     assert_eq!(rec_fb.outcome(), ExecutionOutcome::Cancelled);
 
-    // (c) Pending usage deltas retry queue: when `record_goal_usage_delta` fails during stop,
+    // (c) Pending usage deltas retry queue: when `record_project_usage_delta` fails during stop,
     //     the stop still succeeds immediately AND the 120s delta is queued and flushed on retry!
     let baseline_active = store
-        .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+        .project_usage_snapshot(&domain.org_id, &domain.project_id)
         .unwrap()
         .active_secs;
     let sub_pd = domain.subtask("ticket-pending-delta");
@@ -3063,7 +3074,7 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     let req_pd = RuntimeLaunchRequest::new(
         exec_pd.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_pd.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -3085,7 +3096,7 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     assert_eq!(restarted.pending_usage_delta_count().await, 1);
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         baseline_active
@@ -3096,7 +3107,7 @@ async fn supervisor_rehydration_fallback_session_save_fail_closed_pending_deltas
     assert_eq!(restarted.pending_usage_delta_count().await, 0);
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         baseline_active + 120
@@ -3230,7 +3241,7 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous
     let req_if = RuntimeLaunchRequest::new(
         exec_if.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_if.ticket_id().clone(),
         domain.agent_codex.clone(),
         None,
@@ -3259,7 +3270,7 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous
     let req_a1 = RuntimeLaunchRequest::new(
         exec_a1.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_a1.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -3311,7 +3322,7 @@ async fn tick_all_skips_in_flight_launch_and_manual_reconcile_releases_ambiguous
     let req_a2 = RuntimeLaunchRequest::new(
         exec_a2.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_a2.ticket_id().clone(),
         domain.agent_antigravity.clone(),
         None,
@@ -3519,7 +3530,7 @@ async fn stop_verification_handles_whitespace_detail_and_unknown_tokens_and_agy_
     let req = with_cursor_repo(RuntimeLaunchRequest::new(
         exec_id.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub.ticket_id().clone(),
         domain.agent_cursor.clone(),
         None,
@@ -3557,7 +3568,7 @@ async fn stop_verification_handles_whitespace_detail_and_unknown_tokens_and_agy_
     let bad_pid_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-bad-pid").unwrap(),
         domain.org_id,
-        domain.goal_id,
+        domain.project_id,
         TicketId::new("ticket-bad-pid").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -3625,7 +3636,7 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
             RuntimeLaunchRequest::new(
                 exec_auto.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_auto.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -3740,7 +3751,7 @@ async fn reconciliation_persists_before_mutating_locks_and_retries_cleanly_on_db
             RuntimeLaunchRequest::new(
                 exec_man.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_man.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -3830,7 +3841,7 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-cfg-statedir").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-cfg-statedir").unwrap(),
             domain.agent_antigravity.clone(),
             None,
@@ -3885,7 +3896,7 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-unwritable-state").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-unwritable-state").unwrap(),
             domain.agent_antigravity.clone(),
             None,
@@ -4029,7 +4040,7 @@ async fn codex_ws_skips_colliding_numeric_server_request_id_and_rejects_empty_re
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-codex-collide").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-codex-collide").unwrap(),
             domain.agent_codex.clone(),
             None,
@@ -4088,7 +4099,7 @@ async fn codex_ws_skips_colliding_numeric_server_request_id_and_rejects_empty_re
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-codex-empty-resp").unwrap(),
             domain.org_id,
-            domain.goal_id,
+            domain.project_id,
             TicketId::new("ticket-codex-empty-resp").unwrap(),
             domain.agent_codex,
             None,
@@ -4165,7 +4176,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
             RuntimeLaunchRequest::new(
                 exec_wm.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_wm.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -4218,7 +4229,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     assert_eq!(supervisor.flush_pending_usage_deltas().await, 1);
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         180
@@ -4279,7 +4290,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
             RuntimeLaunchRequest::new(
                 exec_inc.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_inc.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -4356,7 +4367,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
             RuntimeLaunchRequest::new(
                 exec_man.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_man.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -4413,7 +4424,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
             RuntimeLaunchRequest::new(
                 exec_td.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_td.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -4433,7 +4444,7 @@ async fn durable_watermark_never_leads_pending_deltas_and_reconciliation_self_he
     let committed_terminal = dispatch_core::ExecutionRecord::from_persisted(
         persisted_hold.execution_id().clone(),
         persisted_hold.org_id().clone(),
-        persisted_hold.goal_id().clone(),
+        persisted_hold.project_id().clone(),
         persisted_hold.ticket_id().clone(),
         persisted_hold.ancestor_ticket_ids().to_vec(),
         persisted_hold.agent_id().clone(),
@@ -4497,7 +4508,7 @@ async fn antigravity_post_restart_cancel_escalates_to_force_kill_when_leader_exi
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-r4-descendant").unwrap(),
             domain.org_id,
-            domain.goal_id,
+            domain.project_id,
             TicketId::new("ticket-r4-descendant").unwrap(),
             domain.agent_antigravity,
             None,
@@ -4579,7 +4590,7 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
             RuntimeLaunchRequest::new(
                 exec_fifo.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_fifo.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -4632,7 +4643,7 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
     assert_eq!(supervisor.pending_usage_delta_count().await, 2);
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         0
@@ -4667,7 +4678,7 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
     assert_eq!(supervisor.pending_usage_delta_count().await, 0);
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         120
@@ -4683,18 +4694,18 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
     );
 
     // 2) Monotonic `stop_requested` check in `InMemoryExecutionRuntimeStore::update_execution_run`:
-    //    upgrade `exec_fifo` to `StopScope::Goal`, then verify attempting to downgrade it back to
+    //    upgrade `exec_fifo` to `StopScope::Project`, then verify attempting to downgrade it back to
     //    `StopScope::Ticket` is rejected with a Conflict error matching PostgreSQL!
     let _ = supervisor
-        .stop_goal(&domain.org_id, &domain.goal_id, "upgrade stop scope")
+        .stop_project(&domain.org_id, &domain.project_id, "upgrade stop scope")
         .await
         .unwrap();
     let cur_fifo = store.get_execution(&exec_fifo).unwrap();
-    assert_eq!(cur_fifo.stop_requested(), Some(StopScope::Goal));
+    assert_eq!(cur_fifo.stop_requested(), Some(StopScope::Project));
     let downgraded = dispatch_core::ExecutionRecord::from_persisted(
         cur_fifo.execution_id().clone(),
         cur_fifo.org_id().clone(),
-        cur_fifo.goal_id().clone(),
+        cur_fifo.project_id().clone(),
         cur_fifo.ticket_id().clone(),
         cur_fifo.ancestor_ticket_ids().to_vec(),
         cur_fifo.agent_id().clone(),
@@ -4727,7 +4738,7 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
         vec![(exec_fifo, TerminalOutcome::Cancelled)]
     );
     store
-        .clear_goal_stop(&domain.org_id, &domain.goal_id)
+        .clear_project_stop(&domain.org_id, &domain.project_id)
         .await
         .unwrap();
     let _ = supervisor.rehydrate_from_store(false).await.unwrap();
@@ -4744,7 +4755,7 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
             RuntimeLaunchRequest::new(
                 exec_poll.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_poll.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -4812,7 +4823,7 @@ async fn fifo_pending_deltas_preserve_contiguous_watermark_and_poll_cancel_persi
             RuntimeLaunchRequest::new(
                 exec_can.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_can.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -4893,7 +4904,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
     )
     .unwrap();
 
-    // 1) Pre-launch rollback DB outage: fail BOTH `record_goal_usage_delta` AND
+    // 1) Pre-launch rollback DB outage: fail BOTH `record_project_usage_delta` AND
     //    `update_execution_run` during launch -> moves to `UnknownHold` (surfaced by
     //    `unknown_hold_executions`) and `reconcile_unknown_holds` automatically reconciles it to
     //    `Failed` once DB recovers!
@@ -4910,7 +4921,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
                 RuntimeLaunchRequest::new(
                     exec_pre.clone(),
                     domain.org_id.clone(),
-                    domain.goal_id.clone(),
+                    domain.project_id.clone(),
                     sub_pre.ticket_id().clone(),
                     domain.agent_antigravity.clone(),
                     None,
@@ -4952,7 +4963,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
             RuntimeLaunchRequest::new(
                 exec_stop.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_stop.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5019,7 +5030,7 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
             RuntimeLaunchRequest::new(
                 exec_poll.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_poll.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5045,17 +5056,17 @@ async fn prelaunch_rollback_db_outage_and_std_transport_confirmed_exit_db_blip_r
 }
 
 #[tokio::test]
-async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_goal_cap() {
+async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_project_cap() {
     let domain = TestDomain::new();
     let store = Arc::new(InMemoryExecutionRuntimeStore::new());
     domain.register_store_fixtures(&store, &["ticket-r6-sib-a", "ticket-r6-sib-b"]);
     // Seed 11,400s: below 14,400s (4h). Sibling B adds 2,700s at 45m (14,100s < 14,400s),
     // while sibling A has 600s uncommitted in `pending_usage_deltas` -> combined 14,700s >= 14,400s
-    // MUST trigger GoalBudgetExhausted and halt at checkpoint rather than failing open!
-    store.seed_goal_usage(
+    // MUST trigger ProjectBudgetExhausted and halt at checkpoint rather than failing open!
+    store.seed_project_usage(
         domain.org_id.clone(),
-        domain.goal_id.clone(),
-        GoalUsage {
+        domain.project_id.clone(),
+        ProjectUsage {
             active_secs: 11_400,
             attempts: 1,
             review_rounds: 0,
@@ -5096,7 +5107,7 @@ async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_goal_cap() 
             RuntimeLaunchRequest::new(
                 exec_a.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_a.ticket_id().clone(),
                 domain.agent_codex.clone(),
                 None,
@@ -5118,7 +5129,7 @@ async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_goal_cap() 
             RuntimeLaunchRequest::new(
                 exec_b.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_b.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5138,7 +5149,7 @@ async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_goal_cap() 
     assert_eq!(supervisor.pending_usage_delta_count().await, 1);
 
     // Advance sibling B to 45m (2,700s total) with heartbeats and tick at 45m -> MUST include
-    // sibling A's queued 600s delta and halt due to GoalBudgetExhausted (14,700 >= 14,400)!
+    // sibling A's queued 600s delta and halt due to ProjectBudgetExhausted (14,700 >= 14,400)!
     supervisor
         .record_heartbeat(&exec_b, Some("sb-hb-0"))
         .await
@@ -5162,8 +5173,8 @@ async fn soft_checkpoint_counts_sibling_pending_usage_deltas_against_goal_cap() 
     );
     assert!(supervisor.events().await.iter().any(|ev| matches!(
         ev,
-        SupervisorEvent::GoalBudgetExhausted { reasons, .. }
-            if reasons.contains(&GoalLimitExceeded::MaxActiveSecs)
+        SupervisorEvent::ProjectBudgetExhausted { reasons, .. }
+            if reasons.contains(&ProjectLimitExceeded::MaxActiveSecs)
     )));
 }
 
@@ -5213,7 +5224,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
     )
     .unwrap();
 
-    // 1) Post-termination DB-outage downtime MUST NOT be billed to `GoalUsage.active_secs`:
+    // 1) Post-termination DB-outage downtime MUST NOT be billed to `ProjectUsage.active_secs`:
     //    run for 60s, stop confirmed at T0+60s with DB update failure, advance clock +600s during
     //    DB outage, reconcile at T0+660s -> `active_secs` MUST be 60 (NOT 660)!
     let sub_dt = domain.subtask("ticket-r7-downtime");
@@ -5226,7 +5237,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
             RuntimeLaunchRequest::new(
                 exec_dt.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_dt.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5245,7 +5256,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
         .unwrap();
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         60
@@ -5260,7 +5271,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
     );
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         60
@@ -5279,7 +5290,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
             RuntimeLaunchRequest::new(
                 exec_pc.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_pc.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5326,7 +5337,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
     //    `Completed` and its original `exited_at` timestamp even when post-restart `tick_all`
     //    triggers a stall-timeout cancellation, and deletes the tombstone file after DB commit!
     let usage_before_tc = store
-        .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+        .project_usage_snapshot(&domain.org_id, &domain.project_id)
         .unwrap()
         .active_secs;
     let state_dir = tempfile::tempdir().unwrap();
@@ -5366,7 +5377,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
             RuntimeLaunchRequest::new(
                 exec_tc.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_tc.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5424,7 +5435,7 @@ async fn cached_terminal_uses_confirmed_at_preserves_completed_on_stop_and_tombs
         ExecutionOutcome::Completed
     );
     let usage_after_tc = store
-        .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+        .project_usage_snapshot(&domain.org_id, &domain.project_id)
         .unwrap()
         .active_secs;
     assert_eq!(
@@ -5498,7 +5509,7 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
             RuntimeLaunchRequest::new(
                 exec_pc.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_pc.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5568,7 +5579,7 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
     let orphan_cancelling = dispatch_core::ExecutionRecord::from_persisted(
         exec_oc.clone(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         sub_oc.ticket_id().clone(),
         vec![],
         domain.agent_codex.clone(),
@@ -5716,7 +5727,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
             RuntimeLaunchRequest::new(
                 exec_nat.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_nat.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5810,7 +5821,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
             RuntimeLaunchRequest::new(
                 exec_trap.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_trap.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5869,7 +5880,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
             RuntimeLaunchRequest::new(
                 exec_ok.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_ok.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -5943,7 +5954,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
             RuntimeLaunchRequest::new(
                 exec_fail.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_fail.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -6104,7 +6115,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
             RuntimeLaunchRequest::new(
                 exec_race.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_race.ticket_id().clone(),
                 domain.agent_codex.clone(),
                 None,
@@ -6146,7 +6157,7 @@ async fn round9_unpolled_natural_exit_preserves_completed_sigterm_exit0_is_cance
 // ---------------------------------------------------------------------------
 // 17. Product-review hardening regression tests (final-attempt 45m soft
 //     checkpoint auto-continue, external StopControl stop_requested conflict
-//     self-healing, launch_execution pending-delta goal budget accounting,
+//     self-healing, launch_execution pending-delta project budget accounting,
 //     reconcile_unknown_hold_manually validation before billing, Antigravity
 //     on_session_rehydrated agent occupancy restoration, remote natural
 //     terminal stop verification, and PostgresExecutionRuntimeStore live test)
@@ -6192,7 +6203,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
         Arc::clone(&clock_final) as _,
         SupervisorConfig {
             execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
-            goal_guardrails: dispatch_core::GoalGuardrails::new(14_400, 1, 3).unwrap(),
+            project_guardrails: dispatch_core::ProjectGuardrails::new(14_400, 1, 3).unwrap(),
         },
     )
     .unwrap();
@@ -6207,7 +6218,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
             RuntimeLaunchRequest::new(
                 exec_fa.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_fa.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -6219,7 +6230,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
         .unwrap();
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .attempts,
         1
@@ -6242,7 +6253,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
     ));
     assert_eq!(
         store
-            .goal_usage_snapshot(&domain.org_id, &domain.goal_id)
+            .project_usage_snapshot(&domain.org_id, &domain.project_id)
             .unwrap()
             .active_secs,
         0,
@@ -6284,7 +6295,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
             .events()
             .await
             .iter()
-            .any(|ev| matches!(ev, SupervisorEvent::GoalBudgetExhausted { .. }))
+            .any(|ev| matches!(ev, SupervisorEvent::ProjectBudgetExhausted { .. }))
     );
 
     // Cleanly stop `exec_fa` before proceeding to external-stop self-healing tests.
@@ -6297,7 +6308,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
         .await
         .unwrap();
 
-    // 2) External DB `set_goal_stop` / `set_ticket_stop` upgrading `stop_requested` in durable
+    // 2) External DB `set_project_stop` / `set_ticket_stop` upgrading `stop_requested` in durable
     //    storage while in-memory locks have `stop_requested = None` MUST self-heal cleanly
     //    across BOTH `poll_execution` and `reconcile_unknown_holds` without wedging locks!
     let mut reg_main = RuntimeRegistry::new();
@@ -6311,7 +6322,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
     )
     .unwrap();
 
-    // (a) External `set_goal_stop` while execution is Running -> natural exit via `poll_execution`
+    // (a) External `set_project_stop` while execution is Running -> natural exit via `poll_execution`
     //     self-heals the `stop_requested` conflict and commits `Completed`!
     let sub_ep = domain.subtask("ticket-pr-ext-stop-poll");
     let exec_ep = ExecutionId::new("exec-pr-ext-stop-poll").unwrap();
@@ -6323,29 +6334,29 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
             RuntimeLaunchRequest::new(
                 exec_ep.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_ep.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
                 RuntimeKind::Antigravity,
-                "External goal stop during natural completion",
+                "External project stop during natural completion",
             ),
         )
         .await
         .unwrap();
 
-    // Simulate external writer (e.g., Linear sync) persisting Stop Goal directly to store!
+    // Simulate external writer (e.g., Linear sync) persisting Stop Project directly to store!
     store
-        .set_goal_stop(
+        .set_project_stop(
             &domain.org_id,
-            &domain.goal_id,
-            &StopControl::new(StopScope::Goal, "external linear stop goal").unwrap(),
+            &domain.project_id,
+            &StopControl::new(StopScope::Project, "external linear stop project").unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(
         store.get_execution(&exec_ep).unwrap().stop_requested(),
-        Some(StopScope::Goal)
+        Some(StopScope::Project)
     );
     transport.set_process_behavior(
         &r_ep.handle.session_id,
@@ -6364,12 +6375,12 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
     );
     assert_eq!(
         store.get_execution(&exec_ep).unwrap().stop_requested(),
-        Some(StopScope::Goal)
+        Some(StopScope::Project)
     );
     assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
 
     store
-        .clear_goal_stop(&domain.org_id, &domain.goal_id)
+        .clear_project_stop(&domain.org_id, &domain.project_id)
         .await
         .unwrap();
 
@@ -6387,7 +6398,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
             RuntimeLaunchRequest::new(
                 exec_eh.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_eh.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -6449,12 +6460,12 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
     );
     assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
 
-    // 3) Uncommitted `pending_usage_deltas` MUST be summed in `launch_execution` goal budget
+    // 3) Uncommitted `pending_usage_deltas` MUST be summed in `launch_execution` project budget
     //    checks so transient flush failures cannot allow launches past the 4h `max_active_secs`!
-    store.seed_goal_usage(
+    store.seed_project_usage(
         domain.org_id.clone(),
-        domain.goal_id.clone(),
-        GoalUsage {
+        domain.project_id.clone(),
+        ProjectUsage {
             active_secs: 14_000,
             attempts: 1,
             review_rounds: 0,
@@ -6470,7 +6481,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
             RuntimeLaunchRequest::new(
                 exec_ca.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_ca.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -6500,7 +6511,7 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
             RuntimeLaunchRequest::new(
                 exec_cb.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_cb.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -6512,8 +6523,8 @@ async fn product_review_final_attempt_checkpoint_external_stop_self_heal_and_pen
         .unwrap_err();
     assert!(matches!(
         err,
-        SupervisorError::GoalBudgetExhausted { ref reasons, usage, .. }
-            if reasons.contains(&GoalLimitExceeded::MaxActiveSecs) && usage.active_secs == 14_600
+        SupervisorError::ProjectBudgetExhausted { ref reasons, usage, .. }
+            if reasons.contains(&ProjectLimitExceeded::MaxActiveSecs) && usage.active_secs == 14_600
     ));
     assert!(!supervisor.is_agent_locked(&domain.agent_antigravity).await);
 }
@@ -6561,7 +6572,7 @@ async fn product_review_rehydration_restores_antigravity_agent_occupancy_and_rem
             RuntimeLaunchRequest::new(
                 exec_a1.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_a1.ticket_id().clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -6602,7 +6613,7 @@ async fn product_review_rehydration_restores_antigravity_agent_occupancy_and_rem
     let second_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-pr-agy-rehyd-2").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-pr-agy-rehyd-2").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -6675,7 +6686,7 @@ async fn product_review_rehydration_restores_antigravity_agent_occupancy_and_rem
             with_cursor_repo(RuntimeLaunchRequest::new(
                 exec_cur.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 sub_cur.ticket_id().clone(),
                 domain.agent_cursor.clone(),
                 None,
@@ -6753,7 +6764,7 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
         Arc::new(dispatch_server::runtime::PostgresExecutionRuntimeStore::new(repos.work()));
 
     let domain = TestDomain::new();
-    let project_id = ProjectId::new("proj_pg_rt").unwrap();
+    let product_id = ProductId::new("prod_pg_rt").unwrap();
     let team_id = TeamId::new("team_pg_rt").unwrap();
     let now = anchor_time();
 
@@ -6784,9 +6795,9 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
         )
         .await
         .unwrap();
-    let project_policy = ProjectPolicy {
+    let product_policy = ProductPolicy {
         org_id: domain.org_id.clone(),
-        project_id: project_id.clone(),
+        product_id: product_id.clone(),
         scope: PolicyScope::new(
             [RepoIdentifier::parse("example-org/dispatch").unwrap()],
             [],
@@ -6794,23 +6805,23 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
         )
         .unwrap(),
         execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
-        goal_guardrails: dispatch_core::GoalGuardrails::default(),
+        project_guardrails: dispatch_core::ProjectGuardrails::default(),
     };
     repos
         .policy()
-        .upsert_project_policy(&project_policy)
+        .upsert_product_policy(&product_policy)
         .await
         .unwrap();
     repos
         .work()
-        .create_goal(&dispatch_server::db::GoalRecord {
-            id: domain.goal_id.clone(),
+        .create_project(&dispatch_server::db::ProjectRecord {
+            id: domain.project_id.clone(),
             org_id: domain.org_id.clone(),
-            project_id: project_id.clone(),
-            title: "PG Runtime Store Goal".into(),
+            product_id: product_id.clone(),
+            title: "PG Runtime Store Project".into(),
             description: "Test runtime_sessions and rehydration".into(),
-            status: dispatch_server::db::GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: dispatch_server::db::ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
@@ -6831,8 +6842,8 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
             .create_ticket(&dispatch_server::db::TicketRecord {
                 id: tid.clone(),
                 org_id: domain.org_id.clone(),
-                project_id: project_id.clone(),
-                goal_id: domain.goal_id.clone(),
+                product_id: product_id.clone(),
+                project_id: domain.project_id.clone(),
                 parent_ticket_id: parent,
                 assigned_agent_id: None,
                 linear_issue_id: None,
@@ -6877,7 +6888,7 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
             RuntimeLaunchRequest::new(
                 exec_id.clone(),
                 domain.org_id.clone(),
-                domain.goal_id.clone(),
+                domain.project_id.clone(),
                 child_ticket.clone(),
                 domain.agent_antigravity.clone(),
                 None,
@@ -6964,7 +6975,7 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
     // 4) Verify `active_stop_scope` traverses grandparent -> parent -> child ticket hierarchy.
     assert_eq!(
         pg_store
-            .active_stop_scope(&domain.org_id, &domain.goal_id, &child_ticket)
+            .active_stop_scope(&domain.org_id, &domain.project_id, &child_ticket)
             .await
             .unwrap(),
         None
@@ -6979,25 +6990,25 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
         .unwrap();
     assert_eq!(
         pg_store
-            .active_stop_scope(&domain.org_id, &domain.goal_id, &child_ticket)
+            .active_stop_scope(&domain.org_id, &domain.project_id, &child_ticket)
             .await
             .unwrap(),
         Some(StopScope::Ticket)
     );
     pg_store
-        .set_goal_stop(
+        .set_project_stop(
             &domain.org_id,
-            &domain.goal_id,
-            &StopControl::new(StopScope::Goal, "stop goal").unwrap(),
+            &domain.project_id,
+            &StopControl::new(StopScope::Project, "stop project").unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(
         pg_store
-            .active_stop_scope(&domain.org_id, &domain.goal_id, &child_ticket)
+            .active_stop_scope(&domain.org_id, &domain.project_id, &child_ticket)
             .await
             .unwrap(),
-        Some(StopScope::Goal)
+        Some(StopScope::Project)
     );
 
     // 5) Verify `ExecutionSupervisor::rehydrate_from_store` restores locks, sessions, and
@@ -7076,7 +7087,7 @@ async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_curs
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-acp-args").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-acp-args").unwrap(),
             domain.agent_antigravity.clone(),
             None,
@@ -7122,7 +7133,7 @@ async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_curs
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-acp-turn").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-acp-turn").unwrap(),
             domain.agent_antigravity.clone(),
             None,
@@ -7202,7 +7213,7 @@ async fn upstream_protocol_alignment_acp_stdio_lifecycle_no_extra_flags_and_curs
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-cursor-no-repo").unwrap(),
             domain.org_id,
-            domain.goal_id,
+            domain.project_id,
             TicketId::new("ticket-cursor-no-repo").unwrap(),
             domain.agent_cursor,
             None,
@@ -7255,7 +7266,7 @@ async fn council_round6_acp_stdio_mcp_permissions_natural_outcome_codex_async_st
     let agy_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-r6-acp").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-r6-acp").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -7439,7 +7450,7 @@ async fn council_round6_acp_stdio_mcp_permissions_natural_outcome_codex_async_st
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-r6-codex").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-r6-codex").unwrap(),
             domain.agent_codex.clone(),
             None,
@@ -7678,7 +7689,7 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
     let mut eof_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-r7-acp-eof").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-r7-acp-eof").unwrap(),
         domain.agent_antigravity.clone(),
         None,
@@ -7748,7 +7759,7 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-r7-acp-cancel").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-r7-acp-cancel").unwrap(),
             domain.agent_antigravity.clone(),
             None,
@@ -7909,7 +7920,7 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
     let mut c_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-r7-codex").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-r7-codex").unwrap(),
         domain.agent_codex.clone(),
         None,
@@ -7984,7 +7995,7 @@ async fn round7_hardening_mcp_env_acp_eof_cancel_codex_redaction_and_cursor_stop
     let mut bad_launch_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-r8-codex-bad").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-r8-codex-bad").unwrap(),
         domain.agent_codex.clone(),
         None,
@@ -8144,7 +8155,7 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
     let mut http_repo_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-cur-bad-url").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-cur-bad-url").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -8161,7 +8172,7 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
     let mut ok_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-cur-ok-url").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-cur-ok-url").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -8195,7 +8206,7 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
     let mut bad_2xx_req = RuntimeLaunchRequest::new(
         ExecutionId::new("exec-cur-bad-2xx").unwrap(),
         domain.org_id.clone(),
-        domain.goal_id.clone(),
+        domain.project_id.clone(),
         TicketId::new("ticket-cur-bad-2xx").unwrap(),
         domain.agent_cursor.clone(),
         None,
@@ -8308,7 +8319,7 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-codex-stale").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-codex-stale").unwrap(),
             domain.agent_codex.clone(),
             None,
@@ -8360,7 +8371,7 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-acp-grace").unwrap(),
             domain.org_id.clone(),
-            domain.goal_id.clone(),
+            domain.project_id.clone(),
             TicketId::new("ticket-acp-grace").unwrap(),
             domain.agent_antigravity.clone(),
             None,
@@ -8405,7 +8416,7 @@ async fn product_review_audit_cursor_url_redaction_codex_stale_turn_and_acp_canc
         .launch(RuntimeLaunchRequest::new(
             ExecutionId::new("exec-acp-end-turn-race").unwrap(),
             domain.org_id,
-            domain.goal_id,
+            domain.project_id,
             TicketId::new("ticket-acp-end-turn-race").unwrap(),
             domain.agent_antigravity,
             None,

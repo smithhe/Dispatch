@@ -8,7 +8,7 @@ use thiserror::Error;
 use url::{Host, Url};
 use utoipa::ToSchema;
 
-use crate::guardrails::{ExecutionGuardrails, GoalGuardrails, GuardrailError};
+use crate::guardrails::{ExecutionGuardrails, GuardrailError, ProjectGuardrails};
 
 const DEFAULT_WEB_ORIGINS: &str = "http://localhost:5173,http://tauri.localhost,tauri://localhost";
 const DEFAULT_OBJECT_STORE_PREFIX: &str = "artifacts";
@@ -369,7 +369,7 @@ pub struct ServerConfig {
     pub oidc: OidcConfig,
     pub object_store: ObjectStoreConfig,
     pub execution_guardrails: ExecutionGuardrails,
-    pub goal_guardrails: GoalGuardrails,
+    pub project_guardrails: ProjectGuardrails,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -385,7 +385,7 @@ impl fmt::Debug for ServerConfig {
             .field("oidc", &self.oidc)
             .field("object_store", &self.object_store)
             .field("execution_guardrails", &self.execution_guardrails)
-            .field("goal_guardrails", &self.goal_guardrails)
+            .field("project_guardrails", &self.project_guardrails)
             .finish()
     }
 }
@@ -569,16 +569,19 @@ impl ServerConfig {
             )?,
         )?;
 
-        let default_goal = GoalGuardrails::default();
-        let goal_guardrails = GoalGuardrails::new(
+        let default_project = ProjectGuardrails::default();
+        let project_guardrails = ProjectGuardrails::new(
             reader.parse_i64(
-                "DISPATCH_GOAL_MAX_ACTIVE_SECS",
-                default_goal.max_active_secs(),
+                "DISPATCH_PROJECT_MAX_ACTIVE_SECS",
+                default_project.max_active_secs(),
             )?,
-            reader.parse_i32("DISPATCH_GOAL_MAX_ATTEMPTS", default_goal.max_attempts())?,
             reader.parse_i32(
-                "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
-                default_goal.max_review_rounds(),
+                "DISPATCH_PROJECT_MAX_ATTEMPTS",
+                default_project.max_attempts(),
+            )?,
+            reader.parse_i32(
+                "DISPATCH_PROJECT_MAX_REVIEW_ROUNDS",
+                default_project.max_review_rounds(),
             )?,
         )?;
 
@@ -590,7 +593,7 @@ impl ServerConfig {
             oidc,
             object_store,
             execution_guardrails,
-            goal_guardrails,
+            project_guardrails,
         })
     }
 }
@@ -1457,7 +1460,7 @@ mod tests {
             "https://dispatch.example.org".into(),
         );
         map.insert("DISPATCH_STALL_TIMEOUT_SECS".into(), "300".into());
-        map.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "20".into());
+        map.insert("DISPATCH_PROJECT_MAX_ATTEMPTS".into(), "20".into());
 
         let from_map = ServerConfig::from_map(&map).expect("from_map");
         let from_os = ServerConfig::from_os_lookup(|key| map.get(key).map(OsString::from))
@@ -1477,11 +1480,11 @@ mod tests {
         );
 
         let mut overflow = HashMap::new();
-        overflow.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "2147483648".into());
+        overflow.insert("DISPATCH_PROJECT_MAX_ATTEMPTS".into(), "2147483648".into());
         assert_eq!(
             ServerConfig::from_map(&overflow),
             Err(ConfigError::InvalidValue {
-                key: "DISPATCH_GOAL_MAX_ATTEMPTS",
+                key: "DISPATCH_PROJECT_MAX_ATTEMPTS",
                 value: "2147483648".to_string(),
             })
         );

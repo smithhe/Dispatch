@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, DecisionCard, DecisionCardId, DecisionCardKind, GoalGuardrails, GoalId,
-    GoalScope, HostId, OrgId, Organization, ProjectId, ProjectPolicy, ReviewGate, StopControl,
+    Agent, AgentId, DecisionCard, DecisionCardId, DecisionCardKind, HostId, OrgId, Organization,
+    ProductId, ProductPolicy, ProjectGuardrails, ProjectId, ProjectScope, ReviewGate, StopControl,
     Team, TeamId, TicketId, TicketStage, WorkflowError,
 };
 use serde_json::{Value, json};
@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use crate::db::review::load_gates_for_ticket_in_tx;
 use crate::db::work::{insert_ticket_in_tx, map_ticket_row, split_blocker};
 use crate::db::{
-    ArtifactReference, DbError, ExecutionRunRecord, GoalRecord, LinearTeamStatusMapping,
-    PendingQuestionRecord, PersistedStopControls, Repositories, RoutineRecord, SavedViewRecord,
+    ArtifactReference, DbError, ExecutionRunRecord, LinearTeamStatusMapping, PendingQuestionRecord,
+    PersistedStopControls, ProjectRecord, Repositories, RoutineRecord, SavedViewRecord,
     TicketRecord, agent_status_to_str, map_write_error, runtime_kind_to_str,
 };
 use sqlx::Row;
@@ -23,8 +23,8 @@ use sqlx::Row;
 use super::OwnerError;
 use super::backend::{
     AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
-    OwnerBackend, ProjectPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, TicketMutation, merge_locked_project_policy, resolve_locked_decision_card,
+    OwnerBackend, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, TicketMutation, merge_locked_product_policy, resolve_locked_decision_card,
     resolve_locked_workflow,
 };
 
@@ -45,8 +45,8 @@ fn map_db_err(err: DbError) -> OwnerError {
         DbError::NotFound { entity, .. } => match entity {
             "organization" => OwnerError::NotFound("organization not found"),
             "team" => OwnerError::NotFound("team not found"),
-            "project_policy" => OwnerError::NotFound("project not found"),
-            "goal" => OwnerError::NotFound("goal not found"),
+            "product_policy" => OwnerError::NotFound("product not found"),
+            "project" => OwnerError::NotFound("project not found"),
             "ticket" => OwnerError::NotFound("ticket not found"),
             _ => OwnerError::NotFound("resource not found"),
         },
@@ -121,33 +121,36 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
-    async fn list_project_policies_for_org(
+    async fn list_product_policies_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<Vec<ProjectPolicy>, OwnerError> {
+    ) -> Result<Vec<ProductPolicy>, OwnerError> {
         self.repos
             .policy()
-            .list_project_policies_for_org(org_id)
+            .list_product_policies_for_org(org_id)
             .await
             .map_err(map_db_err)
     }
 
-    async fn list_goals_for_org(&self, org_id: &OrgId) -> Result<Vec<GoalRecord>, OwnerError> {
-        self.repos
-            .work()
-            .list_goals_for_org(org_id)
-            .await
-            .map_err(map_db_err)
-    }
-
-    async fn get_goal(
+    async fn list_projects_for_org(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalRecord>, OwnerError> {
+    ) -> Result<Vec<ProjectRecord>, OwnerError> {
         self.repos
             .work()
-            .get_goal(org_id, goal_id)
+            .list_projects_for_org(org_id)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn get_project(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectRecord>, OwnerError> {
+        self.repos
+            .work()
+            .get_project(org_id, project_id)
             .await
             .map_err(map_db_err)
     }
@@ -192,39 +195,39 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Lock the target goal row `FOR SHARE` inside the same transaction as the ticket
-        // insert so concurrent goal completion/cancellation cannot race with ticket creation.
-        let goal_row = sqlx::query(
+        // Lock the target project row `FOR SHARE` inside the same transaction as the ticket
+        // insert so concurrent project completion/cancellation cannot race with ticket creation.
+        let project_row = sqlx::query(
             r#"
-            SELECT project_id, status
-            FROM goals
+            SELECT product_id, status
+            FROM projects
             WHERE org_id = $1 AND id = $2
             FOR SHARE
             "#,
         )
         .bind(ticket.org_id.as_str())
-        .bind(ticket.goal_id.as_str())
+        .bind(ticket.project_id.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(e.into()))?;
 
-        let Some(goal_row) = goal_row else {
-            return Err(OwnerError::NotFound("goal not found in organization"));
+        let Some(project_row) = project_row else {
+            return Err(OwnerError::NotFound("project not found in organization"));
         };
-        let goal_project_id: String = goal_row
-            .try_get("project_id")
+        let project_product_id: String = project_row
+            .try_get("product_id")
             .map_err(|e| map_db_err(e.into()))?;
-        if goal_project_id != ticket.project_id.as_str() {
+        if project_product_id != ticket.product_id.as_str() {
             return Err(OwnerError::BadRequest(
-                "goal does not belong to the specified project",
+                "project does not belong to the specified product",
             ));
         }
-        let goal_status: String = goal_row
+        let project_status: String = project_row
             .try_get("status")
             .map_err(|e| map_db_err(e.into()))?;
-        if matches!(goal_status.as_str(), "completed" | "cancelled") {
+        if matches!(project_status.as_str(), "completed" | "cancelled") {
             return Err(OwnerError::Conflict(
-                "cannot create tickets under a completed or cancelled goal",
+                "cannot create tickets under a completed or cancelled project",
             ));
         }
 
@@ -253,7 +256,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let existing_row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                 linear_issue_id, title, description, kind, stage,
                 blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                 created_at, updated_at
@@ -497,14 +500,14 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
-    async fn get_project_policy(
+    async fn get_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-    ) -> Result<Option<ProjectPolicy>, OwnerError> {
+        product_id: &ProductId,
+    ) -> Result<Option<ProductPolicy>, OwnerError> {
         self.repos
             .policy()
-            .get_project_policy(org_id, project_id)
+            .get_product_policy(org_id, product_id)
             .await
             .map_err(map_db_err)
     }
@@ -692,7 +695,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                id, org_id, product_id, project_id, ticket_id, requested_by,
                 title, payload, resolution, inbox_metadata, created_at, resolved_at
             FROM decision_cards
             WHERE org_id = $1
@@ -718,7 +721,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                id, org_id, product_id, project_id, ticket_id, requested_by,
                 title, payload, resolution, inbox_metadata, created_at, resolved_at
             FROM decision_cards
             WHERE org_id = $1 AND id = $2
@@ -754,8 +757,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             INSERT INTO decision_cards (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 ticket_id,
                 requested_by,
                 title,
@@ -770,8 +773,8 @@ impl OwnerBackend for PostgresOwnerBackend {
         )
         .bind(card.id().as_str())
         .bind(card.org_id().as_str())
-        .bind(card.project_id().as_str())
-        .bind(card.goal_id().map(GoalId::as_str))
+        .bind(card.product_id().as_str())
+        .bind(card.project_id().map(ProjectId::as_str))
         .bind(card.ticket_id().map(TicketId::as_str))
         .bind(card.requested_by().map(AgentId::as_str))
         .bind(card.title())
@@ -803,7 +806,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let existing_row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                id, org_id, product_id, project_id, ticket_id, requested_by,
                 title, payload, resolution, inbox_metadata, created_at, resolved_at
             FROM decision_cards
             WHERE org_id = $1 AND id = $2
@@ -887,7 +890,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             sqlx::query(
                 r#"
                 SELECT
-                    id, org_id, project_id, goal_id, parent_ticket_id, assigned_agent_id,
+                    id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
                     linear_issue_id, title, description, kind, stage,
                     blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
                     decision_rejection_hold, created_at, updated_at
@@ -1156,7 +1159,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 kind, object_key, content_type, size_bytes, sha256, metadata,
                 created_at, expires_at
             FROM artifact_references
@@ -1180,16 +1183,16 @@ impl OwnerBackend for PostgresOwnerBackend {
                         .map_err(|e| map_db_err(e.into()))?,
                 )
                 .map_err(|e| map_db_err(e.into()))?,
+                product_id: row
+                    .try_get::<Option<String>, _>("product_id")
+                    .map_err(|e| map_db_err(e.into()))?
+                    .map(ProductId::new)
+                    .transpose()
+                    .map_err(|e| map_db_err(e.into()))?,
                 project_id: row
                     .try_get::<Option<String>, _>("project_id")
                     .map_err(|e| map_db_err(e.into()))?
                     .map(ProjectId::new)
-                    .transpose()
-                    .map_err(|e| map_db_err(e.into()))?,
-                goal_id: row
-                    .try_get::<Option<String>, _>("goal_id")
-                    .map_err(|e| map_db_err(e.into()))?
-                    .map(GoalId::new)
                     .transpose()
                     .map_err(|e| map_db_err(e.into()))?,
                 ticket_id: row
@@ -1231,16 +1234,16 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok(out)
     }
 
-    async fn list_goal_scopes_for_org(
+    async fn list_project_scopes_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<GoalId, GoalScope>, OwnerError> {
+    ) -> Result<HashMap<ProjectId, ProjectScope>, OwnerError> {
         let rows = sqlx::query(
             r#"
-            SELECT goal_id
-            FROM goal_scopes
+            SELECT project_id
+            FROM project_scopes
             WHERE org_id = $1
-            ORDER BY goal_id ASC
+            ORDER BY project_id ASC
             "#,
         )
         .bind(org_id.as_str())
@@ -1251,30 +1254,30 @@ impl OwnerBackend for PostgresOwnerBackend {
         let mut out = HashMap::with_capacity(rows.len());
         let policy_repo = self.repos.policy();
         for row in rows {
-            let goal_id = GoalId::new(
-                row.try_get::<String, _>("goal_id")
+            let project_id = ProjectId::new(
+                row.try_get::<String, _>("project_id")
                     .map_err(|e| map_db_err(e.into()))?,
             )
             .map_err(|e| map_db_err(e.into()))?;
             if let Some(scope) = policy_repo
-                .get_goal_scope(org_id, &goal_id)
+                .get_project_scope(org_id, &project_id)
                 .await
                 .map_err(map_db_err)?
             {
-                out.insert(goal_id, scope);
+                out.insert(project_id, scope);
             }
         }
         Ok(out)
     }
 
-    async fn list_goal_guardrails_for_org(
+    async fn list_project_guardrails_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<GoalId, GoalGuardrails>, OwnerError> {
+    ) -> Result<HashMap<ProjectId, ProjectGuardrails>, OwnerError> {
         let rows = sqlx::query(
             r#"
             SELECT id, max_active_secs, max_attempts, max_review_rounds
-            FROM goals
+            FROM projects
             WHERE org_id = $1
               AND max_active_secs IS NOT NULL
               AND max_attempts IS NOT NULL
@@ -1288,7 +1291,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let mut out = HashMap::with_capacity(rows.len());
         for row in rows {
-            let goal_id = GoalId::new(
+            let project_id = ProjectId::new(
                 row.try_get::<String, _>("id")
                     .map_err(|e| map_db_err(e.into()))?,
             )
@@ -1302,18 +1305,19 @@ impl OwnerBackend for PostgresOwnerBackend {
             let max_review_rounds: i32 = row
                 .try_get("max_review_rounds")
                 .map_err(|e| map_db_err(e.into()))?;
-            let guardrails = GoalGuardrails::new(max_active_secs, max_attempts, max_review_rounds)
-                .map_err(|e| map_db_err(DbError::from(e)))?;
-            out.insert(goal_id, guardrails);
+            let guardrails =
+                ProjectGuardrails::new(max_active_secs, max_attempts, max_review_rounds)
+                    .map_err(|e| map_db_err(DbError::from(e)))?;
+            out.insert(project_id, guardrails);
         }
         Ok(out)
     }
 
-    async fn create_goal_with_scope(
+    async fn create_project_with_scope(
         &self,
-        goal: &GoalRecord,
-        scope: Option<&GoalScope>,
-        guardrails: Option<GoalGuardrails>,
+        project: &ProjectRecord,
+        scope: Option<&ProjectScope>,
+        guardrails: Option<ProjectGuardrails>,
     ) -> Result<(), OwnerError> {
         let mut tx = self
             .repos
@@ -1322,40 +1326,40 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Lock the parent project policy FOR SHARE inside the same transaction so concurrent
-        // project policy narrowing cannot race with goal + scope + guardrail insertion.
-        let Some(policy) = crate::db::policy::get_project_policy_in_tx(
+        // Lock the parent product policy FOR SHARE inside the same transaction so concurrent
+        // product policy narrowing cannot race with project + scope + guardrail insertion.
+        let Some(policy) = crate::db::policy::get_product_policy_in_tx(
             &mut tx,
-            Some(&goal.org_id),
-            &goal.project_id,
+            Some(&project.org_id),
+            &project.product_id,
             true,
         )
         .await
         .map_err(map_db_err)?
         else {
-            return Err(OwnerError::NotFound("project not found in organization"));
+            return Err(OwnerError::NotFound("product not found in organization"));
         };
-        if let Some(goal_scope) = scope {
-            goal_scope
-                .validate_against_project(&policy)
-                .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
+        if let Some(project_scope) = scope {
+            project_scope
+                .validate_against_product(&policy)
+                .map_err(|_| OwnerError::BadRequest("project scope cannot widen product policy"))?;
         }
         if let Some(g) = guardrails
-            && (g.max_active_secs() > policy.goal_guardrails.max_active_secs()
-                || g.max_attempts() > policy.goal_guardrails.max_attempts()
-                || g.max_review_rounds() > policy.goal_guardrails.max_review_rounds())
+            && (g.max_active_secs() > policy.project_guardrails.max_active_secs()
+                || g.max_attempts() > policy.project_guardrails.max_attempts()
+                || g.max_review_rounds() > policy.project_guardrails.max_review_rounds())
         {
             return Err(OwnerError::BadRequest(
-                "goal guardrails cannot exceed the parent project's guardrail ceilings",
+                "project guardrails cannot exceed the parent product's guardrail ceilings",
             ));
         }
 
         sqlx::query(
             r#"
-            INSERT INTO goals (
+            INSERT INTO projects (
                 id,
                 org_id,
-                project_id,
+                product_id,
                 title,
                 description,
                 status,
@@ -1371,26 +1375,26 @@ impl OwnerBackend for PostgresOwnerBackend {
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             "#,
         )
-        .bind(goal.id.as_str())
-        .bind(goal.org_id.as_str())
-        .bind(goal.project_id.as_str())
-        .bind(&goal.title)
-        .bind(&goal.description)
-        .bind(goal.status.as_str())
-        .bind(goal.usage.active_secs)
-        .bind(goal.usage.attempts)
-        .bind(goal.usage.review_rounds)
+        .bind(project.id.as_str())
+        .bind(project.org_id.as_str())
+        .bind(project.product_id.as_str())
+        .bind(&project.title)
+        .bind(&project.description)
+        .bind(project.status.as_str())
+        .bind(project.usage.active_secs)
+        .bind(project.usage.attempts)
+        .bind(project.usage.review_rounds)
         .bind(guardrails.map(|g| g.max_active_secs()))
         .bind(guardrails.map(|g| g.max_attempts()))
         .bind(guardrails.map(|g| g.max_review_rounds()))
-        .bind(goal.created_at)
-        .bind(goal.updated_at)
+        .bind(project.created_at)
+        .bind(project.updated_at)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
-        if let Some(goal_scope) = scope {
-            crate::db::policy::upsert_goal_scope_in_tx(&mut tx, goal_scope)
+        if let Some(project_scope) = scope {
+            crate::db::policy::upsert_project_scope_in_tx(&mut tx, project_scope)
                 .await
                 .map_err(map_db_err)?;
         }
@@ -1399,32 +1403,36 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok(())
     }
 
-    async fn set_goal_stop(
+    async fn set_project_stop(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         control: &StopControl,
     ) -> Result<u64, OwnerError> {
         self.repos
             .work()
-            .set_goal_stop(org_id, goal_id, control)
+            .set_project_stop(org_id, project_id, control)
             .await
             .map_err(map_db_err)
     }
 
-    async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, OwnerError> {
-        let Some(_goal) = self
+    async fn clear_project_stop(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<bool, OwnerError> {
+        let Some(_project) = self
             .repos
             .work()
-            .get_goal(org_id, goal_id)
+            .get_project(org_id, project_id)
             .await
             .map_err(map_db_err)?
         else {
-            return Err(OwnerError::NotFound("goal not found"));
+            return Err(OwnerError::NotFound("project not found"));
         };
         self.repos
             .work()
-            .clear_goal_stop(org_id, goal_id)
+            .clear_project_stop(org_id, project_id)
             .await
             .map_err(map_db_err)
     }
@@ -1460,44 +1468,44 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        let project_exists = sqlx::query(
-            "SELECT 1 FROM project_policies WHERE org_id = $1 AND project_id = $2 FOR SHARE",
+        let product_exists = sqlx::query(
+            "SELECT 1 FROM product_policies WHERE org_id = $1 AND product_id = $2 FOR SHARE",
         )
         .bind(routine.org_id.as_str())
-        .bind(routine.project_id.as_str())
+        .bind(routine.product_id.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(e.into()))?;
-        if project_exists.is_none() {
-            return Err(OwnerError::NotFound("project not found in organization"));
+        if product_exists.is_none() {
+            return Err(OwnerError::NotFound("product not found in organization"));
         }
 
-        if let Some(ref goal_id) = routine.goal_id {
-            let goal_row = sqlx::query(
-                "SELECT project_id, status FROM goals WHERE org_id = $1 AND id = $2 FOR SHARE",
+        if let Some(ref project_id) = routine.project_id {
+            let project_row = sqlx::query(
+                "SELECT product_id, status FROM projects WHERE org_id = $1 AND id = $2 FOR SHARE",
             )
             .bind(routine.org_id.as_str())
-            .bind(goal_id.as_str())
+            .bind(project_id.as_str())
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| map_db_err(e.into()))?;
-            let Some(goal_row) = goal_row else {
-                return Err(OwnerError::NotFound("goal not found in organization"));
+            let Some(project_row) = project_row else {
+                return Err(OwnerError::NotFound("project not found in organization"));
             };
-            let g_proj: String = goal_row
-                .try_get("project_id")
+            let g_proj: String = project_row
+                .try_get("product_id")
                 .map_err(|e| map_db_err(e.into()))?;
-            if g_proj != routine.project_id.as_str() {
+            if g_proj != routine.product_id.as_str() {
                 return Err(OwnerError::BadRequest(
-                    "goal does not belong to the specified project",
+                    "project does not belong to the specified product",
                 ));
             }
-            let g_status: String = goal_row
+            let g_status: String = project_row
                 .try_get("status")
                 .map_err(|e| map_db_err(e.into()))?;
             if matches!(g_status.as_str(), "completed" | "cancelled") {
                 return Err(OwnerError::Conflict(
-                    "cannot attach routine to a completed or cancelled goal",
+                    "cannot attach routine to a completed or cancelled project",
                 ));
             }
         }
@@ -1522,8 +1530,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             INSERT INTO routines (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 assigned_agent_id,
                 name,
                 schedule_cron,
@@ -1539,8 +1547,8 @@ impl OwnerBackend for PostgresOwnerBackend {
         )
         .bind(&routine.id)
         .bind(routine.org_id.as_str())
-        .bind(routine.project_id.as_str())
-        .bind(routine.goal_id.as_ref().map(GoalId::as_str))
+        .bind(routine.product_id.as_str())
+        .bind(routine.project_id.as_ref().map(ProjectId::as_str))
         .bind(routine.assigned_agent_id.as_ref().map(AgentId::as_str))
         .bind(&routine.name)
         .bind(&routine.schedule_cron)
@@ -1573,7 +1581,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let existing = sqlx::query(
             r#"
-            SELECT project_id, goal_id, assigned_agent_id, name, schedule_cron, prompt_template, enabled
+            SELECT product_id, project_id, assigned_agent_id, name, schedule_cron, prompt_template, enabled
             FROM routines
             WHERE org_id = $1 AND id = $2
             FOR UPDATE
@@ -1589,11 +1597,11 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(false);
         };
 
-        let project_id: String = existing
-            .try_get("project_id")
+        let product_id: String = existing
+            .try_get("product_id")
             .map_err(|e| map_db_err(e.into()))?;
-        let current_goal_id: Option<String> = existing
-            .try_get("goal_id")
+        let current_project_id: Option<String> = existing
+            .try_get("project_id")
             .map_err(|e| map_db_err(e.into()))?;
         let current_agent_id: Option<String> = existing
             .try_get("assigned_agent_id")
@@ -1609,32 +1617,32 @@ impl OwnerBackend for PostgresOwnerBackend {
             .try_get("enabled")
             .map_err(|e| map_db_err(e.into()))?;
 
-        if let Some(Some(ref goal_id)) = mutation.goal_id {
-            let goal_row = sqlx::query(
-                "SELECT project_id, status FROM goals WHERE org_id = $1 AND id = $2 FOR SHARE",
+        if let Some(Some(ref project_id)) = mutation.project_id {
+            let project_row = sqlx::query(
+                "SELECT product_id, status FROM projects WHERE org_id = $1 AND id = $2 FOR SHARE",
             )
             .bind(org_id.as_str())
-            .bind(goal_id.as_str())
+            .bind(project_id.as_str())
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| map_db_err(e.into()))?;
-            let Some(goal_row) = goal_row else {
-                return Err(OwnerError::NotFound("goal not found in organization"));
+            let Some(project_row) = project_row else {
+                return Err(OwnerError::NotFound("project not found in organization"));
             };
-            let g_proj: String = goal_row
-                .try_get("project_id")
+            let g_proj: String = project_row
+                .try_get("product_id")
                 .map_err(|e| map_db_err(e.into()))?;
-            if g_proj != project_id {
+            if g_proj != product_id {
                 return Err(OwnerError::BadRequest(
-                    "goal does not belong to the routine's project",
+                    "project does not belong to the routine's product",
                 ));
             }
-            let g_status: String = goal_row
+            let g_status: String = project_row
                 .try_get("status")
                 .map_err(|e| map_db_err(e.into()))?;
             if matches!(g_status.as_str(), "completed" | "cancelled") {
                 return Err(OwnerError::Conflict(
-                    "cannot attach routine to a completed or cancelled goal",
+                    "cannot attach routine to a completed or cancelled project",
                 ));
             }
         }
@@ -1653,9 +1661,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
-        let next_goal: Option<&str> = match &mutation.goal_id {
-            Some(opt) => opt.as_ref().map(GoalId::as_str),
-            None => current_goal_id.as_deref(),
+        let next_project: Option<&str> = match &mutation.project_id {
+            Some(opt) => opt.as_ref().map(ProjectId::as_str),
+            None => current_project_id.as_deref(),
         };
         let next_agent: Option<&str> = match &mutation.assigned_agent_id {
             Some(opt) => opt.as_ref().map(AgentId::as_str),
@@ -1676,7 +1684,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             r#"
             UPDATE routines
             SET
-                goal_id = $3,
+                project_id = $3,
                 assigned_agent_id = $4,
                 name = $5,
                 schedule_cron = $6,
@@ -1688,7 +1696,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         )
         .bind(org_id.as_str())
         .bind(routine_id)
-        .bind(next_goal)
+        .bind(next_project)
         .bind(next_agent)
         .bind(next_name)
         .bind(next_cron)
@@ -1702,16 +1710,16 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok(true)
     }
 
-    async fn list_project_auto_merge_repos(
+    async fn list_product_auto_merge_repos(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<ProjectId, Vec<String>>, OwnerError> {
+    ) -> Result<HashMap<ProductId, Vec<String>>, OwnerError> {
         let rows = sqlx::query(
             r#"
-            SELECT project_id, auto_merge_repositories
-            FROM project_policies
+            SELECT product_id, auto_merge_repositories
+            FROM product_policies
             WHERE org_id = $1
-            ORDER BY project_id ASC
+            ORDER BY product_id ASC
             "#,
         )
         .bind(org_id.as_str())
@@ -1721,25 +1729,25 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let mut out = HashMap::with_capacity(rows.len());
         for row in rows {
-            let project_id = ProjectId::new(
-                row.try_get::<String, _>("project_id")
+            let product_id = ProductId::new(
+                row.try_get::<String, _>("product_id")
                     .map_err(|e| map_db_err(e.into()))?,
             )
             .map_err(|e| map_db_err(e.into()))?;
             let repos: Vec<String> = row
                 .try_get("auto_merge_repositories")
                 .map_err(|e| map_db_err(e.into()))?;
-            out.insert(project_id, repos);
+            out.insert(product_id, repos);
         }
         Ok(out)
     }
 
-    async fn mutate_project_policy(
+    async fn mutate_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-        mutation: &ProjectPolicyMutation,
-    ) -> Result<Option<(ProjectPolicy, Vec<String>)>, OwnerError> {
+        product_id: &ProductId,
+        mutation: &ProductPolicyMutation,
+    ) -> Result<Option<(ProductPolicy, Vec<String>)>, OwnerError> {
         let mut tx = self
             .repos
             .pool()
@@ -1748,8 +1756,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
 
         let Some((existing, existing_auto_merge)) =
-            crate::db::policy::get_project_policy_with_auto_merge_for_update_in_tx(
-                &mut tx, org_id, project_id,
+            crate::db::policy::get_product_policy_with_auto_merge_for_update_in_tx(
+                &mut tx, org_id, product_id,
             )
             .await
             .map_err(map_db_err)?
@@ -1758,9 +1766,9 @@ impl OwnerBackend for PostgresOwnerBackend {
         };
 
         let (updated_policy, next_auto_merge) =
-            merge_locked_project_policy(existing, existing_auto_merge, mutation)?;
+            merge_locked_product_policy(existing, existing_auto_merge, mutation)?;
 
-        crate::db::policy::upsert_project_policy_with_auto_merge_in_tx(
+        crate::db::policy::upsert_product_policy_with_auto_merge_in_tx(
             &mut tx,
             &updated_policy,
             Some(&next_auto_merge),
@@ -1822,8 +1830,8 @@ fn map_decision_card_record_row(
 ) -> Result<DecisionCardRecord, DbError> {
     let id: String = row.try_get("id")?;
     let org_id: String = row.try_get("org_id")?;
-    let project_id: String = row.try_get("project_id")?;
-    let goal_id: Option<String> = row.try_get("goal_id")?;
+    let product_id: String = row.try_get("product_id")?;
+    let project_id: Option<String> = row.try_get("project_id")?;
     let ticket_id: Option<String> = row.try_get("ticket_id")?;
     let requested_by: Option<String> = row.try_get("requested_by")?;
     let title: String = row.try_get("title")?;
@@ -1836,8 +1844,8 @@ fn map_decision_card_record_row(
     let value = json!({
         "id": id,
         "org_id": org_id,
+        "product_id": product_id,
         "project_id": project_id,
-        "goal_id": goal_id,
         "ticket_id": ticket_id,
         "requested_by": requested_by,
         "title": title,
