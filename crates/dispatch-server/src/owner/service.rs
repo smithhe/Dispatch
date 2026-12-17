@@ -26,12 +26,11 @@ use super::types::{
     AttentionItemKind, AttentionSeverity, BlockerInput, CreateSavedViewRequest,
     CreateTicketRequest, DashboardAttentionSummary, DashboardGoalSummary, DashboardResponse,
     DeleteSavedViewResponse, OwnerAgentSummary, OwnerProjectSummary, OwnerTicketDetailResponse,
-    OwnerTicketSummary, ReviewGateStatusKind, RuntimePulseSummary, SavedViewItem,
-    SavedViewListResponse, SearchAgentHit, SearchGoalHit, SearchProjectHit, SearchTicketHit,
-    ResumeTicketResponse, StageCount, StopTicketRequest, StopTicketResponse, TicketExecutionItem,
-    TicketListQuery,
-    TicketListResponse, TicketPendingQuestionItem, TicketReviewGateItem, TicketStopControlItem,
-    TransitionTicketStageRequest, UpdateTicketRequest, WorkspaceSearchQuery,
+    OwnerTicketSummary, ResumeTicketResponse, ReviewGateStatusKind, RuntimePulseSummary,
+    SavedViewItem, SavedViewListResponse, SearchAgentHit, SearchGoalHit, SearchProjectHit,
+    SearchTicketHit, StageCount, StopTicketRequest, StopTicketResponse, TicketExecutionItem,
+    TicketListQuery, TicketListResponse, TicketPendingQuestionItem, TicketReviewGateItem,
+    TicketStopControlItem, TransitionTicketStageRequest, UpdateTicketRequest, WorkspaceSearchQuery,
     WorkspaceSearchResponse,
 };
 
@@ -998,10 +997,7 @@ impl OwnerService {
             return Err(OwnerError::NotFound("ticket not found"));
         };
 
-        let mut resumed = self
-            .backend
-            .clear_ticket_stop(&org_id, ticket_id)
-            .await?;
+        let mut resumed = self.backend.clear_ticket_stop(&org_id, ticket_id).await?;
 
         if let Some(ref supervisor) = self.supervisor {
             match supervisor.resume_ticket(&org_id, ticket_id).await {
@@ -1448,7 +1444,9 @@ fn empty_stage_counts() -> Vec<StageCount> {
         .collect()
 }
 
-fn compute_stage_counts<'a>(tickets: impl IntoIterator<Item = &'a TicketRecord>) -> Vec<StageCount> {
+fn compute_stage_counts<'a>(
+    tickets: impl IntoIterator<Item = &'a TicketRecord>,
+) -> Vec<StageCount> {
     let mut counts: HashMap<TicketStage, u64> = HashMap::new();
     for t in tickets {
         *counts.entry(t.workflow.stage()).or_default() += 1;

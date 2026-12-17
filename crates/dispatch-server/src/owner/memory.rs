@@ -1218,11 +1218,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(affected)
     }
 
-    async fn clear_goal_stop(
-        &self,
-        org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<bool, OwnerError> {
+    async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
         if !guard.goals.contains_key(&(org_id.clone(), goal_id.clone())) {
             return Err(OwnerError::NotFound("goal not found"));

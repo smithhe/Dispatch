@@ -20,14 +20,13 @@ use super::types::{
     DeleteSavedViewResponse, GoalListQuery, GoalListResponse, InboxListQuery, InboxListResponse,
     OrgScopeQuery, OwnerAgentDetail, OwnerGoalDetail, OwnerProjectDetail, OwnerRoutineItem,
     OwnerSettingsResponse, OwnerTicketDetailResponse, OwnerTicketSummary, ProjectListResponse,
-    ResolveInboxCardRequest, ResolveInboxCardResponse, RotateAgentTokenRequest,
-    RotateAgentTokenResponse, RoutineListResponse, SavedViewItem, SavedViewListResponse,
-    ResumeGoalResponse, ResumeTicketResponse, StopGoalRequest, StopGoalResponse, StopTicketRequest,
-    StopTicketResponse,
-    TeamLinearMappingsItem, TicketListQuery, TicketListResponse, TransitionTicketStageRequest,
-    UpdateAgentConfigRequest, UpdateLinearMappingsRequest, UpdateProjectPolicyRequest,
-    UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
-    WorkspaceSearchQuery, WorkspaceSearchResponse,
+    ResolveInboxCardRequest, ResolveInboxCardResponse, ResumeGoalResponse, ResumeTicketResponse,
+    RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse, SavedViewItem,
+    SavedViewListResponse, StopGoalRequest, StopGoalResponse, StopTicketRequest,
+    StopTicketResponse, TeamLinearMappingsItem, TicketListQuery, TicketListResponse,
+    TransitionTicketStageRequest, UpdateAgentConfigRequest, UpdateLinearMappingsRequest,
+    UpdateProjectPolicyRequest, UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest,
+    WorkspaceAiChatResponse, WorkspaceSearchQuery, WorkspaceSearchResponse,
 };
 
 fn parse_ticket_id(path: Result<Path<String>, PathRejection>) -> Result<TicketId, OwnerError> {

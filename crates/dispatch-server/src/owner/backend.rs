@@ -515,11 +515,7 @@ pub trait OwnerBackend: Send + Sync {
         control: &StopControl,
     ) -> Result<u64, OwnerError>;
 
-    async fn clear_goal_stop(
-        &self,
-        org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<bool, OwnerError>;
+    async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, OwnerError>;
 
     async fn list_routines_for_org(&self, org_id: &OrgId)
     -> Result<Vec<RoutineRecord>, OwnerError>;

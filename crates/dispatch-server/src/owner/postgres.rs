@@ -586,12 +586,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(false);
         };
 
-        let current_name: String = existing
-            .try_get("name")
-            .map_err(|e| map_db_err(e.into()))?;
-        let current_role: String = existing
-            .try_get("role")
-            .map_err(|e| map_db_err(e.into()))?;
+        let current_name: String = existing.try_get("name").map_err(|e| map_db_err(e.into()))?;
+        let current_role: String = existing.try_get("role").map_err(|e| map_db_err(e.into()))?;
         let current_runtime: String = existing
             .try_get("runtime_kind")
             .map_err(|e| map_db_err(e.into()))?;
@@ -1416,11 +1412,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
-    async fn clear_goal_stop(
-        &self,
-        org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<bool, OwnerError> {
+    async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, OwnerError> {
         let Some(_goal) = self
             .repos
             .work()
