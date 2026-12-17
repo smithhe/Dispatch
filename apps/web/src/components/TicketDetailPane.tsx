@@ -496,7 +496,7 @@ export function TicketDetailPane({
                   </button>
                 );
               }
-              if (ticket.stopped || inheritedStop) {
+              if (ticket.stopped || directTicketStop || inheritedStop) {
                 const label =
                   inheritedStop?.scope === "goal"
                     ? "Halted by project"
@@ -508,6 +508,7 @@ export function TicketDetailPane({
                     className="pill pill-stopped"
                     title={
                       inheritedStop?.reason ??
+                      directTicketStop?.reason ??
                       "Resume the owning project or parent ticket to clear this halt."
                     }
                   >

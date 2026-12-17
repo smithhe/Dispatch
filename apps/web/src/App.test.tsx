@@ -2629,10 +2629,13 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
   it("handles council edge cases: tracker URL UUID rejection, exact guardrail ceilings, resume error banner, inherited ticket halts, and storage-unavailable prefs", async () => {
     const user = userEvent.setup();
 
-    // 1. buildTrackerIssueUrl rejects Linear GraphQL UUIDs while accepting human keys and https URLs.
+    // 1. buildTrackerIssueUrl rejects Linear GraphQL UUIDs while accepting 1+ char human keys and https URLs.
     const { buildTrackerIssueUrl } = await import("./lib/format");
     expect(buildTrackerIssueUrl("ENG-142")).toBe(
       "https://linear.app/issue/ENG-142",
+    );
+    expect(buildTrackerIssueUrl("A-142")).toBe(
+      "https://linear.app/issue/A-142",
     );
     expect(buildTrackerIssueUrl("https://linear.app/acme/issue/ENG-142")).toBe(
       "https://linear.app/acme/issue/ENG-142",
@@ -2745,6 +2748,47 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       within(pane).queryByRole("button", { name: "Halt Ticket" }),
     ).not.toBeInTheDocument();
     boardRender.unmount();
+
+    // 3b. TicketDetailPane: direct stop without onResumeTicket surfaces directTicketStop.reason on the fallback pill.
+    const directStopClient = createMockClient().client;
+    const directStopDetail = await directStopClient.getTicketDetail("tkt_active_1");
+    vi.mocked(directStopClient.getTicketDetail).mockResolvedValueOnce({
+      ...directStopDetail,
+      ticket: {
+        ...directStopDetail.ticket,
+        stopped: true,
+      },
+      stop_controls: [
+        {
+          scope: "ticket",
+          target_id: "tkt_active_1",
+          reason: "Waiting on manual database check",
+        },
+      ],
+    });
+    const standaloneQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const standaloneRender = render(
+      <QueryClientProvider client={standaloneQueryClient}>
+        <WorkspaceApiProvider client={directStopClient}>
+          <TicketDetailPane
+            ticketId="tkt_active_1"
+            agents={[]}
+            onClose={() => {}}
+            onSelectTicket={() => {}}
+            onRequestStageChange={() => {}}
+            onRequestStop={() => {}}
+          />
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+    const directPill = await screen.findByText("Ticket halted");
+    expect(directPill).toHaveAttribute(
+      "title",
+      "Waiting on manual database check",
+    );
+    standaloneRender.unmount();
 
     // 4. writeWorkspacePreferences retains updates in memory even when stale persisted data exists and setItem throws.
     const { writeWorkspacePreferences, readWorkspacePreferences } =

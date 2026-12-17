@@ -89,7 +89,7 @@ export function buildTrackerIssueUrl(
   if (/^https:\/\//i.test(trimmed)) {
     return trimmed;
   }
-  if (/^[A-Z][A-Z0-9]+-\d+$/.test(trimmed)) {
+  if (/^[A-Z][A-Z0-9]*-\d+$/.test(trimmed)) {
     return `https://linear.app/issue/${encodeURIComponent(trimmed)}`;
   }
   return null;
