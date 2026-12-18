@@ -187,6 +187,24 @@ impl OwnerBackend for PostgresOwnerBackend {
         };
 
         if mutation.status == Some(ProductStatus::Archived) {
+            // Lock all child projects in deterministic order BEFORE checking execution_runs so
+            // concurrent `insert_execution_run` (`products FOR SHARE` -> `projects FOR SHARE`)
+            // strictly serializes with archiving.
+            sqlx::query(
+                r#"
+                SELECT id
+                FROM projects
+                WHERE org_id = $1 AND product_id = $2
+                ORDER BY id ASC
+                FOR NO KEY UPDATE
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(product_id.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
             let active_exec = sqlx::query(
                 r#"
                 SELECT er.id
@@ -383,6 +401,43 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
+        // 0. Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
+        //    to preserve top-down lock order (`products` -> `tickets`) and reject mutations on
+        //    archived products.
+        let product_lookup = sqlx::query(
+            r#"
+            SELECT product_id
+            FROM tickets
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(product_lookup) = product_lookup else {
+            return Ok(false);
+        };
+        let lookup_product_id = ProductId::new(
+            product_lookup
+                .try_get::<String, _>("product_id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(product_record) =
+            crate::db::policy::lock_product_for_share_in_tx(&mut tx, org_id, &lookup_product_id)
+                .await
+                .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot modify tickets under an archived product",
+            ));
+        }
+
         // 1. Lock the ticket row exclusively so concurrent stage/metadata updates serialize.
         let existing_row = sqlx::query(
             r#"
@@ -406,6 +461,11 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(false);
         };
         let existing = map_ticket_row(&existing_row).map_err(map_db_err)?;
+        if existing.product_id != lookup_product_id {
+            return Err(OwnerError::Conflict(
+                "ticket product binding changed concurrently",
+            ));
+        }
 
         // 2. Validate assignee inside the same transaction if assigning an agent.
         if let Some(Some(ref agent_id)) = mutation.assign_agent {
@@ -542,20 +602,76 @@ impl OwnerBackend for PostgresOwnerBackend {
         org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<bool, OwnerError> {
-        let Some(_ticket) = self
+        let mut tx = self
             .repos
-            .work()
-            .get_ticket(org_id, ticket_id)
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_err)?
-        else {
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let lookup = sqlx::query("SELECT product_id FROM tickets WHERE org_id = $1 AND id = $2")
+            .bind(org_id.as_str())
+            .bind(ticket_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+        let Some(lookup) = lookup else {
             return Err(OwnerError::NotFound("ticket not found"));
         };
-        self.repos
-            .work()
-            .clear_ticket_stop(org_id, ticket_id)
-            .await
-            .map_err(map_db_err)
+        let lookup_product_id = ProductId::new(
+            lookup
+                .try_get::<String, _>("product_id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock parent product FOR SHARE first (top-down: products -> tickets -> stop_controls).
+        let Some(product_record) =
+            crate::db::policy::lock_product_for_share_in_tx(&mut tx, org_id, &lookup_product_id)
+                .await
+                .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot resume tickets under an archived product",
+            ));
+        }
+
+        let locked_ticket =
+            sqlx::query("SELECT product_id FROM tickets WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(org_id.as_str())
+                .bind(ticket_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(locked_ticket) = locked_ticket else {
+            return Err(OwnerError::NotFound("ticket not found"));
+        };
+        let locked_product_id: String = locked_ticket
+            .try_get("product_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        if locked_product_id != lookup_product_id.as_str() {
+            return Err(OwnerError::Conflict(
+                "ticket product binding changed concurrently",
+            ));
+        }
+
+        let res = sqlx::query(
+            r#"
+            DELETE FROM stop_controls
+            WHERE org_id = $1 AND scope = 'ticket' AND ticket_id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn list_pending_decision_cards(
@@ -1568,20 +1684,76 @@ impl OwnerBackend for PostgresOwnerBackend {
         org_id: &OrgId,
         project_id: &ProjectId,
     ) -> Result<bool, OwnerError> {
-        let Some(_project) = self
+        let mut tx = self
             .repos
-            .work()
-            .get_project(org_id, project_id)
+            .pool()
+            .begin()
             .await
-            .map_err(map_db_err)?
-        else {
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let lookup = sqlx::query("SELECT product_id FROM projects WHERE org_id = $1 AND id = $2")
+            .bind(org_id.as_str())
+            .bind(project_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+        let Some(lookup) = lookup else {
             return Err(OwnerError::NotFound("project not found"));
         };
-        self.repos
-            .work()
-            .clear_project_stop(org_id, project_id)
-            .await
-            .map_err(map_db_err)
+        let lookup_product_id = ProductId::new(
+            lookup
+                .try_get::<String, _>("product_id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock parent product FOR SHARE first (top-down: products -> projects -> stop_controls).
+        let Some(product_record) =
+            crate::db::policy::lock_product_for_share_in_tx(&mut tx, org_id, &lookup_product_id)
+                .await
+                .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot resume projects under an archived product",
+            ));
+        }
+
+        let locked_project =
+            sqlx::query("SELECT product_id FROM projects WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(org_id.as_str())
+                .bind(project_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(locked_project) = locked_project else {
+            return Err(OwnerError::NotFound("project not found"));
+        };
+        let locked_product_id: String = locked_project
+            .try_get("product_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        if locked_product_id != lookup_product_id.as_str() {
+            return Err(OwnerError::Conflict(
+                "project product binding changed concurrently",
+            ));
+        }
+
+        let res = sqlx::query(
+            r#"
+            DELETE FROM stop_controls
+            WHERE org_id = $1 AND scope = 'project' AND project_id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(project_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn list_routines_for_org(
@@ -1743,6 +1915,38 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
+        // Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
+        // to preserve top-down lock order (`products` -> `routines`) and reject updates while
+        // the product is archived.
+        let product_lookup =
+            sqlx::query("SELECT product_id FROM routines WHERE org_id = $1 AND id = $2")
+                .bind(org_id.as_str())
+                .bind(routine_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(product_lookup) = product_lookup else {
+            return Ok(false);
+        };
+        let lookup_product_id = ProductId::new(
+            product_lookup
+                .try_get::<String, _>("product_id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(product_record) =
+            crate::db::policy::lock_product_for_share_in_tx(&mut tx, org_id, &lookup_product_id)
+                .await
+                .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot modify routines under an archived product",
+            ));
+        }
+
         let existing = sqlx::query(
             r#"
             SELECT product_id, project_id, assigned_agent_id, name, schedule_cron, prompt_template, enabled
@@ -1764,6 +1968,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let product_id: String = existing
             .try_get("product_id")
             .map_err(|e| map_db_err(e.into()))?;
+        if product_id != lookup_product_id.as_str() {
+            return Err(OwnerError::Conflict(
+                "routine product binding changed concurrently",
+            ));
+        }
         let current_project_id: Option<String> = existing
             .try_get("project_id")
             .map_err(|e| map_db_err(e.into()))?;

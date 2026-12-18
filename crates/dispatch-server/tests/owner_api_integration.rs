@@ -3885,4 +3885,295 @@ async fn first_class_products_crud_rollups_archive_guard_and_friendly_names() {
     )
     .await;
     assert_eq!(policy_archived_status, StatusCode::CONFLICT);
+
+    // 7. Existing-entity mutations under an archived product return 409 Conflict, while
+    //    defensive stops (`POST .../stop`) remain allowed and resumes (`DELETE .../stop`) fail 409.
+    let tkt_id = tkt["id"].as_str().unwrap().to_string();
+    let rtn_id = rtn["id"].as_str().unwrap().to_string();
+
+    let (upd_rtn_status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/routines/{rtn_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(upd_rtn_status, StatusCode::CONFLICT);
+
+    let (upd_tkt_status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/tickets/{tkt_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "title": "Should fail while archived" })),
+    )
+    .await;
+    assert_eq!(upd_tkt_status, StatusCode::CONFLICT);
+
+    let (stage_tkt_status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{tkt_id}/stage?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "target_stage": "in_progress" })),
+    )
+    .await;
+    assert_eq!(stage_tkt_status, StatusCode::CONFLICT);
+
+    let (roster_explicit_archived, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents/roster-requests",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "product_id": website_a_id,
+            "action": "hire",
+            "proposed_name": "Web Bot",
+            "proposed_role": "builder",
+            "proposed_runtime": "codex",
+            "justification": "Testing archived product rejection"
+        })),
+    )
+    .await;
+    assert_eq!(roster_explicit_archived, StatusCode::CONFLICT);
+
+    // Omitting `product_id` skips archived products and selects an active product (`h.product_a`).
+    let (roster_auto_status, roster_auto_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents/roster-requests",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "action": "hire",
+            "proposed_name": "Auto Selected Bot",
+            "proposed_role": "builder",
+            "proposed_runtime": "codex",
+            "justification": "Should skip archived products"
+        })),
+    )
+    .await;
+    assert_eq!(roster_auto_status, StatusCode::CREATED);
+    assert_ne!(
+        roster_auto_body["decision_card"]["product_id"].as_str(),
+        Some(website_a_id.as_str())
+    );
+
+    // Defensive stops remain allowed on an archived product, but resumes are blocked with 409.
+    let (stop_proj_status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/projects/{proj_id}/stop?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "Defensive stop while archived" })),
+    )
+    .await;
+    assert_eq!(stop_proj_status, StatusCode::OK);
+
+    let (resume_proj_status, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{proj_id}/stop?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(resume_proj_status, StatusCode::CONFLICT);
+
+    let (stop_tkt_status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tickets/{tkt_id}/stop?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "Defensive ticket stop while archived" })),
+    )
+    .await;
+    assert_eq!(stop_tkt_status, StatusCode::OK);
+
+    let (resume_tkt_status, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/v1/tickets/{tkt_id}/stop?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(resume_tkt_status, StatusCode::CONFLICT);
+
+    // 8. Cross-org PATCH /api/v1/products/{other_org_id} returns uniform 404 Not Found.
+    let (cross_org_status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/products/{website_b_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "name": "Cross-Org Tamper" })),
+    )
+    .await;
+    assert_eq!(cross_org_status, StatusCode::NOT_FOUND);
+
+    // 9. Unarchiving (`archived -> active`) re-enables policy edits, resumes, and new writes.
+    let (unarchive_status, unarchived) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/products/{website_a_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "active" })),
+    )
+    .await;
+    assert_eq!(unarchive_status, StatusCode::OK);
+    assert_eq!(unarchived["status"], "active");
+
+    let (policy_re_enabled, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/products/{website_a_id}/policy?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "allowed_repositories": ["acme/site"] })),
+    )
+    .await;
+    assert_eq!(policy_re_enabled, StatusCode::OK);
+
+    let (resume_proj_ok, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/v1/projects/{proj_id}/stop?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(resume_proj_ok, StatusCode::OK);
+
+    let (resume_tkt_ok, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/v1/tickets/{tkt_id}/stop?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(resume_tkt_ok, StatusCode::OK);
+
+    let (upd_rtn_ok, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/routines/{rtn_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(upd_rtn_ok, StatusCode::OK);
+
+    // 10. Archiving MUST also be refused with 409 Conflict for `cancelling` and `unknown_hold` runs.
+    use dispatch_core::StopScope;
+    let now = Utc::now();
+    let proj_typed = ProjectId::new(proj_id.clone()).unwrap();
+    let tkt_typed = TicketId::new(tkt_id.clone()).unwrap();
+    for (exec_name, outcome, stop_scope, reason) in [
+        (
+            "exec_archive_guard_cancelling",
+            ExecutionOutcome::Cancelling,
+            Some(StopScope::Ticket),
+            None,
+        ),
+        (
+            "exec_archive_guard_hold",
+            ExecutionOutcome::UnknownHold,
+            Some(StopScope::Ticket),
+            Some("lost heartbeat".to_string()),
+        ),
+    ] {
+        let exec_id = ExecutionId::new(exec_name).unwrap();
+        let rec = ExecutionRecord::from_persisted(
+            exec_id.clone(),
+            h.org_a.clone(),
+            proj_typed.clone(),
+            tkt_typed.clone(),
+            Vec::new(),
+            h.agent_codex.clone(),
+            None,
+            outcome,
+            stop_scope,
+            reason,
+            None,
+        )
+        .unwrap();
+        h.backend
+            .seed_execution(ExecutionRunRecord {
+                record: rec,
+                started_at: now,
+                updated_at: now,
+                finished_at: None,
+            })
+            .await;
+
+        let (blocked_status, _) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/v1/products/{website_a_id}?org_id={}", h.org_a),
+            Some(&h.owner_bearer),
+            Some(json!({ "status": "archived" })),
+        )
+        .await;
+        assert_eq!(
+            blocked_status,
+            StatusCode::CONFLICT,
+            "archiving must fail with 409 when an execution is {outcome:?}"
+        );
+
+        // Transition execution to Cancelled so the next iteration tests cleanly in isolation.
+        let cancelled = ExecutionRecord::from_persisted(
+            exec_id,
+            h.org_a.clone(),
+            proj_typed.clone(),
+            tkt_typed.clone(),
+            Vec::new(),
+            h.agent_codex.clone(),
+            None,
+            ExecutionOutcome::Cancelled,
+            Some(StopScope::Ticket),
+            None,
+            None,
+        )
+        .unwrap();
+        h.backend
+            .seed_execution(ExecutionRunRecord {
+                record: cancelled,
+                started_at: now,
+                updated_at: now,
+                finished_at: Some(now),
+            })
+            .await;
+    }
+
+    // 11. Omitting `product_id` on roster-requests returns 409 when ALL org products are archived.
+    //     Archive `website_b_id` and `prod_beta` in `org_b` (no active executions in org_b).
+    for pid in [website_b_id.as_str(), "prod_beta"] {
+        let (arch_b, _) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/v1/products/{pid}?org_id={}", h.org_b),
+            Some(&h.owner_bearer),
+            Some(json!({ "status": "archived" })),
+        )
+        .await;
+        assert_eq!(arch_b, StatusCode::OK);
+    }
+    let (all_archived_roster, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents/roster-requests",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_b.as_str(),
+            "action": "hire",
+            "proposed_name": "No Active Product Bot",
+            "proposed_role": "builder",
+            "proposed_runtime": "codex",
+            "justification": "All products in org_b are archived"
+        })),
+    )
+    .await;
+    assert_eq!(all_archived_roster, StatusCode::CONFLICT);
 }

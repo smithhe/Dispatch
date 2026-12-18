@@ -923,38 +923,42 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        // Lock policy hierarchy strictly top-down (`products` -> `product_policies` ->
-        // `project_scopes` -> parent `subtask_scopes`) and reload authoritative scopes so
-        // concurrent narrowing cannot race with parent materialization or child scope creation.
+        // Unconditionally lock the parent product `FOR SHARE` first (strict top-down order:
+        // `products` -> `product_policies` -> `project_scopes` -> parent `subtask_scopes` ->
+        // `tickets`) and reject child-ticket creation under an archived product even when no
+        // explicit narrowed subtask scopes are materialized.
+        let product_row = sqlx::query(
+            r#"
+            SELECT status
+            FROM products
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(ticket.org_id.as_str())
+        .bind(ticket.product_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(DbError::from(err)))?;
+        let Some(product_row) = product_row else {
+            return Err(WorkerError::ScopeViolation(
+                "product does not exist for child ticket",
+            ));
+        };
+        let product_status: String = product_row
+            .try_get("status")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        if product_status == "archived" {
+            return Err(WorkerError::ScopeViolation(
+                "cannot create child tickets under an archived product",
+            ));
+        }
+
+        // Lock policy hierarchy strictly top-down (`product_policies` -> `project_scopes` ->
+        // parent `subtask_scopes`) and reload authoritative scopes so concurrent narrowing cannot
+        // race with parent materialization or child scope creation.
         let authoritative_project_scope =
             if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
-                let product_row = sqlx::query(
-                    r#"
-                SELECT status
-                FROM products
-                WHERE org_id = $1 AND id = $2
-                FOR SHARE
-                "#,
-                )
-                .bind(ticket.org_id.as_str())
-                .bind(ticket.product_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|err| map_db_error(DbError::from(err)))?;
-                let Some(product_row) = product_row else {
-                    return Err(WorkerError::ScopeViolation(
-                        "product does not exist for child ticket",
-                    ));
-                };
-                let product_status: String = product_row
-                    .try_get("status")
-                    .map_err(|err| map_db_error(DbError::from(err)))?;
-                if product_status == "archived" {
-                    return Err(WorkerError::ScopeViolation(
-                        "cannot create child tickets under an archived product",
-                    ));
-                }
-
                 let prod_exists = sqlx::query(
                     r#"
                 SELECT product_id

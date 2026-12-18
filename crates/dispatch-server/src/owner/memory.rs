@@ -588,13 +588,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
 
-        let Some(existing_workflow) = guard
+        let Some((existing_product_id, existing_workflow)) = guard
             .tickets
             .get(&(org_id.clone(), ticket_id.clone()))
-            .map(|t| t.workflow.clone())
+            .map(|t| (t.product_id.clone(), t.workflow.clone()))
         else {
             return Ok(false);
         };
+        if guard
+            .products
+            .get(&(org_id.clone(), existing_product_id))
+            .is_some_and(|p| p.product.status().is_archived())
+        {
+            return Err(OwnerError::Conflict(
+                "cannot modify tickets under an archived product",
+            ));
+        }
 
         if let Some(Some(ref agent_id)) = mutation.assign_agent
             && !guard
@@ -803,11 +812,21 @@ impl OwnerBackend for InMemoryOwnerBackend {
         ticket_id: &TicketId,
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
-        if !guard
+        let Some(ticket_product_id) = guard
             .tickets
-            .contains_key(&(org_id.clone(), ticket_id.clone()))
-        {
+            .get(&(org_id.clone(), ticket_id.clone()))
+            .map(|t| t.product_id.clone())
+        else {
             return Err(OwnerError::NotFound("ticket not found"));
+        };
+        if guard
+            .products
+            .get(&(org_id.clone(), ticket_product_id))
+            .is_some_and(|p| p.product.status().is_archived())
+        {
+            return Err(OwnerError::Conflict(
+                "cannot resume tickets under an archived product",
+            ));
         }
         Ok(guard
             .ticket_stops
@@ -1424,11 +1443,21 @@ impl OwnerBackend for InMemoryOwnerBackend {
         project_id: &ProjectId,
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
-        if !guard
+        let Some(project_product_id) = guard
             .projects
-            .contains_key(&(org_id.clone(), project_id.clone()))
-        {
+            .get(&(org_id.clone(), project_id.clone()))
+            .map(|p| p.product_id.clone())
+        else {
             return Err(OwnerError::NotFound("project not found"));
+        };
+        if guard
+            .products
+            .get(&(org_id.clone(), project_product_id))
+            .is_some_and(|p| p.product.status().is_archived())
+        {
+            return Err(OwnerError::Conflict(
+                "cannot resume projects under an archived product",
+            ));
         }
         Ok(guard
             .project_stops
@@ -1530,6 +1559,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
         else {
             return Ok(false);
         };
+        if guard
+            .products
+            .get(&(org_id.clone(), existing_product_id.clone()))
+            .is_some_and(|p| p.product.status().is_archived())
+        {
+            return Err(OwnerError::Conflict(
+                "cannot modify routines under an archived product",
+            ));
+        }
 
         if let Some(Some(ref project_id)) = mutation.project_id {
             let project = guard

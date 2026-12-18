@@ -690,7 +690,8 @@ impl WorkRepository {
     }
 
     /// Inserts a new [`ExecutionRecord`] inside a transaction under deterministic top-down locks
-    /// (`projects` -> `tickets` -> `agents`), verifying:
+    /// (`products` -> `projects` -> `tickets` -> `agents`), verifying:
+    /// - The parent product is not `archived` when inserting a `Running` execution.
     /// - `ancestor_ticket_ids` exactly matches the authoritative `tickets.parent_ticket_id` chain.
     /// - `agents.runtime_kind` validity, exact `host_id == agents.host_id` on active inserts,
     ///   and `agents.status == 'active'` for `Running` inserts.
@@ -700,11 +701,61 @@ impl WorkRepository {
     pub async fn insert_execution_run(&self, record: &ExecutionRecord) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        // Lock project first (`FOR SHARE`) so concurrent `set_project_stop` (`FOR NO KEY UPDATE`)
-        // strictly serializes with active run inserts.
-        let project_exists = sqlx::query(
+        // 1. Discover parent product_id without locking so we can lock top-down
+        //    (`products` -> `projects` -> `tickets` -> `agents`) without deadlocking against
+        //    product archiving (`products FOR UPDATE` -> `projects FOR NO KEY UPDATE`).
+        let project_lookup = sqlx::query(
             r#"
-            SELECT id
+            SELECT product_id
+            FROM projects
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(record.org_id().as_str())
+        .bind(record.project_id().as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(project_lookup) = project_lookup else {
+            return Err(DbError::Conflict(format!(
+                "project `{}` does not exist under org `{}`",
+                record.project_id(),
+                record.org_id()
+            )));
+        };
+        let product_id: String = project_lookup.try_get("product_id")?;
+
+        // 2. Lock parent product `FOR SHARE` first and refuse starting `Running` runs under an
+        //    archived product.
+        let product_row = sqlx::query(
+            r#"
+            SELECT status
+            FROM products
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(record.org_id().as_str())
+        .bind(&product_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(product_row) = product_row else {
+            return Err(DbError::Conflict(format!(
+                "product `{product_id}` does not exist under org `{}`",
+                record.org_id()
+            )));
+        };
+        let product_status: String = product_row.try_get("status")?;
+        if record.outcome() == ExecutionOutcome::Running && product_status == "archived" {
+            return Err(DbError::Conflict(format!(
+                "cannot start execution under archived product `{product_id}`"
+            )));
+        }
+
+        // 3. Lock project (`FOR SHARE`) and re-verify `product_id` so concurrent
+        //    `set_project_stop` (`FOR NO KEY UPDATE`) and product archiving serialize cleanly.
+        let project_row = sqlx::query(
+            r#"
+            SELECT product_id
             FROM projects
             WHERE org_id = $1 AND id = $2
             FOR SHARE
@@ -714,11 +765,18 @@ impl WorkRepository {
         .bind(record.project_id().as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        if project_exists.is_none() {
+        let Some(project_row) = project_row else {
             return Err(DbError::Conflict(format!(
                 "project `{}` does not exist under org `{}`",
                 record.project_id(),
                 record.org_id()
+            )));
+        };
+        let locked_product_id: String = project_row.try_get("product_id")?;
+        if locked_product_id != product_id {
+            return Err(DbError::Conflict(format!(
+                "project `{}` product binding changed concurrently",
+                record.project_id()
             )));
         }
 

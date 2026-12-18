@@ -50,25 +50,47 @@ export function QuickAddModal({
     setErrorMessage(null);
   }, [open]);
 
+  const activeProducts = products.filter((p) => p.status !== "archived");
+  const allProductsArchived =
+    products.length > 0 && activeProducts.length === 0;
+
   useEffect(() => {
     if (!open) {
       return;
     }
-    const defaultProduct = products[0]?.product_id ?? "";
-    const resolvedProduct = productId || defaultProduct;
-    if (resolvedProduct && resolvedProduct !== productId) {
-      setProductId(resolvedProduct);
+    if (products.length > 0) {
+      const currentIsActive = activeProducts.some(
+        (p) => p.product_id === productId,
+      );
+      const nextProduct = currentIsActive
+        ? productId
+        : (activeProducts[0]?.product_id ?? "");
+      if (nextProduct !== productId) {
+        setProductId(nextProduct);
+      }
+      const matchingProjects = nextProduct
+        ? projects.filter((p) => p.product_id === nextProduct)
+        : [];
+      if (matchingProjects.length === 0) {
+        if (projectId !== "") {
+          setProjectId("");
+        }
+      } else if (!matchingProjects.some((p) => p.id === projectId)) {
+        setProjectId(matchingProjects[0]?.id ?? "");
+      }
+      return;
     }
-    const matchingProjects = projects.filter(
-      (p) => p.product_id === resolvedProduct,
-    );
+
+    const matchingProjects = productId
+      ? projects.filter((p) => p.product_id === productId)
+      : projects;
     if (
       matchingProjects.length > 0 &&
       !matchingProjects.some((p) => p.id === projectId)
     ) {
       setProjectId(matchingProjects[0]?.id ?? "");
     }
-  }, [open, products, projects, productId, projectId]);
+  }, [open, products, activeProducts, projects, productId, projectId]);
 
   useEffect(() => {
     if (!open) return;
@@ -99,6 +121,7 @@ export function QuickAddModal({
     onSuccess: (created, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
       if (!openRef.current || openSessionRef.current !== vars.session) {
         return;
       }
@@ -131,12 +154,23 @@ export function QuickAddModal({
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    if (allProductsArchived) {
+      setErrorMessage(
+        "All products are archived. Unarchive or create a product before adding tickets.",
+      );
+      return;
+    }
     if (!title.trim()) {
       setErrorMessage("Title is required.");
       return;
     }
     if (!productId.trim() || !projectId.trim()) {
       setErrorMessage("Product and Project are required.");
+      return;
+    }
+    const chosenProduct = products.find((p) => p.product_id === productId);
+    if (chosenProduct?.status === "archived") {
+      setErrorMessage("Cannot create tickets under an archived product.");
       return;
     }
     setErrorMessage(null);
@@ -194,30 +228,42 @@ export function QuickAddModal({
               <div className="form-field">
                 <label htmlFor="qa-product">Product</label>
                 {products.length > 0 ? (
-                  <select
-                    id="qa-product"
-                    className="field-select"
-                    value={productId}
-                    onChange={(e) => {
-                      const nextProduct = e.target.value;
-                      setProductId(nextProduct);
-                      const firstProject = projects.find(
-                        (p) => p.product_id === nextProduct,
-                      );
-                      setProjectId(firstProject?.id ?? "");
-                    }}
-                  >
-                    {products.map((p) => (
-                      <option
-                        key={p.product_id}
-                        value={p.product_id}
-                        disabled={p.status === "archived"}
-                      >
-                        {resolveProductName(p.product_id, p.name)}
-                        {p.status === "archived" ? " (Archived)" : ""}
-                      </option>
-                    ))}
-                  </select>
+                  <>
+                    <select
+                      id="qa-product"
+                      className="field-select"
+                      value={productId}
+                      disabled={allProductsArchived}
+                      onChange={(e) => {
+                        const nextProduct = e.target.value;
+                        setProductId(nextProduct);
+                        const firstProject = projects.find(
+                          (p) => p.product_id === nextProduct,
+                        );
+                        setProjectId(firstProject?.id ?? "");
+                      }}
+                    >
+                      {allProductsArchived ? (
+                        <option value="">No active products available</option>
+                      ) : null}
+                      {products.map((p) => (
+                        <option
+                          key={p.product_id}
+                          value={p.product_id}
+                          disabled={p.status === "archived"}
+                        >
+                          {resolveProductName(p.product_id, p.name)}
+                          {p.status === "archived" ? " (Archived)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                    {allProductsArchived ? (
+                      <span className="field-hint" role="status">
+                        All products are archived. Unarchive or create a product
+                        to add tickets.
+                      </span>
+                    ) : null}
+                  </>
                 ) : (
                   <input
                     id="qa-product"
@@ -324,7 +370,7 @@ export function QuickAddModal({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={createMutation.isPending}
+              disabled={createMutation.isPending || allProductsArchived}
             >
               {createMutation.isPending ? "Creating..." : "Create Ticket"}
             </button>

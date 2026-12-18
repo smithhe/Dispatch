@@ -629,28 +629,44 @@ impl OwnerService {
             "justification exceeds maximum length",
         )?;
 
-        let product_id =
-            match req.product_id {
-                Some(pid) => {
-                    if self
-                        .backend
-                        .get_product_policy(&org_id, &pid)
-                        .await?
-                        .is_none()
-                    {
-                        return Err(OwnerError::NotFound("product not found in organization"));
-                    }
-                    pid
+        let product_id = match req.product_id {
+            Some(pid) => {
+                let product_record = self
+                    .backend
+                    .get_product(&org_id, &pid)
+                    .await?
+                    .ok_or(OwnerError::NotFound("product not found in organization"))?;
+                if product_record.product.status().is_archived() {
+                    return Err(OwnerError::Conflict(
+                        "cannot create roster request under an archived product",
+                    ));
                 }
-                None => {
-                    let policies = self.backend.list_product_policies_for_org(&org_id).await?;
-                    policies.into_iter().next().map(|p| p.product_id).ok_or(
-                        OwnerError::NotFound(
-                            "no product configured in organization for decision card routing",
-                        ),
-                    )?
+                if self
+                    .backend
+                    .get_product_policy(&org_id, &pid)
+                    .await?
+                    .is_none()
+                {
+                    return Err(OwnerError::NotFound("product not found in organization"));
                 }
-            };
+                pid
+            }
+            None => {
+                let products = self.backend.list_products_for_org(&org_id).await?;
+                if products.is_empty() {
+                    return Err(OwnerError::NotFound(
+                        "no product configured in organization for decision card routing",
+                    ));
+                }
+                products
+                    .into_iter()
+                    .find(|p| !p.product.status().is_archived())
+                    .map(|p| p.product.id().clone())
+                    .ok_or(OwnerError::Conflict(
+                        "cannot create roster request because all organization products are archived",
+                    ))?
+            }
+        };
 
         let target_agent = match req.target_agent_id {
             Some(ref agent_id) => {
@@ -1581,12 +1597,18 @@ impl OwnerService {
     ) -> Result<OwnerProductDetail, OwnerError> {
         let org_id = self.resolve_required_org(req.org_id.as_ref()).await?;
 
-        let name = validate_non_empty_bounded(
-            &req.name,
-            MAX_PRODUCT_NAME_LEN,
-            "product name must not be empty",
-            "product name exceeds maximum length",
-        )?;
+        let name = {
+            let trimmed = req.name.trim();
+            if trimmed.is_empty() {
+                return Err(OwnerError::BadRequest("product name must not be empty"));
+            }
+            if trimmed.chars().count() > MAX_PRODUCT_NAME_LEN {
+                return Err(OwnerError::BadRequest(
+                    "product name exceeds maximum length",
+                ));
+            }
+            trimmed.to_string()
+        };
         let slug = match req.slug.as_deref() {
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -1601,7 +1623,7 @@ impl OwnerService {
         };
         let description = match req.description {
             Some(raw) => {
-                if raw.len() > MAX_PRODUCT_DESCRIPTION_LEN {
+                if raw.chars().count() > MAX_PRODUCT_DESCRIPTION_LEN {
                     return Err(OwnerError::BadRequest(
                         "product description exceeds maximum length",
                     ));
@@ -1722,17 +1744,23 @@ impl OwnerService {
         };
 
         let name = match req.name.as_deref() {
-            Some(raw) => Some(validate_non_empty_bounded(
-                raw,
-                MAX_PRODUCT_NAME_LEN,
-                "product name must not be empty",
-                "product name exceeds maximum length",
-            )?),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(OwnerError::BadRequest("product name must not be empty"));
+                }
+                if trimmed.chars().count() > MAX_PRODUCT_NAME_LEN {
+                    return Err(OwnerError::BadRequest(
+                        "product name exceeds maximum length",
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
             None => None,
         };
         let description = match req.description {
             Some(raw) => {
-                if raw.len() > MAX_PRODUCT_DESCRIPTION_LEN {
+                if raw.chars().count() > MAX_PRODUCT_DESCRIPTION_LEN {
                     return Err(OwnerError::BadRequest(
                         "product description exceeds maximum length",
                     ));
@@ -2142,27 +2170,50 @@ impl OwnerService {
             ));
         }
 
-        if let Some(ref product_id) = ctx_hint.product_id
-            && let Some(policy) = self.backend.get_product_policy(&org_id, product_id).await?
-        {
-            grounded_entities.push(format!("product:{}", policy.product_id.as_str()));
-            let all_repos = policy.scope.repositories();
-            let mut repos: Vec<String> = all_repos
-                .iter()
-                .take(MAX_AI_CONTEXT_REPOS)
-                .map(|r| r.as_str().to_string())
-                .collect();
-            if all_repos.len() > MAX_AI_CONTEXT_REPOS {
-                repos.push(format!(
-                    "... (+{} more)",
-                    all_repos.len() - MAX_AI_CONTEXT_REPOS
-                ));
+        if let Some(ref product_id) = ctx_hint.product_id {
+            let product_record = self.backend.get_product(&org_id, product_id).await?;
+            let policy = self.backend.get_product_policy(&org_id, product_id).await?;
+            if product_record.is_some() || policy.is_some() {
+                grounded_entities.push(format!("product:{}", product_id.as_str()));
+                let repos_summary = match policy {
+                    Some(ref p) => {
+                        let all_repos = p.scope.repositories();
+                        let mut repos: Vec<String> = all_repos
+                            .iter()
+                            .take(MAX_AI_CONTEXT_REPOS)
+                            .map(|r| r.as_str().to_string())
+                            .collect();
+                        if all_repos.len() > MAX_AI_CONTEXT_REPOS {
+                            repos.push(format!(
+                                "... (+{} more)",
+                                all_repos.len() - MAX_AI_CONTEXT_REPOS
+                            ));
+                        }
+                        repos.join(", ")
+                    }
+                    None => String::new(),
+                };
+                if let Some(ref rec) = product_record {
+                    let prod = &rec.product;
+                    context_lines.push(format!(
+                        "Selected Product {} ('{}', slug='{}', status='{}'): allowed_repositories=[{}]",
+                        prod.id(),
+                        prod.name(),
+                        prod.slug(),
+                        prod.status().as_str(),
+                        repos_summary
+                    ));
+                    if !prod.description().trim().is_empty() {
+                        let snippet: String = prod.description().chars().take(600).collect();
+                        context_lines.push(format!("Product Description: {snippet}"));
+                    }
+                } else {
+                    context_lines.push(format!(
+                        "Selected Product {}: allowed_repositories=[{}]",
+                        product_id, repos_summary
+                    ));
+                }
             }
-            context_lines.push(format!(
-                "Selected Product {}: allowed_repositories=[{}]",
-                policy.product_id,
-                repos.join(", ")
-            ));
         }
 
         if let Some(ref card_id) = ctx_hint.decision_card_id

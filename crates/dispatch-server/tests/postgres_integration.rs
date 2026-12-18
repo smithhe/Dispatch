@@ -5398,6 +5398,10 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
             ('___',             'org_mig10_a', ARRAY[]::TEXT[], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
             ('---',             'org_mig10_a', ARRAY[]::TEXT[], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
             ('FOO.Bar_Baz',     'org_mig10_a', ARRAY['acme/foo'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('prod_long_collision_prefix_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_alpha',
+                                'org_mig10_a', ARRAY['acme/long-a'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('prod_long_collision_prefix_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_bravo',
+                                'org_mig10_a', ARRAY['acme/long-b'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
             ('prod_beta_dispatch', 'org_mig10_b', ARRAY['beta/dispatch'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
             ('dispatch',        'org_mig10_b', ARRAY['beta/web'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4)
         "#,
@@ -5448,16 +5452,21 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
     let org_a = OrgId::new("org_mig10_a").unwrap();
     let org_b = OrgId::new("org_mig10_b").unwrap();
 
-    // 1. All 6 org_a and 2 org_b products were backfilled with valid non-empty names and unique slugs.
+    // 1. All 8 org_a (including >110-char slug collision pair) and 2 org_b products were backfilled
+    //    with valid non-empty names and unique <=128-byte slugs.
     let products_a = repos
         .policy()
         .list_products_for_org(&org_a)
         .await
         .expect("list_products_for_org org_a");
-    assert_eq!(products_a.len(), 6);
+    assert_eq!(products_a.len(), 8);
     let slugs_a: std::collections::HashSet<&str> =
         products_a.iter().map(|p| p.product.slug()).collect();
-    assert_eq!(slugs_a.len(), 6, "all org_a slugs must be unique");
+    assert_eq!(slugs_a.len(), 8, "all org_a slugs must be unique");
+    assert!(
+        products_a.iter().all(|p| p.product.slug().len() <= 128),
+        "all backfilled slugs must respect the 128-byte length ceiling"
+    );
 
     let prod_dispatch = products_a
         .iter()
@@ -5642,6 +5651,128 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
             .await,
         Err(dispatch_server::owner::OwnerError::Conflict(_))
     ));
+
+    // 5. Post-archive execution & worker child-ticket bypass guards:
+    //    Seed a project + root ticket under `website_a_id` while briefly active, then re-archive
+    //    and verify BOTH `WorkRepository::insert_execution_run(Running)` AND
+    //    `PostgresWorkerBackend::create_child_ticket(..., None, None)` fail closed!
+    backend
+        .mutate_product(
+            &org_a,
+            &website_a_id,
+            &ProductMutation {
+                status: Some(ProductStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("unarchive website_a")
+        .expect("product exists");
+
+    let website_proj_id = ProjectId::new("proj_website_archive_guard").unwrap();
+    let website_root_ticket_id = TicketId::new("tkt_website_root").unwrap();
+    let now = Utc::now();
+    repos
+        .work()
+        .create_project(&ProjectRecord {
+            id: website_proj_id.clone(),
+            org_id: org_a.clone(),
+            product_id: website_a_id.clone(),
+            title: "Website Archive Guard Project".into(),
+            description: String::new(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create project under active website_a");
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: website_root_ticket_id.clone(),
+            org_id: org_a.clone(),
+            product_id: website_a_id.clone(),
+            project_id: website_proj_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: None,
+            linear_issue_id: None,
+            title: "Root task before archive".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::Ready).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create root ticket under active website_a");
+
+    // Re-archive `website_a_id` (no active executions).
+    backend
+        .mutate_product(
+            &org_a,
+            &website_a_id,
+            &ProductMutation {
+                status: Some(ProductStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("re-archive website_a")
+        .expect("product exists");
+
+    // 5a. `insert_execution_run` must reject starting a `Running` execution under an archived product.
+    let agent_mig10 = AgentId::new("agent_mig10").unwrap();
+    let blocked_exec = ExecutionRecord::from_persisted(
+        ExecutionId::new("exec_blocked_archived_prod").unwrap(),
+        org_a.clone(),
+        website_proj_id.clone(),
+        website_root_ticket_id.clone(),
+        Vec::new(),
+        agent_mig10,
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            repos.work().insert_execution_run(&blocked_exec).await,
+            Err(DbError::Conflict(_))
+        ),
+        "insert_execution_run must reject Running execution under an archived product"
+    );
+
+    // 5b. `PostgresWorkerBackend::create_child_ticket(..., None, None)` must reject child-ticket
+    //     creation under an archived product even when no narrowed subtask scopes are passed.
+    {
+        use dispatch_server::worker::{PostgresWorkerBackend, WorkerBackend, WorkerError};
+        let pg_worker = PostgresWorkerBackend::new(repos.clone());
+        let blocked_child = TicketRecord {
+            id: TicketId::new("tkt_website_child_blocked").unwrap(),
+            org_id: org_a.clone(),
+            product_id: website_a_id.clone(),
+            project_id: website_proj_id.clone(),
+            parent_ticket_id: Some(website_root_ticket_id.clone()),
+            assigned_agent_id: None,
+            linear_issue_id: None,
+            title: "Child under archived product".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::Ready).unwrap(),
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(
+            matches!(
+                pg_worker
+                    .create_child_ticket(&blocked_child, None, None)
+                    .await,
+                Err(WorkerError::ScopeViolation(_))
+            ),
+            "create_child_ticket(..., None, None) must reject archived products"
+        );
+    }
 
     pool.close().await;
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))

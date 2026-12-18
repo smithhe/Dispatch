@@ -86,6 +86,8 @@ function ProductPolicyDrawer({
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        if (e.defaultPrevented) return;
+        e.preventDefault();
         onClose();
       }
     }
@@ -738,6 +740,7 @@ export function ProductsView() {
   const [initialEnvTier, setInitialEnvTier] =
     useState<EnvironmentTier>("staging");
   const [createError, setCreateError] = useState<string | null>(null);
+  const createModalSessionRef = useRef(0);
 
   // Edit Product identity modal state
   const [editTarget, setEditTarget] = useState<OwnerProductDetail | null>(null);
@@ -745,6 +748,7 @@ export function ProductsView() {
   const [editDescription, setEditDescription] = useState("");
   const [editStatus, setEditStatus] = useState<ProductStatus>("active");
   const [editError, setEditError] = useState<string | null>(null);
+  const editModalSessionRef = useRef(0);
 
   // Secondary Policy & Safety drawer state (track by product_id so cache refreshes stay live)
   const [policyProductId, setPolicyProductId] = useState<string | null>(null);
@@ -764,6 +768,7 @@ export function ProductsView() {
       : null;
 
   function openNewProductModal() {
+    createModalSessionRef.current += 1;
     setNewName("");
     setNewSlug("");
     setSlugTouched(false);
@@ -777,7 +782,14 @@ export function ProductsView() {
     setNewProductOpen(true);
   }
 
+  function closeNewProductModal() {
+    createModalSessionRef.current += 1;
+    setNewProductOpen(false);
+    setCreateError(null);
+  }
+
   function openEditModal(product: OwnerProductDetail) {
+    editModalSessionRef.current += 1;
     setEditTarget(product);
     setEditName(product.name);
     setEditDescription(product.description);
@@ -785,31 +797,49 @@ export function ProductsView() {
     setEditError(null);
   }
 
+  function closeEditModal() {
+    editModalSessionRef.current += 1;
+    setEditTarget(null);
+    setEditError(null);
+  }
+
+  useEffect(() => {
+    if (!newProductOpen && !editTarget) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      if (editTarget) {
+        closeEditModal();
+      } else if (newProductOpen) {
+        closeNewProductModal();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [newProductOpen, editTarget]);
+
   const createProductMutation = useMutation({
-    mutationFn: () => {
-      const trimmedSlug = newSlug.trim();
-      return api.createProduct({
-        name: newName.trim(),
-        slug: trimmedSlug || undefined,
-        description: newDescription,
-        allowed_repositories:
-          initialRepos.length > 0 ? initialRepos : undefined,
-        allowed_environments: initialEnvs.length > 0 ? initialEnvs : undefined,
-      });
-    },
-    onSuccess: (created) => {
+    mutationFn: (payload: {
+      sessionId: number;
+      body: Parameters<typeof api.createProduct>[0];
+    }) => api.createProduct(payload.body),
+    onSuccess: (created, variables) => {
       queryClient.setQueryData<ProductListResponse>(["products"], (prev) =>
         prev
           ? { ...prev, products: [...prev.products, created] }
           : { org_id: created.org_id, products: [created] },
       );
-      setNewProductOpen(false);
+      if (createModalSessionRef.current === variables.sessionId) {
+        setNewProductOpen(false);
+        setCreateError(null);
+      }
       setStatusBanner(`Created product "${created.name}".`);
       void queryClient.invalidateQueries({ queryKey: ["products"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (createModalSessionRef.current !== variables.sessionId) return;
       setCreateError(
         err instanceof ApiError ? err.message : "Failed to create product.",
       );
@@ -818,6 +848,7 @@ export function ProductsView() {
 
   const updateProductMutation = useMutation({
     mutationFn: (payload: {
+      sessionId: number;
       productId: string;
       name: string;
       description: string;
@@ -828,7 +859,7 @@ export function ProductsView() {
         description: payload.description,
         status: payload.status,
       }),
-    onSuccess: (updated) => {
+    onSuccess: (updated, variables) => {
       queryClient.setQueryData<ProductListResponse>(["products"], (prev) =>
         prev
           ? {
@@ -839,17 +870,22 @@ export function ProductsView() {
             }
           : prev,
       );
-      setEditTarget(null);
-      setEditError(null);
+      if (editModalSessionRef.current === variables.sessionId) {
+        setEditTarget(null);
+        setEditError(null);
+      }
       setStatusBanner(`Updated product "${updated.name}".`);
       void queryClient.invalidateQueries({ queryKey: ["products"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
+      void queryClient.invalidateQueries({ queryKey: ["workspace-search"] });
       void queryClient.invalidateQueries({ queryKey: ["routines"] });
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (editModalSessionRef.current !== variables.sessionId) return;
       setEditError(
         err instanceof ApiError ? err.message : "Failed to update product.",
       );
@@ -863,7 +899,19 @@ export function ProductsView() {
       return;
     }
     setCreateError(null);
-    createProductMutation.mutate();
+    const trimmedSlug = newSlug.trim();
+    createProductMutation.mutate({
+      sessionId: createModalSessionRef.current,
+      body: {
+        name: newName.trim(),
+        slug: trimmedSlug || undefined,
+        description: newDescription,
+        allowed_repositories:
+          initialRepos.length > 0 ? [...initialRepos] : undefined,
+        allowed_environments:
+          initialEnvs.length > 0 ? [...initialEnvs] : undefined,
+      },
+    });
   }
 
   function handleEditSubmit(e: FormEvent) {
@@ -875,6 +923,7 @@ export function ProductsView() {
     }
     setEditError(null);
     updateProductMutation.mutate({
+      sessionId: editModalSessionRef.current,
       productId: editTarget.product_id,
       name: editName.trim(),
       description: editDescription,
@@ -1049,7 +1098,7 @@ export function ProductsView() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => setNewProductOpen(false)}
+                onClick={closeNewProductModal}
               >
                 Close
               </button>
@@ -1237,11 +1286,11 @@ export function ProductsView() {
               ) : null}
             </div>
 
-            <div className="modal-foot">
+            <div className="modal-footer">
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => setNewProductOpen(false)}
+                onClick={closeNewProductModal}
               >
                 Cancel
               </button>
@@ -1274,7 +1323,7 @@ export function ProductsView() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => setEditTarget(null)}
+                onClick={closeEditModal}
               >
                 Close
               </button>
@@ -1333,11 +1382,11 @@ export function ProductsView() {
               ) : null}
             </div>
 
-            <div className="modal-foot">
+            <div className="modal-footer">
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => setEditTarget(null)}
+                onClick={closeEditModal}
               >
                 Cancel
               </button>

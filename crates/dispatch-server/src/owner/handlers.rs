@@ -164,7 +164,7 @@ pub async fn list_tickets(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Organization, product, project, or parent ticket not found", body = ErrorResponse),
-        (status = 409, description = "Target project is completed or cancelled", body = ErrorResponse)
+        (status = 409, description = "Target product is archived or target project is completed or cancelled", body = ErrorResponse)
     )
 )]
 pub async fn create_ticket(
@@ -234,7 +234,7 @@ pub async fn get_ticket_detail(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Ticket or organization not found", body = ErrorResponse),
-        (status = 409, description = "Requested workflow transition violates domain rules", body = ErrorResponse)
+        (status = 409, description = "Parent product is archived or requested workflow transition violates domain rules", body = ErrorResponse)
     )
 )]
 pub async fn update_ticket(
@@ -275,7 +275,7 @@ pub async fn update_ticket(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Ticket or organization not found", body = ErrorResponse),
-        (status = 409, description = "Workflow transition or completion gate rejected", body = ErrorResponse)
+        (status = 409, description = "Parent product is archived or workflow transition or completion gate rejected", body = ErrorResponse)
     )
 )]
 pub async fn transition_ticket_stage(
@@ -353,7 +353,8 @@ pub async fn stop_ticket(
         (status = 400, description = "Invalid ticket identifier", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Ticket or organization not found", body = ErrorResponse)
+        (status = 404, description = "Ticket or organization not found", body = ErrorResponse),
+        (status = 409, description = "Parent product is archived", body = ErrorResponse)
     )
 )]
 pub async fn resume_ticket(
@@ -696,7 +697,8 @@ pub async fn rotate_agent_token(
         (status = 400, description = "Invalid roster change request payload", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Organization, product, team, or target agent not found", body = ErrorResponse)
+        (status = 404, description = "Organization, product, team, or target agent not found", body = ErrorResponse),
+        (status = 409, description = "Target product is archived or all organization products are archived", body = ErrorResponse)
     )
 )]
 pub async fn create_roster_request(
@@ -757,7 +759,8 @@ pub async fn list_projects(
         (status = 400, description = "Invalid project payload or scope widening rejected", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Organization or product not found", body = ErrorResponse)
+        (status = 404, description = "Organization or product not found", body = ErrorResponse),
+        (status = 409, description = "Target product is archived", body = ErrorResponse)
     )
 )]
 pub async fn create_project(
@@ -828,7 +831,8 @@ pub async fn stop_project(
         (status = 400, description = "Invalid project identifier", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Project or organization not found", body = ErrorResponse)
+        (status = 404, description = "Project or organization not found", body = ErrorResponse),
+        (status = 409, description = "Parent product is archived", body = ErrorResponse)
     )
 )]
 pub async fn resume_project(
@@ -890,7 +894,7 @@ pub async fn list_routines(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Organization, product, or project not found", body = ErrorResponse),
-        (status = 409, description = "Target project is completed or cancelled", body = ErrorResponse)
+        (status = 409, description = "Target product is archived or routine references a completed or cancelled project", body = ErrorResponse)
     )
 )]
 pub async fn create_routine(
@@ -923,7 +927,7 @@ pub async fn create_routine(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Routine, project, or organization not found", body = ErrorResponse),
-        (status = 409, description = "Routine references a completed or cancelled project", body = ErrorResponse)
+        (status = 409, description = "Parent product is archived or routine references a completed or cancelled project", body = ErrorResponse)
     )
 )]
 pub async fn update_routine(

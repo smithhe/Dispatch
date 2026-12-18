@@ -5806,7 +5806,7 @@ a {
   inset: 0;
   background: rgba(10, 10, 9, 0.62);
   backdrop-filter: blur(2px);
-  z-index: 60;
+  z-index: 70;
   display: flex;
   justify-content: flex-end;
 }
@@ -5868,6 +5868,13 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.field-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 .prod-collapsible-box {
@@ -5886,6 +5893,10 @@ a {
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+.prod-collapsible-summary::-webkit-details-marker {
+  display: none;
 }
 
 .prod-collapsible-body {
@@ -5962,11 +5973,6 @@ a {
   }
 }
 
-.prod-card-counts {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
 .prod-head-actions {
   display: flex;
   align-items: center;
@@ -6005,12 +6011,6 @@ a {
   font-variant-numeric: tabular-nums;
 }
 
-.prod-policy-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
 .prod-subcard {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -6019,10 +6019,6 @@ a {
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.prod-subcard-wide {
-  grid-column: 1 / -1;
 }
 
 .prod-empty-inline {
@@ -6156,6 +6152,7 @@ a {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .prod-add-row .field-input {
@@ -6169,8 +6166,7 @@ a {
 }
 
 @media (max-width: 900px) {
-  .prod-guardrails-strip,
-  .prod-policy-grid {
+  .prod-guardrails-strip {
     grid-template-columns: 1fr;
   }
 }

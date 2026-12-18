@@ -132,8 +132,9 @@ export function ProjectsView({
 
   const products = productsQuery.data?.products ?? [];
   const activeProducts = products.filter((p) => p.status !== "archived");
-  const selectableProducts =
-    activeProducts.length > 0 ? activeProducts : products;
+  const selectableProducts = activeProducts;
+  const allProductsArchived =
+    products.length > 0 && selectableProducts.length === 0;
   const selectedProduct =
     selectableProducts.find((p) => p.product_id === projectProductId) ??
     selectableProducts[0] ??
@@ -142,11 +143,17 @@ export function ProjectsView({
   // Sync default product when `products` finishes loading while `+ New Project` is open.
   // Scope and guardrails stay explicitly unselected until the owner chooses them.
   useEffect(() => {
+    if (!newProjectOpen) return;
     const preferred =
       (initialProductId
         ? selectableProducts.find((p) => p.product_id === initialProductId)
         : undefined) ?? selectableProducts[0];
-    if (!newProjectOpen || !preferred) return;
+    if (!preferred) {
+      if (projectProductId !== "") {
+        setProjectProductId("");
+      }
+      return;
+    }
     if (
       !projectProductId ||
       !selectableProducts.some((p) => p.product_id === projectProductId)
@@ -245,6 +252,7 @@ export function ProjectsView({
       setStatusBanner(`Created project "${created.title}".`);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
     },
     onError: (err, variables) => {
       if (projectModalSessionRef.current !== variables.sessionId) {
@@ -276,6 +284,7 @@ export function ProjectsView({
       );
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
     },
@@ -301,6 +310,7 @@ export function ProjectsView({
       );
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
     },
@@ -510,7 +520,7 @@ export function ProjectsView({
           </span>
           <button
             type="button"
-            className="btn btn-xs btn-ghost"
+            className="btn btn-sm btn-ghost"
             onClick={() => void navigate({ to: "/projects", search: {} })}
           >
             Show all products
@@ -928,14 +938,24 @@ export function ProjectsView({
                   id="project-product"
                   className="field-select inbox-field-control"
                   value={projectProductId}
+                  disabled={selectableProducts.length === 0}
                   onChange={(e) => handleSelectProjectProduct(e.target.value)}
                 >
+                  {selectableProducts.length === 0 ? (
+                    <option value="">No active products available</option>
+                  ) : null}
                   {selectableProducts.map((p) => (
                     <option key={p.product_id} value={p.product_id}>
                       {resolveProductName(p.product_id, p.name)}
                     </option>
                   ))}
                 </select>
+                {allProductsArchived ? (
+                  <span className="field-hint" role="status">
+                    All products are archived. Unarchive or create a product to
+                    start a new project.
+                  </span>
+                ) : null}
               </div>
 
               <div className="form-field">
@@ -1226,7 +1246,10 @@ export function ProjectsView({
               <button
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
-                disabled={createProjectMutation.isPending}
+                disabled={
+                  createProjectMutation.isPending ||
+                  selectableProducts.length === 0
+                }
               >
                 Create Project
               </button>

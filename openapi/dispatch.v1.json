@@ -5114,6 +5114,16 @@
               }
             },
             "description": "Organization, product, team, or target agent not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target product is archived or all organization products are archived"
           }
         },
         "security": [
@@ -6794,6 +6804,16 @@
               }
             },
             "description": "Organization or product not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target product is archived"
           }
         },
         "security": [
@@ -6884,6 +6904,16 @@
               }
             },
             "description": "Project or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Parent product is archived"
           }
         },
         "security": [
@@ -7139,7 +7169,7 @@
                 }
               }
             },
-            "description": "Target project is completed or cancelled"
+            "description": "Target product is archived or routine references a completed or cancelled project"
           }
         },
         "security": [
@@ -7249,7 +7279,7 @@
                 }
               }
             },
-            "description": "Routine references a completed or cancelled project"
+            "description": "Parent product is archived or routine references a completed or cancelled project"
           }
         },
         "security": [
@@ -7977,7 +8007,7 @@
                 }
               }
             },
-            "description": "Target project is completed or cancelled"
+            "description": "Target product is archived or target project is completed or cancelled"
           }
         },
         "security": [
@@ -8164,7 +8194,7 @@
                 }
               }
             },
-            "description": "Requested workflow transition violates domain rules"
+            "description": "Parent product is archived or requested workflow transition violates domain rules"
           }
         },
         "security": [
@@ -8274,7 +8304,7 @@
                 }
               }
             },
-            "description": "Workflow transition or completion gate rejected"
+            "description": "Parent product is archived or workflow transition or completion gate rejected"
           }
         },
         "security": [
@@ -8365,6 +8395,16 @@
               }
             },
             "description": "Ticket or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Parent product is archived"
           }
         },
         "security": [

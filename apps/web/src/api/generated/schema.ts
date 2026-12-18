@@ -2457,6 +2457,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Target product is archived or all organization products are archived */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     update_agent_config: {
@@ -3652,6 +3661,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Target product is archived */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     stop_project: {
@@ -3780,6 +3798,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Parent product is archived */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     list_routines: {
@@ -3890,7 +3917,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Target project is completed or cancelled */
+            /** @description Target product is archived or routine references a completed or cancelled project */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3965,7 +3992,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Routine references a completed or cancelled project */
+            /** @description Parent product is archived or routine references a completed or cancelled project */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4445,7 +4472,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Target project is completed or cancelled */
+            /** @description Target product is archived or target project is completed or cancelled */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4573,7 +4600,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Requested workflow transition violates domain rules */
+            /** @description Parent product is archived or requested workflow transition violates domain rules */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4648,7 +4675,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Workflow transition or completion gate rejected */
+            /** @description Parent product is archived or workflow transition or completion gate rejected */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4778,6 +4805,15 @@ export interface operations {
             };
             /** @description Ticket or organization not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Parent product is archived */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

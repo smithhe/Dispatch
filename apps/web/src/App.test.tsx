@@ -1063,6 +1063,11 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(within(pulse).getByText("CursorCloud")).toBeInTheDocument();
     expect(within(pulse).getByText("Antigravity")).toBeInTheDocument();
 
+    // Dashboard renders Workspace products exactly once (not duplicated across columns)
+    expect(
+      screen.getAllByRole("region", { name: "Workspace products" }),
+    ).toHaveLength(1);
+
     // Active Projects is intentionally omitted from Dashboard (lives in /projects)
     expect(
       screen.queryByRole("region", { name: "Active Projects" }),
@@ -3159,6 +3164,13 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     await user.clear(slugInput);
     await user.type(slugInput, "billing-web");
+    // Typing into Name after manually editing Slug keeps the manual slug frozen.
+    await user.type(nameInput, " v2");
+    expect(slugInput).toHaveValue("billing-web");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Billing Portal");
+    expect(slugInput).toHaveValue("billing-web");
+
     await user.type(
       within(createDialog).getByLabelText("Description"),
       "Customer invoicing and subscriptions",
@@ -3324,5 +3336,239 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       ).toBeGreaterThan(0);
       viewRender.unmount();
     }
+  });
+
+  it("enforces archived-product UI guards, modal Escape dismissal, and cross-product mutation isolation", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Seed two products: one archived ("Legacy Core"), one active ("Billing Portal").
+    const archivedProduct: OwnerProductDetail = {
+      product_id: "prod_archived",
+      org_id: "org_demo",
+      name: "Legacy Core",
+      slug: "legacy-core",
+      description: "Decommissioned platform",
+      status: "archived",
+      created_at: "2026-04-01T12:00:00Z",
+      updated_at: "2026-04-01T12:00:00Z",
+      allowed_repositories: ["acme/legacy"],
+      auto_merge_repositories: [],
+      allowed_environments: [{ name: "staging", tier: "staging" }],
+      allowed_actions: ["read_repo"],
+      execution_guardrails: {
+        stall_timeout_secs: 600,
+        soft_checkpoint_secs: 2700,
+        hard_ceiling_secs: 5400,
+      },
+      project_guardrails: {
+        max_active_secs: 14400,
+        max_attempts: 15,
+        max_review_rounds: 3,
+      },
+      project_count: 1,
+      active_project_count: 0,
+      ticket_count: 2,
+      in_progress_tickets: 0,
+      blocked_tickets: 0,
+      done_tickets: 2,
+      routine_count: 0,
+    };
+    const activeProduct: OwnerProductDetail = {
+      ...archivedProduct,
+      product_id: "prod_billing",
+      name: "Billing Portal",
+      slug: "billing-portal",
+      description: "Active billing product",
+      status: "active",
+    };
+
+    const baseDashboard = await client.getDashboard();
+    let mockProductsList: OwnerProductDetail[] = [
+      archivedProduct,
+      activeProduct,
+    ];
+    vi.mocked(client.listProducts).mockImplementation(async () => ({
+      org_id: "org_demo",
+      products: mockProductsList,
+    }));
+    vi.mocked(client.getDashboard).mockImplementation(async () => ({
+      ...baseDashboard,
+      products: mockProductsList,
+    }));
+
+    // 1. ProductsView: archived Policy & Safety drawer shows read-only banner and disabled controls.
+    const prodRender = render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/products"] })}
+      />,
+    );
+    const archivedCard = await screen.findByRole("article", {
+      name: "Product Legacy Core",
+    });
+    await user.click(
+      within(archivedCard).getByRole("button", { name: "Policy & Safety" }),
+    );
+    const policyDrawer = await screen.findByRole("dialog", {
+      name: "Legacy Core",
+    });
+    expect(
+      within(policyDrawer).getByText(/This product is archived/i),
+    ).toBeInTheDocument();
+    expect(
+      within(policyDrawer).getByRole("button", { name: "Save Policy" }),
+    ).toBeDisabled();
+    expect(
+      within(policyDrawer).getByLabelText("Add repository to prod_archived"),
+    ).toBeDisabled();
+    expect(
+      within(policyDrawer).getByRole("checkbox", { name: "read repo" }),
+    ).toBeDisabled();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Legacy Core" }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 2. + New Product modal dismisses on Escape.
+    await user.click(screen.getByRole("button", { name: "+ New Product" }));
+    expect(
+      await screen.findByRole("dialog", { name: "New Product" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "New Product" }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 3. Cross-product mutation isolation on Edit Product: an in-flight failure from Product A
+    //    must not close or inject an error into Product B's modal.
+    let rejectProductA!: (err: Error) => void;
+    const productAPromise = new Promise<OwnerProductDetail>((_res, rej) => {
+      rejectProductA = rej;
+    });
+    vi.mocked(client.updateProduct).mockReturnValueOnce(productAPromise);
+
+    await user.click(
+      within(archivedCard).getByRole("button", { name: "Edit Product" }),
+    );
+    const editA = await screen.findByRole("dialog", { name: "Edit Product" });
+    await user.click(
+      within(editA).getByRole("button", { name: "Save Product" }),
+    );
+    // Dismiss Product A via Escape while the request is still in-flight, then open Product B.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Edit Product" }),
+      ).not.toBeInTheDocument();
+    });
+
+    const billingCard = screen.getByRole("article", {
+      name: "Product Billing Portal",
+    });
+    await user.click(
+      within(billingCard).getByRole("button", { name: "Edit Product" }),
+    );
+    const editB = await screen.findByRole("dialog", { name: "Edit Product" });
+    expect(within(editB).getByLabelText("Name")).toHaveValue("Billing Portal");
+
+    // Reject Product A's stale request: Product B's modal must remain open with no alert from A.
+    rejectProductA(
+      new ApiError(409, "conflict", "stale failure from Legacy Core"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(
+      screen.getByRole("dialog", { name: "Edit Product" }),
+    ).toBeInTheDocument();
+    expect(
+      within(editB).queryByText("stale failure from Legacy Core"),
+    ).not.toBeInTheDocument();
+    expect(within(editB).getByLabelText("Name")).toHaveValue("Billing Portal");
+    prodRender.unmount();
+
+    // 4. Archived product excluded/blocked in QuickAddModal, SchedulesView, and ProjectsView.
+    //    First test mixed (1 archived first, 1 active second) -> active product is auto-selected.
+    const mixedBoardRender = render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/board"] })}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "+ Quick Add" }));
+    const qaMixed = await screen.findByRole("dialog", {
+      name: "Quick Add Ticket",
+    });
+    expect(within(qaMixed).getByLabelText("Product")).toHaveValue(
+      "prod_billing",
+    );
+    mixedBoardRender.unmount();
+
+    //    Now test all-archived workspace -> submit disabled + inline notice across all 3 modals.
+    mockProductsList = [archivedProduct];
+
+    // QuickAddModal
+    const qaAllArchivedRender = render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/board"] })}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "+ Quick Add" }));
+    const qaArchived = await screen.findByRole("dialog", {
+      name: "Quick Add Ticket",
+    });
+    expect(
+      await within(qaArchived).findByText(/All products are archived/i),
+    ).toBeInTheDocument();
+    expect(
+      within(qaArchived).getByRole("button", { name: "Create Ticket" }),
+    ).toBeDisabled();
+    qaAllArchivedRender.unmount();
+
+    // SchedulesView (+ New Routine)
+    const schedRender = render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/routines"] })}
+      />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "+ New Routine" }),
+    );
+    const routineModal = await screen.findByRole("dialog", {
+      name: "New Routine",
+    });
+    expect(
+      await within(routineModal).findByText(/All products are archived/i),
+    ).toBeInTheDocument();
+    expect(
+      within(routineModal).getByRole("button", { name: "Create Routine" }),
+    ).toBeDisabled();
+    schedRender.unmount();
+
+    // ProjectsView (+ New Project)
+    const projectsRender = render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/projects"] })}
+      />,
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "+ New Project" }),
+    );
+    const projectModal = await screen.findByRole("dialog", {
+      name: "New Project",
+    });
+    expect(
+      await within(projectModal).findByText(/All products are archived/i),
+    ).toBeInTheDocument();
+    expect(
+      within(projectModal).getByRole("button", { name: "Create Project" }),
+    ).toBeDisabled();
+    projectsRender.unmount();
   });
 });

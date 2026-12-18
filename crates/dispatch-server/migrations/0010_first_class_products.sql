@@ -7,9 +7,9 @@
 CREATE TABLE products (
     id TEXT PRIMARY KEY CHECK (btrim(id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
-    name TEXT NOT NULL CHECK (btrim(name) <> ''),
-    slug TEXT NOT NULL CHECK (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
-    description TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL CHECK (btrim(name) <> '' AND char_length(name) <= 200),
+    slug TEXT NOT NULL CHECK (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND octet_length(slug) <= 128),
+    description TEXT NOT NULL DEFAULT '' CHECK (char_length(description) <= 4096),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'archived')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

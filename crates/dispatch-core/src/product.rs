@@ -193,7 +193,7 @@ fn validate_name(raw: &str) -> Result<String, ProductError> {
             field: "product name",
         });
     }
-    if trimmed.len() > MAX_PRODUCT_NAME_LEN {
+    if trimmed.chars().count() > MAX_PRODUCT_NAME_LEN {
         return Err(ProductError::TooLong {
             field: "product name",
             max: MAX_PRODUCT_NAME_LEN,
@@ -203,7 +203,7 @@ fn validate_name(raw: &str) -> Result<String, ProductError> {
 }
 
 fn validate_description(raw: &str) -> Result<String, ProductError> {
-    if raw.len() > MAX_PRODUCT_DESCRIPTION_LEN {
+    if raw.chars().count() > MAX_PRODUCT_DESCRIPTION_LEN {
         return Err(ProductError::TooLong {
             field: "product description",
             max: MAX_PRODUCT_DESCRIPTION_LEN,
