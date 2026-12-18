@@ -26,12 +26,46 @@ ALTER TABLE decision_cards RENAME COLUMN project_id TO product_id;
 ALTER TABLE pending_questions RENAME COLUMN project_id TO product_id;
 ALTER TABLE artifact_references RENAME COLUMN project_id TO product_id;
 
-ALTER TABLE product_policies
-    RENAME CONSTRAINT project_policies_pkey TO product_policies_pkey;
-ALTER TABLE product_policies
-    RENAME CONSTRAINT project_policies_org_id_project_id_key TO product_policies_org_id_product_id_key;
-ALTER TABLE product_policy_environments
-    RENAME CONSTRAINT project_policy_environments_pkey TO product_policy_environments_pkey;
+-- Rename all primary, unique, foreign-key, and check constraints whose names reference
+-- former `project_*` tables or `project_id` columns to `product_*` / `product_id` FIRST
+-- so Phase 2 (`goal` -> `project`) has zero intermediate name collisions.
+DO $$
+DECLARE
+    constraint_record RECORD;
+    new_name TEXT;
+BEGIN
+    FOR constraint_record IN
+        SELECT cls.relname, c.conname
+        FROM pg_constraint c
+        JOIN pg_class cls ON cls.oid = c.conrelid
+        WHERE c.conrelid IN (
+            'product_policies'::regclass,
+            'product_policy_environments'::regclass,
+            'goals'::regclass,
+            'goal_scopes'::regclass,
+            'goal_scope_environments'::regclass,
+            'routines'::regclass,
+            'tickets'::regclass,
+            'subtask_scopes'::regclass,
+            'execution_runs'::regclass,
+            'stop_controls'::regclass,
+            'decision_cards'::regclass,
+            'pending_questions'::regclass,
+            'artifact_references'::regclass
+        )
+          AND c.contype IN ('p', 'u', 'f', 'c')
+          AND c.conname LIKE '%project%'
+        ORDER BY cls.relname, c.conname
+    LOOP
+        new_name := replace(constraint_record.conname, 'project', 'product');
+        EXECUTE format(
+            'ALTER TABLE %I RENAME CONSTRAINT %I TO %I',
+            constraint_record.relname,
+            constraint_record.conname,
+            new_name
+        );
+    END LOOP;
+END $$;
 
 -- ---------------------------------------------------------------------------
 -- Phase 2: Rename former Goal -> Project
@@ -52,22 +86,48 @@ ALTER TABLE decision_cards RENAME COLUMN goal_id TO project_id;
 ALTER TABLE pending_questions RENAME COLUMN goal_id TO project_id;
 ALTER TABLE artifact_references RENAME COLUMN goal_id TO project_id;
 
-ALTER TABLE projects
-    RENAME CONSTRAINT goals_pkey TO projects_pkey;
-ALTER TABLE projects
-    RENAME CONSTRAINT goals_org_id_id_key TO projects_org_id_id_key;
-ALTER TABLE projects
-    RENAME CONSTRAINT goals_org_id_project_id_id_key TO projects_org_id_product_id_id_key;
-ALTER TABLE projects
-    RENAME CONSTRAINT goals_guardrails_all_or_none TO projects_guardrails_all_or_none;
-
-ALTER TABLE project_scopes
-    RENAME CONSTRAINT goal_scopes_pkey TO project_scopes_pkey;
-ALTER TABLE project_scopes
-    RENAME CONSTRAINT goal_scopes_org_id_project_id_goal_id_key TO project_scopes_org_id_product_id_project_id_key;
-
-ALTER TABLE project_scope_environments
-    RENAME CONSTRAINT goal_scope_environments_pkey TO project_scope_environments_pkey;
+-- Rename all primary, unique, foreign-key, and check constraints whose names reference
+-- former `goal*` tables or `goal_id` columns to `project*` / `project_id`.
+DO $$
+DECLARE
+    constraint_record RECORD;
+    new_name TEXT;
+BEGIN
+    FOR constraint_record IN
+        SELECT cls.relname, c.conname
+        FROM pg_constraint c
+        JOIN pg_class cls ON cls.oid = c.conrelid
+        WHERE c.conrelid IN (
+            'product_policies'::regclass,
+            'product_policy_environments'::regclass,
+            'projects'::regclass,
+            'project_scopes'::regclass,
+            'project_scope_environments'::regclass,
+            'routines'::regclass,
+            'tickets'::regclass,
+            'subtask_scopes'::regclass,
+            'execution_runs'::regclass,
+            'stop_controls'::regclass,
+            'decision_cards'::regclass,
+            'pending_questions'::regclass,
+            'artifact_references'::regclass
+        )
+          AND c.contype IN ('p', 'u', 'f', 'c')
+          AND c.conname LIKE '%goal%'
+        ORDER BY cls.relname, c.conname
+    LOOP
+        new_name := replace(constraint_record.conname, 'goal', 'project');
+        IF octet_length(new_name) > 63 THEN
+            new_name := replace(new_name, '_id_', '_');
+        END IF;
+        EXECUTE format(
+            'ALTER TABLE %I RENAME CONSTRAINT %I TO %I',
+            constraint_record.relname,
+            constraint_record.conname,
+            new_name
+        );
+    END LOOP;
+END $$;
 
 ALTER INDEX idx_goals_org_project RENAME TO idx_projects_org_product;
 ALTER INDEX idx_tickets_goal_parent RENAME TO idx_tickets_project_parent;

@@ -5195,6 +5195,54 @@ async fn migration_0009_rewrites_existing_pre_rename_data() {
         Some("23514")
     );
 
+    // 5. Catalog constraint names across the migrated schema contain zero residual `goal` names,
+    // and secondary unique/FK constraints reflect the renamed Product/Project columns.
+    let residual_goal_constraints: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT c.conname::text
+        FROM pg_constraint c
+        JOIN pg_namespace n ON n.oid = c.connamespace
+        WHERE n.nspname = current_schema()
+          AND c.conname ILIKE '%goal%'
+        ORDER BY c.conname
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("query residual goal constraint names");
+    assert!(
+        residual_goal_constraints.is_empty(),
+        "expected zero residual goal constraint names, found: {residual_goal_constraints:?}"
+    );
+
+    let migrated_constraints: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT c.conname::text
+        FROM pg_constraint c
+        JOIN pg_namespace n ON n.oid = c.connamespace
+        WHERE n.nspname = current_schema()
+          AND c.conname IN (
+              'tickets_org_id_product_id_id_key',
+              'tickets_org_id_project_id_id_key',
+              'execution_runs_org_id_project_id_ticket_id_id_key',
+              'product_policy_environments_product_id_fkey'
+          )
+        ORDER BY c.conname
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("query renamed secondary constraints");
+    assert_eq!(
+        migrated_constraints,
+        vec![
+            "execution_runs_org_id_project_id_ticket_id_id_key",
+            "product_policy_environments_product_id_fkey",
+            "tickets_org_id_product_id_id_key",
+            "tickets_org_id_project_id_id_key",
+        ]
+    );
+
     pool.close().await;
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
         .execute(&admin_pool)

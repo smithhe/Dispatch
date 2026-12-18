@@ -24,6 +24,7 @@ pub struct OrgScopeQuery {
 
 /// Query filters for `GET /api/v1/tickets`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct TicketListQuery {
     /// Optional organization identifier. Defaults to the primary organization when omitted.
@@ -682,6 +683,7 @@ pub enum InboxResolutionAction {
 
 /// Query filters for `GET /api/v1/inbox`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct InboxListQuery {
     /// Optional organization identifier. Defaults to the primary organization when omitted.
@@ -1026,6 +1028,7 @@ pub struct CreateRosterRequestResponse {
 
 /// Query filters for `GET /api/v1/projects`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ProjectListQuery {
     #[param(value_type = Option<String>)]

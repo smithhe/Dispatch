@@ -3532,3 +3532,39 @@ async fn ticket_list_and_dashboard_exclude_completed_projects_unless_explicitly_
         .collect();
     assert_eq!(project_ids, vec![archived_done.as_str()]);
 }
+
+#[tokio::test]
+async fn legacy_query_parameters_fail_fast_with_bad_request() {
+    let h = setup_harness().await;
+
+    for legacy_uri in [
+        format!(
+            "/api/v1/tickets?org_id={}&project_id={}&goal_id={}",
+            h.org_a, h.product_a, h.project_a
+        ),
+        format!(
+            "/api/v1/inbox?org_id={}&project_id={}&goal_id={}",
+            h.org_a, h.product_a, h.project_a
+        ),
+        format!(
+            "/api/v1/projects?org_id={}&project_id={}",
+            h.org_a, h.product_a
+        ),
+    ] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::GET,
+            &legacy_uri,
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected legacy query URI {legacy_uri} to fail fast with 400"
+        );
+        assert_eq!(body["error"], "bad_request");
+        assert_eq!(body["message"], "invalid query parameters");
+    }
+}

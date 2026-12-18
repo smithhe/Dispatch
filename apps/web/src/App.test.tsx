@@ -2977,5 +2977,46 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
     expect(schedulesRedirectHistory.location.pathname).toBe("/routines");
     schedulesRedirectRender.unmount();
+
+    // 5. Legacy /board bookmarks carrying goalId map projectId -> productId and goalId -> projectId.
+    const legacyBothHistory = createMemoryHistory({
+      initialEntries: ["/board?projectId=prod_core&goalId=proj_1"],
+    });
+    const legacyBothRender = render(
+      <App apiClient={client} history={legacyBothHistory} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("Filter by product")).toHaveValue(
+        "prod_core",
+      );
+      expect(screen.getByLabelText("Filter by project")).toHaveValue("proj_1");
+      expect(client.listTickets).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          product_id: "prod_core",
+          project_id: "proj_1",
+        }),
+        expect.anything(),
+      );
+    });
+    legacyBothRender.unmount();
+
+    const legacyGoalOnlyHistory = createMemoryHistory({
+      initialEntries: ["/board?goalId=proj_1"],
+    });
+    const legacyGoalOnlyRender = render(
+      <App apiClient={client} history={legacyGoalOnlyHistory} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("Filter by product")).toHaveValue("");
+      expect(screen.getByLabelText("Filter by project")).toHaveValue("proj_1");
+      expect(client.listTickets).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          product_id: undefined,
+          project_id: "proj_1",
+        }),
+        expect.anything(),
+      );
+    });
+    legacyGoalOnlyRender.unmount();
   });
 });

@@ -145,8 +145,10 @@ static ISSUE_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Z][A-Z0-9]{1,9}-\d+").expect("valid issue key regex"));
 
 static DISPATCH_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:tkt|crd|qst|cns|exec|prd|prj|agt|org|art)_[A-Za-z0-9_-]{4,}")
-        .expect("valid dispatch id regex")
+    Regex::new(
+        r"(?:tkt|crd|qst|cns|exec|prd|prod|prj|proj|project|goal|agt|org|art)_[A-Za-z0-9_-]{4,}",
+    )
+    .expect("valid dispatch id regex")
 });
 
 static HASH_REF_RE: LazyLock<Regex> =
@@ -596,6 +598,33 @@ mod tests {
             snap.validate_output("   \n ", 32 * 1024, None),
             Err(OutputValidationError::Empty)
         );
+    }
+
+    #[test]
+    fn structural_snapshot_protects_project_product_and_legacy_goal_ids() {
+        let input = "Coordinate project_ab12cd34 and legacy goal_ef56gh78 under prod_core (alias prd_core1, prj_alpha, proj_beta).";
+        let snap = StructuralSnapshot::capture(input);
+
+        assert!(snap.validate_output(input, 32 * 1024, None).is_ok());
+
+        for entity_id in [
+            "project_ab12cd34",
+            "goal_ef56gh78",
+            "prod_core",
+            "prd_core1",
+            "prj_alpha",
+            "proj_beta",
+        ] {
+            let dropped = input.replace(entity_id, "removed");
+            assert!(
+                matches!(
+                    snap.validate_output(&dropped, 32 * 1024, None),
+                    Err(OutputValidationError::ReferenceMissing { ref reference })
+                        if reference == entity_id
+                ),
+                "expected dropping {entity_id} to fail StructuralSnapshot validation"
+            );
+        }
     }
 
     #[test]
