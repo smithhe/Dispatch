@@ -5,8 +5,8 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   formatAgentInitials,
-  formatProductLabel,
   formatRelativeTime,
+  resolveProductName,
 } from "../lib/format";
 
 function formatCronSummary(cron: string): string | null {
@@ -427,7 +427,12 @@ export function SchedulesView() {
                           strokeLinejoin="round"
                         />
                       </svg>
-                      <span>{formatProductLabel(routine.product_id)}</span>
+                      <span>
+                        {resolveProductName(
+                          routine.product_id,
+                          routine.product_name,
+                        )}
+                      </span>
                     </span>
 
                     {linkedProject ? (
@@ -516,8 +521,13 @@ export function SchedulesView() {
                     }}
                   >
                     {products.map((p) => (
-                      <option key={p.product_id} value={p.product_id}>
-                        {formatProductLabel(p.product_id)}
+                      <option
+                        key={p.product_id}
+                        value={p.product_id}
+                        disabled={p.status === "archived"}
+                      >
+                        {resolveProductName(p.product_id, p.name)}
+                        {p.status === "archived" ? " (Archived)" : ""}
                       </option>
                     ))}
                   </select>

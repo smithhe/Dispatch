@@ -222,6 +222,9 @@
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
           },
+          "product_name": {
+            "type": "string"
+          },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
           },
@@ -317,6 +320,115 @@
           "list"
         ],
         "type": "string"
+      },
+      "CreateProductRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/products`.",
+        "properties": {
+          "allowed_actions": {
+            "description": "Optional initial allowed actions (defaults to empty).",
+            "items": {
+              "$ref": "#/components/schemas/ActionType"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed_environments": {
+            "description": "Optional initial allowed target environments (defaults to empty).",
+            "items": {
+              "$ref": "#/components/schemas/TargetEnvironment"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed_repositories": {
+            "description": "Optional initial allowed repositories (defaults to empty).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "auto_merge_repositories": {
+            "description": "Optional per-repository auto-merge opt-in list (must be a subset of `allowed_repositories`).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_guardrails": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionGuardrails",
+                "description": "Optional execution guardrail ceilings (defaults to server defaults)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_guardrails": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectGuardrails",
+                "description": "Optional project guardrail ceilings (defaults to server defaults)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "slug": {
+            "description": "Optional editable lowercase slug; auto-derived from `name` when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProductStatus",
+                "description": "Optional initial lifecycle status (defaults to `active`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
       },
       "CreateProjectRequest": {
         "description": "Request body for `POST /api/v1/projects`.",
@@ -755,6 +867,9 @@
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
           },
+          "product_name": {
+            "type": "string"
+          },
           "status": {
             "$ref": "#/components/schemas/OwnerProjectStatus"
           },
@@ -1142,6 +1257,9 @@
           },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
+          },
+          "product_name": {
+            "type": "string"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -1720,8 +1838,13 @@
         "type": "object"
       },
       "OwnerProductDetail": {
-        "description": "Detailed product policy returned by `GET /api/v1/products` and `PATCH /api/v1/products/{product_id}/policy`.",
+        "description": "First-class Product summary with identity, work rollups, and attached safety policy returned\nby `GET /api/v1/products`, `POST /api/v1/products`, `PATCH /api/v1/products/{product_id}`, and\n`PATCH /api/v1/products/{product_id}/policy`.",
         "properties": {
+          "active_project_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "allowed_actions": {
             "items": {
               "$ref": "#/components/schemas/ActionType"
@@ -1747,8 +1870,33 @@
             },
             "type": "array"
           },
+          "blocked_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "done_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "execution_guardrails": {
             "$ref": "#/components/schemas/ExecutionGuardrails"
+          },
+          "in_progress_tickets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
           },
           "org_id": {
             "$ref": "#/components/schemas/OrgId"
@@ -1764,15 +1912,36 @@
           "project_guardrails": {
             "$ref": "#/components/schemas/ProjectGuardrails"
           },
+          "routine_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProductStatus"
+          },
           "ticket_count": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
           }
         },
         "required": [
           "product_id",
           "org_id",
+          "name",
+          "slug",
+          "description",
+          "status",
+          "created_at",
+          "updated_at",
           "allowed_repositories",
           "auto_merge_repositories",
           "allowed_environments",
@@ -1780,7 +1949,12 @@
           "execution_guardrails",
           "project_guardrails",
           "project_count",
-          "ticket_count"
+          "active_project_count",
+          "ticket_count",
+          "in_progress_tickets",
+          "blocked_tickets",
+          "done_tickets",
+          "routine_count"
         ],
         "type": "object"
       },
@@ -1793,8 +1967,14 @@
             },
             "type": "array"
           },
+          "description": {
+            "type": "string"
+          },
           "execution_guardrails": {
             "$ref": "#/components/schemas/ExecutionGuardrails"
+          },
+          "name": {
+            "type": "string"
           },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
@@ -1807,6 +1987,12 @@
           "project_guardrails": {
             "$ref": "#/components/schemas/ProjectGuardrails"
           },
+          "slug": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProductStatus"
+          },
           "ticket_count": {
             "format": "int64",
             "minimum": 0,
@@ -1815,6 +2001,10 @@
         },
         "required": [
           "product_id",
+          "name",
+          "slug",
+          "description",
+          "status",
           "allowed_repositories",
           "execution_guardrails",
           "project_guardrails",
@@ -1862,6 +2052,9 @@
           },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
+          },
+          "product_name": {
+            "type": "string"
           },
           "scope": {
             "$ref": "#/components/schemas/PolicyScopeSummary"
@@ -1967,6 +2160,9 @@
           },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
+          },
+          "product_name": {
+            "type": "string"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -2158,6 +2354,9 @@
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
           },
+          "product_name": {
+            "type": "string"
+          },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
           },
@@ -2284,6 +2483,15 @@
           "products"
         ],
         "type": "object"
+      },
+      "ProductStatus": {
+        "description": "Lifecycle status of a first-class [`Product`].",
+        "enum": [
+          "active",
+          "paused",
+          "archived"
+        ],
+        "type": "string"
       },
       "ProjectGuardrailStatus": {
         "description": "Result of evaluating cumulative project usage against [`ProjectGuardrails`].",
@@ -2834,12 +3042,24 @@
             },
             "type": "array"
           },
+          "name": {
+            "type": "string"
+          },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProductStatus"
           }
         },
         "required": [
           "product_id",
+          "name",
+          "slug",
+          "status",
           "allowed_repositories"
         ],
         "type": "object"
@@ -2852,6 +3072,9 @@
           },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
+          },
+          "product_name": {
+            "type": "string"
           },
           "status": {
             "$ref": "#/components/schemas/OwnerProjectStatus"
@@ -2879,6 +3102,9 @@
           },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
+          },
+          "product_name": {
+            "type": "string"
           },
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
@@ -3480,6 +3706,7 @@
         "type": "object"
       },
       "UpdateProductPolicyRequest": {
+        "additionalProperties": false,
         "description": "Request body for `PATCH /api/v1/products/{product_id}/policy`.",
         "properties": {
           "allowed_actions": {
@@ -3533,6 +3760,35 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ProjectGuardrails"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateProductRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `PATCH /api/v1/products/{product_id}` updating Product identity and status.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProductStatus"
               },
               {
                 "type": "null"
@@ -6037,7 +6293,7 @@
                 }
               }
             },
-            "description": "Organization product policies"
+            "description": "Organization products with rollups and attached safety policies"
           },
           "400": {
             "content": {
@@ -6078,7 +6334,205 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`GET /api/v1/products` — lists product scope policies and per-repo auto-merge opt-in settings.",
+        "summary": "`GET /api/v1/products` — lists first-class products with identity, work rollups, and attached\nsafety policy settings.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "create_product",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProductRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerProductDetail"
+                }
+              }
+            },
+            "description": "Product created with initial attached safety policy"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid product name, slug, description, or initial policy payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "A product with the same slug already exists in the organization"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/products` — creates a first-class product with optional initial safety policy\noverrides (defaulting to an empty policy scope and server default guardrails).",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/products/{product_id}": {
+      "patch": {
+        "operationId": "update_product",
+        "parameters": [
+          {
+            "description": "Product identifier to update",
+            "in": "path",
+            "name": "product_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ProductId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProductRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerProductDetail"
+                }
+              }
+            },
+            "description": "Updated product"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid product name or description"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Product or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cannot archive a product while active or held executions exist"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/products/{product_id}` — updates a product's identity (`name`, `description`)\nand lifecycle `status` (`active`, `paused`, `archived`), refusing archive while projects or\ntickets have active or held executions.",
         "tags": [
           "owner"
         ]
@@ -6176,7 +6630,7 @@
                 }
               }
             },
-            "description": "Policy narrowing would invalidate existing child project scopes"
+            "description": "Product is archived or policy narrowing would invalidate existing child project scopes"
           }
         },
         "security": [
@@ -6188,7 +6642,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`PATCH /api/v1/products/{product_id}/policy` — updates a product's scope policy, guardrails,\nand generic per-repo auto-merge opt-in flags without stranding child project scopes.",
+        "summary": "`PATCH /api/v1/products/{product_id}/policy` — updates a product's safety policy, guardrails,\nand generic per-repo auto-merge opt-in flags without stranding child project scopes.",
         "tags": [
           "owner"
         ]

@@ -6807,9 +6807,18 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
         execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
         project_guardrails: dispatch_core::ProjectGuardrails::default(),
     };
+    let product = dispatch_core::Product::new(
+        product_id.clone(),
+        domain.org_id.clone(),
+        "PG Runtime Product",
+        "pg-runtime-product",
+        "Integration test product for runtime_sessions rehydration",
+        dispatch_core::ProductStatus::Active,
+    )
+    .unwrap();
     repos
         .policy()
-        .upsert_product_policy(&product_policy)
+        .create_product_with_policy(&product, &product_policy, &[])
         .await
         .unwrap();
     repos

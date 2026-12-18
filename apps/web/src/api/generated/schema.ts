@@ -356,14 +356,42 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** `GET /api/v1/products` — lists product scope policies and per-repo auto-merge opt-in settings. */
+        /**
+         * `GET /api/v1/products` — lists first-class products with identity, work rollups, and attached
+         *     safety policy settings.
+         */
         get: operations["list_products"];
+        put?: never;
+        /**
+         * `POST /api/v1/products` — creates a first-class product with optional initial safety policy
+         *     overrides (defaulting to an empty policy scope and server default guardrails).
+         */
+        post: operations["create_product"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * `PATCH /api/v1/products/{product_id}` — updates a product's identity (`name`, `description`)
+         *     and lifecycle `status` (`active`, `paused`, `archived`), refusing archive while projects or
+         *     tickets have active or held executions.
+         */
+        patch: operations["update_product"];
         trace?: never;
     };
     "/api/v1/products/{product_id}/policy": {
@@ -380,7 +408,7 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * `PATCH /api/v1/products/{product_id}/policy` — updates a product's scope policy, guardrails,
+         * `PATCH /api/v1/products/{product_id}/policy` — updates a product's safety policy, guardrails,
          *     and generic per-repo auto-merge opt-in flags without stranding child project scopes.
          */
         patch: operations["update_product_policy"];
@@ -895,6 +923,7 @@ export interface components {
             id: string;
             kind: components["schemas"]["AttentionItemKind"];
             product_id?: components["schemas"]["ProductId"];
+            product_name?: string;
             project_id?: components["schemas"]["ProjectId"];
             severity: components["schemas"]["AttentionSeverity"];
             summary: string;
@@ -929,6 +958,25 @@ export interface components {
          * @enum {string}
          */
         BoardLayoutMode: "board" | "list";
+        /** @description Request body for `POST /api/v1/products`. */
+        CreateProductRequest: {
+            /** @description Optional initial allowed actions (defaults to empty). */
+            allowed_actions?: components["schemas"]["ActionType"][] | null;
+            /** @description Optional initial allowed target environments (defaults to empty). */
+            allowed_environments?: components["schemas"]["TargetEnvironment"][] | null;
+            /** @description Optional initial allowed repositories (defaults to empty). */
+            allowed_repositories?: string[] | null;
+            /** @description Optional per-repository auto-merge opt-in list (must be a subset of `allowed_repositories`). */
+            auto_merge_repositories?: string[] | null;
+            description?: string | null;
+            execution_guardrails?: components["schemas"]["ExecutionGuardrails"] | null;
+            name: string;
+            org_id?: components["schemas"]["OrgId"] | null;
+            project_guardrails?: components["schemas"]["ProjectGuardrails"] | null;
+            /** @description Optional editable lowercase slug; auto-derived from `name` when omitted. */
+            slug?: string | null;
+            status?: components["schemas"]["ProductStatus"] | null;
+        };
         /** @description Request body for `POST /api/v1/projects`. */
         CreateProjectRequest: {
             /** @description Optional action subset narrowing the product's `allowed_actions`. */
@@ -1026,6 +1074,7 @@ export interface components {
             /** Format: int64 */
             in_progress_tickets: number;
             product_id: components["schemas"]["ProductId"];
+            product_name?: string;
             status: components["schemas"]["OwnerProjectStatus"];
             stopped: boolean;
             title: string;
@@ -1158,6 +1207,7 @@ export interface components {
             org_id: components["schemas"]["OrgId"];
             plan_sha256?: components["schemas"]["Sha256Digest"];
             product_id: components["schemas"]["ProductId"];
+            product_name?: string;
             project_id?: components["schemas"]["ProjectId"];
             project_title?: string;
             recommendation: string;
@@ -1336,30 +1386,56 @@ export interface components {
             session_id: string;
             subject: string;
         };
-        /** @description Detailed product policy returned by `GET /api/v1/products` and `PATCH /api/v1/products/{product_id}/policy`. */
+        /**
+         * @description First-class Product summary with identity, work rollups, and attached safety policy returned
+         *     by `GET /api/v1/products`, `POST /api/v1/products`, `PATCH /api/v1/products/{product_id}`, and
+         *     `PATCH /api/v1/products/{product_id}/policy`.
+         */
         OwnerProductDetail: {
+            /** Format: int64 */
+            active_project_count: number;
             allowed_actions: components["schemas"]["ActionType"][];
             allowed_environments: components["schemas"]["TargetEnvironment"][];
             allowed_repositories: string[];
             /** @description Subset of `allowed_repositories` with explicit opt-in auto-merge enabled. */
             auto_merge_repositories: string[];
+            /** Format: int64 */
+            blocked_tickets: number;
+            /** Format: date-time */
+            created_at: string;
+            description: string;
+            /** Format: int64 */
+            done_tickets: number;
             execution_guardrails: components["schemas"]["ExecutionGuardrails"];
+            /** Format: int64 */
+            in_progress_tickets: number;
+            name: string;
             org_id: components["schemas"]["OrgId"];
             product_id: components["schemas"]["ProductId"];
             /** Format: int64 */
             project_count: number;
             project_guardrails: components["schemas"]["ProjectGuardrails"];
             /** Format: int64 */
+            routine_count: number;
+            slug: string;
+            status: components["schemas"]["ProductStatus"];
+            /** Format: int64 */
             ticket_count: number;
+            /** Format: date-time */
+            updated_at: string;
         };
         /** @description Product summary exposed for workspace navigation and filter selectors. */
         OwnerProductSummary: {
             allowed_repositories: string[];
+            description: string;
             execution_guardrails: components["schemas"]["ExecutionGuardrails"];
+            name: string;
             product_id: components["schemas"]["ProductId"];
             /** Format: int64 */
             project_count: number;
             project_guardrails: components["schemas"]["ProjectGuardrails"];
+            slug: string;
+            status: components["schemas"]["ProductStatus"];
             /** Format: int64 */
             ticket_count: number;
         };
@@ -1379,6 +1455,7 @@ export interface components {
             in_progress_tickets: number;
             org_id: components["schemas"]["OrgId"];
             product_id: components["schemas"]["ProductId"];
+            product_name?: string;
             scope: components["schemas"]["PolicyScopeSummary"];
             status: components["schemas"]["OwnerProjectStatus"];
             stop_reason?: string;
@@ -1415,6 +1492,7 @@ export interface components {
             next_run_at?: string;
             org_id: components["schemas"]["OrgId"];
             product_id: components["schemas"]["ProductId"];
+            product_name?: string;
             project_id?: components["schemas"]["ProjectId"];
             prompt_template: string;
             schedule_cron: string;
@@ -1468,6 +1546,7 @@ export interface components {
             /** Format: int64 */
             pending_question_count: number;
             product_id: components["schemas"]["ProductId"];
+            product_name?: string;
             project_id: components["schemas"]["ProjectId"];
             project_title?: string;
             stage: components["schemas"]["TicketStage"];
@@ -1502,6 +1581,11 @@ export interface components {
             org_id?: components["schemas"]["OrgId"];
             products: components["schemas"]["OwnerProductDetail"][];
         };
+        /**
+         * @description Lifecycle status of a first-class [`Product`].
+         * @enum {string}
+         */
+        ProductStatus: "active" | "paused" | "archived";
         /** @description Result of evaluating cumulative project usage against [`ProjectGuardrails`]. */
         ProjectGuardrailStatus: {
             /** @enum {string} */
@@ -1701,12 +1785,16 @@ export interface components {
         /** @description Product match returned by `GET /api/v1/search`. */
         SearchProductHit: {
             allowed_repositories: string[];
+            name: string;
             product_id: components["schemas"]["ProductId"];
+            slug: string;
+            status: components["schemas"]["ProductStatus"];
         };
         /** @description Project match returned by `GET /api/v1/search`. */
         SearchProjectHit: {
             id: components["schemas"]["ProjectId"];
             product_id: components["schemas"]["ProductId"];
+            product_name?: string;
             status: components["schemas"]["OwnerProjectStatus"];
             title: string;
         };
@@ -1715,6 +1803,7 @@ export interface components {
             id: components["schemas"]["TicketId"];
             kind: components["schemas"]["TicketKind"];
             product_id: components["schemas"]["ProductId"];
+            product_name?: string;
             project_id: components["schemas"]["ProjectId"];
             stage: components["schemas"]["TicketStage"];
             title: string;
@@ -1918,6 +2007,12 @@ export interface components {
             auto_merge_repositories?: string[] | null;
             execution_guardrails?: components["schemas"]["ExecutionGuardrails"] | null;
             project_guardrails?: components["schemas"]["ProjectGuardrails"] | null;
+        };
+        /** @description Request body for `PATCH /api/v1/products/{product_id}` updating Product identity and status. */
+        UpdateProductRequest: {
+            description?: string | null;
+            name?: string | null;
+            status?: components["schemas"]["ProductStatus"] | null;
         };
         /** @description Request body for `PATCH /api/v1/routines/{routine_id}`. */
         UpdateRoutineRequest: {
@@ -3191,7 +3286,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Organization product policies */
+            /** @description Organization products with rollups and attached safety policies */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3220,6 +3315,150 @@ export interface operations {
             };
             /** @description Requested organization not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_product: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProductRequest"];
+            };
+        };
+        responses: {
+            /** @description Product created with initial attached safety policy */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerProductDetail"];
+                };
+            };
+            /** @description Invalid product name, slug, description, or initial policy payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description A product with the same slug already exists in the organization */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_product: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Product identifier to update */
+                product_id: components["schemas"]["ProductId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProductRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated product */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerProductDetail"];
+                };
+            };
+            /** @description Invalid product name or description */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Product or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Cannot archive a product while active or held executions exist */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3293,7 +3532,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Policy narrowing would invalidate existing child project scopes */
+            /** @description Product is archived or policy narrowing would invalidate existing child project scopes */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -16,11 +16,12 @@ use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, CredentialId, DecisionCard, DecisionCardId,
     DecisionCardKind, EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionLocks,
     ExecutionOutcome, ExecutionRecord, GitCommitSha, HostId, OrgId, Organization, PolicyScope,
-    ProductId, ProductPolicy, ProjectGuardrails, ProjectId, ProjectScope, ProjectUsage,
-    PullRequestRef, RepoIdentifier, ReviewGate, ReviewGateDecision, ReviewId, ReviewPolicy,
-    ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, Sha256Digest, StopControl, StopScope,
-    SubtaskScope, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind,
-    TicketStage, TicketWorkflow,
+    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
+    ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, ReviewGateDecision, ReviewId,
+    ReviewPolicy, ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, Sha256Digest,
+    StopControl, StopScope, SubtaskScope, TargetEnvironment, Team, TeamId, TerminalOutcome,
+    TicketId, TicketKind, TicketStage, TicketWorkflow, default_product_name_from_id,
+    slugify_product_name,
 };
 use dispatch_server::auth::crypto::{NATIVE_OWNER_TOKEN_PREFIX, hash_native_owner_token};
 use dispatch_server::auth::{
@@ -123,6 +124,20 @@ fn sha_fill(hex_char: char) -> GitCommitSha {
 
 fn sha256_fill(hex_char: char) -> Sha256Digest {
     Sha256Digest::parse(hex_char.to_string().repeat(64)).expect("valid sha256")
+}
+
+fn sample_product(org_id: &OrgId, product_id: &ProductId) -> Product {
+    let name = default_product_name_from_id(product_id);
+    let slug = slugify_product_name(&name);
+    Product::new(
+        product_id.clone(),
+        org_id.clone(),
+        name,
+        slug,
+        "",
+        ProductStatus::Active,
+    )
+    .expect("valid sample product")
 }
 
 fn sample_product_policy(org_id: &OrgId, product_id: &ProductId) -> ProductPolicy {
@@ -380,6 +395,11 @@ async fn policy_and_scope_repositories_persist_org_and_environment_tiers_and_blo
         .unwrap();
 
     let product_policy = sample_product_policy(&org_a, &product_a);
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_a, &product_a))
+        .await
+        .unwrap();
     repos
         .policy()
         .upsert_product_policy(&product_policy)
@@ -675,6 +695,11 @@ async fn linear_status_mappings_routines_decisions_questions_and_artifacts_round
             )
             .unwrap(),
         )
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_id, &product_id))
         .await
         .unwrap();
     repos
@@ -1414,6 +1439,11 @@ async fn execution_runs_enforce_partial_unique_active_locks_and_rehydrate_locks_
     }
 
     let policy = sample_product_policy(&org_id, &product_id);
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_id, &product_id))
+        .await
+        .unwrap();
     repos.policy().upsert_product_policy(&policy).await.unwrap();
 
     for gid in [&project_active, &project_stopped] {
@@ -2629,6 +2659,10 @@ async fn postgres_linear_sync_store_rehydrates_durable_state_and_enforces_subtre
         PolicyScope::new(vec![], vec![], vec![ActionType::ReadRepo]).unwrap(),
     );
     policy_repo
+        .upsert_product(&sample_product(&org, &product))
+        .await
+        .unwrap();
+    policy_repo
         .upsert_product_policy(&prod_policy)
         .await
         .unwrap();
@@ -3276,6 +3310,11 @@ async fn postgres_worker_api_endpoints_persist_and_isolate_across_orgs() {
     )
     .unwrap();
     let policy = ProductPolicy::new(org_a.clone(), prod_a.clone(), scope.clone());
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_a, &prod_a))
+        .await
+        .unwrap();
     repos.policy().upsert_product_policy(&policy).await.unwrap();
 
     let now = Utc::now();
@@ -4003,6 +4042,11 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
             )
             .unwrap(),
         )
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_id, &product_id))
         .await
         .unwrap();
     repos
@@ -5242,6 +5286,362 @@ async fn migration_0009_rewrites_existing_pre_rename_data() {
             "tickets_org_id_project_id_id_key",
         ]
     );
+
+    pool.close().await;
+    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+}
+
+#[tokio::test]
+async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity() {
+    let Some(url) = test_database_url() else {
+        return;
+    };
+
+    let schema = format!("dispatch_mig0010_{:016x}", rand::random::<u64>());
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&url)
+        .await
+        .expect("connect admin pool");
+
+    sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated schema for migration 0010 test");
+
+    let search_path_sql = format!(r#"SET search_path TO "{schema}""#);
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |conn, _meta| {
+            let stmt = search_path_sql.clone();
+            Box::pin(async move {
+                sqlx::query(&stmt).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect isolated schema pool");
+
+    // Apply pre-0010 migrations 0001..=0009 in exact order.
+    let pre_migrations = [
+        include_str!("../migrations/0001_initial_schema.sql"),
+        include_str!("../migrations/0002_review_record_dismissals.sql"),
+        include_str!("../migrations/0003_linear_sync_state.sql"),
+        include_str!("../migrations/0004_linear_agent_identities.sql"),
+        include_str!("../migrations/0005_runtime_sessions.sql"),
+        include_str!("../migrations/0006_drop_hermes_runtime.sql"),
+        include_str!("../migrations/0007_saved_views.sql"),
+        include_str!("../migrations/0008_workspace_extensions.sql"),
+        include_str!("../migrations/0009_rename_products_and_projects.sql"),
+    ];
+    for (idx, sql) in pre_migrations.iter().enumerate() {
+        let mut tx = pool.begin().await.expect("begin pre-0010 migration tx");
+        sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|err| panic!("pre-0010 migration {:04} failed: {err}", idx + 1));
+        tx.commit().await.expect("commit pre-0010 migration tx");
+    }
+
+    // Seed two organizations and tricky pre-0010 `product_policies` rows (including slug
+    // collisions, explicit `-2` natural slug collision, punctuation-only IDs, mixed case, and
+    // cross-org matching slugs).
+    sqlx::query(
+        r#"
+        INSERT INTO organizations (id, name, slug)
+        VALUES
+            ('org_mig10_a', 'Alpha Corp', 'alpha-mig10'),
+            ('org_mig10_b', 'Beta Corp', 'beta-mig10')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed orgs");
+
+    sqlx::query(
+        r#"
+        INSERT INTO teams (id, org_id, name, team_key)
+        VALUES ('team_mig10', 'org_mig10_a', 'Core', 'CORE')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed team");
+
+    sqlx::query(
+        r#"
+        INSERT INTO agents (id, org_id, team_id, name, role, runtime_kind, status)
+        VALUES ('agent_mig10', 'org_mig10_a', 'team_mig10', 'Worker', 'eng', 'codex', 'active')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed agent");
+
+    sqlx::query(
+        r#"
+        INSERT INTO product_policies (
+            product_id, org_id, allowed_repositories, allowed_actions,
+            stall_timeout_secs, soft_checkpoint_secs, hard_ceiling_secs,
+            max_active_secs, max_attempts, max_review_rounds
+        )
+        VALUES
+            ('prod_dispatch',   'org_mig10_a', ARRAY['acme/dispatch'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('prod-dispatch',   'org_mig10_a', ARRAY['acme/dispatch-alt'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('prod_dispatch-2', 'org_mig10_a', ARRAY['acme/dispatch-v2'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('___',             'org_mig10_a', ARRAY[]::TEXT[], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('---',             'org_mig10_a', ARRAY[]::TEXT[], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('FOO.Bar_Baz',     'org_mig10_a', ARRAY['acme/foo'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('prod_beta_dispatch', 'org_mig10_b', ARRAY['beta/dispatch'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4),
+            ('dispatch',        'org_mig10_b', ARRAY['beta/web'], ARRAY['read_repo'], 300, 1800, 3600, 7200, 10, 4)
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed tricky product_policies rows");
+
+    sqlx::query(
+        r#"
+        INSERT INTO projects (id, org_id, product_id, title, description, status)
+        VALUES ('proj_mig10', 'org_mig10_a', 'prod_dispatch', 'Active Initiative', 'Runs live work', 'active')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed project");
+
+    sqlx::query(
+        r#"
+        INSERT INTO tickets (id, org_id, product_id, project_id, title, description, kind, stage)
+        VALUES ('tkt_mig10', 'org_mig10_a', 'prod_dispatch', 'proj_mig10', 'Running task', 'desc', 'code', 'in_progress')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed ticket");
+
+    sqlx::query(
+        r#"
+        INSERT INTO execution_runs (id, org_id, project_id, ticket_id, agent_id, outcome)
+        VALUES ('exec_mig10', 'org_mig10_a', 'proj_mig10', 'tkt_mig10', 'agent_mig10', 'running')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed running execution");
+
+    // Apply migration 0010 transactionally against the populated pre-0010 schema.
+    let mut tx = pool.begin().await.expect("begin migration 0010 tx");
+    sqlx::raw_sql(include_str!("../migrations/0010_first_class_products.sql"))
+        .execute(&mut *tx)
+        .await
+        .expect("migration 0010 must succeed against populated tricky product_policies data");
+    tx.commit().await.expect("commit migration 0010 tx");
+
+    let repos = Repositories::new(pool.clone());
+    let org_a = OrgId::new("org_mig10_a").unwrap();
+    let org_b = OrgId::new("org_mig10_b").unwrap();
+
+    // 1. All 6 org_a and 2 org_b products were backfilled with valid non-empty names and unique slugs.
+    let products_a = repos
+        .policy()
+        .list_products_for_org(&org_a)
+        .await
+        .expect("list_products_for_org org_a");
+    assert_eq!(products_a.len(), 6);
+    let slugs_a: std::collections::HashSet<&str> =
+        products_a.iter().map(|p| p.product.slug()).collect();
+    assert_eq!(slugs_a.len(), 6, "all org_a slugs must be unique");
+
+    let prod_dispatch = products_a
+        .iter()
+        .find(|p| p.product.id().as_str() == "prod_dispatch")
+        .expect("prod_dispatch backfilled");
+    assert_eq!(prod_dispatch.product.name(), "Dispatch");
+    assert_eq!(prod_dispatch.product.status(), ProductStatus::Active);
+
+    let prod_foo = products_a
+        .iter()
+        .find(|p| p.product.id().as_str() == "FOO.Bar_Baz")
+        .expect("FOO.Bar_Baz backfilled");
+    assert_eq!(prod_foo.product.name(), "Foo Bar Baz");
+    assert_eq!(prod_foo.product.slug(), "foo-bar-baz");
+
+    let products_b = repos
+        .policy()
+        .list_products_for_org(&org_b)
+        .await
+        .expect("list_products_for_org org_b");
+    assert_eq!(products_b.len(), 2);
+    // Both org_a and org_b can independently hold the slug `dispatch`!
+    assert!(products_a.iter().any(|p| p.product.slug() == "dispatch"));
+    assert!(products_b.iter().any(|p| p.product.slug() == "dispatch"));
+
+    // 2. Composite FK prevents orphaned or cross-org `product_policies` rows (SQLSTATE 23503).
+    let fk_err = sqlx::query(
+        r#"
+        INSERT INTO product_policies (
+            product_id, org_id, allowed_repositories, allowed_actions,
+            stall_timeout_secs, soft_checkpoint_secs, hard_ceiling_secs,
+            max_active_secs, max_attempts, max_review_rounds
+        )
+        VALUES ('prod_missing', 'org_mig10_a', ARRAY[]::TEXT[], ARRAY[]::TEXT[], 300, 1800, 3600, 7200, 10, 4)
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect_err("composite FK must reject orphaned product_policies row");
+    assert_eq!(
+        fk_err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23503")
+    );
+
+    let cross_org_fk_err = sqlx::query(
+        r#"
+        INSERT INTO product_policies (
+            product_id, org_id, allowed_repositories, allowed_actions,
+            stall_timeout_secs, soft_checkpoint_secs, hard_ceiling_secs,
+            max_active_secs, max_attempts, max_review_rounds
+        )
+        VALUES ('prod_dispatch', 'org_mig10_b', ARRAY[]::TEXT[], ARRAY[]::TEXT[], 300, 1800, 3600, 7200, 10, 4)
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect_err("composite FK/PK must reject cross-org product_policies row");
+    assert!(matches!(
+        cross_org_fk_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23503" | "23505")
+    ));
+
+    // 3. Per-org unique slug index rejects duplicate slug in same org while allowing same slug in org_b.
+    let website_a_id = ProductId::new("prod_website_a").unwrap();
+    let website_b_id = ProductId::new("prod_website_b").unwrap();
+    let website_a = Product::new(
+        website_a_id.clone(),
+        org_a.clone(),
+        "Website",
+        "website",
+        "Primary marketing site",
+        ProductStatus::Active,
+    )
+    .unwrap();
+    let website_b = Product::new(
+        website_b_id.clone(),
+        org_b.clone(),
+        "Website",
+        "website",
+        "Beta marketing site",
+        ProductStatus::Active,
+    )
+    .unwrap();
+    repos
+        .policy()
+        .create_product_with_policy(
+            &website_a,
+            &ProductPolicy::new(org_a.clone(), website_a_id.clone(), PolicyScope::default()),
+            &[],
+        )
+        .await
+        .expect("create website in org_a");
+    repos
+        .policy()
+        .create_product_with_policy(
+            &website_b,
+            &ProductPolicy::new(org_b.clone(), website_b_id.clone(), PolicyScope::default()),
+            &[],
+        )
+        .await
+        .expect("create website with same slug in org_b");
+
+    let dup_slug = Product::new(
+        ProductId::new("prod_website_dup").unwrap(),
+        org_a.clone(),
+        "Website Duplicate",
+        "website",
+        "",
+        ProductStatus::Active,
+    )
+    .unwrap();
+    assert!(matches!(
+        repos
+            .policy()
+            .create_product_with_policy(
+                &dup_slug,
+                &ProductPolicy::new(org_a.clone(), dup_slug.id().clone(), PolicyScope::default()),
+                &[],
+            )
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+
+    // 4. PostgresOwnerBackend enforces archive guard against active executions and rejects
+    // new projects/tickets/routines/policy edits while archived.
+    let backend = dispatch_server::owner::PostgresOwnerBackend::new(repos.clone());
+    use dispatch_server::owner::backend::{OwnerBackend, ProductMutation, ProductPolicyMutation};
+
+    let prod_dispatch_id = ProductId::new("prod_dispatch").unwrap();
+    let archive_blocked = backend
+        .mutate_product(
+            &org_a,
+            &prod_dispatch_id,
+            &ProductMutation {
+                status: Some(ProductStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            archive_blocked,
+            Err(dispatch_server::owner::OwnerError::Conflict(_))
+        ),
+        "archiving product with running execution must fail with 409 Conflict"
+    );
+
+    // Archiving `website_a` (no active executions) succeeds, then blocks policy/project/routine creation.
+    let archived = backend
+        .mutate_product(
+            &org_a,
+            &website_a_id,
+            &ProductMutation {
+                name: Some("Website Legacy".to_string()),
+                description: Some("Archived legacy site".to_string()),
+                status: Some(ProductStatus::Archived),
+            },
+        )
+        .await
+        .expect("archive idle product")
+        .expect("product exists");
+    assert_eq!(archived.product.status(), ProductStatus::Archived);
+    assert_eq!(archived.product.name(), "Website Legacy");
+
+    assert!(matches!(
+        backend
+            .mutate_product_policy(
+                &org_a,
+                &website_a_id,
+                &ProductPolicyMutation {
+                    allowed_repositories: Some(
+                        [RepoIdentifier::parse("acme/web").unwrap()]
+                            .into_iter()
+                            .collect()
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
 
     pool.close().await;
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))

@@ -1,8 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatProductLabel, summarizeAgentScope } from "../lib/format";
+import {
+  formatProductStatusLabel,
+  productStatusPillClass,
+  resolveProductName,
+  slugifyProductName,
+  summarizeAgentScope,
+} from "../lib/format";
 import { formatGuardrailDuration } from "../lib/meta";
 import {
   ALL_ACTION_TYPES,
@@ -10,6 +17,7 @@ import {
   type EnvironmentTier,
   type OwnerProductDetail,
   type ProductListResponse,
+  type ProductStatus,
   type TargetEnvironment,
 } from "../types";
 
@@ -28,10 +36,12 @@ function envTierChipClass(tier: EnvironmentTier): string {
   }
 }
 
-function ProductPolicyEditorCard({
+function ProductPolicyDrawer({
   product,
+  onClose,
 }: {
   product: OwnerProductDetail;
+  onClose: () => void;
 }) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
@@ -54,6 +64,9 @@ function ProductPolicyEditorCard({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
 
+  const isArchived = product.status === "archived";
+  const displayName = resolveProductName(product.product_id, product.name);
+
   function markDirty() {
     isDirtyRef.current = true;
     setIsDirty(true);
@@ -69,6 +82,16 @@ function ProductPolicyEditorCard({
       setActions(product.allowed_actions);
     }
   }, [product]);
+
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
 
   const updatePolicyMutation = useMutation({
     mutationFn: (payload: {
@@ -122,6 +145,7 @@ function ProductPolicyEditorCard({
   });
 
   function handleAddRepo() {
+    if (isArchived) return;
     const cleaned = newRepoInput.trim().toLowerCase();
     if (!cleaned) return;
     if (!repos.includes(cleaned)) {
@@ -132,12 +156,14 @@ function ProductPolicyEditorCard({
   }
 
   function handleRemoveRepo(repo: string) {
+    if (isArchived) return;
     markDirty();
     setRepos((prev) => prev.filter((r) => r !== repo));
     setAutoMergeRepos((prev) => prev.filter((r) => r !== repo));
   }
 
   function toggleAutoMerge(repo: string, enabled: boolean) {
+    if (isArchived) return;
     markDirty();
     setAutoMergeRepos((prev) =>
       enabled
@@ -149,6 +175,7 @@ function ProductPolicyEditorCard({
   }
 
   function handleAddEnv() {
+    if (isArchived) return;
     const cleaned = newEnvName.trim().toLowerCase();
     if (!cleaned) return;
     markDirty();
@@ -160,6 +187,7 @@ function ProductPolicyEditorCard({
   }
 
   function toggleAction(action: ActionType, enabled: boolean) {
+    if (isArchived) return;
     markDirty();
     setActions((prev) =>
       enabled
@@ -171,9 +199,362 @@ function ProductPolicyEditorCard({
   }
 
   return (
+    <div
+      className="prod-drawer-backdrop"
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <aside
+        className="prod-policy-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="policy-drawer-title"
+      >
+        <header className="prod-drawer-head">
+          <div className="prod-drawer-title-group">
+            <span className="dash-eyebrow">Policy &amp; Safety</span>
+            <h2 id="policy-drawer-title" className="prod-drawer-title">
+              {displayName}
+            </h2>
+            <span className="prod-drawer-sub">
+              Attached repository boundaries, deployment tiers, allowed actions,
+              and guardrail ceilings.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={onClose}
+          >
+            Close
+          </button>
+        </header>
+
+        <div className="prod-drawer-body">
+          {isArchived ? (
+            <div className="offline-banner" role="status">
+              <span>
+                This product is archived. Unarchive it in Edit Product before
+                changing its safety policy.
+              </span>
+            </div>
+          ) : null}
+
+          <div className="prod-brief-bar">
+            <span className="proj-subcard-label">
+              Agent permissions summary
+            </span>
+            <p className="prod-brief-text">
+              {summarizeAgentScope({
+                repositories: repos,
+                environments: envs,
+                actions,
+                autoMergeRepositories: autoMergeRepos.filter((r) =>
+                  repos.includes(r),
+                ),
+              })}
+            </p>
+          </div>
+
+          <div className="prod-guardrails-strip">
+            <div className="prod-guardrail-cell">
+              <span className="proj-subcard-label">Execution guardrails</span>
+              <span className="prod-guardrail-summary">
+                {formatGuardrailDuration(
+                  product.execution_guardrails.stall_timeout_secs,
+                )}{" "}
+                stall ·{" "}
+                {formatGuardrailDuration(
+                  product.execution_guardrails.soft_checkpoint_secs,
+                )}{" "}
+                soft ·{" "}
+                {formatGuardrailDuration(
+                  product.execution_guardrails.hard_ceiling_secs,
+                )}{" "}
+                hard
+              </span>
+            </div>
+            <div className="prod-guardrail-cell">
+              <span className="proj-subcard-label">Project ceilings</span>
+              <span className="prod-guardrail-summary">
+                {formatGuardrailDuration(
+                  product.project_guardrails.max_active_secs,
+                )}{" "}
+                active · {product.project_guardrails.max_attempts} attempts ·{" "}
+                {product.project_guardrails.max_review_rounds} reviews
+              </span>
+            </div>
+          </div>
+
+          {saveSuccess ? (
+            <div className="success-banner" role="status">
+              <span>{saveSuccess}</span>
+              <button
+                type="button"
+                className="inbox-banner-dismiss"
+                aria-label="Dismiss notification"
+                onClick={() => setSaveSuccess(null)}
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+          {saveError ? (
+            <div className="form-error" role="alert">
+              {saveError}
+            </div>
+          ) : null}
+
+          {/* Allowed repositories + per-repo auto-merge opt-in */}
+          <section className="prod-subcard">
+            <div className="proj-subcard-head">
+              <span className="proj-subcard-label">
+                Allowed Repositories &amp; Auto-Merge
+              </span>
+              <span className="proj-subcard-meta">
+                {repos.length} {repos.length === 1 ? "repo" : "repos"}
+              </span>
+            </div>
+
+            <div className="prod-repo-list">
+              {repos.length === 0 ? (
+                <div className="prod-empty-inline">
+                  No repositories allowed yet.
+                </div>
+              ) : (
+                repos.map((repo) => {
+                  const autoMergeEnabled = autoMergeRepos.includes(repo);
+                  return (
+                    <div key={repo} className="prod-repo-row">
+                      <div className="prod-repo-name">
+                        <code className="mono-ref">{repo}</code>
+                      </div>
+
+                      <div className="prod-repo-controls">
+                        <label
+                          className={`prod-automerge-toggle${autoMergeEnabled ? " is-on" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={isArchived}
+                            aria-label={`Auto-merge opt-in for ${repo}`}
+                            checked={autoMergeEnabled}
+                            onChange={(e) =>
+                              toggleAutoMerge(repo, e.target.checked)
+                            }
+                          />
+                          <span>Auto-merge</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="prod-remove-btn"
+                          disabled={isArchived}
+                          onClick={() => handleRemoveRepo(repo)}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="prod-add-row">
+              <input
+                className="field-input inbox-field-control"
+                disabled={isArchived}
+                aria-label={`Add repository to ${product.product_id}`}
+                placeholder="owner/repository"
+                value={newRepoInput}
+                onChange={(e) => setNewRepoInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddRepo();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="inbox-btn roster-btn-sm"
+                disabled={isArchived}
+                onClick={handleAddRepo}
+              >
+                Add Repo
+              </button>
+            </div>
+          </section>
+
+          {/* Allowed environments */}
+          <section className="prod-subcard">
+            <div className="proj-subcard-head">
+              <span className="proj-subcard-label">Allowed Environments</span>
+              <span className="proj-subcard-meta">
+                {envs.length} {envs.length === 1 ? "env" : "envs"}
+              </span>
+            </div>
+
+            {envs.length === 0 ? (
+              <div className="prod-empty-inline">
+                No deployment environments configured.
+              </div>
+            ) : (
+              <div className="prod-env-list">
+                {envs.map((env) => (
+                  <span key={env.name} className={envTierChipClass(env.tier)}>
+                    <span>
+                      {env.name} ({env.tier})
+                    </span>
+                    <button
+                      type="button"
+                      className="pref-role-remove"
+                      disabled={isArchived}
+                      aria-label={`Remove environment ${env.name}`}
+                      onClick={() => {
+                        if (isArchived) return;
+                        markDirty();
+                        setEnvs((prev) =>
+                          prev.filter((item) => item.name !== env.name),
+                        );
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="prod-add-row">
+              <input
+                className="field-input inbox-field-control"
+                disabled={isArchived}
+                aria-label={`New environment name for ${product.product_id}`}
+                placeholder="environment name (e.g. staging)"
+                value={newEnvName}
+                onChange={(e) => setNewEnvName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddEnv();
+                  }
+                }}
+              />
+              <select
+                className="field-select inbox-field-control prod-tier-select"
+                disabled={isArchived}
+                aria-label={`New environment tier for ${product.product_id}`}
+                value={newEnvTier}
+                onChange={(e) =>
+                  setNewEnvTier(e.target.value as EnvironmentTier)
+                }
+              >
+                <option value="development">development</option>
+                <option value="staging">staging</option>
+                <option value="production">production</option>
+              </select>
+              <button
+                type="button"
+                className="inbox-btn roster-btn-sm"
+                disabled={isArchived}
+                onClick={handleAddEnv}
+              >
+                Add Env
+              </button>
+            </div>
+          </section>
+
+          {/* Allowed actions */}
+          <section className="prod-subcard">
+            <div className="proj-subcard-head">
+              <span className="proj-subcard-label">Allowed Actions</span>
+              <span className="proj-subcard-meta">
+                {actions.length} of {ALL_ACTION_TYPES.length} enabled
+              </span>
+            </div>
+            <div className="goal-chip-picker">
+              {ALL_ACTION_TYPES.map((action) => {
+                const checked = actions.includes(action);
+                return (
+                  <label
+                    key={action}
+                    className={`goal-pick-chip${checked ? " is-checked" : ""}`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={isArchived}
+                      checked={checked}
+                      onChange={(e) => toggleAction(action, e.target.checked)}
+                    />
+                    <span>{formatActionLabel(action)}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+
+        <footer className="prod-drawer-foot">
+          <div>
+            {isDirty ? (
+              <span className="prod-dirty-pill">Unsaved changes</span>
+            ) : (
+              <span className="prod-drawer-sub">
+                Narrowing policy validates all child project scopes.
+              </span>
+            )}
+          </div>
+          <div className="prod-head-actions">
+            <button type="button" className="btn btn-sm" onClick={onClose}>
+              Done
+            </button>
+            <button
+              type="button"
+              className={`inbox-btn roster-btn-sm${isDirty ? " inbox-btn-primary" : ""}`}
+              disabled={isArchived || updatePolicyMutation.isPending}
+              onClick={() => {
+                setSaveError(null);
+                setSaveSuccess(null);
+                updatePolicyMutation.mutate({
+                  submittedVersion: editVersionRef.current,
+                  allowed_repositories: repos,
+                  auto_merge_repositories: autoMergeRepos.filter((r) =>
+                    repos.includes(r),
+                  ),
+                  allowed_environments: envs,
+                  allowed_actions: actions,
+                });
+              }}
+            >
+              Save Policy
+            </button>
+          </div>
+        </footer>
+      </aside>
+    </div>
+  );
+}
+
+function ProductOverviewCard({
+  product,
+  onEditProduct,
+  onOpenPolicy,
+}: {
+  product: OwnerProductDetail;
+  onEditProduct: (product: OwnerProductDetail) => void;
+  onOpenPolicy: (product: OwnerProductDetail) => void;
+}) {
+  const navigate = useNavigate();
+  const displayName = resolveProductName(product.product_id, product.name);
+  const autoMergeSet = new Set(product.auto_merge_repositories);
+
+  return (
     <article
-      className="prod-card"
-      aria-label={`Product ${product.product_id}`}
+      className={`prod-card${product.status === "archived" ? " is-archived" : ""}`}
+      aria-label={`Product ${displayName}`}
     >
       <header className="prod-card-head">
         <div className="prod-identity">
@@ -194,331 +575,148 @@ function ProductPolicyEditorCard({
               />
             </svg>
           </span>
+
           <div className="prod-identity-copy">
-            <h2
-              className="prod-card-title"
-              title={`Product ID: ${product.product_id}`}
+            <div className="prod-title-line">
+              <h2
+                className="prod-card-title"
+                title={`Slug: ${product.slug} · ID: ${product.product_id}`}
+              >
+                {displayName}
+              </h2>
+              <span className={productStatusPillClass(product.status)}>
+                {formatProductStatusLabel(product.status)}
+              </span>
+              {product.slug ? (
+                <span className="prod-slug-tag">/{product.slug}</span>
+              ) : null}
+            </div>
+            <p
+              className={`prod-card-desc${product.description.trim() ? "" : " is-empty"}`}
             >
-              {formatProductLabel(product.product_id)}
-            </h2>
-            <span className="prod-card-counts">
-              {product.project_count}{" "}
-              {product.project_count === 1 ? "project" : "projects"} ·{" "}
-              {product.ticket_count}{" "}
-              {product.ticket_count === 1 ? "ticket" : "tickets"}
-            </span>
+              {product.description.trim() || "No product description yet."}
+            </p>
           </div>
         </div>
 
         <div className="prod-head-actions">
-          {isDirty ? (
-            <span className="prod-dirty-pill">Unsaved changes</span>
-          ) : null}
           <button
             type="button"
-            className={`inbox-btn roster-btn-sm${isDirty ? " inbox-btn-primary" : ""}`}
-            disabled={updatePolicyMutation.isPending}
-            onClick={() => {
-              setSaveError(null);
-              setSaveSuccess(null);
-              updatePolicyMutation.mutate({
-                submittedVersion: editVersionRef.current,
-                allowed_repositories: repos,
-                auto_merge_repositories: autoMergeRepos.filter((r) =>
-                  repos.includes(r),
-                ),
-                allowed_environments: envs,
-                allowed_actions: actions,
-              });
-            }}
+            className="inbox-btn roster-btn-sm"
+            onClick={() => onEditProduct(product)}
           >
-            Save Policy
+            Edit Product
+          </button>
+          <button
+            type="button"
+            className="inbox-btn roster-btn-sm"
+            onClick={() => onOpenPolicy(product)}
+          >
+            Policy &amp; Safety
           </button>
         </div>
       </header>
 
-      {/* Plain-English agent capabilities summary */}
-      <div className="prod-brief-bar">
-        <span className="proj-subcard-label">Agent permissions summary</span>
-        <p className="prod-brief-text">
+      {/* Linked repositories */}
+      <div className="prod-repo-strip" aria-label="Linked repositories">
+        {product.allowed_repositories.length === 0 ? (
+          <span className="prod-drawer-sub">No repositories linked yet</span>
+        ) : (
+          product.allowed_repositories.map((repo) => (
+            <span key={repo} className="prod-repo-chip">
+              <span>{repo}</span>
+              {autoMergeSet.has(repo) ? (
+                <span className="prod-repo-automerge-badge">auto-merge</span>
+              ) : null}
+            </span>
+          ))
+        )}
+      </div>
+
+      {/* Compact work rollups */}
+      <div className="prod-rollup-grid">
+        <div className="prod-rollup-cell">
+          <span className="prod-rollup-label">Active Projects</span>
+          <div className="prod-rollup-value-row">
+            <span className="prod-rollup-value">
+              {product.active_project_count}
+            </span>
+            <span className="prod-rollup-sub">
+              of {product.project_count}{" "}
+              {product.project_count === 1 ? "project" : "projects"}
+            </span>
+          </div>
+        </div>
+
+        <div className="prod-rollup-cell">
+          <span className="prod-rollup-label">Tickets</span>
+          <div className="prod-rollup-value-row">
+            <span className="prod-rollup-value">{product.ticket_count}</span>
+            {product.blocked_tickets > 0 ? (
+              <span className="prod-blocked-highlight">
+                {product.blocked_tickets} blocked
+              </span>
+            ) : null}
+            <span className="prod-rollup-sub">
+              {product.in_progress_tickets} in progress · {product.done_tickets}{" "}
+              done
+            </span>
+          </div>
+        </div>
+
+        <div className="prod-rollup-cell">
+          <span className="prod-rollup-label">Routines</span>
+          <div className="prod-rollup-value-row">
+            <span className="prod-rollup-value">{product.routine_count}</span>
+            <span className="prod-rollup-sub">scheduled</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Footer: secondary scope summary + direct navigation */}
+      <footer className="prod-card-foot">
+        <span className="prod-policy-hint">
           {summarizeAgentScope({
-            repositories: repos,
-            environments: envs,
-            actions,
-            autoMergeRepositories: autoMergeRepos.filter((r) =>
-              repos.includes(r),
-            ),
+            repositories: product.allowed_repositories,
+            environments: product.allowed_environments,
+            actions: product.allowed_actions,
+            autoMergeRepositories: product.auto_merge_repositories,
           })}
-        </p>
-      </div>
-
-      {/* Guardrail defaults summary strip */}
-      <div className="prod-guardrails-strip">
-        <div className="prod-guardrail-cell">
-          <span className="proj-subcard-label">Execution guardrails</span>
-          <span className="prod-guardrail-summary">
-            {formatGuardrailDuration(
-              product.execution_guardrails.stall_timeout_secs,
-            )}{" "}
-            stall ·{" "}
-            {formatGuardrailDuration(
-              product.execution_guardrails.soft_checkpoint_secs,
-            )}{" "}
-            soft ·{" "}
-            {formatGuardrailDuration(
-              product.execution_guardrails.hard_ceiling_secs,
-            )}{" "}
-            hard
-          </span>
-        </div>
-        <div className="prod-guardrail-cell">
-          <span className="proj-subcard-label">Project ceilings</span>
-          <span className="prod-guardrail-summary">
-            {formatGuardrailDuration(product.project_guardrails.max_active_secs)}{" "}
-            active · {product.project_guardrails.max_attempts} attempts ·{" "}
-            {product.project_guardrails.max_review_rounds} reviews
-          </span>
-        </div>
-      </div>
-
-      {saveSuccess ? (
-        <div className="success-banner" role="status">
-          <span>{saveSuccess}</span>
+        </span>
+        <div className="prod-nav-links">
           <button
             type="button"
-            className="inbox-banner-dismiss"
-            aria-label="Dismiss notification"
-            onClick={() => setSaveSuccess(null)}
+            className="dash-text-link"
+            onClick={() =>
+              void navigate({
+                to: "/projects",
+                search: { productId: product.product_id },
+              })
+            }
           >
-            ×
+            Projects →
+          </button>
+          <button
+            type="button"
+            className="dash-text-link"
+            onClick={() =>
+              void navigate({
+                to: "/board",
+                search: { productId: product.product_id },
+              })
+            }
+          >
+            Board →
           </button>
         </div>
-      ) : null}
-      {saveError ? (
-        <div className="form-error" role="alert">
-          {saveError}
-        </div>
-      ) : null}
-
-      <div className="prod-policy-grid">
-        {/* Allowed repositories + per-repo auto-merge opt-in */}
-        <section className="prod-subcard">
-          <div className="proj-subcard-head">
-            <span className="proj-subcard-label">
-              Allowed Repositories &amp; Auto-Merge
-            </span>
-            <span className="proj-subcard-meta">
-              {repos.length} {repos.length === 1 ? "repo" : "repos"}
-            </span>
-          </div>
-
-          <div className="prod-repo-list">
-            {repos.length === 0 ? (
-              <div className="prod-empty-inline">
-                No repositories allowed yet.
-              </div>
-            ) : (
-              repos.map((repo) => {
-                const autoMergeEnabled = autoMergeRepos.includes(repo);
-                return (
-                  <div key={repo} className="prod-repo-row">
-                    <div className="prod-repo-name">
-                      <svg
-                        width="12"
-                        height="12"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <circle
-                          cx="5"
-                          cy="3.5"
-                          r="1.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                        <circle
-                          cx="11"
-                          cy="5.5"
-                          r="1.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                        <circle
-                          cx="5"
-                          cy="12.5"
-                          r="1.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                        <path
-                          d="M5 5v6M11 7v1.5a2 2 0 0 1-2 2H5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                          strokeLinecap="round"
-                        />
-                      </svg>
-                      <code className="mono-ref">{repo}</code>
-                    </div>
-
-                    <div className="prod-repo-controls">
-                      <label
-                        className={`prod-automerge-toggle${autoMergeEnabled ? " is-on" : ""}`}
-                      >
-                        <input
-                          type="checkbox"
-                          aria-label={`Auto-merge opt-in for ${repo}`}
-                          checked={autoMergeEnabled}
-                          onChange={(e) =>
-                            toggleAutoMerge(repo, e.target.checked)
-                          }
-                        />
-                        <span>Auto-merge</span>
-                      </label>
-                      <button
-                        type="button"
-                        className="prod-remove-btn"
-                        onClick={() => handleRemoveRepo(repo)}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          <div className="prod-add-row">
-            <input
-              className="field-input inbox-field-control"
-              aria-label={`Add repository to ${product.product_id}`}
-              placeholder="owner/repository"
-              value={newRepoInput}
-              onChange={(e) => setNewRepoInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleAddRepo();
-                }
-              }}
-            />
-            <button
-              type="button"
-              className="inbox-btn roster-btn-sm"
-              onClick={handleAddRepo}
-            >
-              Add Repo
-            </button>
-          </div>
-        </section>
-
-        {/* Allowed environments */}
-        <section className="prod-subcard">
-          <div className="proj-subcard-head">
-            <span className="proj-subcard-label">Allowed Environments</span>
-            <span className="proj-subcard-meta">
-              {envs.length} {envs.length === 1 ? "env" : "envs"}
-            </span>
-          </div>
-
-          {envs.length === 0 ? (
-            <div className="prod-empty-inline">
-              No deployment environments configured.
-            </div>
-          ) : (
-            <div className="prod-env-list">
-              {envs.map((env) => (
-                <span key={env.name} className={envTierChipClass(env.tier)}>
-                  <span>
-                    {env.name} ({env.tier})
-                  </span>
-                  <button
-                    type="button"
-                    className="pref-role-remove"
-                    aria-label={`Remove environment ${env.name}`}
-                    onClick={() => {
-                      markDirty();
-                      setEnvs((prev) =>
-                        prev.filter((item) => item.name !== env.name),
-                      );
-                    }}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-
-          <div className="prod-add-row">
-            <input
-              className="field-input inbox-field-control"
-              aria-label={`New environment name for ${product.product_id}`}
-              placeholder="environment name (e.g. staging)"
-              value={newEnvName}
-              onChange={(e) => setNewEnvName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleAddEnv();
-                }
-              }}
-            />
-            <select
-              className="field-select inbox-field-control prod-tier-select"
-              aria-label={`New environment tier for ${product.product_id}`}
-              value={newEnvTier}
-              onChange={(e) => setNewEnvTier(e.target.value as EnvironmentTier)}
-            >
-              <option value="development">development</option>
-              <option value="staging">staging</option>
-              <option value="production">production</option>
-            </select>
-            <button
-              type="button"
-              className="inbox-btn roster-btn-sm"
-              onClick={handleAddEnv}
-            >
-              Add Env
-            </button>
-          </div>
-        </section>
-
-        {/* Allowed actions */}
-        <section className="prod-subcard prod-subcard-wide">
-          <div className="proj-subcard-head">
-            <span className="proj-subcard-label">Allowed Actions</span>
-            <span className="proj-subcard-meta">
-              {actions.length} of {ALL_ACTION_TYPES.length} enabled
-            </span>
-          </div>
-          <div className="goal-chip-picker">
-            {ALL_ACTION_TYPES.map((action) => {
-              const checked = actions.includes(action);
-              return (
-                <label
-                  key={action}
-                  className={`goal-pick-chip${checked ? " is-checked" : ""}`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) => toggleAction(action, e.target.checked)}
-                  />
-                  <span>{formatActionLabel(action)}</span>
-                </label>
-              );
-            })}
-          </div>
-        </section>
-      </div>
+      </footer>
     </article>
   );
 }
 
 export function ProductsView() {
   const api = useWorkspaceApi();
+  const queryClient = useQueryClient();
 
   const productsQuery = useQuery({
     queryKey: ["products"],
@@ -527,9 +725,181 @@ export function ProductsView() {
     retry: false,
   });
 
+  // + New Product modal state
+  const [newProductOpen, setNewProductOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newSlug, setNewSlug] = useState("");
+  const [slugTouched, setSlugTouched] = useState(false);
+  const [newDescription, setNewDescription] = useState("");
+  const [initialRepos, setInitialRepos] = useState<string[]>([]);
+  const [initialRepoDraft, setInitialRepoDraft] = useState("");
+  const [initialEnvs, setInitialEnvs] = useState<TargetEnvironment[]>([]);
+  const [initialEnvName, setInitialEnvName] = useState("");
+  const [initialEnvTier, setInitialEnvTier] =
+    useState<EnvironmentTier>("staging");
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  // Edit Product identity modal state
+  const [editTarget, setEditTarget] = useState<OwnerProductDetail | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editDescription, setEditDescription] = useState("");
+  const [editStatus, setEditStatus] = useState<ProductStatus>("active");
+  const [editError, setEditError] = useState<string | null>(null);
+
+  // Secondary Policy & Safety drawer state (track by product_id so cache refreshes stay live)
+  const [policyProductId, setPolicyProductId] = useState<string | null>(null);
+
+  // Page-level status banner
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
   const products = productsQuery.data?.products ?? [];
-  const totalProjects = products.reduce((sum, p) => sum + p.project_count, 0);
+  const totalActiveProjects = products.reduce(
+    (sum, p) => sum + p.active_project_count,
+    0,
+  );
   const totalTickets = products.reduce((sum, p) => sum + p.ticket_count, 0);
+  const policyProduct =
+    policyProductId !== null
+      ? (products.find((p) => p.product_id === policyProductId) ?? null)
+      : null;
+
+  function openNewProductModal() {
+    setNewName("");
+    setNewSlug("");
+    setSlugTouched(false);
+    setNewDescription("");
+    setInitialRepos([]);
+    setInitialRepoDraft("");
+    setInitialEnvs([]);
+    setInitialEnvName("");
+    setInitialEnvTier("staging");
+    setCreateError(null);
+    setNewProductOpen(true);
+  }
+
+  function openEditModal(product: OwnerProductDetail) {
+    setEditTarget(product);
+    setEditName(product.name);
+    setEditDescription(product.description);
+    setEditStatus(product.status);
+    setEditError(null);
+  }
+
+  const createProductMutation = useMutation({
+    mutationFn: () => {
+      const trimmedSlug = newSlug.trim();
+      return api.createProduct({
+        name: newName.trim(),
+        slug: trimmedSlug || undefined,
+        description: newDescription,
+        allowed_repositories:
+          initialRepos.length > 0 ? initialRepos : undefined,
+        allowed_environments: initialEnvs.length > 0 ? initialEnvs : undefined,
+      });
+    },
+    onSuccess: (created) => {
+      queryClient.setQueryData<ProductListResponse>(["products"], (prev) =>
+        prev
+          ? { ...prev, products: [...prev.products, created] }
+          : { org_id: created.org_id, products: [created] },
+      );
+      setNewProductOpen(false);
+      setStatusBanner(`Created product "${created.name}".`);
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+    },
+    onError: (err) => {
+      setCreateError(
+        err instanceof ApiError ? err.message : "Failed to create product.",
+      );
+    },
+  });
+
+  const updateProductMutation = useMutation({
+    mutationFn: (payload: {
+      productId: string;
+      name: string;
+      description: string;
+      status: ProductStatus;
+    }) =>
+      api.updateProduct(payload.productId, {
+        name: payload.name,
+        description: payload.description,
+        status: payload.status,
+      }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<ProductListResponse>(["products"], (prev) =>
+        prev
+          ? {
+              ...prev,
+              products: prev.products.map((p) =>
+                p.product_id === updated.product_id ? updated : p,
+              ),
+            }
+          : prev,
+      );
+      setEditTarget(null);
+      setEditError(null);
+      setStatusBanner(`Updated product "${updated.name}".`);
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      void queryClient.invalidateQueries({ queryKey: ["routines"] });
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    },
+    onError: (err) => {
+      setEditError(
+        err instanceof ApiError ? err.message : "Failed to update product.",
+      );
+    },
+  });
+
+  function handleCreateSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!newName.trim()) {
+      setCreateError("Product name is required.");
+      return;
+    }
+    setCreateError(null);
+    createProductMutation.mutate();
+  }
+
+  function handleEditSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!editTarget) return;
+    if (!editName.trim()) {
+      setEditError("Product name is required.");
+      return;
+    }
+    setEditError(null);
+    updateProductMutation.mutate({
+      productId: editTarget.product_id,
+      name: editName.trim(),
+      description: editDescription,
+      status: editStatus,
+    });
+  }
+
+  function handleAddInitialRepo() {
+    const cleaned = initialRepoDraft.trim().toLowerCase();
+    if (!cleaned) return;
+    if (!initialRepos.includes(cleaned)) {
+      setInitialRepos((prev) => [...prev, cleaned]);
+    }
+    setInitialRepoDraft("");
+  }
+
+  function handleAddInitialEnv() {
+    const cleaned = initialEnvName.trim().toLowerCase();
+    if (!cleaned) return;
+    setInitialEnvs((prev) => [
+      ...prev.filter((item) => item.name !== cleaned),
+      { name: cleaned, tier: initialEnvTier },
+    ]);
+    setInitialEnvName("");
+  }
 
   return (
     <div className="prod-page">
@@ -542,9 +912,9 @@ export function ProductsView() {
               <span className="agents-count-meta">
                 {products.length}{" "}
                 {products.length === 1 ? "product" : "products"} ·{" "}
-                {totalProjects}{" "}
-                {totalProjects === 1 ? "project" : "projects"} · {totalTickets}{" "}
-                {totalTickets === 1 ? "ticket" : "tickets"}
+                {totalActiveProjects} active{" "}
+                {totalActiveProjects === 1 ? "project" : "projects"} ·{" "}
+                {totalTickets} {totalTickets === 1 ? "ticket" : "tickets"}
               </span>
             ) : null}
           </div>
@@ -555,7 +925,7 @@ export function ProductsView() {
             type="button"
             className={`dash-action-icon${productsQuery.isFetching ? " is-spinning" : ""}`}
             aria-label="Refresh"
-            title="Refresh product policies"
+            title="Refresh products"
             onClick={() => void productsQuery.refetch()}
           >
             <svg
@@ -574,14 +944,35 @@ export function ProductsView() {
               />
             </svg>
           </button>
+          <button
+            type="button"
+            className="dash-action-btn dash-action-primary"
+            onClick={openNewProductModal}
+          >
+            + New Product
+          </button>
         </div>
       </header>
+
+      {statusBanner ? (
+        <div className="success-banner" role="status">
+          <span>{statusBanner}</span>
+          <button
+            type="button"
+            className="inbox-banner-dismiss"
+            aria-label="Dismiss notification"
+            onClick={() => setStatusBanner(null)}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
 
       {productsQuery.isError && productsQuery.data ? (
         <div className="offline-banner" role="status">
           <span>
-            Unable to refresh product policies from dispatch-server. Showing
-            last loaded data.
+            Unable to refresh products from dispatch-server. Showing last loaded
+            data.
           </span>
           <button
             type="button"
@@ -595,15 +986,15 @@ export function ProductsView() {
 
       {productsQuery.isLoading && !productsQuery.data ? (
         <section className="inbox-empty-card">
-          <p className="inbox-empty-sub">Loading product policies...</p>
+          <p className="inbox-empty-sub">Loading products...</p>
         </section>
       ) : productsQuery.isError && !productsQuery.data ? (
         <div className="offline-banner" role="status">
           <span>
             {productsQuery.error instanceof ApiError &&
             productsQuery.error.status === 401
-              ? "Owner sign-in is required to view and edit product policies."
-              : "Unable to load product policies from dispatch-server."}
+              ? "Owner sign-in is required to view and manage products."
+              : "Unable to load products from dispatch-server."}
           </span>
           <button
             type="button"
@@ -615,21 +1006,361 @@ export function ProductsView() {
         </div>
       ) : products.length === 0 ? (
         <section className="inbox-empty-card">
-          <h2 className="inbox-empty-title">No Products Configured</h2>
+          <h2 className="inbox-empty-title">No Products Yet</h2>
           <p className="inbox-empty-sub">
-            No product policies exist in the active organization yet.
+            Create your first product to organize projects, tickets, routines,
+            and attached repository safety policies.
           </p>
+          <button
+            type="button"
+            className="dash-action-btn dash-action-primary"
+            onClick={openNewProductModal}
+          >
+            + New Product
+          </button>
         </section>
       ) : (
         <div className="prod-stack">
           {products.map((product) => (
-            <ProductPolicyEditorCard
+            <ProductOverviewCard
               key={product.product_id}
               product={product}
+              onEditProduct={openEditModal}
+              onOpenPolicy={(target) => setPolicyProductId(target.product_id)}
             />
           ))}
         </div>
       )}
+
+      {/* + New Product Modal */}
+      {newProductOpen ? (
+        <div className="modal-backdrop" role="presentation">
+          <form
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="new-product-title"
+            onSubmit={handleCreateSubmit}
+          >
+            <div className="modal-head">
+              <h2 id="new-product-title" className="modal-title">
+                New Product
+              </h2>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setNewProductOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="form-field">
+                <label htmlFor="new-product-name">Name</label>
+                <input
+                  id="new-product-name"
+                  className="field-input inbox-field-control"
+                  value={newName}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setNewName(next);
+                    if (!slugTouched) {
+                      setNewSlug(next.trim() ? slugifyProductName(next) : "");
+                    }
+                  }}
+                  placeholder="e.g. Dispatch"
+                  autoFocus
+                  required
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="new-product-slug">Slug</label>
+                <input
+                  id="new-product-slug"
+                  className="field-input inbox-field-control mono-ref"
+                  value={newSlug}
+                  onChange={(e) => {
+                    setSlugTouched(true);
+                    setNewSlug(e.target.value);
+                  }}
+                  placeholder="dispatch"
+                />
+                <span className="field-hint">
+                  Lowercase letters, numbers, and hyphens. Unique within the
+                  organization.
+                </span>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="new-product-description">Description</label>
+                <textarea
+                  id="new-product-description"
+                  className="field-textarea inbox-note-input"
+                  rows={3}
+                  value={newDescription}
+                  onChange={(e) => setNewDescription(e.target.value)}
+                  placeholder="What is this product or system?"
+                />
+              </div>
+
+              <details className="prod-collapsible-box">
+                <summary className="prod-collapsible-summary">
+                  <span>Initial Repositories &amp; Environments (optional)</span>
+                  <span className="prod-drawer-sub">
+                    {initialRepos.length} repos · {initialEnvs.length} envs
+                  </span>
+                </summary>
+                <div className="prod-collapsible-body">
+                  <div className="form-field">
+                    <label htmlFor="new-product-repo-input">
+                      Allowed Repositories
+                    </label>
+                    {initialRepos.length > 0 ? (
+                      <div className="prod-env-list">
+                        {initialRepos.map((repo) => (
+                          <span key={repo} className="prod-env-chip">
+                            <code className="mono-ref">{repo}</code>
+                            <button
+                              type="button"
+                              className="pref-role-remove"
+                              aria-label={`Remove initial repo ${repo}`}
+                              onClick={() =>
+                                setInitialRepos((prev) =>
+                                  prev.filter((r) => r !== repo),
+                                )
+                              }
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="prod-add-row">
+                      <input
+                        id="new-product-repo-input"
+                        className="field-input inbox-field-control"
+                        placeholder="owner/repository"
+                        value={initialRepoDraft}
+                        onChange={(e) => setInitialRepoDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddInitialRepo();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="inbox-btn roster-btn-sm"
+                        onClick={handleAddInitialRepo}
+                      >
+                        Add Repo
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="form-field">
+                    <label htmlFor="new-product-env-input">
+                      Allowed Environments
+                    </label>
+                    {initialEnvs.length > 0 ? (
+                      <div className="prod-env-list">
+                        {initialEnvs.map((env) => (
+                          <span
+                            key={env.name}
+                            className={envTierChipClass(env.tier)}
+                          >
+                            <span>
+                              {env.name} ({env.tier})
+                            </span>
+                            <button
+                              type="button"
+                              className="pref-role-remove"
+                              aria-label={`Remove initial environment ${env.name}`}
+                              onClick={() =>
+                                setInitialEnvs((prev) =>
+                                  prev.filter((item) => item.name !== env.name),
+                                )
+                              }
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="prod-add-row">
+                      <input
+                        id="new-product-env-input"
+                        className="field-input inbox-field-control"
+                        placeholder="staging"
+                        value={initialEnvName}
+                        onChange={(e) => setInitialEnvName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleAddInitialEnv();
+                          }
+                        }}
+                      />
+                      <select
+                        className="field-select inbox-field-control prod-tier-select"
+                        aria-label="Initial environment tier"
+                        value={initialEnvTier}
+                        onChange={(e) =>
+                          setInitialEnvTier(e.target.value as EnvironmentTier)
+                        }
+                      >
+                        <option value="development">development</option>
+                        <option value="staging">staging</option>
+                        <option value="production">production</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="inbox-btn roster-btn-sm"
+                        onClick={handleAddInitialEnv}
+                      >
+                        Add Env
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
+              {createError ? (
+                <div className="form-error" role="alert">
+                  {createError}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setNewProductOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-sm btn-primary"
+                disabled={createProductMutation.isPending}
+              >
+                Create Product
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {/* Edit Product Identity Modal */}
+      {editTarget ? (
+        <div className="modal-backdrop" role="presentation">
+          <form
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-product-title"
+            onSubmit={handleEditSubmit}
+          >
+            <div className="modal-head">
+              <h2 id="edit-product-title" className="modal-title">
+                Edit Product
+              </h2>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setEditTarget(null)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="form-field">
+                <label htmlFor="edit-product-name">Name</label>
+                <input
+                  id="edit-product-name"
+                  className="field-input inbox-field-control"
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="edit-product-description">Description</label>
+                <textarea
+                  id="edit-product-description"
+                  className="field-textarea inbox-note-input"
+                  rows={3}
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                />
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="edit-product-status">Status</label>
+                <select
+                  id="edit-product-status"
+                  className="field-select inbox-field-control"
+                  value={editStatus}
+                  onChange={(e) =>
+                    setEditStatus(e.target.value as ProductStatus)
+                  }
+                >
+                  <option value="active">Active</option>
+                  <option value="paused">Paused</option>
+                  <option value="archived">Archived</option>
+                </select>
+                {editStatus === "archived" ? (
+                  <span className="field-hint">
+                    Archiving is blocked while any project or ticket has an
+                    active or held execution, and prevents new projects,
+                    tickets, routines, or policy changes.
+                  </span>
+                ) : null}
+              </div>
+
+              {editError ? (
+                <div className="form-error" role="alert">
+                  {editError}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setEditTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-sm btn-primary"
+                disabled={updateProductMutation.isPending}
+              >
+                Save Product
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {/* Secondary Policy & Safety Drawer */}
+      {policyProduct ? (
+        <ProductPolicyDrawer
+          key={policyProduct.product_id}
+          product={policyProduct}
+          onClose={() => setPolicyProductId(null)}
+        />
+      ) : null}
     </div>
   );
 }

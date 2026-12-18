@@ -96,8 +96,11 @@ export type CreateRoutineRequest =
 export type UpdateRoutineRequest =
   components["schemas"]["UpdateRoutineRequest"];
 
+export type ProductStatus = components["schemas"]["ProductStatus"];
 export type OwnerProductDetail = components["schemas"]["OwnerProductDetail"];
 export type ProductListResponse = components["schemas"]["ProductListResponse"];
+export type CreateProductRequest = components["schemas"]["CreateProductRequest"];
+export type UpdateProductRequest = components["schemas"]["UpdateProductRequest"];
 export type UpdateProductPolicyRequest =
   components["schemas"]["UpdateProductPolicyRequest"];
 export type LinearStageMappingEntry =

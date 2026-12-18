@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, DecisionCardKind, HostId, OrgId, Organization,
-    ProductId, ProductPolicy, ProjectGuardrails, ProjectId, ProjectScope, ReviewGate, StopControl,
-    Team, TeamId, TicketId, TicketStage, WorkflowError,
+    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
+    ReviewGate, StopControl, Team, TeamId, TicketId, TicketStage, WorkflowError,
 };
 use serde_json::{Value, json};
 
@@ -15,17 +15,17 @@ use crate::db::review::load_gates_for_ticket_in_tx;
 use crate::db::work::{insert_ticket_in_tx, map_ticket_row, split_blocker};
 use crate::db::{
     ArtifactReference, DbError, ExecutionRunRecord, LinearTeamStatusMapping, PendingQuestionRecord,
-    PersistedStopControls, ProjectRecord, Repositories, RoutineRecord, SavedViewRecord,
-    TicketRecord, agent_status_to_str, map_write_error, runtime_kind_to_str,
+    PersistedStopControls, ProductRecord, ProjectRecord, Repositories, RoutineRecord,
+    SavedViewRecord, TicketRecord, agent_status_to_str, map_write_error, runtime_kind_to_str,
 };
 use sqlx::Row;
 
 use super::OwnerError;
 use super::backend::{
     AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
-    OwnerBackend, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, TicketMutation, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
+    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -45,13 +45,20 @@ fn map_db_err(err: DbError) -> OwnerError {
         DbError::NotFound { entity, .. } => match entity {
             "organization" => OwnerError::NotFound("organization not found"),
             "team" => OwnerError::NotFound("team not found"),
-            "product_policy" => OwnerError::NotFound("product not found"),
+            "product" | "product_policy" => OwnerError::NotFound("product not found"),
             "project" => OwnerError::NotFound("project not found"),
             "ticket" => OwnerError::NotFound("ticket not found"),
             _ => OwnerError::NotFound("resource not found"),
         },
         DbError::Policy(_) => OwnerError::Conflict("policy scope constraint rejected"),
-        DbError::Conflict(_) => OwnerError::Conflict("database constraint conflict"),
+        DbError::Product(_) => OwnerError::BadRequest("invalid product attributes"),
+        DbError::Conflict(msg) => {
+            if msg.contains("idx_products_org_lower_slug") {
+                OwnerError::Conflict("a product with this slug already exists in the organization")
+            } else {
+                OwnerError::Conflict("database constraint conflict")
+            }
+        }
         DbError::Retryable(_) => OwnerError::Conflict("transient database conflict, please retry"),
         DbError::Workflow(wf_err) => match wf_err {
             WorkflowError::IncompleteBlockerMetadata
@@ -119,6 +126,112 @@ impl OwnerBackend for PostgresOwnerBackend {
             .get_agent(org_id, agent_id)
             .await
             .map_err(map_db_err)
+    }
+
+    async fn list_products_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ProductRecord>, OwnerError> {
+        self.repos
+            .policy()
+            .list_products_for_org(org_id)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn get_product(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+    ) -> Result<Option<ProductRecord>, OwnerError> {
+        self.repos
+            .policy()
+            .get_product(org_id, product_id)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn create_product_with_policy(
+        &self,
+        product: &Product,
+        policy: &ProductPolicy,
+        auto_merge_repos: &[String],
+    ) -> Result<ProductRecord, OwnerError> {
+        self.repos
+            .policy()
+            .create_product_with_policy(product, policy, auto_merge_repos)
+            .await
+            .map_err(map_db_err)
+    }
+
+    async fn mutate_product(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+        mutation: &ProductMutation,
+    ) -> Result<Option<ProductRecord>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock product row exclusively first (top-down order: products -> projects -> execution_runs).
+        let Some(existing) =
+            crate::db::policy::lock_product_for_update_in_tx(&mut tx, org_id, product_id)
+                .await
+                .map_err(map_db_err)?
+        else {
+            return Ok(None);
+        };
+
+        if mutation.status == Some(ProductStatus::Archived) {
+            let active_exec = sqlx::query(
+                r#"
+                SELECT er.id
+                FROM execution_runs er
+                INNER JOIN projects p
+                    ON p.org_id = er.org_id AND p.id = er.project_id
+                WHERE p.org_id = $1
+                  AND p.product_id = $2
+                  AND er.outcome IN ('running', 'cancelling', 'unknown_hold')
+                LIMIT 1
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(product_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if active_exec.is_some() {
+                return Err(OwnerError::Conflict(
+                    "cannot archive product while projects or tickets have active or held executions",
+                ));
+            }
+        }
+
+        let mut next_product = existing.product;
+        if let Some(ref name) = mutation.name {
+            next_product
+                .set_name(name.clone())
+                .map_err(|_| OwnerError::BadRequest("invalid product name"))?;
+        }
+        if let Some(ref description) = mutation.description {
+            next_product
+                .set_description(description.clone())
+                .map_err(|_| OwnerError::BadRequest("invalid product description"))?;
+        }
+        if let Some(status) = mutation.status {
+            next_product.set_status(status);
+        }
+
+        let updated = crate::db::policy::update_product_in_tx(&mut tx, &next_product)
+            .await
+            .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(Some(updated))
     }
 
     async fn list_product_policies_for_org(
@@ -194,6 +307,24 @@ impl OwnerBackend for PostgresOwnerBackend {
             .begin()
             .await
             .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock parent product FOR SHARE first (top-down: products -> projects -> tickets) so
+        // concurrent archiving cannot race with ticket creation.
+        let Some(product_record) = crate::db::policy::lock_product_for_share_in_tx(
+            &mut tx,
+            &ticket.org_id,
+            &ticket.product_id,
+        )
+        .await
+        .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create tickets under an archived product",
+            ));
+        }
 
         // Lock the target project row `FOR SHARE` inside the same transaction as the ticket
         // insert so concurrent project completion/cancellation cannot race with ticket creation.
@@ -1326,8 +1457,24 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Lock the parent product policy FOR SHARE inside the same transaction so concurrent
-        // product policy narrowing cannot race with project + scope + guardrail insertion.
+        // Lock top-down (`products` -> `product_policies` -> `projects` -> `project_scopes`) so
+        // concurrent product archiving or policy narrowing cannot race with project creation.
+        let Some(product_record) = crate::db::policy::lock_product_for_share_in_tx(
+            &mut tx,
+            &project.org_id,
+            &project.product_id,
+        )
+        .await
+        .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create projects under an archived product",
+            ));
+        }
+
         let Some(policy) = crate::db::policy::get_product_policy_in_tx(
             &mut tx,
             Some(&project.org_id),
@@ -1467,6 +1614,23 @@ impl OwnerBackend for PostgresOwnerBackend {
             .begin()
             .await
             .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock top-down (`products` -> `product_policies` -> `projects` -> `routines`).
+        let Some(product_record) = crate::db::policy::lock_product_for_share_in_tx(
+            &mut tx,
+            &routine.org_id,
+            &routine.product_id,
+        )
+        .await
+        .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create routines under an archived product",
+            ));
+        }
 
         let product_exists = sqlx::query(
             "SELECT 1 FROM product_policies WHERE org_id = $1 AND product_id = $2 FOR SHARE",
@@ -1754,6 +1918,21 @@ impl OwnerBackend for PostgresOwnerBackend {
             .begin()
             .await
             .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock top-down (`products` -> `product_policies` -> `project_scopes`) and reject policy
+        // mutations while the product is archived.
+        let Some(product_record) =
+            crate::db::policy::lock_product_for_share_in_tx(&mut tx, org_id, product_id)
+                .await
+                .map_err(map_db_err)?
+        else {
+            return Ok(None);
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot update policy of an archived product",
+            ));
+        }
 
         let Some((existing, existing_auto_merge)) =
             crate::db::policy::get_product_policy_with_auto_merge_for_update_in_tx(

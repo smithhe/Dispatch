@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatProductLabel, formatRuntimeLabel } from "../lib/format";
+import { formatRuntimeLabel, resolveProductName } from "../lib/format";
 import type {
   DashboardProjectSummary,
   OwnerAgentSummary,
@@ -208,8 +208,13 @@ export function QuickAddModal({
                     }}
                   >
                     {products.map((p) => (
-                      <option key={p.product_id} value={p.product_id}>
-                        {formatProductLabel(p.product_id)}
+                      <option
+                        key={p.product_id}
+                        value={p.product_id}
+                        disabled={p.status === "archived"}
+                      >
+                        {resolveProductName(p.product_id, p.name)}
+                        {p.status === "archived" ? " (Archived)" : ""}
                       </option>
                     ))}
                   </select>

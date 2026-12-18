@@ -25,10 +25,10 @@ import { TicketDetailPane } from "../components/TicketDetailPane";
 import {
   formatAgentInitials,
   formatOutcomeLabel,
-  formatProductLabel,
   formatRuntimeLabel,
   formatStageLabel,
   outcomePillClass,
+  resolveProductName,
   stagePillClass,
 } from "../lib/format";
 import { useWorkspacePreferences } from "../lib/preferences";
@@ -802,7 +802,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
               <option value="">All Products</option>
               {products.map((p) => (
                 <option key={p.product_id} value={p.product_id}>
-                  {formatProductLabel(p.product_id)}
+                  {resolveProductName(p.product_id, p.name)}
                 </option>
               ))}
             </select>
@@ -1107,18 +1107,29 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                             {ticket.title}
                           </button>
 
-                          {ticket.project_title ||
+                          {ticket.product_id ||
+                          ticket.project_title ||
                           ticket.pending_question_count > 0 ||
                           ticket.child_ticket_count > 0 ? (
                             <div className="ticket-meta-line">
-                              {ticket.project_title ? (
-                                <span
-                                  className="ticket-goal-label"
-                                  title={ticket.project_title}
-                                >
-                                  {ticket.project_title}
-                                </span>
-                              ) : null}
+                              <span
+                                className="ticket-goal-label"
+                                title={
+                                  ticket.project_title
+                                    ? `${resolveProductName(ticket.product_id, ticket.product_name)} · ${ticket.project_title}`
+                                    : resolveProductName(
+                                        ticket.product_id,
+                                        ticket.product_name,
+                                      )
+                                }
+                              >
+                                {ticket.project_title
+                                  ? `${resolveProductName(ticket.product_id, ticket.product_name)} · ${ticket.project_title}`
+                                  : resolveProductName(
+                                      ticket.product_id,
+                                      ticket.product_name,
+                                    )}
+                              </span>
                               {ticket.pending_question_count > 0 ? (
                                 <span className="ticket-signal-chip tone-info">
                                   {ticket.pending_question_count}Q
@@ -1297,7 +1308,10 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                     </td>
                     <td>
                       <div className="list-project-name">
-                        {formatProductLabel(ticket.product_id)}
+                        {resolveProductName(
+                          ticket.product_id,
+                          ticket.product_name,
+                        )}
                       </div>
                       <div className="list-goal-sub">
                         {ticket.project_title ?? ticket.project_id}

@@ -7,15 +7,17 @@ use chrono::{DateTime, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, BlockerState, DecisionCard, DecisionCardId,
     DecisionCardKind, DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId, HostId,
-    OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectGuardrails, ProjectId,
-    ProjectScope, RepoIdentifier, ReviewGate, RuntimeKind, StopControl, TargetEnvironment, Team,
-    TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage, TicketWorkflow, WorkflowError,
+    OrgId, Organization, PolicyScope, Product, ProductId, ProductPolicy, ProductStatus,
+    ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RuntimeKind,
+    StopControl, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind,
+    TicketStage, TicketWorkflow, WorkflowError,
 };
 use serde_json::{Value, json};
 
 use crate::db::{
     ArtifactReference, ExecutionRunRecord, LinearTeamStatusMapping, PendingQuestionRecord,
-    PersistedStopControls, ProjectRecord, RoutineRecord, SavedViewRecord, TicketRecord,
+    PersistedStopControls, ProductRecord, ProjectRecord, RoutineRecord, SavedViewRecord,
+    TicketRecord,
 };
 
 use super::OwnerError;
@@ -344,6 +346,29 @@ pub trait OwnerBackend: Send + Sync {
         agent_id: &AgentId,
     ) -> Result<Option<Agent>, OwnerError>;
 
+    async fn list_products_for_org(&self, org_id: &OrgId)
+    -> Result<Vec<ProductRecord>, OwnerError>;
+
+    async fn get_product(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+    ) -> Result<Option<ProductRecord>, OwnerError>;
+
+    async fn create_product_with_policy(
+        &self,
+        product: &Product,
+        policy: &ProductPolicy,
+        auto_merge_repos: &[String],
+    ) -> Result<ProductRecord, OwnerError>;
+
+    async fn mutate_product(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+        mutation: &ProductMutation,
+    ) -> Result<Option<ProductRecord>, OwnerError>;
+
     async fn list_product_policies_for_org(
         &self,
         org_id: &OrgId,
@@ -624,6 +649,15 @@ pub struct RoutineMutation {
     pub enabled: Option<bool>,
     pub project_id: Option<Option<ProjectId>>,
     pub assigned_agent_id: Option<Option<AgentId>>,
+}
+
+/// Atomic partial product identity update evaluated inside a single DB transaction (`FOR UPDATE`)
+/// or in-memory write lock so archiving cannot race with active executions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProductMutation {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<ProductStatus>,
 }
 
 /// Atomic partial product policy update evaluated inside a single DB transaction (`FOR UPDATE`)

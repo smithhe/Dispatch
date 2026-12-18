@@ -4,8 +4,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
-  formatProductLabel,
   formatRelativeTime,
+  resolveProductName,
   summarizeAgentScope,
 } from "../lib/format";
 import { formatElapsedOverLimit, formatGuardrailDuration } from "../lib/meta";
@@ -80,14 +80,22 @@ function formatCeilingHoursInput(secs: number): string {
   return String(exact);
 }
 
-export function ProjectsView() {
+export function ProjectsView({
+  initialProductId,
+}: {
+  initialProductId?: string;
+} = {}) {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const projectsQuery = useQuery({
-    queryKey: ["projects"],
-    queryFn: ({ signal }) => api.listProjects(undefined, signal),
+    queryKey: ["projects", initialProductId ?? ""],
+    queryFn: ({ signal }) =>
+      api.listProjects(
+        initialProductId ? { product_id: initialProductId } : undefined,
+        signal,
+      ),
     staleTime: 15_000,
     retry: false,
   });
@@ -123,19 +131,27 @@ export function ProjectsView() {
   const stopModalSessionRef = useRef(0);
 
   const products = productsQuery.data?.products ?? [];
+  const activeProducts = products.filter((p) => p.status !== "archived");
+  const selectableProducts =
+    activeProducts.length > 0 ? activeProducts : products;
   const selectedProduct =
-    products.find((p) => p.product_id === projectProductId) ?? products[0] ?? null;
+    selectableProducts.find((p) => p.product_id === projectProductId) ??
+    selectableProducts[0] ??
+    null;
 
   // Sync default product when `products` finishes loading while `+ New Project` is open.
   // Scope and guardrails stay explicitly unselected until the owner chooses them.
   useEffect(() => {
-    const first = products[0];
-    if (!newProjectOpen || !first) return;
+    const preferred =
+      (initialProductId
+        ? selectableProducts.find((p) => p.product_id === initialProductId)
+        : undefined) ?? selectableProducts[0];
+    if (!newProjectOpen || !preferred) return;
     if (
       !projectProductId ||
-      !products.some((p) => p.product_id === projectProductId)
+      !selectableProducts.some((p) => p.product_id === projectProductId)
     ) {
-      setProjectProductId(first.product_id);
+      setProjectProductId(preferred.product_id);
       setSelectedRepos([]);
       setSelectedEnvNames([]);
       setSelectedActions([]);
@@ -144,12 +160,15 @@ export function ProjectsView() {
       setProjectMaxAttempts("");
       setProjectMaxReviewRounds("");
     }
-  }, [newProjectOpen, products, projectProductId]);
+  }, [newProjectOpen, selectableProducts, projectProductId, initialProductId]);
 
   function openNewProjectModal() {
     projectModalSessionRef.current += 1;
-    const first = products[0];
-    setProjectProductId(first?.product_id ?? "");
+    const preferred =
+      (initialProductId
+        ? selectableProducts.find((p) => p.product_id === initialProductId)
+        : undefined) ?? selectableProducts[0];
+    setProjectProductId(preferred?.product_id ?? "");
     setSelectedRepos([]);
     setSelectedEnvNames([]);
     setSelectedActions([]);
@@ -478,6 +497,27 @@ export function ProjectsView() {
         </div>
       ) : null}
 
+      {initialProductId ? (
+        <div className="proj-filter-chip-bar" role="status">
+          <span>
+            Filtered to product:{" "}
+            <strong>
+              {resolveProductName(
+                initialProductId,
+                products.find((p) => p.product_id === initialProductId)?.name,
+              )}
+            </strong>
+          </span>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            onClick={() => void navigate({ to: "/projects", search: {} })}
+          >
+            Show all products
+          </button>
+        </div>
+      ) : null}
+
       {resumeError ? (
         <div className="error-banner" role="alert">
           <span>{resumeError}</span>
@@ -568,7 +608,10 @@ export function ProjectsView() {
                           strokeLinejoin="round"
                         />
                       </svg>
-                      {formatProductLabel(project.product_id)}
+                      {resolveProductName(
+                        project.product_id,
+                        project.product_name,
+                      )}
                     </span>
                     <div className="proj-status-badges">
                       <span
@@ -887,9 +930,9 @@ export function ProjectsView() {
                   value={projectProductId}
                   onChange={(e) => handleSelectProjectProduct(e.target.value)}
                 >
-                  {products.map((p) => (
+                  {selectableProducts.map((p) => (
                     <option key={p.product_id} value={p.product_id}>
-                      {formatProductLabel(p.product_id)}
+                      {resolveProductName(p.product_id, p.name)}
                     </option>
                   ))}
                 </select>
@@ -926,7 +969,11 @@ export function ProjectsView() {
                         <div className="proj-subcard-label">Project Scope</div>
                         <span className="goal-scope-hint">
                           Choose what this project is allowed to access from{" "}
-                          {formatProductLabel(selectedProduct.product_id)}.
+                          {resolveProductName(
+                            selectedProduct.product_id,
+                            selectedProduct.name,
+                          )}
+                          .
                         </span>
                       </div>
                       <button

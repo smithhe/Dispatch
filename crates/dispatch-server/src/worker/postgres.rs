@@ -431,9 +431,11 @@ fn map_db_error(err: DbError) -> WorkerError {
         DbError::Execution(_) => {
             WorkerError::TicketStopped("execution is stopped or cannot proceed")
         }
-        DbError::Guardrail(_) | DbError::Decision(_) | DbError::Id(_) | DbError::Digest(_) => {
-            WorkerError::BadRequest("invalid worker domain input")
-        }
+        DbError::Guardrail(_)
+        | DbError::Decision(_)
+        | DbError::Id(_)
+        | DbError::Digest(_)
+        | DbError::Product(_) => WorkerError::BadRequest("invalid worker domain input"),
         DbError::ReviewGate(_) | DbError::Workflow(_) => {
             WorkerError::Conflict("workflow or review gate invariant violation")
         }
@@ -921,11 +923,38 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        // Lock policy hierarchy strictly top-down (`product_policies` -> `project_scopes` -> parent
-        // `subtask_scopes`) and reload authoritative scopes so concurrent narrowing cannot race
-        // with parent materialization or child scope creation.
+        // Lock policy hierarchy strictly top-down (`products` -> `product_policies` ->
+        // `project_scopes` -> parent `subtask_scopes`) and reload authoritative scopes so
+        // concurrent narrowing cannot race with parent materialization or child scope creation.
         let authoritative_project_scope =
             if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
+                let product_row = sqlx::query(
+                    r#"
+                SELECT status
+                FROM products
+                WHERE org_id = $1 AND id = $2
+                FOR SHARE
+                "#,
+                )
+                .bind(ticket.org_id.as_str())
+                .bind(ticket.product_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| map_db_error(DbError::from(err)))?;
+                let Some(product_row) = product_row else {
+                    return Err(WorkerError::ScopeViolation(
+                        "product does not exist for child ticket",
+                    ));
+                };
+                let product_status: String = product_row
+                    .try_get("status")
+                    .map_err(|err| map_db_error(DbError::from(err)))?;
+                if product_status == "archived" {
+                    return Err(WorkerError::ScopeViolation(
+                        "cannot create child tickets under an archived product",
+                    ));
+                }
+
                 let prod_exists = sqlx::query(
                     r#"
                 SELECT product_id

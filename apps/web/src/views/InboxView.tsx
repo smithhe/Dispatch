@@ -5,9 +5,9 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   formatAgentInitials,
-  formatProductLabel,
   formatRelativeTime,
   formatStageLabel,
+  resolveProductName,
 } from "../lib/format";
 import type {
   InboxCardItem,
@@ -461,7 +461,7 @@ export function InboxView() {
                       </span>
                     ) : null}
                     <span className="inbox-queue-product">
-                      {formatProductLabel(card.product_id)}
+                      {resolveProductName(card.product_id, card.product_name)}
                     </span>
                   </div>
                 </button>
@@ -532,7 +532,12 @@ export function InboxView() {
                         strokeLinejoin="round"
                       />
                     </svg>
-                    <span>{formatProductLabel(activeCard.product_id)}</span>
+                    <span>
+                      {resolveProductName(
+                        activeCard.product_id,
+                        activeCard.product_name,
+                      )}
+                    </span>
                   </span>
 
                   {activeCard.project_id ? (
