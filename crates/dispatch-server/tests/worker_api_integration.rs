@@ -869,6 +869,54 @@ async fn child_tickets_enforce_monotonic_scope_attenuation_and_stop_blocks() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "ticket_stopped");
+
+    // Clear ticket stop and archive the product -> both HTTP child-ticket creation and direct
+    // `InMemoryWorkerBackend::create_child_ticket(..., None, None)` must reject with scope_violation.
+    h.backend.clear_ticket_stop(&h.org_id, &h.ticket_id).await;
+    h.backend
+        .set_product_status(
+            h.org_id.clone(),
+            h.product_id.clone(),
+            dispatch_core::ProductStatus::Archived,
+        )
+        .await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Should be blocked by archived product"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "scope_violation");
+
+    let direct_child = TicketRecord {
+        id: TicketId::new("tkt_child_archived_direct").unwrap(),
+        org_id: h.org_id.clone(),
+        product_id: h.product_id.clone(),
+        project_id: h.project_id.clone(),
+        parent_ticket_id: Some(h.ticket_id.clone()),
+        assigned_agent_id: None,
+        linear_issue_id: None,
+        title: "Direct child under archived product".into(),
+        description: String::new(),
+        workflow: TicketWorkflow::new(TicketStage::Ready).unwrap(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert!(matches!(
+        dispatch_server::worker::WorkerBackend::create_child_ticket(
+            h.backend.as_ref(),
+            &direct_child,
+            None,
+            None,
+        )
+        .await,
+        Err(dispatch_server::worker::WorkerError::ScopeViolation(_))
+    ));
 }
 
 #[tokio::test]
