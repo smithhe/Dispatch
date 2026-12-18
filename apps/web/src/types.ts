@@ -7,9 +7,9 @@ export type BlockerInput = components["schemas"]["BlockerInput"];
 export type RuntimeKind = components["schemas"]["RuntimeKind"];
 export type ObjectStoreBackend = components["schemas"]["ObjectStoreBackend"];
 export type ExecutionGuardrails = components["schemas"]["ExecutionGuardrails"];
-export type GoalGuardrails = components["schemas"]["GoalGuardrails"];
-export type GoalUsage = components["schemas"]["GoalUsage"];
-export type GoalGuardrailStatus = components["schemas"]["GoalGuardrailStatus"];
+export type ProjectGuardrails = components["schemas"]["ProjectGuardrails"];
+export type ProjectUsage = components["schemas"]["ProjectUsage"];
+export type ProjectGuardrailStatus = components["schemas"]["ProjectGuardrailStatus"];
 export type ExecutionOutcome = components["schemas"]["ExecutionOutcome"];
 export type StopScope = components["schemas"]["StopScope"];
 export type ApiMetaResponse = components["schemas"]["MetaResponse"];
@@ -26,8 +26,8 @@ export type AttentionItem = components["schemas"]["AttentionItem"];
 export type AgentPulseSummary = components["schemas"]["AgentPulseSummary"];
 export type RuntimePulseSummary = components["schemas"]["RuntimePulseSummary"];
 export type ActiveExecutionSummary = components["schemas"]["ActiveExecutionSummary"];
-export type DashboardGoalSummary = components["schemas"]["DashboardGoalSummary"];
-export type OwnerProjectSummary = components["schemas"]["OwnerProjectSummary"];
+export type DashboardProjectSummary = components["schemas"]["DashboardProjectSummary"];
+export type OwnerProductSummary = components["schemas"]["OwnerProductSummary"];
 export type OwnerAgentSummary = components["schemas"]["OwnerAgentSummary"];
 export type StageCount = components["schemas"]["StageCount"];
 
@@ -82,13 +82,13 @@ export type CreateRosterRequest = components["schemas"]["CreateRosterRequest"];
 export type CreateRosterRequestResponse =
   components["schemas"]["CreateRosterRequestResponse"];
 
-export type OwnerGoalStatus = components["schemas"]["OwnerGoalStatus"];
+export type OwnerProjectStatus = components["schemas"]["OwnerProjectStatus"];
 export type PolicyScopeSummary = components["schemas"]["PolicyScopeSummary"];
-export type OwnerGoalDetail = components["schemas"]["OwnerGoalDetail"];
-export type GoalListResponse = components["schemas"]["GoalListResponse"];
-export type CreateGoalRequest = components["schemas"]["CreateGoalRequest"];
-export type StopGoalRequest = components["schemas"]["StopGoalRequest"];
-export type StopGoalResponse = components["schemas"]["StopGoalResponse"];
+export type OwnerProjectDetail = components["schemas"]["OwnerProjectDetail"];
+export type ProjectListResponse = components["schemas"]["ProjectListResponse"];
+export type CreateProjectRequest = components["schemas"]["CreateProjectRequest"];
+export type StopProjectRequest = components["schemas"]["StopProjectRequest"];
+export type StopProjectResponse = components["schemas"]["StopProjectResponse"];
 export type OwnerRoutineItem = components["schemas"]["OwnerRoutineItem"];
 export type RoutineListResponse = components["schemas"]["RoutineListResponse"];
 export type CreateRoutineRequest =
@@ -96,10 +96,10 @@ export type CreateRoutineRequest =
 export type UpdateRoutineRequest =
   components["schemas"]["UpdateRoutineRequest"];
 
-export type OwnerProjectDetail = components["schemas"]["OwnerProjectDetail"];
-export type ProjectListResponse = components["schemas"]["ProjectListResponse"];
-export type UpdateProjectPolicyRequest =
-  components["schemas"]["UpdateProjectPolicyRequest"];
+export type OwnerProductDetail = components["schemas"]["OwnerProductDetail"];
+export type ProductListResponse = components["schemas"]["ProductListResponse"];
+export type UpdateProductPolicyRequest =
+  components["schemas"]["UpdateProductPolicyRequest"];
 export type LinearStageMappingEntry =
   components["schemas"]["LinearStageMappingEntry"];
 export type TeamLinearMappingsItem =
@@ -161,9 +161,9 @@ export type NavSection =
   | "board"
   | "inbox"
   | "agents"
-  | "goals"
-  | "schedules"
+  | "routines"
   | "projects"
+  | "products"
   | "settings";
 
 export interface BoardColumnSpec {
@@ -208,8 +208,8 @@ export const BOARD_COLUMNS: readonly BoardColumnSpec[] = [
 ];
 
 export interface BoardFilterState {
+  productId: string;
   projectId: string;
-  goalId: string;
   stage: TicketStage | "";
   agentId: string;
   kind: TicketKind | "";
@@ -219,8 +219,8 @@ export interface BoardFilterState {
 }
 
 export const EMPTY_BOARD_FILTERS: BoardFilterState = {
+  productId: "",
   projectId: "",
-  goalId: "",
   stage: "",
   agentId: "",
   kind: "",

@@ -8,8 +8,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dispatch_core::{
-    ExecutionGuardrailStatus, ExecutionId, ExecutionOutcome, GitCommitSha, GoalLimitExceeded,
-    GoalUsage, PullRequestRef, RepoIdentifier, RuntimeKind, TerminalOutcome, TicketId,
+    ExecutionGuardrailStatus, ExecutionId, ExecutionOutcome, GitCommitSha, ProjectLimitExceeded,
+    ProjectUsage, PullRequestRef, RepoIdentifier, RuntimeKind, TerminalOutcome, TicketId,
 };
 use dispatch_server::runtime::{
     AntigravityAdapter, AntigravityAdapterConfig, ExecutionRuntimeStore, ForceKillResult,
@@ -211,10 +211,10 @@ async fn proof2_cursor_cloud_bridge_and_real_dispatch_mcp_subprocess_e2e() {
     let prog1 = mcp
         .call_tool("dispatch_report_progress", prog_args.clone())
         .await;
-    assert_eq!(prog1["goal_usage"]["active_secs"], 45);
+    assert_eq!(prog1["project_usage"]["active_secs"], 45);
     assert_eq!(prog1["directives"]["should_stop"], false);
     let prog1_replay = mcp.call_tool("dispatch_report_progress", prog_args).await;
-    assert_eq!(prog1_replay["goal_usage"]["active_secs"], 45);
+    assert_eq!(prog1_replay["project_usage"]["active_secs"], 45);
 
     // 5. dispatch_upload_artifact verifying mandatory server-side redaction.
     let synthetic_secret = "synthetic_proof2_bearer_secret_987654321";
@@ -414,7 +414,7 @@ async fn proof4_three_runtime_isolation_idempotency_reattach_and_antigravity_pro
         )
         .await;
         cumulative_worker_secs += 30;
-        assert_eq!(p1["goal_usage"]["active_secs"], cumulative_worker_secs);
+        assert_eq!(p1["project_usage"]["active_secs"], cumulative_worker_secs);
         let p1_replay = post_worker_progress(
             &http,
             &harness.server_url,
@@ -426,7 +426,7 @@ async fn proof4_three_runtime_isolation_idempotency_reattach_and_antigravity_pro
         )
         .await;
         assert_eq!(
-            p1_replay["goal_usage"]["active_secs"],
+            p1_replay["project_usage"]["active_secs"],
             cumulative_worker_secs
         );
 
@@ -531,11 +531,11 @@ async fn proof4_three_runtime_isolation_idempotency_reattach_and_antigravity_pro
 
 // ---------------------------------------------------------------------------
 // Proof #4 Matrix Part B: Guardrails (10m Stall, 45m Checkpoint w/ Final Attempt,
-// 90m Hard Ceiling, and Goal Caps 4h / 15 / 3) Across All 3 Runtimes
+// 90m Hard Ceiling, and Project Caps 4h / 15 / 3) Across All 3 Runtimes
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn proof4_three_runtime_guardrails_and_goal_caps() {
+async fn proof4_three_runtime_guardrails_and_project_caps() {
     for runtime in [
         RuntimeKind::Codex,
         RuntimeKind::CursorCloud,
@@ -607,10 +607,10 @@ async fn proof4_three_runtime_guardrails_and_goal_caps() {
         // B. 45m soft checkpoint + auto-continue ON FINAL ALLOWED ATTEMPT (`attempts == 15/15`)
         //    followed by 90m hard ceiling cancel.
         harness.supervisor.clear_events().await;
-        harness.runtime_store.seed_goal_usage(
+        harness.runtime_store.seed_project_usage(
             harness.org_id.clone(),
-            harness.goal_id.clone(),
-            GoalUsage {
+            harness.project_id.clone(),
+            ProjectUsage {
                 active_secs: 0,
                 attempts: 14,
                 review_rounds: 0,
@@ -632,7 +632,7 @@ async fn proof4_three_runtime_guardrails_and_goal_caps() {
         assert_eq!(
             harness
                 .runtime_store
-                .goal_usage_snapshot(&harness.org_id, &harness.goal_id)
+                .project_usage_snapshot(&harness.org_id, &harness.project_id)
                 .unwrap()
                 .attempts,
             15
@@ -710,55 +710,55 @@ async fn proof4_three_runtime_guardrails_and_goal_caps() {
             } if execution_id == &exec_long
         )));
 
-        // C. Goal caps (4h active = 14400s / 15 attempts / 3 review rounds) fail closed.
+        // C. Project caps (4h active = 14400s / 15 attempts / 3 review rounds) fail closed.
         let sub_cap = harness.subtask(&cap_ticket);
         for (idx, (usage, expected)) in [
             (
-                GoalUsage {
+                ProjectUsage {
                     active_secs: 14_400,
                     attempts: 1,
                     review_rounds: 0,
                 },
-                GoalLimitExceeded::MaxActiveSecs,
+                ProjectLimitExceeded::MaxActiveSecs,
             ),
             (
-                GoalUsage {
+                ProjectUsage {
                     active_secs: 600,
                     attempts: 15,
                     review_rounds: 0,
                 },
-                GoalLimitExceeded::MaxAttempts,
+                ProjectLimitExceeded::MaxAttempts,
             ),
             (
-                GoalUsage {
+                ProjectUsage {
                     active_secs: 600,
                     attempts: 3,
                     review_rounds: 3,
                 },
-                GoalLimitExceeded::MaxReviewRounds,
+                ProjectLimitExceeded::MaxReviewRounds,
             ),
         ]
         .into_iter()
         .enumerate()
         {
-            harness.runtime_store.seed_goal_usage(
+            harness.runtime_store.seed_project_usage(
                 harness.org_id.clone(),
-                harness.goal_id.clone(),
+                harness.project_id.clone(),
                 usage,
             );
             let req = harness.launch_req(
                 ExecutionId::new(format!("exec_cap_{slug}_{idx}")).unwrap(),
                 sub_cap.ticket_id().clone(),
                 runtime,
-                "Should fail goal cap",
+                "Should fail project cap",
             );
             let err = harness
                 .supervisor
                 .launch_execution(&sub_cap, &agent, &harness.roster, req)
                 .await
-                .expect_err("must fail goal guardrail cap");
+                .expect_err("must fail project guardrail cap");
             assert!(
-                matches!(err, SupervisorError::GoalBudgetExhausted { ref reasons, .. } if reasons.contains(&expected))
+                matches!(err, SupervisorError::ProjectBudgetExhausted { ref reasons, .. } if reasons.contains(&expected))
             );
             assert!(
                 !harness
@@ -772,12 +772,12 @@ async fn proof4_three_runtime_guardrails_and_goal_caps() {
 }
 
 // ---------------------------------------------------------------------------
-// Proof #4 Matrix Part C: Honest Stop Ticket & Stop Goal, UnknownHold Retention,
+// Proof #4 Matrix Part C: Honest Stop Ticket & Stop Project, UnknownHold Retention,
 // Worker POST /progress Directive Observation, and reconcile_unknown_holds()
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_directives() {
+async fn proof4_honest_stop_ticket_stop_project_unknown_hold_reconcile_and_worker_directives() {
     let harness = CrossCrateHarness::new(&[
         ("ticket_confirmed_stop_agy", RuntimeKind::Antigravity),
         ("ticket_stop_codex", RuntimeKind::Codex),
@@ -846,7 +846,7 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
     assert_eq!(agy_confirmed_prog["directives"]["stop_scope"], "ticket");
 
     // 2. Launch active runs across ALL 3 runtimes (Codex, CursorCloud, Antigravity), inject
-    //    unconfirmed stop/probe failures on all 3, and verify Stop Goal places ALL 3 in
+    //    unconfirmed stop/probe failures on all 3, and verify Stop Project places ALL 3 in
     //    `UnknownHold` retaining every ticket & agent lock until `reconcile_unknown_holds()`.
     let exec_codex = ExecutionId::new("exec_stop_codex").unwrap();
     let exec_cursor = ExecutionId::new("exec_stop_cursor").unwrap();
@@ -903,18 +903,22 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
         },
     );
 
-    let stop_goal = harness
+    let stop_project = harness
         .supervisor
-        .stop_goal(&harness.org_id, &harness.goal_id, "operator stop goal")
+        .stop_project(
+            &harness.org_id,
+            &harness.project_id,
+            "operator stop project",
+        )
         .await
         .unwrap();
-    assert!(stop_goal.confirmed_cancelled.is_empty());
-    assert_eq!(stop_goal.entered_unknown_hold.len(), 3);
+    assert!(stop_project.confirmed_cancelled.is_empty());
+    assert_eq!(stop_project.entered_unknown_hold.len(), 3);
     for exec_id in [&exec_codex, &exec_cursor, &exec_agy] {
         assert!(
-            stop_goal.entered_unknown_hold.contains(exec_id),
+            stop_project.entered_unknown_hold.contains(exec_id),
             "expected {exec_id} in entered_unknown_hold: {:?}",
-            stop_goal.entered_unknown_hold
+            stop_project.entered_unknown_hold
         );
         assert_eq!(
             harness
@@ -944,7 +948,7 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
         );
     }
 
-    // All 3 workers IMMEDIATELY observe Stop Goal / UnknownHold on POST /progress.
+    // All 3 workers IMMEDIATELY observe Stop Project / UnknownHold on POST /progress.
     for (ticket_str, runtime, hb_key) in [
         ("ticket_stop_codex", RuntimeKind::Codex, "hold-codex-hb"),
         (
@@ -965,7 +969,7 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
         )
         .await;
         assert_eq!(prog["directives"]["should_stop"], true);
-        assert_eq!(prog["directives"]["stop_scope"], "goal");
+        assert_eq!(prog["directives"]["stop_scope"], "project");
         assert!(
             prog["directives"]["hold_reason"]
                 .as_str()
@@ -1045,29 +1049,29 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
         );
     }
 
-    // 5. Confirmed Stop Goal across all 3 healthy runtimes releases all locks immediately.
+    // 5. Confirmed Stop Project across all 3 healthy runtimes releases all locks immediately.
     let clean_harness = CrossCrateHarness::new(&[
-        ("ticket_clean_goal_codex", RuntimeKind::Codex),
-        ("ticket_clean_goal_cursor", RuntimeKind::CursorCloud),
-        ("ticket_clean_goal_agy", RuntimeKind::Antigravity),
+        ("ticket_clean_project_codex", RuntimeKind::Codex),
+        ("ticket_clean_project_cursor", RuntimeKind::CursorCloud),
+        ("ticket_clean_project_agy", RuntimeKind::Antigravity),
     ])
     .await;
-    let clean_exec_codex = ExecutionId::new("exec_clean_goal_codex").unwrap();
-    let clean_exec_cursor = ExecutionId::new("exec_clean_goal_cursor").unwrap();
-    let clean_exec_agy = ExecutionId::new("exec_clean_goal_agy").unwrap();
+    let clean_exec_codex = ExecutionId::new("exec_clean_project_codex").unwrap();
+    let clean_exec_cursor = ExecutionId::new("exec_clean_project_cursor").unwrap();
+    let clean_exec_agy = ExecutionId::new("exec_clean_project_agy").unwrap();
     for (ticket_str, exec_id, runtime) in [
         (
-            "ticket_clean_goal_codex",
+            "ticket_clean_project_codex",
             &clean_exec_codex,
             RuntimeKind::Codex,
         ),
         (
-            "ticket_clean_goal_cursor",
+            "ticket_clean_project_cursor",
             &clean_exec_cursor,
             RuntimeKind::CursorCloud,
         ),
         (
-            "ticket_clean_goal_agy",
+            "ticket_clean_project_agy",
             &clean_exec_agy,
             RuntimeKind::Antigravity,
         ),
@@ -1089,10 +1093,10 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
 
     let clean_stop = clean_harness
         .supervisor
-        .stop_goal(
+        .stop_project(
             &clean_harness.org_id,
-            &clean_harness.goal_id,
-            "operator clean stop goal",
+            &clean_harness.project_id,
+            "operator clean stop project",
         )
         .await
         .unwrap();
@@ -1100,17 +1104,17 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
     assert_eq!(clean_stop.confirmed_cancelled.len(), 3);
     for (ticket_str, exec_id, runtime) in [
         (
-            "ticket_clean_goal_codex",
+            "ticket_clean_project_codex",
             &clean_exec_codex,
             RuntimeKind::Codex,
         ),
         (
-            "ticket_clean_goal_cursor",
+            "ticket_clean_project_cursor",
             &clean_exec_cursor,
             RuntimeKind::CursorCloud,
         ),
         (
-            "ticket_clean_goal_agy",
+            "ticket_clean_project_agy",
             &clean_exec_agy,
             RuntimeKind::Antigravity,
         ),
@@ -1129,12 +1133,12 @@ async fn proof4_honest_stop_ticket_stop_goal_unknown_hold_reconcile_and_worker_d
             &clean_harness.server_url,
             clean_harness.token_for(runtime),
             ticket_str,
-            "Checking clean stop goal directive",
+            "Checking clean stop project directive",
             5,
-            Some(&format!("clean-goal-{ticket_str}")),
+            Some(&format!("clean-project-{ticket_str}")),
         )
         .await;
         assert_eq!(prog["directives"]["should_stop"], true);
-        assert_eq!(prog["directives"]["stop_scope"], "goal");
+        assert_eq!(prog["directives"]["stop_scope"], "project");
     }
 }

@@ -6,16 +6,16 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, BlockerState, DecisionCard, DecisionCardId,
-    DecisionCardKind, DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId,
-    GoalGuardrails, GoalId, GoalScope, HostId, OrgId, Organization, PolicyScope, ProjectId,
-    ProjectPolicy, RepoIdentifier, ReviewGate, RuntimeKind, StopControl, TargetEnvironment, Team,
+    DecisionCardKind, DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId, HostId,
+    OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectGuardrails, ProjectId,
+    ProjectScope, RepoIdentifier, ReviewGate, RuntimeKind, StopControl, TargetEnvironment, Team,
     TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage, TicketWorkflow, WorkflowError,
 };
 use serde_json::{Value, json};
 
 use crate::db::{
-    ArtifactReference, ExecutionRunRecord, GoalRecord, LinearTeamStatusMapping,
-    PendingQuestionRecord, PersistedStopControls, RoutineRecord, SavedViewRecord, TicketRecord,
+    ArtifactReference, ExecutionRunRecord, LinearTeamStatusMapping, PendingQuestionRecord,
+    PersistedStopControls, ProjectRecord, RoutineRecord, SavedViewRecord, TicketRecord,
 };
 
 use super::OwnerError;
@@ -344,18 +344,19 @@ pub trait OwnerBackend: Send + Sync {
         agent_id: &AgentId,
     ) -> Result<Option<Agent>, OwnerError>;
 
-    async fn list_project_policies_for_org(
+    async fn list_product_policies_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<Vec<ProjectPolicy>, OwnerError>;
+    ) -> Result<Vec<ProductPolicy>, OwnerError>;
 
-    async fn list_goals_for_org(&self, org_id: &OrgId) -> Result<Vec<GoalRecord>, OwnerError>;
+    async fn list_projects_for_org(&self, org_id: &OrgId)
+    -> Result<Vec<ProjectRecord>, OwnerError>;
 
-    async fn get_goal(
+    async fn get_project(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalRecord>, OwnerError>;
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectRecord>, OwnerError>;
 
     async fn list_tickets_for_org(&self, org_id: &OrgId) -> Result<Vec<TicketRecord>, OwnerError>;
 
@@ -442,11 +443,11 @@ pub trait OwnerBackend: Send + Sync {
 
     async fn delete_saved_view(&self, org_id: &OrgId, view_id: &str) -> Result<bool, OwnerError>;
 
-    async fn get_project_policy(
+    async fn get_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-    ) -> Result<Option<ProjectPolicy>, OwnerError>;
+        product_id: &ProductId,
+    ) -> Result<Option<ProductPolicy>, OwnerError>;
 
     async fn list_teams_for_org(&self, org_id: &OrgId) -> Result<Vec<Team>, OwnerError>;
 
@@ -491,31 +492,35 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
     ) -> Result<Vec<ArtifactReference>, OwnerError>;
 
-    async fn list_goal_scopes_for_org(
+    async fn list_project_scopes_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<GoalId, GoalScope>, OwnerError>;
+    ) -> Result<HashMap<ProjectId, ProjectScope>, OwnerError>;
 
-    async fn list_goal_guardrails_for_org(
+    async fn list_project_guardrails_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<GoalId, GoalGuardrails>, OwnerError>;
+    ) -> Result<HashMap<ProjectId, ProjectGuardrails>, OwnerError>;
 
-    async fn create_goal_with_scope(
+    async fn create_project_with_scope(
         &self,
-        goal: &GoalRecord,
-        scope: Option<&GoalScope>,
-        guardrails: Option<GoalGuardrails>,
+        project: &ProjectRecord,
+        scope: Option<&ProjectScope>,
+        guardrails: Option<ProjectGuardrails>,
     ) -> Result<(), OwnerError>;
 
-    async fn set_goal_stop(
+    async fn set_project_stop(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         control: &StopControl,
     ) -> Result<u64, OwnerError>;
 
-    async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, OwnerError>;
+    async fn clear_project_stop(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<bool, OwnerError>;
 
     async fn list_routines_for_org(&self, org_id: &OrgId)
     -> Result<Vec<RoutineRecord>, OwnerError>;
@@ -535,17 +540,17 @@ pub trait OwnerBackend: Send + Sync {
         mutation: &RoutineMutation,
     ) -> Result<bool, OwnerError>;
 
-    async fn list_project_auto_merge_repos(
+    async fn list_product_auto_merge_repos(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<ProjectId, Vec<String>>, OwnerError>;
+    ) -> Result<HashMap<ProductId, Vec<String>>, OwnerError>;
 
-    async fn mutate_project_policy(
+    async fn mutate_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-        mutation: &ProjectPolicyMutation,
-    ) -> Result<Option<(ProjectPolicy, Vec<String>)>, OwnerError>;
+        product_id: &ProductId,
+        mutation: &ProductPolicyMutation,
+    ) -> Result<Option<(ProductPolicy, Vec<String>)>, OwnerError>;
 
     async fn list_linear_mappings_for_org(
         &self,
@@ -617,29 +622,29 @@ pub struct RoutineMutation {
     pub schedule_cron: Option<String>,
     pub prompt_template: Option<String>,
     pub enabled: Option<bool>,
-    pub goal_id: Option<Option<GoalId>>,
+    pub project_id: Option<Option<ProjectId>>,
     pub assigned_agent_id: Option<Option<AgentId>>,
 }
 
-/// Atomic partial project policy update evaluated inside a single DB transaction (`FOR UPDATE`)
+/// Atomic partial product policy update evaluated inside a single DB transaction (`FOR UPDATE`)
 /// or in-memory write lock so concurrent PATCHes to different fields never overwrite each other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProjectPolicyMutation {
+pub struct ProductPolicyMutation {
     pub allowed_repositories: Option<BTreeSet<RepoIdentifier>>,
     pub allowed_environments: Option<Vec<TargetEnvironment>>,
     pub allowed_actions: Option<Vec<ActionType>>,
     pub auto_merge_repositories: Option<Vec<String>>,
     pub execution_guardrails: Option<ExecutionGuardrails>,
-    pub goal_guardrails: Option<GoalGuardrails>,
+    pub project_guardrails: Option<ProjectGuardrails>,
 }
 
-/// Applies a partial [`ProjectPolicyMutation`] to a locked `(existing_policy, existing_auto_merge)`
+/// Applies a partial [`ProductPolicyMutation`] to a locked `(existing_policy, existing_auto_merge)`
 /// pair and validates `auto_merge_repositories ⊆ allowed_repositories`.
-pub fn merge_locked_project_policy(
-    existing: ProjectPolicy,
+pub fn merge_locked_product_policy(
+    existing: ProductPolicy,
     existing_auto_merge: Vec<String>,
-    mutation: &ProjectPolicyMutation,
-) -> Result<(ProjectPolicy, Vec<String>), OwnerError> {
+    mutation: &ProductPolicyMutation,
+) -> Result<(ProductPolicy, Vec<String>), OwnerError> {
     let next_repos = mutation
         .allowed_repositories
         .clone()
@@ -654,7 +659,7 @@ pub fn merge_locked_project_policy(
         .unwrap_or_else(|| existing.scope.actions().iter().copied().collect());
 
     let next_scope = PolicyScope::new(next_repos.clone(), next_envs, next_actions)
-        .map_err(|_| OwnerError::BadRequest("invalid project policy scope"))?;
+        .map_err(|_| OwnerError::BadRequest("invalid product policy scope"))?;
 
     let next_auto_merge: Vec<String> = match &mutation.auto_merge_repositories {
         Some(raw_list) => {
@@ -689,14 +694,16 @@ pub fn merge_locked_project_policy(
         }
     };
 
-    let updated = ProjectPolicy {
+    let updated = ProductPolicy {
         org_id: existing.org_id,
-        project_id: existing.project_id,
+        product_id: existing.product_id,
         scope: next_scope,
         execution_guardrails: mutation
             .execution_guardrails
             .unwrap_or(existing.execution_guardrails),
-        goal_guardrails: mutation.goal_guardrails.unwrap_or(existing.goal_guardrails),
+        project_guardrails: mutation
+            .project_guardrails
+            .unwrap_or(existing.project_guardrails),
     };
     Ok((updated, next_auto_merge))
 }
@@ -727,24 +734,24 @@ pub enum DecisionCardResolutionPlan {
     },
 }
 
-/// Computes effective goal guardrails by clamping any persisted per-goal guardrail override to the
-/// parent project's ceiling (so narrowing project policy never allows child goals to exceed it).
-pub fn effective_goal_guardrails(
-    goal_override: Option<GoalGuardrails>,
-    project_ceiling: GoalGuardrails,
-) -> GoalGuardrails {
-    match goal_override {
-        Some(custom) => GoalGuardrails::new(
+/// Computes effective project guardrails by clamping any persisted per-project guardrail override to the
+/// parent product's ceiling (so narrowing product policy never allows child projects to exceed it).
+pub fn effective_project_guardrails(
+    project_override: Option<ProjectGuardrails>,
+    product_ceiling: ProjectGuardrails,
+) -> ProjectGuardrails {
+    match project_override {
+        Some(custom) => ProjectGuardrails::new(
             custom
                 .max_active_secs()
-                .min(project_ceiling.max_active_secs()),
-            custom.max_attempts().min(project_ceiling.max_attempts()),
+                .min(product_ceiling.max_active_secs()),
+            custom.max_attempts().min(product_ceiling.max_attempts()),
             custom
                 .max_review_rounds()
-                .min(project_ceiling.max_review_rounds()),
+                .min(product_ceiling.max_review_rounds()),
         )
-        .unwrap_or(project_ceiling),
-        None => project_ceiling,
+        .unwrap_or(product_ceiling),
+        None => product_ceiling,
     }
 }
 

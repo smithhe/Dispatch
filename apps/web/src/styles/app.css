@@ -4934,7 +4934,7 @@ a {
   font-size: 12px;
 }
 
-/* Projects & Schedules (GoalsView) */
+/* Projects & Routines (ProjectsView) */
 .proj-page {
   display: flex;
   flex-direction: column;
@@ -5584,7 +5584,7 @@ a {
   font-variant-numeric: tabular-nums;
 }
 
-/* Products (ProjectsView) */
+/* Products (ProductsView) */
 .prod-page {
   display: flex;
   flex-direction: column;
@@ -5863,7 +5863,7 @@ a {
   }
 }
 
-/* Goals, Projects & Settings */
+/* Projects, Products & Settings */
 .scope-preview {
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);

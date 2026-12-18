@@ -10,8 +10,8 @@ import type { TicketKind, TicketStage } from "./types";
 import { AgentsTeamsView } from "./views/AgentsTeamsView";
 import { BoardView, type BoardSearchParams } from "./views/BoardView";
 import { DashboardView } from "./views/DashboardView";
-import { GoalsView } from "./views/GoalsView";
 import { InboxView } from "./views/InboxView";
+import { ProductsView } from "./views/ProductsView";
 import { ProjectsView } from "./views/ProjectsView";
 import { SchedulesView } from "./views/SchedulesView";
 import { SettingsView } from "./views/SettingsView";
@@ -69,20 +69,32 @@ const dashboardRoute = createRoute({
 const boardRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/board",
-  validateSearch: (search: Record<string, unknown>): BoardSearchParams => ({
-    ticket: parseOptionalString(search.ticket),
-    projectId: parseOptionalString(search.projectId),
-    goalId: parseOptionalString(search.goalId),
-    agentId: parseOptionalString(search.agentId),
-    stage: parseOptionalStage(search.stage),
-    kind: parseOptionalKind(search.kind),
-    blockedOnly: parseOptionalBool(search.blockedOnly),
-    includeCompleted: parseOptionalBool(search.includeCompleted),
-    q:
-      typeof search.q === "string" && search.q.length > 0
-        ? search.q
-        : undefined,
-  }),
+  validateSearch: (search: Record<string, unknown>): BoardSearchParams => {
+    const productId = parseOptionalString(search.productId);
+    const projectId = parseOptionalString(search.projectId);
+    const legacyGoalId = parseOptionalString(search.goalId);
+    const hasLegacyGoalBookmark =
+      legacyGoalId !== undefined && productId === undefined;
+
+    return {
+      ticket: parseOptionalString(search.ticket),
+      productId: hasLegacyGoalBookmark
+        ? projectId !== legacyGoalId
+          ? projectId
+          : undefined
+        : productId,
+      projectId: hasLegacyGoalBookmark ? legacyGoalId : projectId,
+      agentId: parseOptionalString(search.agentId),
+      stage: parseOptionalStage(search.stage),
+      kind: parseOptionalKind(search.kind),
+      blockedOnly: parseOptionalBool(search.blockedOnly),
+      includeCompleted: parseOptionalBool(search.includeCompleted),
+      q:
+        typeof search.q === "string" && search.q.length > 0
+          ? search.q
+          : undefined,
+    };
+  },
   component: function BoardRouteComponent() {
     const search = boardRoute.useSearch();
     return <BoardView initialSearch={search} />;
@@ -112,7 +124,7 @@ const goalsLegacyRoute = createRoute({
 const projectsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/projects",
-  component: GoalsView,
+  component: ProjectsView,
 });
 
 const routinesRoute = createRoute({
@@ -132,7 +144,7 @@ const schedulesLegacyRoute = createRoute({
 const productsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/products",
-  component: ProjectsView,
+  component: ProductsView,
 });
 
 const settingsRoute = createRoute({

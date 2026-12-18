@@ -161,7 +161,7 @@ pub async fn ask_question(
         (status = 401, description = "Worker bearer authentication required", body = ErrorResponse),
         (status = 403, description = "Target agent is disabled, cross-org, or violates delegation rules", body = ErrorResponse),
         (status = 404, description = "Ticket not found within worker organization", body = ErrorResponse),
-        (status = 409, description = "Goal or ticket stop control is active", body = ErrorResponse)
+        (status = 409, description = "Project or ticket stop control is active", body = ErrorResponse)
     )
 )]
 pub async fn consult_agent(
@@ -180,7 +180,7 @@ pub async fn consult_agent(
 }
 
 /// `POST /api/v1/worker/tasks/{ticket_id}/child-tickets` — creates a bounded child ticket under
-/// the same organization, project, and goal while enforcing monotonic scope attenuation.
+/// the same organization, product, and project while enforcing monotonic scope attenuation.
 #[utoipa::path(
     post,
     path = "/api/v1/worker/tasks/{ticket_id}/child-tickets",
@@ -198,7 +198,7 @@ pub async fn consult_agent(
         (status = 401, description = "Worker bearer authentication required", body = ErrorResponse),
         (status = 403, description = "Requested child scope widens beyond parent ceiling or assignee violates delegation rules", body = ErrorResponse),
         (status = 404, description = "Parent ticket not found within worker organization", body = ErrorResponse),
-        (status = 409, description = "Goal or parent ticket is currently stopped", body = ErrorResponse)
+        (status = 409, description = "Project or parent ticket is currently stopped", body = ErrorResponse)
     )
 )]
 pub async fn create_child_ticket(
@@ -274,7 +274,7 @@ pub async fn upload_artifact(
         (status = 401, description = "Worker bearer authentication required", body = ErrorResponse),
         (status = 403, description = "Repository or open_pull_request permission is outside policy scope", body = ErrorResponse),
         (status = 404, description = "Ticket not found within worker organization", body = ErrorResponse),
-        (status = 409, description = "Goal/ticket is stopped or pull request gate is unbound or bound to another ticket", body = ErrorResponse)
+        (status = 409, description = "Project/ticket is stopped or pull request gate is unbound or bound to another ticket", body = ErrorResponse)
     )
 )]
 pub async fn report_pull_request(

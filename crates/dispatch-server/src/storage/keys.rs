@@ -4,13 +4,13 @@
 //! expire verbose tool logs (`<prefix>/logs/...`) without ever touching indefinite evidence
 //! (`<prefix>/evidence/...`):
 //! - Indefinite evidence (`decisions`, `reviews`, `final_evidence`):
-//!   `<prefix>/evidence/<org_id>/<project_id>/<kind>/<artifact_id>/<file_name>`
+//!   `<prefix>/evidence/<org_id>/<product_id>/<kind>/<artifact_id>/<file_name>`
 //! - Verbose tool logs (`verbose_tool_log`):
-//!   `<prefix>/logs/<org_id>/<project_id>/<kind>/<artifact_id>/<file_name>`
+//!   `<prefix>/logs/<org_id>/<product_id>/<kind>/<artifact_id>/<file_name>`
 
 use chrono::{DateTime, TimeDelta, Utc};
 use dispatch_core::config::MAX_OBJECT_STORE_KEY_SEGMENT_LEN;
-use dispatch_core::{ExecutionId, GoalId, OrgId, ProjectId, TicketId};
+use dispatch_core::{ExecutionId, OrgId, ProductId, ProjectId, TicketId};
 use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 
@@ -107,19 +107,19 @@ impl ArtifactKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactScope {
     pub org_id: OrgId,
-    pub project_id: ProjectId,
-    pub goal_id: Option<GoalId>,
+    pub product_id: ProductId,
+    pub project_id: Option<ProjectId>,
     pub ticket_id: Option<TicketId>,
     pub execution_id: Option<ExecutionId>,
 }
 
 impl ArtifactScope {
-    /// Creates a project-scoped artifact location.
-    pub fn for_project(org_id: OrgId, project_id: ProjectId) -> Self {
+    /// Creates a product-scoped artifact location.
+    pub fn for_product(org_id: OrgId, product_id: ProductId) -> Self {
         Self {
             org_id,
-            project_id,
-            goal_id: None,
+            product_id,
+            project_id: None,
             ticket_id: None,
             execution_id: None,
         }
@@ -128,14 +128,14 @@ impl ArtifactScope {
     /// Validates the same parent-child hierarchy constraints enforced by PostgreSQL
     /// `artifact_references`.
     pub fn validate(&self) -> Result<(), StorageError> {
-        if self.ticket_id.is_some() && self.goal_id.is_none() {
+        if self.ticket_id.is_some() && self.project_id.is_none() {
             return Err(StorageError::InvalidScope(
-                "ticket_id requires goal_id".to_string(),
+                "ticket_id requires project_id".to_string(),
             ));
         }
-        if self.execution_id.is_some() && (self.goal_id.is_none() || self.ticket_id.is_none()) {
+        if self.execution_id.is_some() && (self.project_id.is_none() || self.ticket_id.is_none()) {
             return Err(StorageError::InvalidScope(
-                "execution_id requires both goal_id and ticket_id".to_string(),
+                "execution_id requires both project_id and ticket_id".to_string(),
             ));
         }
         Ok(())
@@ -164,7 +164,7 @@ pub fn validate_key_segment(label: &'static str, segment: &str) -> Result<(), St
 }
 
 /// Constructs a canonical, traversal-safe object key partitioned strictly under
-/// `<prefix>/evidence/<org_id>/<project_id>/...` or `<prefix>/logs/<org_id>/<project_id>/...`.
+/// `<prefix>/evidence/<org_id>/<product_id>/...` or `<prefix>/logs/<org_id>/<product_id>/...`.
 pub fn build_artifact_key(
     normalized_prefix: &str,
     scope: &ArtifactScope,
@@ -174,7 +174,7 @@ pub fn build_artifact_key(
 ) -> Result<String, StorageError> {
     scope.validate()?;
     validate_key_segment("org_id", scope.org_id.as_str())?;
-    validate_key_segment("project_id", scope.project_id.as_str())?;
+    validate_key_segment("product_id", scope.product_id.as_str())?;
     validate_key_segment("artifact_id", artifact_id)?;
     validate_key_segment("file_name", file_name)?;
 
@@ -183,7 +183,7 @@ pub fn build_artifact_key(
         normalized_prefix,
         kind.retention_class().path_segment(),
         scope.org_id.as_str(),
-        scope.project_id.as_str(),
+        scope.product_id.as_str(),
         kind.as_str(),
         artifact_id,
         file_name,

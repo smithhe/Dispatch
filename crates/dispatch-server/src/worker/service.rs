@@ -9,16 +9,16 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use dispatch_core::{
     ActionType, Agent, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
-    ExecutionGuardrailStatus, ExecutionGuardrails, ExecutionOutcome, GoalGuardrailStatus,
-    GoalGuardrails, OrgId, ProjectPolicy, PullRequestRef, ReviewGate, ReviewPolicy, ScopeCheck,
-    StopScope, TicketId, TicketStage, TicketWorkflow,
+    ExecutionGuardrailStatus, ExecutionGuardrails, ExecutionOutcome, OrgId, ProductPolicy,
+    ProjectGuardrailStatus, ProjectGuardrails, PullRequestRef, ReviewGate, ReviewPolicy,
+    ScopeCheck, StopScope, TicketId, TicketStage, TicketWorkflow,
 };
 use serde_json::{Map, Value};
 
 use crate::auth::WorkerPrincipal;
 use crate::auth::crypto::generate_public_id;
 use crate::db::{
-    GoalRecord, GoalStatus, PendingQuestionRecord, PendingQuestionStatus, TicketRecord,
+    PendingQuestionRecord, PendingQuestionStatus, ProjectRecord, ProjectStatus, TicketRecord,
 };
 use crate::storage::{ArtifactPayload, ArtifactScope, ArtifactStore, PutArtifactRequest, Redactor};
 use crate::writing::{
@@ -89,19 +89,19 @@ impl WorkerService {
     ) -> Result<WorkerTaskContextResponse, WorkerError> {
         let (ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
-        let goal = self
+        let project = self
             .backend
-            .get_goal(&principal.org_id, &ticket.goal_id)
+            .get_project(&principal.org_id, &ticket.project_id)
             .await?
             .ok_or(WorkerError::NotFound)?;
 
-        let project_policy = self
+        let product_policy = self
             .backend
-            .get_project_policy(&principal.org_id, &ticket.project_id)
+            .get_product_policy(&principal.org_id, &ticket.product_id)
             .await?;
-        let goal_scope = self
+        let project_scope = self
             .backend
-            .get_goal_scope(&principal.org_id, &ticket.goal_id)
+            .get_project_scope(&principal.org_id, &ticket.project_id)
             .await?;
         let subtask_scope = self
             .backend
@@ -110,30 +110,30 @@ impl WorkerService {
 
         let effective_scope = resolve_effective_scope(
             subtask_scope.as_ref(),
-            goal_scope.as_ref(),
-            project_policy.as_ref(),
+            project_scope.as_ref(),
+            product_policy.as_ref(),
         );
-        let execution_guardrails = project_policy
+        let execution_guardrails = product_policy
             .as_ref()
             .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
-        let project_goal_guardrails = project_policy
+        let product_project_guardrails = product_policy
             .as_ref()
-            .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
-        let goal_guardrails = crate::owner::backend::effective_goal_guardrails(
+            .map_or_else(ProjectGuardrails::default, |p| p.project_guardrails);
+        let project_guardrails = crate::owner::backend::effective_project_guardrails(
             self.backend
-                .get_goal_guardrails(&principal.org_id, &goal.id)
+                .get_project_guardrails(&principal.org_id, &project.id)
                 .await?,
-            project_goal_guardrails,
+            product_project_guardrails,
         );
 
         let directives = self
             .build_directives(
                 &principal.org_id,
                 &ticket,
-                &goal,
+                &project,
                 active_execution.as_ref(),
                 execution_guardrails,
-                goal_guardrails,
+                project_guardrails,
             )
             .await?;
 
@@ -147,18 +147,18 @@ impl WorkerService {
 
         Ok(WorkerTaskContextResponse {
             ticket: WorkerTicketSummary::from(&ticket),
-            goal: WorkerGoalSummary {
-                id: goal.id,
-                title: goal.title,
-                description: goal.description,
-                status: goal.status.into(),
-                usage: goal.usage,
+            project: WorkerProjectSummary {
+                id: project.id,
+                title: project.title,
+                description: project.description,
+                status: project.status.into(),
+                usage: project.usage,
             },
             effective_scope,
             subtask_scope,
-            goal_scope,
+            project_scope,
             execution_guardrails,
-            goal_guardrails,
+            project_guardrails,
             active_execution_id: active_execution
                 .as_ref()
                 .map(|snap| snap.record.execution_id().clone()),
@@ -207,7 +207,7 @@ impl WorkerService {
             .backend
             .record_progress(
                 &principal.org_id,
-                &ticket.goal_id,
+                &ticket.project_id,
                 WorkerProgressEntry {
                     ticket_id: ticket.id.clone(),
                     execution_id: execution_id.clone(),
@@ -221,28 +221,28 @@ impl WorkerService {
             )
             .await?;
 
-        let mut goal = self
+        let mut project = self
             .backend
-            .get_goal(&principal.org_id, &ticket.goal_id)
+            .get_project(&principal.org_id, &ticket.project_id)
             .await?
             .ok_or(WorkerError::NotFound)?;
-        goal.usage = updated_usage;
+        project.usage = updated_usage;
 
-        let project_policy = self
+        let product_policy = self
             .backend
-            .get_project_policy(&principal.org_id, &ticket.project_id)
+            .get_product_policy(&principal.org_id, &ticket.product_id)
             .await?;
-        let execution_guardrails = project_policy
+        let execution_guardrails = product_policy
             .as_ref()
             .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
-        let project_goal_guardrails = project_policy
+        let product_project_guardrails = product_policy
             .as_ref()
-            .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
-        let goal_guardrails = crate::owner::backend::effective_goal_guardrails(
+            .map_or_else(ProjectGuardrails::default, |p| p.project_guardrails);
+        let project_guardrails = crate::owner::backend::effective_project_guardrails(
             self.backend
-                .get_goal_guardrails(&principal.org_id, &goal.id)
+                .get_project_guardrails(&principal.org_id, &project.id)
                 .await?,
-            project_goal_guardrails,
+            product_project_guardrails,
         );
 
         let refreshed_execution = self
@@ -253,10 +253,10 @@ impl WorkerService {
             .build_directives(
                 &principal.org_id,
                 &ticket,
-                &goal,
+                &project,
                 refreshed_execution.as_ref(),
                 execution_guardrails,
-                goal_guardrails,
+                project_guardrails,
             )
             .await?;
 
@@ -264,7 +264,7 @@ impl WorkerService {
             ticket_id: ticket.id,
             execution_id,
             recorded_at,
-            goal_usage: updated_usage,
+            project_usage: updated_usage,
             directives,
         })
     }
@@ -375,7 +375,7 @@ impl WorkerService {
                 let card = DecisionCard::new(
                     card_id.clone(),
                     org_id.clone(),
-                    ticket.project_id.clone(),
+                    ticket.product_id.clone(),
                     title,
                     DecisionCardKind::ClarificationQuestion {
                         question: final_question.clone(),
@@ -384,7 +384,7 @@ impl WorkerService {
                 )
                 .map_err(|_| WorkerError::BadRequest("invalid clarification decision card"))?
                 .with_context(
-                    Some(ticket.goal_id.clone()),
+                    Some(ticket.project_id.clone()),
                     Some(ticket.id.clone()),
                     Some(agent_id.clone()),
                 )
@@ -393,8 +393,8 @@ impl WorkerService {
                 let pending_question = PendingQuestionRecord {
                     id: question_id.clone(),
                     org_id,
-                    project_id: ticket.project_id.clone(),
-                    goal_id: Some(ticket.goal_id.clone()),
+                    product_id: ticket.product_id.clone(),
+                    project_id: Some(ticket.project_id.clone()),
                     ticket_id: Some(ticket.id.clone()),
                     execution_id,
                     decision_card_id: Some(card_id.clone()),
@@ -437,7 +437,7 @@ impl WorkerService {
 
     /// `POST /api/v1/worker/tasks/{ticket_id}/consultations`
     ///
-    /// Rejected when a ticket/goal stop, hold, or non-active goal blocks work on this task.
+    /// Rejected when a ticket/project stop, hold, or non-active project blocks work on this task.
     pub async fn consult_agent(
         &self,
         principal: &WorkerPrincipal,
@@ -484,7 +484,7 @@ impl WorkerService {
         let card = DecisionCard::new(
             card_id.clone(),
             principal.org_id.clone(),
-            ticket.project_id.clone(),
+            ticket.product_id.clone(),
             card_title,
             DecisionCardKind::ClarificationQuestion {
                 question: structured_prompt.clone(),
@@ -493,7 +493,7 @@ impl WorkerService {
         )
         .map_err(|_| WorkerError::BadRequest("invalid consultation decision card"))?
         .with_context(
-            Some(ticket.goal_id.clone()),
+            Some(ticket.project_id.clone()),
             Some(ticket.id.clone()),
             Some(principal.agent_id.clone()),
         )
@@ -502,8 +502,8 @@ impl WorkerService {
         let record = PendingQuestionRecord {
             id: consultation_id.clone(),
             org_id: principal.org_id.clone(),
-            project_id: ticket.project_id.clone(),
-            goal_id: Some(ticket.goal_id.clone()),
+            product_id: ticket.product_id.clone(),
+            project_id: Some(ticket.project_id.clone()),
             ticket_id: Some(ticket.id.clone()),
             execution_id: active_execution
                 .as_ref()
@@ -561,12 +561,12 @@ impl WorkerService {
 
         let (parent_ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
-        let project_policy = self
+        let product_policy = self
             .ensure_not_stopped(&principal.org_id, &parent_ticket, active_execution.as_ref())
             .await?;
-        let goal_scope = self
+        let project_scope = self
             .backend
-            .get_goal_scope(&principal.org_id, &parent_ticket.goal_id)
+            .get_project_scope(&principal.org_id, &parent_ticket.project_id)
             .await?;
         let parent_subtask_scope = self
             .backend
@@ -582,8 +582,8 @@ impl WorkerService {
             &child_id,
             req.scope,
             parent_subtask_scope.as_ref(),
-            goal_scope.as_ref(),
-            project_policy.as_ref(),
+            project_scope.as_ref(),
+            product_policy.as_ref(),
         )?;
 
         if let Some(ref assignee_id) = req.assigned_agent_id {
@@ -616,8 +616,8 @@ impl WorkerService {
         let child_record = TicketRecord {
             id: child_id,
             org_id: principal.org_id.clone(),
+            product_id: parent_ticket.product_id.clone(),
             project_id: parent_ticket.project_id.clone(),
-            goal_id: parent_ticket.goal_id.clone(),
             parent_ticket_id: Some(parent_ticket.id.clone()),
             assigned_agent_id: req.assigned_agent_id,
             linear_issue_id: None,
@@ -721,8 +721,8 @@ impl WorkerService {
 
         let scope = ArtifactScope {
             org_id: principal.org_id.clone(),
-            project_id: ticket.project_id.clone(),
-            goal_id: Some(ticket.goal_id.clone()),
+            product_id: ticket.product_id.clone(),
+            project_id: Some(ticket.project_id.clone()),
             ticket_id: Some(ticket.id.clone()),
             execution_id,
         };
@@ -784,7 +784,7 @@ impl WorkerService {
         let pr_url = validate_pr_url(&req.pr_url, pr_ref.repository(), pr_ref.number())?;
 
         let (ticket, agent, active_execution) = self.authorize_ticket(principal, ticket_id).await?;
-        let project_policy = self
+        let product_policy = self
             .ensure_not_stopped(&principal.org_id, &ticket, active_execution.as_ref())
             .await?;
 
@@ -797,9 +797,9 @@ impl WorkerService {
             ));
         }
 
-        let goal_scope = self
+        let project_scope = self
             .backend
-            .get_goal_scope(&principal.org_id, &ticket.goal_id)
+            .get_project_scope(&principal.org_id, &ticket.project_id)
             .await?;
         let subtask_scope = self
             .backend
@@ -808,8 +808,8 @@ impl WorkerService {
 
         let effective_scope = resolve_effective_scope(
             subtask_scope.as_ref(),
-            goal_scope.as_ref(),
-            project_policy.as_ref(),
+            project_scope.as_ref(),
+            product_policy.as_ref(),
         );
         effective_scope
             .authorizes(&ScopeCheck {
@@ -929,47 +929,49 @@ impl WorkerService {
         org_id: &OrgId,
         ticket: &TicketRecord,
         active_execution: Option<&ActiveExecutionSnapshot>,
-    ) -> Result<Option<ProjectPolicy>, WorkerError> {
-        let goal = self
+    ) -> Result<Option<ProductPolicy>, WorkerError> {
+        let project = self
             .backend
-            .get_goal(org_id, &ticket.goal_id)
+            .get_project(org_id, &ticket.project_id)
             .await?
             .ok_or(WorkerError::NotFound)?;
-        let project_policy = self
+        let product_policy = self
             .backend
-            .get_project_policy(org_id, &ticket.project_id)
+            .get_product_policy(org_id, &ticket.product_id)
             .await?;
-        let execution_guardrails = project_policy
+        let execution_guardrails = product_policy
             .as_ref()
             .map_or_else(ExecutionGuardrails::default, |p| p.execution_guardrails);
-        let project_goal_guardrails = project_policy
+        let product_project_guardrails = product_policy
             .as_ref()
-            .map_or_else(GoalGuardrails::default, |p| p.goal_guardrails);
-        let goal_guardrails = crate::owner::backend::effective_goal_guardrails(
-            self.backend.get_goal_guardrails(org_id, &goal.id).await?,
-            project_goal_guardrails,
+            .map_or_else(ProjectGuardrails::default, |p| p.project_guardrails);
+        let project_guardrails = crate::owner::backend::effective_project_guardrails(
+            self.backend
+                .get_project_guardrails(org_id, &project.id)
+                .await?,
+            product_project_guardrails,
         );
 
         let directives = self
             .build_directives(
                 org_id,
                 ticket,
-                &goal,
+                &project,
                 active_execution,
                 execution_guardrails,
-                goal_guardrails,
+                project_guardrails,
             )
             .await?;
         if directives.should_stop {
             let reason = if !directives.stop_controls.is_empty() {
-                "operation blocked while goal or ticket stop control is active"
-            } else if goal.status != GoalStatus::Active {
-                "operation blocked because parent goal is not active"
+                "operation blocked while project or ticket stop control is active"
+            } else if project.status != ProjectStatus::Active {
+                "operation blocked because parent project is not active"
             } else if matches!(
-                directives.goal_guardrail_status,
-                GoalGuardrailStatus::Exceeded { .. }
+                directives.project_guardrail_status,
+                ProjectGuardrailStatus::Exceeded { .. }
             ) {
-                "operation blocked because parent goal guardrails are exceeded"
+                "operation blocked because parent project guardrails are exceeded"
             } else if directives.hard_ceiling_reached {
                 "operation blocked because execution hard ceiling has been reached"
             } else {
@@ -978,7 +980,7 @@ impl WorkerService {
             return Err(WorkerError::TicketStopped(reason));
         }
 
-        Ok(project_policy)
+        Ok(product_policy)
     }
 
     async fn collect_ticket_chain(
@@ -1009,19 +1011,19 @@ impl WorkerService {
         &self,
         org_id: &OrgId,
         ticket: &TicketRecord,
-        goal: &GoalRecord,
+        project: &ProjectRecord,
         active_execution: Option<&ActiveExecutionSnapshot>,
         execution_guardrails: ExecutionGuardrails,
-        goal_guardrails: GoalGuardrails,
+        project_guardrails: ProjectGuardrails,
     ) -> Result<WorkerDirectives, WorkerError> {
         let controls = self.backend.list_stop_controls(org_id).await?;
         let chain = self.collect_ticket_chain(org_id, ticket).await?;
-        let stop_controls = matching_stop_directives(&controls, &ticket.goal_id, &chain);
+        let stop_controls = matching_stop_directives(&controls, &ticket.project_id, &chain);
 
         let mut stop_scope = stop_controls
             .iter()
-            .find(|c| c.scope == StopScope::Goal)
-            .map(|_| StopScope::Goal)
+            .find(|c| c.scope == StopScope::Project)
+            .map(|_| StopScope::Project)
             .or_else(|| stop_controls.first().map(|c| c.scope));
 
         let mut hold_reason = None;
@@ -1032,7 +1034,9 @@ impl WorkerService {
         if let Some(snap) = active_execution {
             if let Some(req_scope) = snap.record.stop_requested() {
                 stop_scope = match (stop_scope, req_scope) {
-                    (Some(StopScope::Goal), _) | (_, StopScope::Goal) => Some(StopScope::Goal),
+                    (Some(StopScope::Project), _) | (_, StopScope::Project) => {
+                        Some(StopScope::Project)
+                    }
                     _ => Some(StopScope::Ticket),
                 };
             }
@@ -1057,13 +1061,16 @@ impl WorkerService {
             }
         }
 
-        let goal_guardrail_status = goal_guardrails
-            .evaluate(goal.usage)
-            .unwrap_or(GoalGuardrailStatus::WithinAllowance);
-        let goal_halted = goal.status != GoalStatus::Active
-            || matches!(goal_guardrail_status, GoalGuardrailStatus::Exceeded { .. });
-        if goal_halted {
-            stop_scope = Some(StopScope::Goal);
+        let project_guardrail_status = project_guardrails
+            .evaluate(project.usage)
+            .unwrap_or(ProjectGuardrailStatus::WithinAllowance);
+        let project_halted = project.status != ProjectStatus::Active
+            || matches!(
+                project_guardrail_status,
+                ProjectGuardrailStatus::Exceeded { .. }
+            );
+        if project_halted {
+            stop_scope = Some(StopScope::Project);
         }
 
         let should_stop = !stop_controls.is_empty()
@@ -1071,7 +1078,7 @@ impl WorkerService {
             || hold_reason.is_some()
             || run_stopping_or_held
             || hard_ceiling_reached
-            || goal_halted;
+            || project_halted;
 
         Ok(WorkerDirectives {
             should_stop,
@@ -1080,7 +1087,7 @@ impl WorkerService {
             hold_reason,
             soft_checkpoint_reached,
             hard_ceiling_reached,
-            goal_guardrail_status,
+            project_guardrail_status,
         })
     }
 }

@@ -33,11 +33,11 @@ pub enum ReviewVerdict {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum StopScope {
-    Goal,
+    Project,
     Ticket,
 }
 
-/// Canonical action types governed by project policy scopes and agent permissions.
+/// Canonical action types governed by product policy scopes and agent permissions.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
 )]

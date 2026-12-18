@@ -1,5 +1,5 @@
 //! Execution guardrail supervisor, disconnect recovery, startup lock rehydration,
-//! and honest `Stop Ticket` / `Stop Goal` + `UnknownHold` reconciliation engine.
+//! and honest `Stop Ticket` / `Stop Project` + `UnknownHold` reconciliation engine.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -7,9 +7,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     AgentId, ExecutionError, ExecutionGuardrails, ExecutionId, ExecutionLocks, ExecutionOutcome,
-    ExecutionRecord, GoalGuardrailStatus, GoalGuardrails, GoalId, GoalLimitExceeded, GoalUsage,
-    GuardrailError, OrgId, OrgRoster, RuntimeKind, StopScope, SubtaskScope, TerminalOutcome,
-    TicketId,
+    ExecutionRecord, GuardrailError, OrgId, OrgRoster, ProjectGuardrailStatus, ProjectGuardrails,
+    ProjectId, ProjectLimitExceeded, ProjectUsage, RuntimeKind, StopScope, SubtaskScope,
+    TerminalOutcome, TicketId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -27,15 +27,15 @@ use super::types::{
 pub struct SupervisorConfig {
     /// Per-execution timers (default: 10m stall / 45m soft checkpoint / 90m hard ceiling).
     pub execution_guardrails: ExecutionGuardrails,
-    /// Goal-wide caps (default: 4h active / 15 attempts / 3 unsuccessful review rounds).
-    pub goal_guardrails: GoalGuardrails,
+    /// Project-wide caps (default: 4h active / 15 attempts / 3 unsuccessful review rounds).
+    pub project_guardrails: ProjectGuardrails,
 }
 
 impl SupervisorConfig {
-    /// Validates both execution and goal guardrail policies.
+    /// Validates both execution and project guardrail policies.
     pub fn validate(&self) -> Result<(), GuardrailError> {
         self.execution_guardrails.validate()?;
-        self.goal_guardrails.validate()?;
+        self.project_guardrails.validate()?;
         Ok(())
     }
 }
@@ -48,7 +48,7 @@ pub enum SupervisorEvent {
     ExecutionLaunched {
         execution_id: ExecutionId,
         ticket_id: TicketId,
-        goal_id: GoalId,
+        project_id: ProjectId,
         agent_id: AgentId,
         runtime: RuntimeKind,
         deduplicated: bool,
@@ -81,10 +81,10 @@ pub enum SupervisorEvent {
         active_secs: i64,
         verification: RuntimeStopVerification,
     },
-    GoalBudgetExhausted {
-        goal_id: GoalId,
-        reasons: Vec<GoalLimitExceeded>,
-        usage: GoalUsage,
+    ProjectBudgetExhausted {
+        project_id: ProjectId,
+        reasons: Vec<ProjectLimitExceeded>,
+        usage: ProjectUsage,
     },
     StopRequested {
         scope: StopScope,
@@ -107,7 +107,7 @@ pub enum SupervisorEvent {
     },
 }
 
-/// Honest outcome of executing `Stop Ticket` or `Stop Goal` across active runtime sessions.
+/// Honest outcome of executing `Stop Ticket` or `Stop Project` across active runtime sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorStopOutcome {
     pub scope: StopScope,
@@ -139,11 +139,11 @@ pub enum SupervisorError {
     Runtime(#[from] RuntimeError),
     #[error(transparent)]
     Store(#[from] RuntimeStoreError),
-    #[error("goal {goal_id} exhausted guardrail allowances: {reasons:?}")]
-    GoalBudgetExhausted {
-        goal_id: GoalId,
-        reasons: Vec<GoalLimitExceeded>,
-        usage: GoalUsage,
+    #[error("project {project_id} exhausted guardrail allowances: {reasons:?}")]
+    ProjectBudgetExhausted {
+        project_id: ProjectId,
+        reasons: Vec<ProjectLimitExceeded>,
+        usage: ProjectUsage,
     },
     #[error("launch request does not match authoritative subtask or roster agent: {0}")]
     RequestMismatch(String),
@@ -155,8 +155,8 @@ pub enum SupervisorError {
 pub(super) struct PendingUsageDelta {
     pub(super) execution_id: ExecutionId,
     pub(super) org_id: OrgId,
-    pub(super) goal_id: GoalId,
-    pub(super) delta: GoalUsage,
+    pub(super) project_id: ProjectId,
+    pub(super) delta: ProjectUsage,
     pub(super) accounted_through: DateTime<Utc>,
 }
 
@@ -171,13 +171,13 @@ pub(super) struct ConfirmedTerminal {
 pub(super) struct SupervisedSession {
     pub(super) handle: RuntimeSessionHandle,
     pub(super) org_id: OrgId,
-    pub(super) goal_id: GoalId,
+    pub(super) project_id: ProjectId,
     pub(super) started_at: DateTime<Utc>,
     pub(super) last_activity_at: DateTime<Utc>,
     /// In-memory accounting watermark (may lead `durable_accounted_at` while a delta is queued
     /// in `pending_usage_deltas` so concurrent calls never double-enqueue the same interval).
     pub(super) last_accounted_at: DateTime<Utc>,
-    /// Highest watermark durably committed via `record_goal_usage_delta`. Only this value is
+    /// Highest watermark durably committed via `record_project_usage_delta`. Only this value is
     /// ever serialized to `runtime_sessions` so a crash before queue drain never undercounts.
     pub(super) durable_accounted_at: DateTime<Utc>,
     /// Number of uncommitted active-time usage deltas currently queued or in flight for this
@@ -408,7 +408,7 @@ impl ExecutionSupervisor {
                         SupervisedSession {
                             handle: persisted.handle,
                             org_id: rec.org_id().clone(),
-                            goal_id: rec.goal_id().clone(),
+                            project_id: rec.project_id().clone(),
                             started_at: persisted.started_at,
                             last_activity_at: persisted.last_activity_at,
                             last_accounted_at,
@@ -591,7 +591,7 @@ impl ExecutionSupervisor {
         let mut session = SupervisedSession {
             handle: handle.clone(),
             org_id: record.org_id().clone(),
-            goal_id: record.goal_id().clone(),
+            project_id: record.project_id().clone(),
             started_at,
             last_activity_at,
             last_accounted_at,
@@ -645,18 +645,18 @@ impl ExecutionSupervisor {
         Ok(())
     }
 
-    /// Records an unsuccessful review-and-fix round against the goal's cumulative usage counter.
+    /// Records an unsuccessful review-and-fix round against the project's cumulative usage counter.
     pub async fn record_unsuccessful_review_round(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<GoalUsage, SupervisorError> {
+        project_id: &ProjectId,
+    ) -> Result<ProjectUsage, SupervisorError> {
         let updated = self
             .store
-            .record_goal_usage_delta(
+            .record_project_usage_delta(
                 org_id,
-                goal_id,
-                GoalUsage {
+                project_id,
+                ProjectUsage {
                     active_secs: 0,
                     attempts: 0,
                     review_rounds: 1,
@@ -666,7 +666,7 @@ impl ExecutionSupervisor {
         Ok(updated)
     }
 
-    /// Evaluates goal-wide guardrails (fail-closed BEFORE lock acquisition and verified after
+    /// Evaluates project-wide guardrails (fail-closed BEFORE lock acquisition and verified after
     /// atomic attempt increment), acquires authoritative execution ownership locks, persists the
     /// run, and launches the target runtime adapter.
     pub async fn launch_execution(
@@ -678,7 +678,7 @@ impl ExecutionSupervisor {
     ) -> Result<RuntimeLaunchReceipt, SupervisorError> {
         req.validate()?;
         if &req.org_id != subtask.org_id()
-            || &req.goal_id != subtask.goal_id()
+            || &req.project_id != subtask.project_id()
             || &req.ticket_id != subtask.ticket_id()
             || &req.agent_id != agent_id
         {
@@ -706,7 +706,7 @@ impl ExecutionSupervisor {
             .into());
         }
 
-        // Scoped duplicate-delivery idempotency check BEFORE goal budget/lock acquisition.
+        // Scoped duplicate-delivery idempotency check BEFORE project budget/lock acquisition.
         {
             let mut state = self.state.lock().await;
             if let Some(existing_exec_id) =
@@ -714,13 +714,13 @@ impl ExecutionSupervisor {
                 && let Some(session) = state.sessions.get(&existing_exec_id)
             {
                 if session.org_id != req.org_id
-                    || session.goal_id != req.goal_id
+                    || session.project_id != req.project_id
                     || session.handle.ticket_id != req.ticket_id
                     || session.handle.agent_id != req.agent_id
                     || session.handle.runtime_kind != req.runtime_kind
                 {
                     return Err(SupervisorError::RequestMismatch(
-                        "idempotency_key already bound to a different org/goal/ticket/agent"
+                        "idempotency_key already bound to a different org/project/ticket/agent"
                             .to_string(),
                     ));
                 }
@@ -738,7 +738,7 @@ impl ExecutionSupervisor {
                     },
                     _ => RuntimeSessionStatus::Running,
                 };
-                let goal_id = session.goal_id.clone();
+                let project_id = session.project_id.clone();
                 let receipt = RuntimeLaunchReceipt {
                     handle: session.handle.clone(),
                     deduplicated: true,
@@ -748,7 +748,7 @@ impl ExecutionSupervisor {
                 state.emit(SupervisorEvent::ExecutionLaunched {
                     execution_id: receipt.handle.execution_id.clone(),
                     ticket_id: receipt.handle.ticket_id.clone(),
-                    goal_id,
+                    project_id,
                     agent_id: receipt.handle.agent_id.clone(),
                     runtime: receipt.handle.runtime_kind,
                     deduplicated: true,
@@ -758,22 +758,24 @@ impl ExecutionSupervisor {
         }
 
         // Flush any queued active-time usage deltas from earlier transient DB errors before
-        // checking goal-wide guardrail budgets so active time caps stay accurate.
+        // checking project-wide guardrail budgets so active time caps stay accurate.
         let _ = self.flush_pending_usage_deltas().await;
 
-        // Pre-launch goal-wide guardrail check (4h active / 15 attempts / 3 review rounds).
+        // Pre-launch project-wide guardrail check (4h active / 15 attempts / 3 review rounds).
         // Serialized under `pending_usage_flush_lock` so any still-uncommitted active-time deltas
-        // for `(org_id, goal_id)` are included without double-counting, failing closed BEFORE
+        // for `(org_id, project_id)` are included without double-counting, failing closed BEFORE
         // acquiring execution locks or contacting any runtime.
         let current_usage = {
             let _flush_guard = self.pending_usage_flush_lock.lock().await;
             let mut usage = self
                 .store
-                .get_goal_usage(subtask.org_id(), subtask.goal_id())
+                .get_project_usage(subtask.org_id(), subtask.project_id())
                 .await?;
             let state = self.state.lock().await;
             for pending in state.all_uncommitted_deltas() {
-                if &pending.org_id == subtask.org_id() && &pending.goal_id == subtask.goal_id() {
+                if &pending.org_id == subtask.org_id()
+                    && &pending.project_id == subtask.project_id()
+                {
                     usage.active_secs = usage.active_secs.saturating_add(pending.delta.active_secs);
                     usage.attempts = usage.attempts.saturating_add(pending.delta.attempts);
                     usage.review_rounds = usage
@@ -783,19 +785,19 @@ impl ExecutionSupervisor {
             }
             usage
         };
-        if let GoalGuardrailStatus::Exceeded { reasons } =
-            self.config.goal_guardrails.evaluate(current_usage)?
+        if let ProjectGuardrailStatus::Exceeded { reasons } =
+            self.config.project_guardrails.evaluate(current_usage)?
         {
             self.state
                 .lock()
                 .await
-                .emit(SupervisorEvent::GoalBudgetExhausted {
-                    goal_id: subtask.goal_id().clone(),
+                .emit(SupervisorEvent::ProjectBudgetExhausted {
+                    project_id: subtask.project_id().clone(),
                     reasons: reasons.clone(),
                     usage: current_usage,
                 });
-            return Err(SupervisorError::GoalBudgetExhausted {
-                goal_id: subtask.goal_id().clone(),
+            return Err(SupervisorError::ProjectBudgetExhausted {
+                project_id: subtask.project_id().clone(),
                 reasons,
                 usage: current_usage,
             });
@@ -837,19 +839,19 @@ impl ExecutionSupervisor {
 
         let exec_id = req.execution_id.clone();
         let org_id = req.org_id.clone();
-        let goal_id = req.goal_id.clone();
+        let project_id = req.project_id.clone();
         let idempotency_key = req.idempotency_key.clone();
 
-        // Atomically increment goal attempts and fail closed + roll back locks if persistence
+        // Atomically increment project attempts and fail closed + roll back locks if persistence
         // fails or a concurrent launch / uncommitted active-time delta pushed usage past caps.
         let updated_usage_res = {
             let _flush_guard = self.pending_usage_flush_lock.lock().await;
             match self
                 .store
-                .record_goal_usage_delta(
+                .record_project_usage_delta(
                     record.org_id(),
-                    record.goal_id(),
-                    GoalUsage {
+                    record.project_id(),
+                    ProjectUsage {
                         active_secs: 0,
                         attempts: 1,
                         review_rounds: 0,
@@ -861,7 +863,7 @@ impl ExecutionSupervisor {
                     let state = self.state.lock().await;
                     for pending in state.all_uncommitted_deltas() {
                         if &pending.org_id == record.org_id()
-                            && &pending.goal_id == record.goal_id()
+                            && &pending.project_id == record.project_id()
                         {
                             usage.active_secs =
                                 usage.active_secs.saturating_add(pending.delta.active_secs);
@@ -884,19 +886,19 @@ impl ExecutionSupervisor {
             }
         };
 
-        let post_increment_reasons = self.evaluate_active_goal_budget(updated_usage)?;
+        let post_increment_reasons = self.evaluate_active_project_budget(updated_usage)?;
         if !post_increment_reasons.is_empty() {
             self.rollback_pre_launch_failure(&exec_id).await;
             self.state
                 .lock()
                 .await
-                .emit(SupervisorEvent::GoalBudgetExhausted {
-                    goal_id: goal_id.clone(),
+                .emit(SupervisorEvent::ProjectBudgetExhausted {
+                    project_id: project_id.clone(),
                     reasons: post_increment_reasons.clone(),
                     usage: updated_usage,
                 });
-            return Err(SupervisorError::GoalBudgetExhausted {
-                goal_id,
+            return Err(SupervisorError::ProjectBudgetExhausted {
+                project_id,
                 reasons: post_increment_reasons,
                 usage: updated_usage,
             });
@@ -910,7 +912,7 @@ impl ExecutionSupervisor {
                     let session = SupervisedSession {
                         handle: receipt.handle.clone(),
                         org_id,
-                        goal_id: goal_id.clone(),
+                        project_id: project_id.clone(),
                         started_at: now,
                         last_activity_at: now,
                         last_accounted_at: now,
@@ -936,7 +938,7 @@ impl ExecutionSupervisor {
                     state.emit(SupervisorEvent::ExecutionLaunched {
                         execution_id: exec_id.clone(),
                         ticket_id: receipt.handle.ticket_id.clone(),
-                        goal_id,
+                        project_id,
                         agent_id: receipt.handle.agent_id.clone(),
                         runtime: receipt.handle.runtime_kind,
                         deduplicated: receipt.deduplicated,
@@ -971,7 +973,7 @@ impl ExecutionSupervisor {
                 }
 
                 if needs_stop_now {
-                    // A concurrent Stop Ticket / Stop Goal fired while `adapter.launch` was in
+                    // A concurrent Stop Ticket / Stop Project fired while `adapter.launch` was in
                     // flight: immediately cancel and reconcile the newly started worker session.
                     let _ = self
                         .finalize_cancelling_execution(

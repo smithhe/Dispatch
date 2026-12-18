@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    AgentId, DecisionCard, DecisionCardId, DecisionCardKind, DecisionError, ExecutionId, GoalId,
-    OperatorId, OrgId, ProjectId, TicketId,
+    AgentId, DecisionCard, DecisionCardId, DecisionCardKind, DecisionError, ExecutionId,
+    OperatorId, OrgId, ProductId, ProjectId, TicketId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,8 +48,8 @@ impl PendingQuestionStatus {
 pub struct PendingQuestionRecord {
     pub id: String,
     pub org_id: OrgId,
-    pub project_id: ProjectId,
-    pub goal_id: Option<GoalId>,
+    pub product_id: ProductId,
+    pub project_id: Option<ProjectId>,
     pub ticket_id: Option<TicketId>,
     pub execution_id: Option<ExecutionId>,
     pub decision_card_id: Option<DecisionCardId>,
@@ -84,8 +84,8 @@ impl DecisionRepository {
             INSERT INTO decision_cards (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 ticket_id,
                 requested_by,
                 title,
@@ -99,8 +99,8 @@ impl DecisionRepository {
         )
         .bind(card.id().as_str())
         .bind(card.org_id().as_str())
-        .bind(card.project_id().as_str())
-        .bind(card.goal_id().map(GoalId::as_str))
+        .bind(card.product_id().as_str())
+        .bind(card.project_id().map(ProjectId::as_str))
         .bind(card.ticket_id().map(TicketId::as_str))
         .bind(card.requested_by().map(AgentId::as_str))
         .bind(card.title())
@@ -122,7 +122,7 @@ impl DecisionRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                id, org_id, product_id, project_id, ticket_id, requested_by,
                 title, payload, resolution
             FROM decision_cards
             WHERE org_id = $1 AND id = $2
@@ -143,7 +143,7 @@ impl DecisionRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                id, org_id, product_id, project_id, ticket_id, requested_by,
                 title, payload, resolution
             FROM decision_cards
             WHERE org_id = $1 AND resolution IS NULL
@@ -158,8 +158,8 @@ impl DecisionRepository {
     }
 
     /// Atomically persists the resolution recorded on `card` only if the stored row is still
-    /// unresolved (`resolution IS NULL`) and its immutable fields (`org_id`, `project_id`,
-    /// `goal_id`, `ticket_id`, `requested_by`, `title`, and `kind`) match the authoritative
+    /// unresolved (`resolution IS NULL`) and its immutable fields (`org_id`, `product_id`,
+    /// `project_id`, `ticket_id`, `requested_by`, `title`, and `kind`) match the authoritative
     /// persisted card. Returns `Ok(true)` if transitioned or `Ok(false)` if already resolved or
     /// absent.
     pub async fn resolve_decision_card(
@@ -178,7 +178,7 @@ impl DecisionRepository {
         let existing_row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, requested_by,
+                id, org_id, product_id, project_id, ticket_id, requested_by,
                 title, payload, resolution
             FROM decision_cards
             WHERE id = $1
@@ -196,8 +196,8 @@ impl DecisionRepository {
         };
         let stored = map_decision_card_row(&existing_row)?;
 
-        if stored.project_id() != card.project_id()
-            || stored.goal_id() != card.goal_id()
+        if stored.product_id() != card.product_id()
+            || stored.project_id() != card.project_id()
             || stored.ticket_id() != card.ticket_id()
             || stored.requested_by() != card.requested_by()
             || stored.title() != card.title()
@@ -217,8 +217,8 @@ impl DecisionRepository {
         let validated_value = json!({
             "id": stored.id(),
             "org_id": stored.org_id(),
+            "product_id": stored.product_id(),
             "project_id": stored.project_id(),
-            "goal_id": stored.goal_id(),
             "ticket_id": stored.ticket_id(),
             "requested_by": stored.requested_by(),
             "title": stored.title(),
@@ -273,8 +273,8 @@ impl DecisionRepository {
             INSERT INTO pending_questions (
                 id,
                 org_id,
+                product_id,
                 project_id,
-                goal_id,
                 ticket_id,
                 execution_id,
                 decision_card_id,
@@ -293,8 +293,8 @@ impl DecisionRepository {
         )
         .bind(&question.id)
         .bind(question.org_id.as_str())
-        .bind(question.project_id.as_str())
-        .bind(question.goal_id.as_ref().map(GoalId::as_str))
+        .bind(question.product_id.as_str())
+        .bind(question.project_id.as_ref().map(ProjectId::as_str))
         .bind(question.ticket_id.as_ref().map(TicketId::as_str))
         .bind(question.execution_id.as_ref().map(ExecutionId::as_str))
         .bind(
@@ -326,7 +326,7 @@ impl DecisionRepository {
         let row = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 decision_card_id, asked_by, question, options, status,
                 answer, answered_by, answered_at, created_at, updated_at
             FROM pending_questions
@@ -348,7 +348,7 @@ impl DecisionRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 decision_card_id, asked_by, question, options, status,
                 answer, answered_by, answered_at, created_at, updated_at
             FROM pending_questions
@@ -371,7 +371,7 @@ impl DecisionRepository {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, project_id, goal_id, ticket_id, execution_id,
+                id, org_id, product_id, project_id, ticket_id, execution_id,
                 decision_card_id, asked_by, question, options, status,
                 answer, answered_by, answered_at, created_at, updated_at
             FROM pending_questions
@@ -511,8 +511,8 @@ const fn card_kind_str(kind: &DecisionCardKind) -> &'static str {
 fn map_decision_card_row(row: &sqlx::postgres::PgRow) -> Result<DecisionCard, DbError> {
     let id: String = row.try_get("id")?;
     let org_id: String = row.try_get("org_id")?;
-    let project_id: String = row.try_get("project_id")?;
-    let goal_id: Option<String> = row.try_get("goal_id")?;
+    let product_id: String = row.try_get("product_id")?;
+    let project_id: Option<String> = row.try_get("project_id")?;
     let ticket_id: Option<String> = row.try_get("ticket_id")?;
     let requested_by: Option<String> = row.try_get("requested_by")?;
     let title: String = row.try_get("title")?;
@@ -524,8 +524,8 @@ fn map_decision_card_row(row: &sqlx::postgres::PgRow) -> Result<DecisionCard, Db
     let value = json!({
         "id": id,
         "org_id": org_id,
+        "product_id": product_id,
         "project_id": project_id,
-        "goal_id": goal_id,
         "ticket_id": ticket_id,
         "requested_by": requested_by,
         "title": title,
@@ -654,10 +654,10 @@ fn map_pending_question_row(row: &sqlx::postgres::PgRow) -> Result<PendingQuesti
     Ok(PendingQuestionRecord {
         id,
         org_id: OrgId::new(row.try_get::<String, _>("org_id")?)?,
-        project_id: ProjectId::new(row.try_get::<String, _>("project_id")?)?,
-        goal_id: row
-            .try_get::<Option<String>, _>("goal_id")?
-            .map(GoalId::new)
+        product_id: ProductId::new(row.try_get::<String, _>("product_id")?)?,
+        project_id: row
+            .try_get::<Option<String>, _>("project_id")?
+            .map(ProjectId::new)
             .transpose()?,
         ticket_id: row
             .try_get::<Option<String>, _>("ticket_id")?

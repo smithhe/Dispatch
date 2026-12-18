@@ -25,7 +25,7 @@ interface ConsolidatedAttention {
   tone: "danger" | "warning" | "review" | "info";
   secondaryHint?: string;
   createdAt?: string | null;
-  destination: "inbox" | "ticket" | "goals";
+  destination: "inbox" | "ticket" | "projects";
 }
 
 function isGenericInboxSummary(summary: string): boolean {
@@ -179,8 +179,8 @@ function consolidateAttentionItems(
         ? "inbox"
         : item.ticket_id
           ? "ticket"
-          : item.goal_id
-            ? "goals"
+          : item.project_id
+            ? "projects"
             : "inbox";
 
     consolidated.push({
@@ -334,12 +334,12 @@ export function DashboardView() {
   const stageCountMap = new Map(
     data.stage_counts.map((sc) => [sc.stage, sc.count]),
   );
-  const activeGoalDoneCount = data.active_goals.reduce(
-    (sum, goal) => sum + goal.done_tickets,
+  const activeProjectDoneCount = data.active_projects.reduce(
+    (sum, project) => sum + project.done_tickets,
     0,
   );
   const rawDoneCount = stageCountMap.get("done") ?? 0;
-  const scopedDoneCount = Math.min(rawDoneCount, activeGoalDoneCount);
+  const scopedDoneCount = Math.min(rawDoneCount, activeProjectDoneCount);
   const archivedDoneCount = Math.max(0, rawDoneCount - scopedDoneCount);
   const pipelineStageCounts = data.stage_counts.map((sc) =>
     sc.stage === "done" ? { ...sc, count: scopedDoneCount } : sc,
@@ -398,7 +398,7 @@ export function DashboardView() {
     );
   }
   const activeStops =
-    data.attention.stopped_tickets + data.attention.stopped_goals;
+    data.attention.stopped_tickets + data.attention.stopped_projects;
   if (activeStops > 0) {
     attentionBreakdown.push(`${activeStops} stopped`);
   }
@@ -425,7 +425,7 @@ export function DashboardView() {
         to: "/board",
         search: { ticket: entry.primary.ticket_id },
       });
-    } else if (entry.destination === "goals") {
+    } else if (entry.destination === "projects") {
       void navigate({ to: "/projects" });
     } else {
       void navigate({ to: "/inbox" });

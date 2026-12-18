@@ -3,33 +3,33 @@
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     ActionType, AgentId, BlockerState, DecisionCardId, ExecutionGuardrails, ExecutionId,
-    ExecutionOutcome, GitCommitSha, GoalGuardrailStatus, GoalGuardrails, GoalId, GoalScope,
-    GoalUsage, OrgId, PolicyScope, ProjectId, RepoIdentifier, StopScope, SubtaskScope, TicketId,
-    TicketKind, TicketStage,
+    ExecutionOutcome, GitCommitSha, OrgId, PolicyScope, ProductId, ProjectGuardrailStatus,
+    ProjectGuardrails, ProjectId, ProjectScope, ProjectUsage, RepoIdentifier, StopScope,
+    SubtaskScope, TicketId, TicketKind, TicketStage,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::db::{GoalStatus, PendingQuestionRecord, PendingQuestionStatus, TicketRecord};
+use crate::db::{PendingQuestionRecord, PendingQuestionStatus, ProjectStatus, TicketRecord};
 use crate::storage::{ArtifactKind, ArtifactRetentionClass};
 
-/// OpenAPI-friendly mirror of [`GoalStatus`].
+/// OpenAPI-friendly mirror of [`ProjectStatus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkerGoalStatus {
+pub enum WorkerProjectStatus {
     Active,
     Paused,
     Completed,
     Cancelled,
 }
 
-impl From<GoalStatus> for WorkerGoalStatus {
-    fn from(value: GoalStatus) -> Self {
+impl From<ProjectStatus> for WorkerProjectStatus {
+    fn from(value: ProjectStatus) -> Self {
         match value {
-            GoalStatus::Active => Self::Active,
-            GoalStatus::Paused => Self::Paused,
-            GoalStatus::Completed => Self::Completed,
-            GoalStatus::Cancelled => Self::Cancelled,
+            ProjectStatus::Active => Self::Active,
+            ProjectStatus::Paused => Self::Paused,
+            ProjectStatus::Completed => Self::Completed,
+            ProjectStatus::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -55,7 +55,7 @@ impl From<PendingQuestionStatus> for WorkerPendingQuestionStatus {
     }
 }
 
-/// Active stop control directive applying to a goal, ticket, or ancestor ticket.
+/// Active stop control directive applying to a project, ticket, or ancestor ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct WorkerStopDirective {
     pub scope: StopScope,
@@ -78,7 +78,7 @@ pub struct WorkerDirectives {
     pub hold_reason: Option<String>,
     pub soft_checkpoint_reached: bool,
     pub hard_ceiling_reached: bool,
-    pub goal_guardrail_status: GoalGuardrailStatus,
+    pub project_guardrail_status: ProjectGuardrailStatus,
 }
 
 /// Summary of ticket metadata and workflow state returned to authorized workers.
@@ -86,8 +86,8 @@ pub struct WorkerDirectives {
 pub struct WorkerTicketSummary {
     pub id: TicketId,
     pub org_id: OrgId,
+    pub product_id: ProductId,
     pub project_id: ProjectId,
-    pub goal_id: GoalId,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub parent_ticket_id: Option<TicketId>,
@@ -118,8 +118,8 @@ impl From<&TicketRecord> for WorkerTicketSummary {
         Self {
             id: ticket.id.clone(),
             org_id: ticket.org_id.clone(),
+            product_id: ticket.product_id.clone(),
             project_id: ticket.project_id.clone(),
-            goal_id: ticket.goal_id.clone(),
             parent_ticket_id: ticket.parent_ticket_id.clone(),
             assigned_agent_id: ticket.assigned_agent_id.clone(),
             linear_issue_id: ticket.linear_issue_id.clone(),
@@ -135,14 +135,14 @@ impl From<&TicketRecord> for WorkerTicketSummary {
     }
 }
 
-/// Summary of the parent goal returned in worker task context.
+/// Summary of the parent project returned in worker task context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct WorkerGoalSummary {
-    pub id: GoalId,
+pub struct WorkerProjectSummary {
+    pub id: ProjectId,
     pub title: String,
     pub description: String,
-    pub status: WorkerGoalStatus,
-    pub usage: GoalUsage,
+    pub status: WorkerProjectStatus,
+    pub usage: ProjectUsage,
 }
 
 /// Pending clarification question bound to a ticket.
@@ -180,16 +180,16 @@ impl From<&PendingQuestionRecord> for WorkerPendingQuestionSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct WorkerTaskContextResponse {
     pub ticket: WorkerTicketSummary,
-    pub goal: WorkerGoalSummary,
+    pub project: WorkerProjectSummary,
     pub effective_scope: PolicyScope,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub subtask_scope: Option<SubtaskScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub goal_scope: Option<GoalScope>,
+    pub project_scope: Option<ProjectScope>,
     pub execution_guardrails: ExecutionGuardrails,
-    pub goal_guardrails: GoalGuardrails,
+    pub project_guardrails: ProjectGuardrails,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub active_execution_id: Option<ExecutionId>,
@@ -232,7 +232,7 @@ pub struct WorkerProgressResponse {
     #[schema(nullable = false)]
     pub execution_id: Option<ExecutionId>,
     pub recorded_at: DateTime<Utc>,
-    pub goal_usage: GoalUsage,
+    pub project_usage: ProjectUsage,
     pub directives: WorkerDirectives,
 }
 

@@ -8,7 +8,7 @@ use thiserror::Error;
 use url::{Host, Url};
 use utoipa::ToSchema;
 
-use crate::guardrails::{ExecutionGuardrails, GoalGuardrails, GuardrailError};
+use crate::guardrails::{ExecutionGuardrails, GuardrailError, ProjectGuardrails};
 
 const DEFAULT_WEB_ORIGINS: &str = "http://localhost:5173,http://tauri.localhost,tauri://localhost";
 const DEFAULT_OBJECT_STORE_PREFIX: &str = "artifacts";
@@ -369,7 +369,7 @@ pub struct ServerConfig {
     pub oidc: OidcConfig,
     pub object_store: ObjectStoreConfig,
     pub execution_guardrails: ExecutionGuardrails,
-    pub goal_guardrails: GoalGuardrails,
+    pub project_guardrails: ProjectGuardrails,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -385,7 +385,7 @@ impl fmt::Debug for ServerConfig {
             .field("oidc", &self.oidc)
             .field("object_store", &self.object_store)
             .field("execution_guardrails", &self.execution_guardrails)
-            .field("goal_guardrails", &self.goal_guardrails)
+            .field("project_guardrails", &self.project_guardrails)
             .finish()
     }
 }
@@ -569,16 +569,41 @@ impl ServerConfig {
             )?,
         )?;
 
-        let default_goal = GoalGuardrails::default();
-        let goal_guardrails = GoalGuardrails::new(
-            reader.parse_i64(
+        for (legacy_key, replacement_key) in [
+            (
                 "DISPATCH_GOAL_MAX_ACTIVE_SECS",
-                default_goal.max_active_secs(),
-            )?,
-            reader.parse_i32("DISPATCH_GOAL_MAX_ATTEMPTS", default_goal.max_attempts())?,
-            reader.parse_i32(
+                "DISPATCH_PROJECT_MAX_ACTIVE_SECS",
+            ),
+            (
+                "DISPATCH_GOAL_MAX_ATTEMPTS",
+                "DISPATCH_PROJECT_MAX_ATTEMPTS",
+            ),
+            (
                 "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
-                default_goal.max_review_rounds(),
+                "DISPATCH_PROJECT_MAX_REVIEW_ROUNDS",
+            ),
+        ] {
+            if reader.get_non_empty(legacy_key)?.is_some() {
+                return Err(ConfigError::InvalidValue {
+                    key: legacy_key,
+                    value: format!("legacy variable removed; rename to {replacement_key}"),
+                });
+            }
+        }
+
+        let default_project = ProjectGuardrails::default();
+        let project_guardrails = ProjectGuardrails::new(
+            reader.parse_i64(
+                "DISPATCH_PROJECT_MAX_ACTIVE_SECS",
+                default_project.max_active_secs(),
+            )?,
+            reader.parse_i32(
+                "DISPATCH_PROJECT_MAX_ATTEMPTS",
+                default_project.max_attempts(),
+            )?,
+            reader.parse_i32(
+                "DISPATCH_PROJECT_MAX_REVIEW_ROUNDS",
+                default_project.max_review_rounds(),
             )?,
         )?;
 
@@ -590,7 +615,7 @@ impl ServerConfig {
             oidc,
             object_store,
             execution_guardrails,
-            goal_guardrails,
+            project_guardrails,
         })
     }
 }
@@ -1457,7 +1482,7 @@ mod tests {
             "https://dispatch.example.org".into(),
         );
         map.insert("DISPATCH_STALL_TIMEOUT_SECS".into(), "300".into());
-        map.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "20".into());
+        map.insert("DISPATCH_PROJECT_MAX_ATTEMPTS".into(), "20".into());
 
         let from_map = ServerConfig::from_map(&map).expect("from_map");
         let from_os = ServerConfig::from_os_lookup(|key| map.get(key).map(OsString::from))
@@ -1477,14 +1502,50 @@ mod tests {
         );
 
         let mut overflow = HashMap::new();
-        overflow.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "2147483648".into());
+        overflow.insert("DISPATCH_PROJECT_MAX_ATTEMPTS".into(), "2147483648".into());
         assert_eq!(
             ServerConfig::from_map(&overflow),
             Err(ConfigError::InvalidValue {
-                key: "DISPATCH_GOAL_MAX_ATTEMPTS",
+                key: "DISPATCH_PROJECT_MAX_ATTEMPTS",
                 value: "2147483648".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn legacy_goal_guardrail_env_vars_fail_fast_with_rename_guidance() {
+        for (legacy, replacement) in [
+            (
+                "DISPATCH_GOAL_MAX_ACTIVE_SECS",
+                "DISPATCH_PROJECT_MAX_ACTIVE_SECS",
+            ),
+            (
+                "DISPATCH_GOAL_MAX_ATTEMPTS",
+                "DISPATCH_PROJECT_MAX_ATTEMPTS",
+            ),
+            (
+                "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
+                "DISPATCH_PROJECT_MAX_REVIEW_ROUNDS",
+            ),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(legacy.into(), "5".into());
+            let err = ServerConfig::from_map(&env)
+                .expect_err("legacy goal guardrail env var must fail fast");
+            assert_eq!(
+                err,
+                ConfigError::InvalidValue {
+                    key: legacy,
+                    value: format!("legacy variable removed; rename to {replacement}"),
+                }
+            );
+            assert!(err.to_string().contains(replacement));
+        }
+
+        // Blank/empty legacy env vars remain ignored (treated as unset).
+        let mut blank = HashMap::new();
+        blank.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "   ".into());
+        assert!(ServerConfig::from_map(&blank).is_ok());
     }
 
     #[test]

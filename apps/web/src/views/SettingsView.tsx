@@ -748,11 +748,11 @@ export function SettingsView() {
                   <dt>Project</dt>
                   <dd>
                     {formatGuardrailDuration(
-                      data.guardrail_defaults.goal_guardrails.max_active_secs,
+                      data.guardrail_defaults.project_guardrails.max_active_secs,
                     )}{" "}
-                    · {data.guardrail_defaults.goal_guardrails.max_attempts}{" "}
+                    · {data.guardrail_defaults.project_guardrails.max_attempts}{" "}
                     attempts ·{" "}
-                    {data.guardrail_defaults.goal_guardrails.max_review_rounds}{" "}
+                    {data.guardrail_defaults.project_guardrails.max_review_rounds}{" "}
                     reviews
                   </dd>
                 </div>

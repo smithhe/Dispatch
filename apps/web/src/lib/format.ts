@@ -41,9 +41,9 @@ export function stagePillClass(stage: TicketStage): string {
   }
 }
 
-export function formatProjectLabel(projectId: string): string {
-  const cleaned = projectId.replace(/^proj[_-]/i, "").trim();
-  if (!cleaned) return projectId;
+export function formatProductLabel(productId: string): string {
+  const cleaned = productId.replace(/^(?:prod|proj)[_-]/i, "").trim();
+  if (!cleaned) return productId;
   return cleaned
     .split(/[_-]+/)
     .filter(Boolean)

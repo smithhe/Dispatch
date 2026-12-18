@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use dispatch_core::{
-    ActionType, Agent, AgentId, AgentStatus, ExecutionId, GoalId, GoalScope, OrgId, OrgRoster,
-    PolicyScope, ProjectPolicy, RepoIdentifier, ReviewGate, ReviewGateBlockReason,
+    ActionType, Agent, AgentId, AgentStatus, ExecutionId, OrgId, OrgRoster, PolicyScope,
+    ProductPolicy, ProjectId, ProjectScope, RepoIdentifier, ReviewGate, ReviewGateBlockReason,
     ReviewGateDecision, StopScope, SubtaskScope, TicketId,
 };
 use url::Url;
@@ -33,15 +33,15 @@ pub(crate) const BINARY_MEDIA_TYPES: &[&str] =
 
 pub(crate) fn resolve_effective_scope(
     subtask_scope: Option<&SubtaskScope>,
-    goal_scope: Option<&GoalScope>,
-    project_policy: Option<&ProjectPolicy>,
+    project_scope: Option<&ProjectScope>,
+    product_policy: Option<&ProductPolicy>,
 ) -> PolicyScope {
     if let Some(sub) = subtask_scope {
         sub.scope().clone()
-    } else if let Some(goal) = goal_scope {
-        goal.scope().clone()
-    } else if let Some(project) = project_policy {
-        project.scope.clone()
+    } else if let Some(project) = project_scope {
+        project.scope().clone()
+    } else if let Some(product) = product_policy {
+        product.scope.clone()
     } else {
         PolicyScope::default()
     }
@@ -52,8 +52,8 @@ pub(crate) fn attenuate_child_scope(
     child_id: &TicketId,
     requested_scope: Option<PolicyScope>,
     parent_subtask_scope: Option<&SubtaskScope>,
-    goal_scope: Option<&GoalScope>,
-    project_policy: Option<&ProjectPolicy>,
+    project_scope: Option<&ProjectScope>,
+    product_policy: Option<&ProductPolicy>,
 ) -> Result<(PolicyScope, Option<SubtaskScope>, Option<SubtaskScope>), WorkerError> {
     if let Some(parent_sub) = parent_subtask_scope {
         let desired = requested_scope.unwrap_or_else(|| parent_sub.scope().clone());
@@ -65,23 +65,23 @@ pub(crate) fn attenuate_child_scope(
         return Ok((desired, None, Some(child_sub)));
     }
 
-    if let Some(goal) = goal_scope {
-        if let Some(project) = project_policy {
-            goal.validate_against_project(project).map_err(|_| {
-                WorkerError::ScopeViolation("goal scope is inconsistent with project policy")
+    if let Some(project) = project_scope {
+        if let Some(product) = product_policy {
+            project.validate_against_product(product).map_err(|_| {
+                WorkerError::ScopeViolation("project scope is inconsistent with product policy")
             })?;
         }
         let had_requested_scope = requested_scope.is_some();
-        let desired = requested_scope.unwrap_or_else(|| goal.scope().clone());
-        desired.validate_narrowing(goal.scope()).map_err(|_| {
-            WorkerError::ScopeViolation("child ticket scope widens beyond goal scope")
+        let desired = requested_scope.unwrap_or_else(|| project.scope().clone());
+        desired.validate_narrowing(project.scope()).map_err(|_| {
+            WorkerError::ScopeViolation("child ticket scope widens beyond project scope")
         })?;
 
         // Materialize the parent's top-level SubtaskScope when absent so the FK chain in
         // `subtask_scopes` remains valid.
         if parent_ticket.parent_ticket_id.is_none() {
             let parent_sub =
-                SubtaskScope::derive(parent_ticket.id.clone(), goal, goal.scope().clone())
+                SubtaskScope::derive(parent_ticket.id.clone(), project, project.scope().clone())
                     .map_err(|_| {
                         WorkerError::ScopeViolation("failed to derive parent subtask scope")
                     })?;
@@ -96,29 +96,29 @@ pub(crate) fn attenuate_child_scope(
         // Nested parent ticket lacks a persisted `subtask_scopes` row: fail closed if the caller
         // asked to narrow scope, because we cannot durably enforce the narrowed child scope
         // without the parent chain.
-        if had_requested_scope && &desired != goal.scope() {
+        if had_requested_scope && &desired != project.scope() {
             return Err(WorkerError::ScopeViolation(
                 "cannot narrow child ticket scope because parent subtask lacks a persisted scope",
             ));
         }
-        return Ok((goal.scope().clone(), None, None));
+        return Ok((project.scope().clone(), None, None));
     }
 
-    if let Some(project) = project_policy {
+    if let Some(product) = product_policy {
         if let Some(ref requested) = requested_scope {
-            requested.validate_narrowing(&project.scope).map_err(|_| {
-                WorkerError::ScopeViolation("child ticket scope widens beyond project policy")
+            requested.validate_narrowing(&product.scope).map_err(|_| {
+                WorkerError::ScopeViolation("child ticket scope widens beyond product policy")
             })?;
-            // Without a `goal_scopes` row, `subtask_scopes` cannot be persisted; fail closed if
-            // the caller requested a scope narrower than `project.scope` so narrowing is never
+            // Without a `project_scopes` row, `subtask_scopes` cannot be persisted; fail closed if
+            // the caller requested a scope narrower than `product.scope` so narrowing is never
             // silently discarded.
-            if requested != &project.scope {
+            if requested != &product.scope {
                 return Err(WorkerError::ScopeViolation(
-                    "cannot persist narrowed child ticket scope without a goal scope",
+                    "cannot persist narrowed child ticket scope without a project scope",
                 ));
             }
         }
-        return Ok((project.scope.clone(), None, None));
+        return Ok((product.scope.clone(), None, None));
     }
 
     if requested_scope.is_some() {
@@ -206,15 +206,15 @@ pub(crate) fn validate_consultation_target<'a>(
 
 pub(crate) fn matching_stop_directives(
     controls: &PersistedStopControls,
-    goal_id: &GoalId,
+    project_id: &ProjectId,
     ticket_chain: &[TicketId],
 ) -> Vec<WorkerStopDirective> {
     let mut out = Vec::new();
-    for (stopped_goal, ctrl) in &controls.goals {
-        if stopped_goal == goal_id {
+    for (stopped_project, ctrl) in &controls.projects {
+        if stopped_project == project_id {
             out.push(WorkerStopDirective {
-                scope: StopScope::Goal,
-                target_id: stopped_goal.as_str().to_string(),
+                scope: StopScope::Project,
+                target_id: stopped_project.as_str().to_string(),
                 reason: ctrl.reason().to_string(),
             });
         }
@@ -357,7 +357,7 @@ pub(crate) fn validate_branch_name(raw: &str) -> Result<String, WorkerError> {
 /// trailing slashes, and verifies the path matches `<owner>/<repo>/(pull|pulls|-/merge_requests)/<n>`.
 ///
 /// Trust boundary: any syntactically valid HTTPS forge host (cloud or self-hosted) is accepted
-/// because `ProjectPolicy` does not yet model an explicit forge host allowlist, and `pr_url` is
+/// because `ProductPolicy` does not yet model an explicit forge host allowlist, and `pr_url` is
 /// echoed in the worker response rather than persisted to `review_gates`.
 pub(crate) fn validate_pr_url(
     raw: &str,

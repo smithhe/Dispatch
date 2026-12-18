@@ -7,24 +7,24 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GoalGuardrails, GoalId, GoalScope, OrgId, OrgRoster, Organization, ProjectId, ProjectPolicy,
-    RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, Team, TeamId, TicketId,
-    TicketStage,
+    OrgId, OrgRoster, Organization, ProductId, ProductPolicy, ProjectGuardrails, ProjectId,
+    ProjectScope, RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, Team, TeamId,
+    TicketId, TicketStage,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use crate::db::{
-    ArtifactReference, ExecutionRunRecord, GoalRecord, GoalStatus, LinearTeamStatusMapping,
-    PendingQuestionRecord, PendingQuestionStatus, PersistedStopControls, RoutineRecord,
+    ArtifactReference, ExecutionRunRecord, LinearTeamStatusMapping, PendingQuestionRecord,
+    PendingQuestionStatus, PersistedStopControls, ProjectRecord, ProjectStatus, RoutineRecord,
     SavedViewRecord, TicketRecord,
 };
 
 use super::OwnerError;
 use super::backend::{
     AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
-    OwnerBackend, ProjectPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, TicketMutation, merge_locked_project_policy, resolve_locked_decision_card,
+    OwnerBackend, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, TicketMutation, merge_locked_product_policy, resolve_locked_decision_card,
     resolve_locked_workflow,
 };
 
@@ -35,16 +35,16 @@ struct MemoryOwnerState {
     teams: HashMap<(OrgId, TeamId), Team>,
     agents: HashMap<(OrgId, AgentId), Agent>,
     agent_metadata: HashMap<(OrgId, AgentId), AgentMetadata>,
-    project_policies: HashMap<(OrgId, ProjectId), ProjectPolicy>,
-    project_auto_merge: HashMap<(OrgId, ProjectId), Vec<String>>,
-    goals: HashMap<(OrgId, GoalId), GoalRecord>,
-    goal_scopes: HashMap<(OrgId, GoalId), GoalScope>,
-    goal_guardrails: HashMap<(OrgId, GoalId), GoalGuardrails>,
+    product_policies: HashMap<(OrgId, ProductId), ProductPolicy>,
+    product_auto_merge: HashMap<(OrgId, ProductId), Vec<String>>,
+    projects: HashMap<(OrgId, ProjectId), ProjectRecord>,
+    project_scopes: HashMap<(OrgId, ProjectId), ProjectScope>,
+    project_guardrails: HashMap<(OrgId, ProjectId), ProjectGuardrails>,
     routines: HashMap<(OrgId, String), RoutineRecord>,
     tickets: HashMap<(OrgId, TicketId), TicketRecord>,
     ticket_rejection_holds: HashSet<(OrgId, TicketId)>,
     executions: HashMap<(OrgId, ExecutionId), ExecutionRunRecord>,
-    goal_stops: HashMap<(OrgId, GoalId), StopControl>,
+    project_stops: HashMap<(OrgId, ProjectId), StopControl>,
     ticket_stops: HashMap<(OrgId, TicketId), StopControl>,
     decision_cards: HashMap<(OrgId, DecisionCardId), DecisionCardRecord>,
     pending_questions: HashMap<(OrgId, String), PendingQuestionRecord>,
@@ -104,20 +104,20 @@ impl InMemoryOwnerBackend {
         Ok(())
     }
 
-    pub async fn seed_project_policy(&self, policy: ProjectPolicy) {
+    pub async fn seed_product_policy(&self, policy: ProductPolicy) {
         self.inner
             .write()
             .await
-            .project_policies
-            .insert((policy.org_id.clone(), policy.project_id.clone()), policy);
+            .product_policies
+            .insert((policy.org_id.clone(), policy.product_id.clone()), policy);
     }
 
-    pub async fn seed_goal(&self, goal: GoalRecord) {
+    pub async fn seed_project(&self, project: ProjectRecord) {
         self.inner
             .write()
             .await
-            .goals
-            .insert((goal.org_id.clone(), goal.id.clone()), goal);
+            .projects
+            .insert((project.org_id.clone(), project.id.clone()), project);
     }
 
     pub async fn seed_ticket(&self, ticket: TicketRecord) {
@@ -138,12 +138,17 @@ impl InMemoryOwnerBackend {
         );
     }
 
-    pub async fn seed_goal_stop(&self, org_id: OrgId, goal_id: GoalId, control: StopControl) {
+    pub async fn seed_project_stop(
+        &self,
+        org_id: OrgId,
+        project_id: ProjectId,
+        control: StopControl,
+    ) {
         self.inner
             .write()
             .await
-            .goal_stops
-            .insert((org_id, goal_id), control);
+            .project_stops
+            .insert((org_id, project_id), control);
     }
 
     pub async fn seed_ticket_stop(&self, org_id: OrgId, ticket_id: TicketId, control: StopControl) {
@@ -176,12 +181,12 @@ impl InMemoryOwnerBackend {
         );
     }
 
-    pub async fn seed_goal_scope(&self, scope: GoalScope) {
+    pub async fn seed_project_scope(&self, scope: ProjectScope) {
         self.inner
             .write()
             .await
-            .goal_scopes
-            .insert((scope.org_id().clone(), scope.goal_id().clone()), scope);
+            .project_scopes
+            .insert((scope.org_id().clone(), scope.project_id().clone()), scope);
     }
 
     pub async fn seed_routine(&self, routine: RoutineRecord) {
@@ -282,40 +287,46 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .cloned())
     }
 
-    async fn list_project_policies_for_org(
+    async fn list_product_policies_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<Vec<ProjectPolicy>, OwnerError> {
+    ) -> Result<Vec<ProductPolicy>, OwnerError> {
         let guard = self.inner.read().await;
-        let mut policies: Vec<ProjectPolicy> = guard
-            .project_policies
+        let mut policies: Vec<ProductPolicy> = guard
+            .product_policies
             .values()
             .filter(|p| &p.org_id == org_id)
             .cloned()
             .collect();
-        policies.sort_by(|a, b| a.project_id.cmp(&b.project_id));
+        policies.sort_by(|a, b| a.product_id.cmp(&b.product_id));
         Ok(policies)
     }
 
-    async fn list_goals_for_org(&self, org_id: &OrgId) -> Result<Vec<GoalRecord>, OwnerError> {
+    async fn list_projects_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ProjectRecord>, OwnerError> {
         let guard = self.inner.read().await;
-        let mut goals: Vec<GoalRecord> = guard
-            .goals
+        let mut projects: Vec<ProjectRecord> = guard
+            .projects
             .values()
             .filter(|g| &g.org_id == org_id)
             .cloned()
             .collect();
-        goals.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        Ok(goals)
+        projects.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(projects)
     }
 
-    async fn get_goal(
+    async fn get_project(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
-    ) -> Result<Option<GoalRecord>, OwnerError> {
+        project_id: &ProjectId,
+    ) -> Result<Option<ProjectRecord>, OwnerError> {
         let guard = self.inner.read().await;
-        Ok(guard.goals.get(&(org_id.clone(), goal_id.clone())).cloned())
+        Ok(guard
+            .projects
+            .get(&(org_id.clone(), project_id.clone()))
+            .cloned())
     }
 
     async fn list_tickets_for_org(&self, org_id: &OrgId) -> Result<Vec<TicketRecord>, OwnerError> {
@@ -367,23 +378,23 @@ impl OwnerBackend for InMemoryOwnerBackend {
 
     async fn create_ticket(&self, ticket: &TicketRecord) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
-        let Some(goal) = guard
-            .goals
-            .get(&(ticket.org_id.clone(), ticket.goal_id.clone()))
+        let Some(project) = guard
+            .projects
+            .get(&(ticket.org_id.clone(), ticket.project_id.clone()))
         else {
-            return Err(OwnerError::NotFound("goal not found in organization"));
+            return Err(OwnerError::NotFound("project not found in organization"));
         };
-        if goal.project_id != ticket.project_id {
+        if project.product_id != ticket.product_id {
             return Err(OwnerError::BadRequest(
-                "goal does not belong to the specified project",
+                "project does not belong to the specified product",
             ));
         }
         if matches!(
-            goal.status,
-            crate::db::GoalStatus::Completed | crate::db::GoalStatus::Cancelled
+            project.status,
+            crate::db::ProjectStatus::Completed | crate::db::ProjectStatus::Cancelled
         ) {
             return Err(OwnerError::Conflict(
-                "cannot create tickets under a completed or cancelled goal",
+                "cannot create tickets under a completed or cancelled project",
             ));
         }
         let key = (ticket.org_id.clone(), ticket.id.clone());
@@ -510,9 +521,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<PersistedStopControls, OwnerError> {
         let guard = self.inner.read().await;
         let mut controls = PersistedStopControls::default();
-        for ((g_org, goal_id), ctrl) in &guard.goal_stops {
+        for ((g_org, project_id), ctrl) in &guard.project_stops {
             if g_org == org_id {
-                controls.goals.push((goal_id.clone(), ctrl.clone()));
+                controls.projects.push((project_id.clone(), ctrl.clone()));
             }
         }
         for ((t_org, ticket_id), ctrl) in &guard.ticket_stops {
@@ -520,7 +531,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 controls.tickets.push((ticket_id.clone(), ctrl.clone()));
             }
         }
-        controls.goals.sort_by(|a, b| a.0.cmp(&b.0));
+        controls.projects.sort_by(|a, b| a.0.cmp(&b.0));
         controls.tickets.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(controls)
     }
@@ -538,7 +549,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let Some(root_ticket) = guard.tickets.get(&(org_id.clone(), ticket_id.clone())) else {
             return Err(OwnerError::NotFound("ticket not found"));
         };
-        let goal_id = root_ticket.goal_id.clone();
+        let project_id = root_ticket.project_id.clone();
 
         // Collect durable descendant ticket subtree.
         let mut subtree: HashSet<TicketId> = HashSet::new();
@@ -547,7 +558,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             let mut added = false;
             for ticket in guard.tickets.values() {
                 if &ticket.org_id == org_id
-                    && ticket.goal_id == goal_id
+                    && ticket.project_id == project_id
                     && !subtree.contains(&ticket.id)
                     && ticket
                         .parent_ticket_id
@@ -571,7 +582,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let mut affected = 0u64;
         for run in guard.executions.values_mut() {
             if run.record.org_id() == org_id
-                && run.record.goal_id() == &goal_id
+                && run.record.project_id() == &project_id
                 && (subtree.contains(run.record.ticket_id())
                     || run
                         .record
@@ -586,13 +597,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     run.record.outcome()
                 };
                 let next_stop = match run.record.stop_requested() {
-                    Some(StopScope::Goal) => Some(StopScope::Goal),
+                    Some(StopScope::Project) => Some(StopScope::Project),
                     _ => Some(StopScope::Ticket),
                 };
                 run.record = ExecutionRecord::from_persisted(
                     run.record.execution_id().clone(),
                     run.record.org_id().clone(),
-                    run.record.goal_id().clone(),
+                    run.record.project_id().clone(),
                     run.record.ticket_id().clone(),
                     run.record.ancestor_ticket_ids().to_vec(),
                     run.record.agent_id().clone(),
@@ -727,15 +738,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .is_some())
     }
 
-    async fn get_project_policy(
+    async fn get_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-    ) -> Result<Option<ProjectPolicy>, OwnerError> {
+        product_id: &ProductId,
+    ) -> Result<Option<ProductPolicy>, OwnerError> {
         let guard = self.inner.read().await;
         Ok(guard
-            .project_policies
-            .get(&(org_id.clone(), project_id.clone()))
+            .product_policies
+            .get(&(org_id.clone(), product_id.clone()))
             .cloned())
     }
 
@@ -961,7 +972,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     let reconciled = ExecutionRecord::from_persisted(
                         run.record.execution_id().clone(),
                         run.record.org_id().clone(),
-                        run.record.goal_id().clone(),
+                        run.record.project_id().clone(),
                         run.record.ticket_id().clone(),
                         run.record.ancestor_ticket_ids().to_vec(),
                         run.record.agent_id().clone(),
@@ -988,7 +999,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                         && let Ok(reconciled) = ExecutionRecord::from_persisted(
                             run.record.execution_id().clone(),
                             run.record.org_id().clone(),
-                            run.record.goal_id().clone(),
+                            run.record.project_id().clone(),
                             run.record.ticket_id().clone(),
                             run.record.ancestor_ticket_ids().to_vec(),
                             run.record.agent_id().clone(),
@@ -1098,98 +1109,103 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(out)
     }
 
-    async fn list_goal_scopes_for_org(
+    async fn list_project_scopes_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<GoalId, GoalScope>, OwnerError> {
+    ) -> Result<HashMap<ProjectId, ProjectScope>, OwnerError> {
         let guard = self.inner.read().await;
         let mut out = HashMap::new();
-        for ((g_org, goal_id), scope) in &guard.goal_scopes {
+        for ((g_org, project_id), scope) in &guard.project_scopes {
             if g_org == org_id {
-                out.insert(goal_id.clone(), scope.clone());
+                out.insert(project_id.clone(), scope.clone());
             }
         }
         Ok(out)
     }
 
-    async fn list_goal_guardrails_for_org(
+    async fn list_project_guardrails_for_org(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<GoalId, GoalGuardrails>, OwnerError> {
+    ) -> Result<HashMap<ProjectId, ProjectGuardrails>, OwnerError> {
         let guard = self.inner.read().await;
         let mut out = HashMap::new();
-        for ((g_org, goal_id), g) in &guard.goal_guardrails {
+        for ((g_org, project_id), g) in &guard.project_guardrails {
             if g_org == org_id {
-                out.insert(goal_id.clone(), *g);
+                out.insert(project_id.clone(), *g);
             }
         }
         Ok(out)
     }
 
-    async fn create_goal_with_scope(
+    async fn create_project_with_scope(
         &self,
-        goal: &GoalRecord,
-        scope: Option<&GoalScope>,
-        guardrails: Option<GoalGuardrails>,
+        project: &ProjectRecord,
+        scope: Option<&ProjectScope>,
+        guardrails: Option<ProjectGuardrails>,
     ) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
         let policy = guard
-            .project_policies
-            .get(&(goal.org_id.clone(), goal.project_id.clone()))
+            .product_policies
+            .get(&(project.org_id.clone(), project.product_id.clone()))
             .cloned()
-            .ok_or(OwnerError::NotFound("project not found in organization"))?;
+            .ok_or(OwnerError::NotFound("product not found in organization"))?;
 
-        if let Some(goal_scope) = scope {
-            goal_scope
-                .validate_against_project(&policy)
-                .map_err(|_| OwnerError::BadRequest("goal scope cannot widen project policy"))?;
+        if let Some(project_scope) = scope {
+            project_scope
+                .validate_against_product(&policy)
+                .map_err(|_| OwnerError::BadRequest("project scope cannot widen product policy"))?;
         }
         if let Some(g) = guardrails
-            && (g.max_active_secs() > policy.goal_guardrails.max_active_secs()
-                || g.max_attempts() > policy.goal_guardrails.max_attempts()
-                || g.max_review_rounds() > policy.goal_guardrails.max_review_rounds())
+            && (g.max_active_secs() > policy.project_guardrails.max_active_secs()
+                || g.max_attempts() > policy.project_guardrails.max_attempts()
+                || g.max_review_rounds() > policy.project_guardrails.max_review_rounds())
         {
             return Err(OwnerError::BadRequest(
-                "goal guardrails cannot exceed the parent project's guardrail ceilings",
+                "project guardrails cannot exceed the parent product's guardrail ceilings",
             ));
         }
 
-        let key = (goal.org_id.clone(), goal.id.clone());
-        if guard.goals.contains_key(&key) {
-            return Err(OwnerError::Conflict("goal identifier already exists"));
+        let key = (project.org_id.clone(), project.id.clone());
+        if guard.projects.contains_key(&key) {
+            return Err(OwnerError::Conflict("project identifier already exists"));
         }
-        guard.goals.insert(key.clone(), goal.clone());
-        if let Some(goal_scope) = scope {
-            guard.goal_scopes.insert(key.clone(), goal_scope.clone());
+        guard.projects.insert(key.clone(), project.clone());
+        if let Some(project_scope) = scope {
+            guard
+                .project_scopes
+                .insert(key.clone(), project_scope.clone());
         }
         if let Some(g) = guardrails {
-            guard.goal_guardrails.insert(key, g);
+            guard.project_guardrails.insert(key, g);
         }
         Ok(())
     }
 
-    async fn set_goal_stop(
+    async fn set_project_stop(
         &self,
         org_id: &OrgId,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         control: &StopControl,
     ) -> Result<u64, OwnerError> {
-        if control.scope() != StopScope::Goal {
-            return Err(OwnerError::BadRequest("expected goal stop scope"));
+        if control.scope() != StopScope::Project {
+            return Err(OwnerError::BadRequest("expected project stop scope"));
         }
         let mut guard = self.inner.write().await;
-        if !guard.goals.contains_key(&(org_id.clone(), goal_id.clone())) {
-            return Err(OwnerError::NotFound("goal not found"));
+        if !guard
+            .projects
+            .contains_key(&(org_id.clone(), project_id.clone()))
+        {
+            return Err(OwnerError::NotFound("project not found"));
         }
         guard
-            .goal_stops
-            .insert((org_id.clone(), goal_id.clone()), control.clone());
+            .project_stops
+            .insert((org_id.clone(), project_id.clone()), control.clone());
 
         let now = Utc::now();
         let mut affected = 0u64;
         for run in guard.executions.values_mut() {
             if run.record.org_id() == org_id
-                && run.record.goal_id() == goal_id
+                && run.record.project_id() == project_id
                 && run.record.outcome().holds_ownership_lock()
             {
                 let next_outcome = if run.record.outcome() == ExecutionOutcome::Running {
@@ -1200,13 +1216,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 run.record = ExecutionRecord::from_persisted(
                     run.record.execution_id().clone(),
                     run.record.org_id().clone(),
-                    run.record.goal_id().clone(),
+                    run.record.project_id().clone(),
                     run.record.ticket_id().clone(),
                     run.record.ancestor_ticket_ids().to_vec(),
                     run.record.agent_id().clone(),
                     run.record.host_id().cloned(),
                     next_outcome,
-                    Some(StopScope::Goal),
+                    Some(StopScope::Project),
                     run.record.hold_reason().map(str::to_string),
                     run.record.reconciliation_note().map(str::to_string),
                 )
@@ -1218,14 +1234,21 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(affected)
     }
 
-    async fn clear_goal_stop(&self, org_id: &OrgId, goal_id: &GoalId) -> Result<bool, OwnerError> {
+    async fn clear_project_stop(
+        &self,
+        org_id: &OrgId,
+        project_id: &ProjectId,
+    ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
-        if !guard.goals.contains_key(&(org_id.clone(), goal_id.clone())) {
-            return Err(OwnerError::NotFound("goal not found"));
+        if !guard
+            .projects
+            .contains_key(&(org_id.clone(), project_id.clone()))
+        {
+            return Err(OwnerError::NotFound("project not found"));
         }
         Ok(guard
-            .goal_stops
-            .remove(&(org_id.clone(), goal_id.clone()))
+            .project_stops
+            .remove(&(org_id.clone(), project_id.clone()))
             .is_some())
     }
 
@@ -1259,24 +1282,27 @@ impl OwnerBackend for InMemoryOwnerBackend {
     async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
         if !guard
-            .project_policies
-            .contains_key(&(routine.org_id.clone(), routine.project_id.clone()))
+            .product_policies
+            .contains_key(&(routine.org_id.clone(), routine.product_id.clone()))
         {
-            return Err(OwnerError::NotFound("project not found in organization"));
+            return Err(OwnerError::NotFound("product not found in organization"));
         }
-        if let Some(ref goal_id) = routine.goal_id {
-            let goal = guard
-                .goals
-                .get(&(routine.org_id.clone(), goal_id.clone()))
-                .ok_or(OwnerError::NotFound("goal not found in organization"))?;
-            if goal.project_id != routine.project_id {
+        if let Some(ref project_id) = routine.project_id {
+            let project = guard
+                .projects
+                .get(&(routine.org_id.clone(), project_id.clone()))
+                .ok_or(OwnerError::NotFound("project not found in organization"))?;
+            if project.product_id != routine.product_id {
                 return Err(OwnerError::BadRequest(
-                    "goal does not belong to the specified project",
+                    "project does not belong to the specified product",
                 ));
             }
-            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+            if matches!(
+                project.status,
+                ProjectStatus::Completed | ProjectStatus::Cancelled
+            ) {
                 return Err(OwnerError::Conflict(
-                    "cannot attach routine to a completed or cancelled goal",
+                    "cannot attach routine to a completed or cancelled project",
                 ));
             }
         }
@@ -1305,24 +1331,27 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), routine_id.to_string());
-        let Some(existing_project_id) = guard.routines.get(&key).map(|r| r.project_id.clone())
+        let Some(existing_product_id) = guard.routines.get(&key).map(|r| r.product_id.clone())
         else {
             return Ok(false);
         };
 
-        if let Some(Some(ref goal_id)) = mutation.goal_id {
-            let goal = guard
-                .goals
-                .get(&(org_id.clone(), goal_id.clone()))
-                .ok_or(OwnerError::NotFound("goal not found in organization"))?;
-            if goal.project_id != existing_project_id {
+        if let Some(Some(ref project_id)) = mutation.project_id {
+            let project = guard
+                .projects
+                .get(&(org_id.clone(), project_id.clone()))
+                .ok_or(OwnerError::NotFound("project not found in organization"))?;
+            if project.product_id != existing_product_id {
                 return Err(OwnerError::BadRequest(
-                    "goal does not belong to the routine's project",
+                    "project does not belong to the routine's product",
                 ));
             }
-            if matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled) {
+            if matches!(
+                project.status,
+                ProjectStatus::Completed | ProjectStatus::Cancelled
+            ) {
                 return Err(OwnerError::Conflict(
-                    "cannot attach routine to a completed or cancelled goal",
+                    "cannot attach routine to a completed or cancelled project",
                 ));
             }
         }
@@ -1349,8 +1378,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if let Some(enabled) = mutation.enabled {
             routine.enabled = enabled;
         }
-        if let Some(ref goal_opt) = mutation.goal_id {
-            routine.goal_id = goal_opt.clone();
+        if let Some(ref project_opt) = mutation.project_id {
+            routine.project_id = project_opt.clone();
         }
         if let Some(ref agent_opt) = mutation.assigned_agent_id {
             routine.assigned_agent_id = agent_opt.clone();
@@ -1359,58 +1388,58 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(true)
     }
 
-    async fn list_project_auto_merge_repos(
+    async fn list_product_auto_merge_repos(
         &self,
         org_id: &OrgId,
-    ) -> Result<HashMap<ProjectId, Vec<String>>, OwnerError> {
+    ) -> Result<HashMap<ProductId, Vec<String>>, OwnerError> {
         let guard = self.inner.read().await;
         let mut out = HashMap::new();
-        for ((p_org, project_id), repos) in &guard.project_auto_merge {
+        for ((p_org, product_id), repos) in &guard.product_auto_merge {
             if p_org == org_id {
-                out.insert(project_id.clone(), repos.clone());
+                out.insert(product_id.clone(), repos.clone());
             }
         }
         Ok(out)
     }
 
-    async fn mutate_project_policy(
+    async fn mutate_product_policy(
         &self,
         org_id: &OrgId,
-        project_id: &ProjectId,
-        mutation: &ProjectPolicyMutation,
-    ) -> Result<Option<(ProjectPolicy, Vec<String>)>, OwnerError> {
+        product_id: &ProductId,
+        mutation: &ProductPolicyMutation,
+    ) -> Result<Option<(ProductPolicy, Vec<String>)>, OwnerError> {
         let mut guard = self.inner.write().await;
-        let key = (org_id.clone(), project_id.clone());
-        let Some(existing) = guard.project_policies.get(&key).cloned() else {
+        let key = (org_id.clone(), product_id.clone());
+        let Some(existing) = guard.product_policies.get(&key).cloned() else {
             return Ok(None);
         };
         let existing_auto_merge = guard
-            .project_auto_merge
+            .product_auto_merge
             .get(&key)
             .cloned()
             .unwrap_or_default();
 
         let (updated_policy, next_auto_merge) =
-            merge_locked_project_policy(existing, existing_auto_merge, mutation)?;
+            merge_locked_product_policy(existing, existing_auto_merge, mutation)?;
 
-        // Verify existing child goal scopes still narrow the updated project policy.
-        for ((g_org, _), goal_scope) in &guard.goal_scopes {
-            if g_org == org_id && goal_scope.project_id() == project_id {
-                goal_scope
-                    .validate_against_project(&updated_policy)
+        // Verify existing child project scopes still narrow the updated product policy.
+        for ((g_org, _), project_scope) in &guard.project_scopes {
+            if g_org == org_id && project_scope.product_id() == product_id {
+                project_scope
+                    .validate_against_product(&updated_policy)
                     .map_err(|_| {
                         OwnerError::Conflict(
-                            "project policy update would invalidate an existing child goal scope",
+                            "product policy update would invalidate an existing child project scope",
                         )
                     })?;
             }
         }
 
         guard
-            .project_policies
+            .product_policies
             .insert(key.clone(), updated_policy.clone());
         guard
-            .project_auto_merge
+            .product_auto_merge
             .insert(key, next_auto_merge.clone());
         Ok(Some((updated_policy, next_auto_merge)))
     }

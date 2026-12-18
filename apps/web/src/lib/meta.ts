@@ -18,7 +18,7 @@ function isNonEmptyString(value: unknown): value is string {
 
 /**
  * Runtime type guard for `/api/v1/meta` payloads.
- * Requires strictly positive (`> 0`) finite values on all 6 execution and goal guardrail fields.
+ * Requires strictly positive (`> 0`) finite values on all 6 execution and project guardrail fields.
  */
 export function isServerMeta(value: unknown): value is ServerMeta {
   if (!isRecord(value)) {
@@ -45,19 +45,19 @@ export function isServerMeta(value: unknown): value is ServerMeta {
   }
   if (
     !isRecord(value.execution_guardrails) ||
-    !isRecord(value.goal_guardrails)
+    !isRecord(value.project_guardrails)
   ) {
     return false;
   }
   const exec = value.execution_guardrails;
-  const goal = value.goal_guardrails;
+  const project = value.project_guardrails;
   return (
     isPositiveFiniteNumber(exec.stall_timeout_secs) &&
     isPositiveFiniteNumber(exec.soft_checkpoint_secs) &&
     isPositiveFiniteNumber(exec.hard_ceiling_secs) &&
-    isPositiveFiniteNumber(goal.max_active_secs) &&
-    isPositiveFiniteNumber(goal.max_attempts) &&
-    isPositiveFiniteNumber(goal.max_review_rounds)
+    isPositiveFiniteNumber(project.max_active_secs) &&
+    isPositiveFiniteNumber(project.max_attempts) &&
+    isPositiveFiniteNumber(project.max_review_rounds)
   );
 }
 

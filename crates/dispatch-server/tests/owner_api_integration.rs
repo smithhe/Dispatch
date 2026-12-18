@@ -13,8 +13,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
     EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GitCommitSha, GoalGuardrails, GoalId, GoalUsage, OrgId, Organization, PolicyScope, ProjectId,
-    ProjectPolicy, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
+    GitCommitSha, OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectGuardrails,
+    ProjectId, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
     ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, TargetEnvironment, Team, TeamId,
     TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
@@ -27,7 +27,7 @@ use dispatch_server::auth::{
     OwnerSession, SESSION_COOKIE_NAME, SessionKind, SessionStore, system_clock,
 };
 use dispatch_server::db::{
-    ExecutionRunRecord, GoalRecord, GoalStatus, PendingQuestionRecord, PendingQuestionStatus,
+    ExecutionRunRecord, PendingQuestionRecord, PendingQuestionStatus, ProjectRecord, ProjectStatus,
     TicketRecord,
 };
 use dispatch_server::owner::{
@@ -44,8 +44,8 @@ struct OwnerHarness {
     backend: Arc<InMemoryOwnerBackend>,
     org_a: OrgId,
     org_b: OrgId,
+    product_a: ProductId,
     project_a: ProjectId,
-    goal_a: GoalId,
     ticket_code: TicketId,
     ticket_blocked: TicketId,
     ticket_non_code: TicketId,
@@ -115,10 +115,10 @@ async fn setup_harness() -> OwnerHarness {
     let org_b = OrgId::new("org_beta").unwrap();
     let team_a = TeamId::new("team_core").unwrap();
     let team_b = TeamId::new("team_beta").unwrap();
-    let project_a = ProjectId::new("proj_dispatch").unwrap();
-    let project_b = ProjectId::new("proj_beta").unwrap();
-    let goal_a = GoalId::new("goal_alpha_1").unwrap();
-    let goal_b = GoalId::new("goal_beta_1").unwrap();
+    let product_a = ProductId::new("prod_dispatch").unwrap();
+    let product_b = ProductId::new("prod_beta").unwrap();
+    let project_a = ProjectId::new("project_alpha_1").unwrap();
+    let project_b = ProjectId::new("project_beta_1").unwrap();
 
     backend
         .seed_organization(Organization::new(org_a.clone(), "Alpha Org", "alpha-org").unwrap())
@@ -192,33 +192,33 @@ async fn setup_harness() -> OwnerHarness {
     )
     .unwrap();
     backend
-        .seed_project_policy(ProjectPolicy {
+        .seed_product_policy(ProductPolicy {
             org_id: org_a.clone(),
-            project_id: project_a.clone(),
+            product_id: product_a.clone(),
             scope: scope_a.clone(),
             execution_guardrails: ExecutionGuardrails::default(),
-            goal_guardrails: GoalGuardrails::default(),
+            project_guardrails: ProjectGuardrails::default(),
         })
         .await;
     backend
-        .seed_project_policy(ProjectPolicy {
+        .seed_product_policy(ProductPolicy {
             org_id: org_b.clone(),
-            project_id: project_b.clone(),
+            product_id: product_b.clone(),
             scope: scope_a,
             execution_guardrails: ExecutionGuardrails::default(),
-            goal_guardrails: GoalGuardrails::default(),
+            project_guardrails: ProjectGuardrails::default(),
         })
         .await;
 
     backend
-        .seed_goal(GoalRecord {
-            id: goal_a.clone(),
+        .seed_project(ProjectRecord {
+            id: project_a.clone(),
             org_id: org_a.clone(),
-            project_id: project_a.clone(),
+            product_id: product_a.clone(),
             title: "Ship Kanban Board".into(),
             description: "Deliver Atlas-inspired workspace".into(),
-            status: GoalStatus::Active,
-            usage: GoalUsage {
+            status: ProjectStatus::Active,
+            usage: ProjectUsage {
                 active_secs: 3600,
                 attempts: 4,
                 review_rounds: 1,
@@ -228,14 +228,14 @@ async fn setup_harness() -> OwnerHarness {
         })
         .await;
     backend
-        .seed_goal(GoalRecord {
-            id: goal_b.clone(),
+        .seed_project(ProjectRecord {
+            id: project_b.clone(),
             org_id: org_b.clone(),
-            project_id: project_b.clone(),
-            title: "Beta Private Goal".into(),
-            description: "Isolated tenant goal".into(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            product_id: product_b.clone(),
+            title: "Beta Private Project".into(),
+            description: "Isolated tenant project".into(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
@@ -251,8 +251,8 @@ async fn setup_harness() -> OwnerHarness {
         .seed_ticket(TicketRecord {
             id: ticket_code.clone(),
             org_id: org_a.clone(),
+            product_id: product_a.clone(),
             project_id: project_a.clone(),
-            goal_id: goal_a.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(agent_codex.clone()),
             linear_issue_id: None,
@@ -276,8 +276,8 @@ async fn setup_harness() -> OwnerHarness {
         .seed_ticket(TicketRecord {
             id: ticket_blocked.clone(),
             org_id: org_a.clone(),
+            product_id: product_a.clone(),
             project_id: project_a.clone(),
-            goal_id: goal_a.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(agent_cursor.clone()),
             linear_issue_id: None,
@@ -293,8 +293,8 @@ async fn setup_harness() -> OwnerHarness {
         .seed_ticket(TicketRecord {
             id: ticket_non_code.clone(),
             org_id: org_a.clone(),
+            product_id: product_a.clone(),
             project_id: project_a.clone(),
-            goal_id: goal_a.clone(),
             parent_ticket_id: None,
             assigned_agent_id: None,
             linear_issue_id: None,
@@ -311,8 +311,8 @@ async fn setup_harness() -> OwnerHarness {
         .seed_ticket(TicketRecord {
             id: ticket_child.clone(),
             org_id: org_a.clone(),
+            product_id: product_a.clone(),
             project_id: project_a.clone(),
-            goal_id: goal_a.clone(),
             parent_ticket_id: Some(ticket_code.clone()),
             assigned_agent_id: None,
             linear_issue_id: None,
@@ -328,8 +328,8 @@ async fn setup_harness() -> OwnerHarness {
         .seed_ticket(TicketRecord {
             id: ticket_org_b.clone(),
             org_id: org_b.clone(),
+            product_id: product_b.clone(),
             project_id: project_b.clone(),
-            goal_id: goal_b.clone(),
             parent_ticket_id: None,
             assigned_agent_id: None,
             linear_issue_id: None,
@@ -345,7 +345,7 @@ async fn setup_harness() -> OwnerHarness {
     let exec_running = ExecutionRecord::from_persisted(
         ExecutionId::new("exec_run_1").unwrap(),
         org_a.clone(),
-        goal_a.clone(),
+        project_a.clone(),
         ticket_code.clone(),
         vec![],
         agent_codex.clone(),
@@ -370,7 +370,7 @@ async fn setup_harness() -> OwnerHarness {
     let card = DecisionCard::new(
         card_id.clone(),
         org_a.clone(),
-        project_a.clone(),
+        product_a.clone(),
         "Confirm saved-view retention limit",
         DecisionCardKind::ClarificationQuestion {
             question: "Should saved views be org-wide?".into(),
@@ -379,7 +379,7 @@ async fn setup_harness() -> OwnerHarness {
     )
     .unwrap()
     .with_context(
-        Some(goal_a.clone()),
+        Some(project_a.clone()),
         Some(ticket_code.clone()),
         Some(agent_codex.clone()),
     )
@@ -389,8 +389,8 @@ async fn setup_harness() -> OwnerHarness {
         .seed_pending_question(PendingQuestionRecord {
             id: "q_1".into(),
             org_id: org_a.clone(),
-            project_id: project_a.clone(),
-            goal_id: Some(goal_a.clone()),
+            product_id: product_a.clone(),
+            project_id: Some(project_a.clone()),
             ticket_id: Some(ticket_code.clone()),
             execution_id: Some(ExecutionId::new("exec_run_1").unwrap()),
             decision_card_id: Some(card_id),
@@ -421,8 +421,8 @@ async fn setup_harness() -> OwnerHarness {
         backend,
         org_a,
         org_b,
+        product_a,
         project_a,
-        goal_a,
         ticket_code,
         ticket_blocked,
         ticket_non_code,
@@ -553,7 +553,7 @@ async fn owner_endpoints_enforce_authentication_worker_separation_and_csrf() {
 }
 
 #[tokio::test]
-async fn dashboard_aggregates_attention_three_runtime_pulse_and_goal_guardrails() {
+async fn dashboard_aggregates_attention_three_runtime_pulse_and_project_guardrails() {
     let h = setup_harness().await;
 
     let (status, body) = send_json(
@@ -589,15 +589,15 @@ async fn dashboard_aggregates_attention_three_runtime_pulse_and_goal_guardrails(
         1
     );
 
-    // Active goal includes default 4h / 15 / 3 guardrails and current usage.
-    let goals = body["active_goals"].as_array().expect("active_goals");
-    assert_eq!(goals.len(), 1);
-    assert_eq!(goals[0]["id"], h.goal_a.as_str());
-    assert_eq!(goals[0]["guardrails"]["max_active_secs"], 14400);
-    assert_eq!(goals[0]["guardrails"]["max_attempts"], 15);
-    assert_eq!(goals[0]["guardrails"]["max_review_rounds"], 3);
-    assert_eq!(goals[0]["usage"]["active_secs"], 3600);
-    assert_eq!(goals[0]["usage"]["attempts"], 4);
+    // Active project includes default 4h / 15 / 3 guardrails and current usage.
+    let projects = body["active_projects"].as_array().expect("active_projects");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["id"], h.project_a.as_str());
+    assert_eq!(projects[0]["guardrails"]["max_active_secs"], 14400);
+    assert_eq!(projects[0]["guardrails"]["max_attempts"], 15);
+    assert_eq!(projects[0]["guardrails"]["max_review_rounds"], 3);
+    assert_eq!(projects[0]["usage"]["active_secs"], 3600);
+    assert_eq!(projects[0]["usage"]["attempts"], 4);
 
     // 6 canonical stage counts.
     assert_eq!(body["stage_counts"].as_array().unwrap().len(), 6);
@@ -673,8 +673,8 @@ async fn tickets_list_create_detail_patch_and_org_isolation() {
         "/api/v1/tickets",
         Some(&h.owner_bearer),
         Some(json!({
+            "product_id": h.product_a.as_str(),
             "project_id": h.project_a.as_str(),
-            "goal_id": h.goal_a.as_str(),
             "title": "Invalid initial stage",
             "stage": "in_progress"
         })),
@@ -689,8 +689,8 @@ async fn tickets_list_create_detail_patch_and_org_isolation() {
         "/api/v1/tickets",
         Some(&h.owner_bearer),
         Some(json!({
+            "product_id": h.product_a.as_str(),
             "project_id": h.project_a.as_str(),
-            "goal_id": h.goal_a.as_str(),
             "title": "Add keyboard shortcuts to Kanban",
             "description": "Support Cmd+K and Escape",
             "kind": "code",
@@ -933,7 +933,7 @@ async fn stop_ticket_global_search_and_saved_views_crud() {
     assert_eq!(detail["executions"][0]["outcome"], "cancelling");
     assert_eq!(detail["stop_controls"].as_array().unwrap().len(), 1);
 
-    // Global search matches tickets, goals, projects, agents within org_alpha only.
+    // Global search matches tickets, projects, products, agents within org_alpha only.
     let (status, _) = send_json(
         &h.app,
         Method::GET,
@@ -978,7 +978,7 @@ async fn stop_ticket_global_search_and_saved_views_crud() {
             "name": "Blocked Code Items",
             "layout": "board",
             "filters": {
-                "project_id": h.project_a.as_str(),
+                "product_id": h.product_a.as_str(),
                 "kind": "code",
                 "blocked_only": true
             }
@@ -1039,7 +1039,7 @@ async fn stop_ticket_global_search_and_saved_views_crud() {
 }
 
 #[tokio::test]
-async fn council_review_regressions_atomic_patch_multi_pr_gates_goal_status_and_severity_truncation()
+async fn council_review_regressions_atomic_patch_multi_pr_gates_project_status_and_severity_truncation()
  {
     let h = setup_harness().await;
     let now = Utc::now();
@@ -1170,39 +1170,39 @@ async fn council_review_regressions_atomic_patch_multi_pr_gates_goal_status_and_
     assert_eq!(status, StatusCode::OK);
     assert_eq!(completed["stage"], "done");
 
-    // 3. create_ticket rejects Completed and Cancelled goals (409) while allowing Paused goals.
-    let goal_completed = GoalId::new("goal_done_1").unwrap();
-    let goal_cancelled = GoalId::new("goal_cancel_1").unwrap();
-    let goal_paused = GoalId::new("goal_paused_1").unwrap();
+    // 3. create_ticket rejects Completed and Cancelled projects (409) while allowing Paused projects.
+    let project_completed = ProjectId::new("project_done_1").unwrap();
+    let project_cancelled = ProjectId::new("project_cancel_1").unwrap();
+    let project_paused = ProjectId::new("project_paused_1").unwrap();
     for (id, status_val) in [
-        (&goal_completed, GoalStatus::Completed),
-        (&goal_cancelled, GoalStatus::Cancelled),
-        (&goal_paused, GoalStatus::Paused),
+        (&project_completed, ProjectStatus::Completed),
+        (&project_cancelled, ProjectStatus::Cancelled),
+        (&project_paused, ProjectStatus::Paused),
     ] {
         h.backend
-            .seed_goal(GoalRecord {
+            .seed_project(ProjectRecord {
                 id: id.clone(),
                 org_id: h.org_a.clone(),
-                project_id: h.project_a.clone(),
-                title: format!("Goal {}", id.as_str()),
+                product_id: h.product_a.clone(),
+                title: format!("Project {}", id.as_str()),
                 description: String::new(),
                 status: status_val,
-                usage: GoalUsage::default(),
+                usage: ProjectUsage::default(),
                 created_at: now,
                 updated_at: now,
             })
             .await;
     }
 
-    for terminal_goal in [&goal_completed, &goal_cancelled] {
+    for terminal_project in [&project_completed, &project_cancelled] {
         let (status, _) = send_json(
             &h.app,
             Method::POST,
             "/api/v1/tickets",
             Some(&h.owner_bearer),
             Some(json!({
-                "project_id": h.project_a.as_str(),
-                "goal_id": terminal_goal.as_str(),
+                "product_id": h.product_a.as_str(),
+                "project_id": terminal_project.as_str(),
                 "title": "Must be rejected"
             })),
         )
@@ -1216,23 +1216,23 @@ async fn council_review_regressions_atomic_patch_multi_pr_gates_goal_status_and_
         "/api/v1/tickets",
         Some(&h.owner_bearer),
         Some(json!({
-            "project_id": h.project_a.as_str(),
-            "goal_id": goal_paused.as_str(),
-            "title": "Allowed planning ticket on paused goal"
+            "product_id": h.product_a.as_str(),
+            "project_id": project_paused.as_str(),
+            "title": "Allowed planning ticket on paused project"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(paused_created["goal_id"], goal_paused.as_str());
+    assert_eq!(paused_created["project_id"], project_paused.as_str());
 
-    // 4. Dashboard attention truncation preserves High-severity goal stops ahead of 25+ Medium items.
+    // 4. Dashboard attention truncation preserves High-severity project stops ahead of 25+ Medium items.
     for i in 0..30 {
         h.backend
             .seed_pending_question(PendingQuestionRecord {
                 id: format!("q_bulk_{i:02}"),
                 org_id: h.org_a.clone(),
-                project_id: h.project_a.clone(),
-                goal_id: Some(h.goal_a.clone()),
+                product_id: h.product_a.clone(),
+                project_id: Some(h.project_a.clone()),
                 ticket_id: Some(h.ticket_blocked.clone()),
                 execution_id: None,
                 decision_card_id: None,
@@ -1249,11 +1249,14 @@ async fn council_review_regressions_atomic_patch_multi_pr_gates_goal_status_and_
             .await;
     }
     h.backend
-        .seed_goal_stop(
+        .seed_project_stop(
             h.org_a.clone(),
-            h.goal_a.clone(),
-            dispatch_core::StopControl::new(dispatch_core::StopScope::Goal, "Emergency goal halt")
-                .unwrap(),
+            h.project_a.clone(),
+            dispatch_core::StopControl::new(
+                dispatch_core::StopScope::Project,
+                "Emergency project halt",
+            )
+            .unwrap(),
         )
         .await;
 
@@ -1268,12 +1271,12 @@ async fn council_review_regressions_atomic_patch_multi_pr_gates_goal_status_and_
     assert_eq!(status, StatusCode::OK);
     let items = dash["attention"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 25);
-    let expected_goal_stop_id = format!("stop_goal:{}", h.goal_a.as_str());
+    let expected_project_stop_id = format!("stop_project:{}", h.project_a.as_str());
     assert!(
         items
             .iter()
-            .any(|item| item["id"] == expected_goal_stop_id.as_str()),
-        "high-severity goal stop must not be truncated behind medium-severity items"
+            .any(|item| item["id"] == expected_project_stop_id.as_str()),
+        "high-severity project stop must not be truncated behind medium-severity items"
     );
 }
 
@@ -1380,14 +1383,14 @@ async fn new_owner_workspace_endpoints_enforce_auth_csrf_and_no_store() {
         (Method::PATCH, "/api/v1/agents/agent_codex"),
         (Method::POST, "/api/v1/agents/agent_codex/tokens/rotate"),
         (Method::POST, "/api/v1/agents/roster-requests"),
-        (Method::GET, "/api/v1/goals"),
-        (Method::POST, "/api/v1/goals"),
-        (Method::POST, "/api/v1/goals/goal_alpha_1/stop"),
+        (Method::GET, "/api/v1/projects"),
+        (Method::POST, "/api/v1/projects"),
+        (Method::POST, "/api/v1/projects/project_alpha_1/stop"),
         (Method::GET, "/api/v1/routines"),
         (Method::POST, "/api/v1/routines"),
         (Method::PATCH, "/api/v1/routines/rtn_1"),
-        (Method::GET, "/api/v1/projects"),
-        (Method::PATCH, "/api/v1/projects/proj_dispatch/policy"),
+        (Method::GET, "/api/v1/products"),
+        (Method::PATCH, "/api/v1/products/prod_dispatch/policy"),
         (Method::GET, "/api/v1/settings"),
         (Method::PATCH, "/api/v1/settings/linear-mappings/team_core"),
         (Method::POST, "/api/v1/ai/chat"),
@@ -1456,7 +1459,7 @@ async fn decision_inbox_lists_resolves_atomically_and_rejects_invalid_or_duplica
     let card = DecisionCard::new(
         card_id.clone(),
         h.org_a.clone(),
-        h.project_a.clone(),
+        h.product_a.clone(),
         "Confirm OIDC callback origin allowlist",
         DecisionCardKind::ClarificationQuestion {
             question: "Which callback origin should be added first?".into(),
@@ -1468,7 +1471,7 @@ async fn decision_inbox_lists_resolves_atomically_and_rejects_invalid_or_duplica
     )
     .unwrap()
     .with_context(
-        Some(h.goal_a.clone()),
+        Some(h.project_a.clone()),
         Some(h.ticket_blocked.clone()),
         Some(h.agent_cursor.clone()),
     )
@@ -1479,8 +1482,8 @@ async fn decision_inbox_lists_resolves_atomically_and_rejects_invalid_or_duplica
         .seed_pending_question(PendingQuestionRecord {
             id: "pq_inbox_1".into(),
             org_id: h.org_a.clone(),
-            project_id: h.project_a.clone(),
-            goal_id: Some(h.goal_a.clone()),
+            product_id: h.product_a.clone(),
+            project_id: Some(h.project_a.clone()),
             ticket_id: Some(h.ticket_blocked.clone()),
             execution_id: None,
             decision_card_id: Some(card_id.clone()),
@@ -1503,7 +1506,7 @@ async fn decision_inbox_lists_resolves_atomically_and_rejects_invalid_or_duplica
     let card_b = DecisionCard::new(
         DecisionCardId::new("card_org_b").unwrap(),
         h.org_b.clone(),
-        ProjectId::new("proj_beta").unwrap(),
+        ProductId::new("prod_beta").unwrap(),
         "Private Beta Decision",
         DecisionCardKind::ClarificationQuestion {
             question: "Beta secret question?".into(),
@@ -1803,19 +1806,19 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
 }
 
 #[tokio::test]
-async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
+async fn projects_scope_narrowing_stop_project_routines_products_and_settings() {
     let h = setup_harness().await;
 
-    // 1. POST /api/v1/goals rejects widening repository outside project policy.
+    // 1. POST /api/v1/projects rejects widening repository outside product policy.
     let (status, _) = send_json(
         &h.app,
         Method::POST,
-        "/api/v1/goals",
+        "/api/v1/projects",
         Some(&h.owner_bearer),
         Some(json!({
             "org_id": h.org_a.as_str(),
-            "project_id": h.project_a.as_str(),
-            "title": "Unauthorized Repo Goal",
+            "product_id": h.product_a.as_str(),
+            "title": "Unauthorized Repo Project",
             "allowed_repositories": ["evil/other-repo"]
         })),
     )
@@ -1823,15 +1826,15 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Narrowing repository & actions succeeds.
-    let (status, created_goal) = send_json(
+    let (status, created_project) = send_json(
         &h.app,
         Method::POST,
-        "/api/v1/goals",
+        "/api/v1/projects",
         Some(&h.owner_bearer),
         Some(json!({
             "org_id": h.org_a.as_str(),
-            "project_id": h.project_a.as_str(),
-            "title": "Read-only Audit Goal",
+            "product_id": h.product_a.as_str(),
+            "title": "Read-only Audit Project",
             "description": "Audit repo without opening PRs",
             "allowed_repositories": ["acme/dispatch"],
             "allowed_actions": ["read_repo"]
@@ -1839,71 +1842,71 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(created_goal["scope"]["inherited_from_project"], false);
+    assert_eq!(created_project["scope"]["inherited_from_product"], false);
     assert_eq!(
-        created_goal["scope"]["allowed_actions"],
+        created_project["scope"]["allowed_actions"],
         json!(["read_repo"])
     );
 
-    // 2. POST /api/v1/goals/{goal_id}/stop propagates cancellation across goal's active execution.
+    // 2. POST /api/v1/projects/{project_id}/stop propagates cancellation across project's active execution.
     let (status, stopped) = send_json(
         &h.app,
         Method::POST,
-        &format!("/api/v1/goals/{}/stop?org_id={}", h.goal_a, h.org_a),
+        &format!("/api/v1/projects/{}/stop?org_id={}", h.project_a, h.org_a),
         Some(&h.owner_bearer),
-        Some(json!({ "reason": "Halt goal for review" })),
+        Some(json!({ "reason": "Halt project for review" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(stopped["scope"], "goal");
+    assert_eq!(stopped["scope"], "project");
     assert_eq!(stopped["affected_executions"], 1);
 
-    let (status, goals_list) = send_json(
+    let (status, projects_list) = send_json(
         &h.app,
         Method::GET,
-        &format!("/api/v1/goals?org_id={}", h.org_a),
+        &format!("/api/v1/projects?org_id={}", h.org_a),
         Some(&h.owner_bearer),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let stopped_goal = goals_list["goals"]
+    let stopped_project = projects_list["projects"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|g| g["id"] == h.goal_a.as_str())
+        .find(|g| g["id"] == h.project_a.as_str())
         .unwrap();
-    assert_eq!(stopped_goal["stopped"], true);
+    assert_eq!(stopped_project["stopped"], true);
 
-    // DELETE /api/v1/goals/{goal_id}/stop clears the goal halt control.
+    // DELETE /api/v1/projects/{project_id}/stop clears the project halt control.
     let (status, resumed) = send_json(
         &h.app,
         Method::DELETE,
-        &format!("/api/v1/goals/{}/stop?org_id={}", h.goal_a, h.org_a),
+        &format!("/api/v1/projects/{}/stop?org_id={}", h.project_a, h.org_a),
         Some(&h.owner_bearer),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(resumed["goal_id"], h.goal_a.as_str());
+    assert_eq!(resumed["project_id"], h.project_a.as_str());
     assert_eq!(resumed["resumed"], true);
 
-    let (status, goals_after_resume) = send_json(
+    let (status, projects_after_resume) = send_json(
         &h.app,
         Method::GET,
-        &format!("/api/v1/goals?org_id={}", h.org_a),
+        &format!("/api/v1/projects?org_id={}", h.org_a),
         Some(&h.owner_bearer),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let resumed_goal = goals_after_resume["goals"]
+    let resumed_project = projects_after_resume["projects"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|g| g["id"] == h.goal_a.as_str())
+        .find(|g| g["id"] == h.project_a.as_str())
         .unwrap();
-    assert_eq!(resumed_goal["stopped"], false);
+    assert_eq!(resumed_project["stopped"], false);
 
     // 3. Routines CRUD & cron validation.
     let (status, _) = send_json(
@@ -1913,7 +1916,7 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
         Some(&h.owner_bearer),
         Some(json!({
             "org_id": h.org_a.as_str(),
-            "project_id": h.project_a.as_str(),
+            "product_id": h.product_a.as_str(),
             "name": "Bad Cron",
             "schedule_cron": "not a cron",
             "prompt_template": "Run check"
@@ -1929,8 +1932,8 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
         Some(&h.owner_bearer),
         Some(json!({
             "org_id": h.org_a.as_str(),
+            "product_id": h.product_a.as_str(),
             "project_id": h.project_a.as_str(),
-            "goal_id": h.goal_a.as_str(),
             "assigned_agent_id": h.agent_codex.as_str(),
             "name": "Weekday Audit",
             "schedule_cron": "0 9 * * 1-5",
@@ -1953,11 +1956,11 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(toggled["enabled"], false);
 
-    // 4. Projects policy update with generic per-repo auto_merge_opt_in.
+    // 4. Products policy update with generic per-repo auto_merge_opt_in.
     let (status, _) = send_json(
         &h.app,
         Method::PATCH,
-        &format!("/api/v1/projects/{}/policy?org_id={}", h.project_a, h.org_a),
+        &format!("/api/v1/products/{}/policy?org_id={}", h.product_a, h.org_a),
         Some(&h.owner_bearer),
         Some(json!({
             "auto_merge_repositories": ["acme/not-allowed"]
@@ -1969,7 +1972,7 @@ async fn goals_scope_narrowing_stop_goal_routines_projects_and_settings() {
     let (status, updated_proj) = send_json(
         &h.app,
         Method::PATCH,
-        &format!("/api/v1/projects/{}/policy?org_id={}", h.project_a, h.org_a),
+        &format!("/api/v1/products/{}/policy?org_id={}", h.product_a, h.org_a),
         Some(&h.owner_bearer),
         Some(json!({
             "allowed_repositories": ["acme/dispatch", "acme/docs"],
@@ -2108,7 +2111,7 @@ async fn workspace_ai_chat_handles_unconfigured_mock_grounded_redaction_and_org_
             "context": {
                 "route": "/board",
                 "ticket_id": h.ticket_org_b.as_str(),
-                "goal_id": h.goal_a.as_str()
+                "project_id": h.project_a.as_str()
             }
         })),
     )
@@ -2145,7 +2148,7 @@ async fn council_round_1_hardening_regression_checks() {
     let hold_record = ExecutionRecord::from_persisted(
         hold_exec_id.clone(),
         h.org_a.clone(),
-        h.goal_a.clone(),
+        h.project_a.clone(),
         h.ticket_blocked.clone(),
         Vec::new(),
         h.agent_cursor.clone(),
@@ -2169,7 +2172,7 @@ async fn council_round_1_hardening_regression_checks() {
     let hold_card = DecisionCard::new(
         hold_card_id.clone(),
         h.org_a.clone(),
-        h.project_a.clone(),
+        h.product_a.clone(),
         "Unknown-outcome hold on blocked ticket",
         DecisionCardKind::EscalationHoldResolution {
             execution_id: Some(hold_exec_id.clone()),
@@ -2178,7 +2181,11 @@ async fn council_round_1_hardening_regression_checks() {
         },
     )
     .unwrap()
-    .with_context(Some(h.goal_a.clone()), Some(h.ticket_blocked.clone()), None)
+    .with_context(
+        Some(h.project_a.clone()),
+        Some(h.ticket_blocked.clone()),
+        None,
+    )
     .unwrap();
     h.backend.seed_decision_card(hold_card).await;
 
@@ -2188,7 +2195,7 @@ async fn council_round_1_hardening_regression_checks() {
     let infra_card = DecisionCard::new(
         infra_card_id.clone(),
         h.org_a.clone(),
-        h.project_a.clone(),
+        h.product_a.clone(),
         "Infra plan approval",
         DecisionCardKind::InfraExactPlanApproval {
             summary: "Apply staging DNS record".into(),
@@ -2202,7 +2209,11 @@ async fn council_round_1_hardening_regression_checks() {
         },
     )
     .unwrap()
-    .with_context(Some(h.goal_a.clone()), Some(h.ticket_blocked.clone()), None)
+    .with_context(
+        Some(h.project_a.clone()),
+        Some(h.ticket_blocked.clone()),
+        None,
+    )
     .unwrap();
     h.backend
         .seed_decision_card_with_metadata(
@@ -2377,16 +2388,16 @@ async fn council_round_1_hardening_regression_checks() {
         "choosing 'Reject request' on PlanActionApproval must persist DecisionResolution::Rejected"
     );
 
-    // 4. Custom per-goal guardrails persist across GET /api/v1/goals (#2).
-    let (status, created_goal) = send_json(
+    // 4. Custom per-project guardrails persist across GET /api/v1/projects (#2).
+    let (status, created_project) = send_json(
         &h.app,
         Method::POST,
-        "/api/v1/goals",
+        "/api/v1/projects",
         Some(&h.owner_bearer),
         Some(json!({
             "org_id": h.org_a.as_str(),
-            "project_id": h.project_a.as_str(),
-            "title": "Tight Budget Goal",
+            "product_id": h.product_a.as_str(),
+            "title": "Tight Budget Project",
             "guardrails": {
                 "max_active_secs": 3600,
                 "max_attempts": 5,
@@ -2396,25 +2407,25 @@ async fn council_round_1_hardening_regression_checks() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let tight_goal_id = created_goal["id"].as_str().unwrap();
-    let (status, goals_list) = send_json(
+    let tight_project_id = created_project["id"].as_str().unwrap();
+    let (status, projects_list) = send_json(
         &h.app,
         Method::GET,
-        &format!("/api/v1/goals?org_id={}", h.org_a),
+        &format!("/api/v1/projects?org_id={}", h.org_a),
         Some(&h.owner_bearer),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let persisted_goal = goals_list["goals"]
+    let persisted_project = projects_list["projects"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|g| g["id"] == tight_goal_id)
+        .find(|g| g["id"] == tight_project_id)
         .unwrap();
-    assert_eq!(persisted_goal["guardrails"]["max_active_secs"], 3600);
-    assert_eq!(persisted_goal["guardrails"]["max_attempts"], 5);
-    assert_eq!(persisted_goal["guardrails"]["max_review_rounds"], 2);
+    assert_eq!(persisted_project["guardrails"]["max_active_secs"], 3600);
+    assert_eq!(persisted_project["guardrails"]["max_attempts"], 5);
+    assert_eq!(persisted_project["guardrails"]["max_review_rounds"], 2);
 
     // 5. Busy host-bound agent accepts non-host edits (availability/model/profile) when host_id is
     //    sent unchanged, while still rejecting an actual host_id change (#9).
@@ -2437,7 +2448,7 @@ async fn council_round_1_hardening_regression_checks() {
     let busy_exec = ExecutionRecord::from_persisted(
         ExecutionId::new("exec_busy_host_1").unwrap(),
         h.org_a.clone(),
-        h.goal_a.clone(),
+        h.project_a.clone(),
         h.ticket_non_code.clone(),
         Vec::new(),
         busy_host_agent_id.clone(),
@@ -2483,17 +2494,17 @@ async fn council_round_1_hardening_regression_checks() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // 6. PATCH /api/v1/routines rejects attaching a completed goal (#10).
-    let completed_goal_id = GoalId::new("goal_done_routine_check").unwrap();
+    // 6. PATCH /api/v1/routines rejects attaching a completed project (#10).
+    let completed_project_id = ProjectId::new("project_done_routine_check").unwrap();
     h.backend
-        .seed_goal(GoalRecord {
-            id: completed_goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: completed_project_id.clone(),
             org_id: h.org_a.clone(),
-            project_id: h.project_a.clone(),
-            title: "Completed Goal".into(),
+            product_id: h.product_a.clone(),
+            title: "Completed Project".into(),
             description: String::new(),
-            status: GoalStatus::Completed,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Completed,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
@@ -2505,7 +2516,7 @@ async fn council_round_1_hardening_regression_checks() {
         Some(&h.owner_bearer),
         Some(json!({
             "org_id": h.org_a.as_str(),
-            "project_id": h.project_a.as_str(),
+            "product_id": h.product_a.as_str(),
             "name": "Routine Status Guard",
             "schedule_cron": "0 5 * * *",
             "prompt_template": "Check status"
@@ -2519,7 +2530,7 @@ async fn council_round_1_hardening_regression_checks() {
         Method::PATCH,
         &format!("/api/v1/routines/{routine_id}?org_id={}", h.org_a),
         Some(&h.owner_bearer),
-        Some(json!({ "goal_id": completed_goal_id.as_str() })),
+        Some(json!({ "project_id": completed_project_id.as_str() })),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -2602,8 +2613,8 @@ async fn council_round_2_hardening_regression_checks() {
         .seed_ticket(TicketRecord {
             id: reject_tkt.clone(),
             org_id: h.org_a.clone(),
+            product_id: h.product_a.clone(),
             project_id: h.project_a.clone(),
-            goal_id: h.goal_a.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.agent_codex.clone()),
             linear_issue_id: None,
@@ -2631,7 +2642,7 @@ async fn council_round_2_hardening_regression_checks() {
             DecisionCard::new(
                 card_approve.clone(),
                 h.org_a.clone(),
-                h.project_a.clone(),
+                h.product_a.clone(),
                 "Infra plan approval",
                 DecisionCardKind::InfraExactPlanApproval {
                     summary: "Apply prod change".into(),
@@ -2645,7 +2656,7 @@ async fn council_round_2_hardening_regression_checks() {
                 },
             )
             .unwrap()
-            .with_context(Some(h.goal_a.clone()), Some(reject_tkt.clone()), None)
+            .with_context(Some(h.project_a.clone()), Some(reject_tkt.clone()), None)
             .unwrap(),
         )
         .await;
@@ -2654,7 +2665,7 @@ async fn council_round_2_hardening_regression_checks() {
             DecisionCard::new(
                 card_clarify.clone(),
                 h.org_a.clone(),
-                h.project_a.clone(),
+                h.product_a.clone(),
                 "Clarify rollout window",
                 DecisionCardKind::ClarificationQuestion {
                     question: "Can we deploy tonight?".into(),
@@ -2662,7 +2673,7 @@ async fn council_round_2_hardening_regression_checks() {
                 },
             )
             .unwrap()
-            .with_context(Some(h.goal_a.clone()), Some(reject_tkt.clone()), None)
+            .with_context(Some(h.project_a.clone()), Some(reject_tkt.clone()), None)
             .unwrap(),
         )
         .await;
@@ -2738,7 +2749,7 @@ async fn council_round_2_hardening_regression_checks() {
             DecisionCard::new(
                 card_cycle2.clone(),
                 h.org_a.clone(),
-                h.project_a.clone(),
+                h.product_a.clone(),
                 "Second cycle clarification",
                 DecisionCardKind::ClarificationQuestion {
                     question: "Proceed with staging?".into(),
@@ -2746,7 +2757,7 @@ async fn council_round_2_hardening_regression_checks() {
                 },
             )
             .unwrap()
-            .with_context(Some(h.goal_a.clone()), Some(reject_tkt.clone()), None)
+            .with_context(Some(h.project_a.clone()), Some(reject_tkt.clone()), None)
             .unwrap(),
         )
         .await;
@@ -2814,7 +2825,7 @@ async fn council_round_2_hardening_regression_checks() {
     let retry_exec = ExecutionRecord::from_persisted(
         retry_exec_id.clone(),
         h.org_a.clone(),
-        h.goal_a.clone(),
+        h.project_a.clone(),
         h.ticket_non_code.clone(),
         Vec::new(),
         h.agent_cursor.clone(),
@@ -2839,7 +2850,7 @@ async fn council_round_2_hardening_regression_checks() {
             DecisionCard::new(
                 retry_card_id.clone(),
                 h.org_a.clone(),
-                h.project_a.clone(),
+                h.product_a.clone(),
                 "Retryable hold card",
                 DecisionCardKind::EscalationHoldResolution {
                     execution_id: Some(retry_exec_id),
@@ -2849,7 +2860,7 @@ async fn council_round_2_hardening_regression_checks() {
             )
             .unwrap()
             .with_context(
-                Some(h.goal_a.clone()),
+                Some(h.project_a.clone()),
                 Some(h.ticket_non_code.clone()),
                 None,
             )
@@ -2918,7 +2929,7 @@ async fn product_review_audit_hardening_checks() {
             DecisionCard::new(
                 card_clarify.clone(),
                 h.org_a.clone(),
-                h.project_a.clone(),
+                h.product_a.clone(),
                 "Strict validation clarification",
                 DecisionCardKind::ClarificationQuestion {
                     question: "Which cache?".into(),
@@ -2983,7 +2994,7 @@ async fn product_review_audit_hardening_checks() {
         Some(&h.owner_bearer),
         Some(json!({
             "org_id": h.org_a.as_str(),
-            "project_id": h.project_a.as_str(),
+            "product_id": h.product_a.as_str(),
             "name": "Plus Sign Cron",
             "schedule_cron": "+5 * * * *",
             "prompt_template": "Audit"
@@ -2992,10 +3003,10 @@ async fn product_review_audit_hardening_checks() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 4. Cross-org AI grounding isolation for goal_id, project_id, and decision_card_id, plus
+    // 4. Cross-org AI grounding isolation for project_id, product_id, and decision_card_id, plus
     //    automatic redaction of ServerConfig secrets (database_url / object_store secrets).
-    let org_b_proj = ProjectId::new("proj_beta").unwrap();
-    let org_b_goal = GoalId::new("goal_beta_1").unwrap();
+    let org_b_proj = ProductId::new("prod_beta").unwrap();
+    let org_b_project = ProjectId::new("project_beta_1").unwrap();
     let org_b_card = DecisionCardId::new("card_org_b_secret").unwrap();
     h.backend
         .seed_decision_card(
@@ -3050,13 +3061,13 @@ async fn product_review_audit_hardening_checks() {
             "Org B decision card must not leak into Org A context"
         );
         assert!(
-            !req.workspace_context.contains("proj_beta"),
-            "Org B project must not leak into Org A context"
+            !req.workspace_context.contains("prod_beta"),
+            "Org B product must not leak into Org A context"
         );
         assert!(
-            !req.workspace_context.contains("goal_beta_1")
-                && !req.workspace_context.contains("Beta Private Goal"),
-            "Org B goal must not leak into Org A context"
+            !req.workspace_context.contains("project_beta_1")
+                && !req.workspace_context.contains("Beta Private Project"),
+            "Org B project must not leak into Org A context"
         );
         Ok(WorkspaceAiPromptResponse {
             reply: "Reply echoing postgres://dispatch:cfg_secret_db_pw_999@127.0.0.1:5432/dispatch"
@@ -3067,27 +3078,27 @@ async fn product_review_audit_hardening_checks() {
         })
     }));
 
-    // 5. ExecutionSupervisor propagation for stop_ticket, stop_goal, pre-lock hold validation, and
+    // 5. ExecutionSupervisor propagation for stop_ticket, stop_project, pre-lock hold validation, and
     //    live unknown-outcome hold reconciliation (`execution_id: Some(...)`).
     let runtime_store = Arc::new(InMemoryExecutionRuntimeStore::new());
     let sup_exec_ticket = ExecutionId::new("exec_sup_tkt_stop").unwrap();
-    let sup_exec_goal = ExecutionId::new("exec_sup_goal_stop").unwrap();
+    let sup_exec_project = ExecutionId::new("exec_sup_project_stop").unwrap();
     let sup_exec_hold_ticket_scoped = ExecutionId::new("exec_sup_hold_tkt_scoped").unwrap();
 
     // Seed an active run for ticket_code (stopped via stop_ticket), an active run on a fresh
-    // ticket in goal_a (stopped via stop_goal), and an UnknownHold run reconciled via an
+    // ticket in project_a (stopped via stop_project), and an UnknownHold run reconciled via an
     // execution-scoped (`execution_id: Some(...)`) EscalationHoldResolution card.
-    let goal_stop_ticket = TicketId::new("tkt_goal_stop_target").unwrap();
+    let project_stop_ticket = TicketId::new("tkt_project_stop_target").unwrap();
     h.backend
         .seed_ticket(TicketRecord {
-            id: goal_stop_ticket.clone(),
+            id: project_stop_ticket.clone(),
             org_id: h.org_a.clone(),
+            product_id: h.product_a.clone(),
             project_id: h.project_a.clone(),
-            goal_id: h.goal_a.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.agent_cursor.clone()),
             linear_issue_id: None,
-            title: "Ticket stopped by goal stop".into(),
+            title: "Ticket stopped by project stop".into(),
             description: String::new(),
             workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::NonCode)
                 .unwrap(),
@@ -3101,8 +3112,8 @@ async fn product_review_audit_hardening_checks() {
         .seed_ticket(TicketRecord {
             id: hold_ticket.clone(),
             org_id: h.org_a.clone(),
+            product_id: h.product_a.clone(),
             project_id: h.project_a.clone(),
-            goal_id: h.goal_a.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.agent_antigravity.clone()),
             linear_issue_id: None,
@@ -3119,7 +3130,7 @@ async fn product_review_audit_hardening_checks() {
         ExecutionRecord::from_persisted(
             sup_exec_ticket.clone(),
             h.org_a.clone(),
-            h.goal_a.clone(),
+            h.project_a.clone(),
             h.ticket_code.clone(),
             Vec::new(),
             h.agent_codex.clone(),
@@ -3131,10 +3142,10 @@ async fn product_review_audit_hardening_checks() {
         )
         .unwrap(),
         ExecutionRecord::from_persisted(
-            sup_exec_goal.clone(),
+            sup_exec_project.clone(),
             h.org_a.clone(),
-            h.goal_a.clone(),
-            goal_stop_ticket.clone(),
+            h.project_a.clone(),
+            project_stop_ticket.clone(),
             Vec::new(),
             h.agent_cursor.clone(),
             None,
@@ -3147,7 +3158,7 @@ async fn product_review_audit_hardening_checks() {
         ExecutionRecord::from_persisted(
             sup_exec_hold_ticket_scoped.clone(),
             h.org_a.clone(),
-            h.goal_a.clone(),
+            h.project_a.clone(),
             hold_ticket.clone(),
             Vec::new(),
             h.agent_antigravity.clone(),
@@ -3197,8 +3208,8 @@ async fn product_review_audit_hardening_checks() {
             "message": "Check cross-org entities",
             "context": {
                 "route": "/inbox",
-                "goal_id": org_b_goal.as_str(),
-                "project_id": org_b_proj.as_str(),
+                "project_id": org_b_project.as_str(),
+                "product_id": org_b_proj.as_str(),
                 "decision_card_id": org_b_card.as_str()
             }
         })),
@@ -3227,7 +3238,7 @@ async fn product_review_audit_hardening_checks() {
             DecisionCard::new(
                 hold_card_id.clone(),
                 h.org_a.clone(),
-                h.project_a.clone(),
+                h.product_a.clone(),
                 "Live supervisor unknown hold",
                 DecisionCardKind::EscalationHoldResolution {
                     execution_id: Some(sup_exec_hold_ticket_scoped.clone()),
@@ -3236,7 +3247,7 @@ async fn product_review_audit_hardening_checks() {
                 },
             )
             .unwrap()
-            .with_context(Some(h.goal_a.clone()), Some(hold_ticket.clone()), None)
+            .with_context(Some(h.project_a.clone()), Some(hold_ticket.clone()), None)
             .unwrap(),
         )
         .await;
@@ -3310,48 +3321,48 @@ async fn product_review_audit_hardening_checks() {
         "stop_ticket must propagate cancellation/hold to ExecutionSupervisor"
     );
 
-    // stop_goal propagates into ExecutionSupervisor
-    let (status, stop_goal_resp) = send_json(
+    // stop_project propagates into ExecutionSupervisor
+    let (status, stop_project_resp) = send_json(
         &app,
         Method::POST,
-        &format!("/api/v1/goals/{}/stop?org_id={}", h.goal_a, h.org_a),
+        &format!("/api/v1/projects/{}/stop?org_id={}", h.project_a, h.org_a),
         Some(&h.owner_bearer),
-        Some(json!({ "reason": "Halt goal runs" })),
+        Some(json!({ "reason": "Halt project runs" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(stop_goal_resp["affected_executions"].as_u64().unwrap() >= 1);
+    assert!(stop_project_resp["affected_executions"].as_u64().unwrap() >= 1);
     assert_ne!(
         supervisor
-            .execution_record(&sup_exec_goal)
+            .execution_record(&sup_exec_project)
             .await
             .unwrap()
             .outcome(),
         ExecutionOutcome::Running,
-        "stop_goal must propagate cancellation/hold to ExecutionSupervisor"
+        "stop_project must propagate cancellation/hold to ExecutionSupervisor"
     );
 }
 
 #[tokio::test]
-async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_requested() {
+async fn ticket_list_and_dashboard_exclude_completed_projects_unless_explicitly_requested() {
     let h = setup_harness().await;
     let now = Utc::now();
 
-    let completed_goal = GoalId::new("goal_completed_archive").unwrap();
-    let cancelled_goal = GoalId::new("goal_cancelled_archive").unwrap();
-    for (goal_id, status) in [
-        (&completed_goal, GoalStatus::Completed),
-        (&cancelled_goal, GoalStatus::Cancelled),
+    let completed_project = ProjectId::new("project_completed_archive").unwrap();
+    let cancelled_project = ProjectId::new("project_cancelled_archive").unwrap();
+    for (project_id, status) in [
+        (&completed_project, ProjectStatus::Completed),
+        (&cancelled_project, ProjectStatus::Cancelled),
     ] {
         h.backend
-            .seed_goal(GoalRecord {
-                id: goal_id.clone(),
+            .seed_project(ProjectRecord {
+                id: project_id.clone(),
                 org_id: h.org_a.clone(),
-                project_id: h.project_a.clone(),
-                title: format!("Archived {}", goal_id.as_str()),
+                product_id: h.product_a.clone(),
+                title: format!("Archived {}", project_id.as_str()),
                 description: String::new(),
                 status,
-                usage: GoalUsage::default(),
+                usage: ProjectUsage::default(),
                 created_at: now,
                 updated_at: now,
             })
@@ -3366,12 +3377,12 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         .seed_ticket(TicketRecord {
             id: archived_done.clone(),
             org_id: h.org_a.clone(),
-            project_id: h.project_a.clone(),
-            goal_id: completed_goal.clone(),
+            product_id: h.product_a.clone(),
+            project_id: completed_project.clone(),
             parent_ticket_id: None,
             assigned_agent_id: None,
             linear_issue_id: None,
-            title: "Finished ticket in completed goal".into(),
+            title: "Finished ticket in completed project".into(),
             description: String::new(),
             workflow: done_wf,
             created_at: now,
@@ -3382,12 +3393,12 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         .seed_ticket(TicketRecord {
             id: archived_backlog.clone(),
             org_id: h.org_a.clone(),
-            project_id: h.project_a.clone(),
-            goal_id: cancelled_goal.clone(),
+            product_id: h.product_a.clone(),
+            project_id: cancelled_project.clone(),
             parent_ticket_id: None,
             assigned_agent_id: None,
             linear_issue_id: None,
-            title: "Backlog ticket in cancelled goal".into(),
+            title: "Backlog ticket in cancelled project".into(),
             description: String::new(),
             workflow: TicketWorkflow::new(TicketStage::Backlog).unwrap(),
             created_at: now,
@@ -3398,7 +3409,7 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
     let archived_blocked = TicketId::new("tkt_archived_blocked").unwrap();
     let blocked_wf = TicketWorkflow::new_blocked_with_kind(
         dispatch_core::BlockerState {
-            reason: "Stale blocker on cancelled goal".into(),
+            reason: "Stale blocker on cancelled project".into(),
             owner: "owner".into(),
             next_action: "Ignore after cancellation".into(),
             prior_stage: TicketStage::Ready,
@@ -3410,12 +3421,12 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         .seed_ticket(TicketRecord {
             id: archived_blocked.clone(),
             org_id: h.org_a.clone(),
-            project_id: h.project_a.clone(),
-            goal_id: cancelled_goal.clone(),
+            product_id: h.product_a.clone(),
+            project_id: cancelled_project.clone(),
             parent_ticket_id: None,
             linear_issue_id: None,
             assigned_agent_id: None,
-            title: "Blocked ticket in cancelled goal".into(),
+            title: "Blocked ticket in cancelled project".into(),
             description: String::new(),
             workflow: blocked_wf,
             created_at: now,
@@ -3423,7 +3434,7 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         })
         .await;
 
-    // 1. Default GET /api/v1/tickets excludes tickets from completed and cancelled goals.
+    // 1. Default GET /api/v1/tickets excludes tickets from completed and cancelled projects.
     let (status, default_list) = send_json(
         &h.app,
         Method::GET,
@@ -3443,8 +3454,8 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
     assert!(!default_ids.contains(&archived_backlog.as_str()));
     assert!(!default_ids.contains(&archived_blocked.as_str()));
 
-    // 2. Dashboard stage_counts, project ticket_counts, and blocked attention items all exclude
-    //    tickets from completed and cancelled goals.
+    // 2. Dashboard stage_counts, product ticket_counts, and blocked attention items all exclude
+    //    tickets from completed and cancelled projects.
     let (status, dashboard) = send_json(
         &h.app,
         Method::GET,
@@ -3471,17 +3482,17 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
         .filter_map(|item| item["ticket_id"].as_str())
         .collect();
     assert!(!attention_ids.contains(&archived_blocked.as_str()));
-    let proj_ticket_count = dashboard["projects"]
+    let prod_ticket_count = dashboard["products"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["project_id"] == h.project_a.as_str())
+        .find(|p| p["product_id"] == h.product_a.as_str())
         .unwrap()["ticket_count"]
         .as_u64()
         .unwrap();
-    assert_eq!(proj_ticket_count, default_ids.len() as u64);
+    assert_eq!(prod_ticket_count, default_ids.len() as u64);
 
-    // 3. Explicit include_completed=true returns archived goal tickets.
+    // 3. Explicit include_completed=true returns archived project tickets.
     let (status, all_list) = send_json(
         &h.app,
         Method::GET,
@@ -3500,24 +3511,60 @@ async fn ticket_list_and_dashboard_exclude_completed_goals_unless_explicitly_req
     assert!(all_ids.contains(&archived_done.as_str()));
     assert!(all_ids.contains(&archived_backlog.as_str()));
 
-    // 4. Explicit goal_id filter returns that completed goal's tickets automatically.
-    let (status, goal_list) = send_json(
+    // 4. Explicit project_id filter returns that completed project's tickets automatically.
+    let (status, project_list) = send_json(
         &h.app,
         Method::GET,
         &format!(
-            "/api/v1/tickets?org_id={}&goal_id={}",
-            h.org_a, completed_goal
+            "/api/v1/tickets?org_id={}&project_id={}",
+            h.org_a, completed_project
         ),
         Some(&h.owner_bearer),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let goal_ids: Vec<&str> = goal_list["tickets"]
+    let project_ids: Vec<&str> = project_list["tickets"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|t| t["id"].as_str())
         .collect();
-    assert_eq!(goal_ids, vec![archived_done.as_str()]);
+    assert_eq!(project_ids, vec![archived_done.as_str()]);
+}
+
+#[tokio::test]
+async fn legacy_query_parameters_fail_fast_with_bad_request() {
+    let h = setup_harness().await;
+
+    for legacy_uri in [
+        format!(
+            "/api/v1/tickets?org_id={}&project_id={}&goal_id={}",
+            h.org_a, h.product_a, h.project_a
+        ),
+        format!(
+            "/api/v1/inbox?org_id={}&project_id={}&goal_id={}",
+            h.org_a, h.product_a, h.project_a
+        ),
+        format!(
+            "/api/v1/projects?org_id={}&project_id={}",
+            h.org_a, h.product_a
+        ),
+    ] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::GET,
+            &legacy_uri,
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected legacy query URI {legacy_uri} to fail fast with 400"
+        );
+        assert_eq!(body["error"], "bad_request");
+        assert_eq!(body["message"], "invalid query parameters");
+    }
 }

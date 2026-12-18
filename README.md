@@ -6,6 +6,17 @@
 
 Private-first AI agent orchestration and dispatch platform backed by Linear and GitHub.
 
+## Domain Hierarchy
+
+Dispatch organizes work across four canonical levels:
+
+`Organization -> Product -> Project -> Ticket`
+
+- **Organization** — Top-level tenant owning teams, persistent agents, and integrations.
+- **Product** — Policy boundary defining allowed repositories, environments, actions, and default guardrails (`/api/v1/products`).
+- **Project** — Scoped initiative under a product with narrowed policy scope, cumulative guardrails, and stop controls (`/api/v1/projects`).
+- **Ticket** — Individual work item (and optional nested subtasks) flowing through the 6-stage workflow (`backlog`, `ready`, `in_progress`, `blocked`, `in_review`, `done`).
+
 ## Workspace Layout
 
 - `crates/dispatch-core` — Core domain models, canonical 6-stage workflow state machine, execution guardrails, and configuration.

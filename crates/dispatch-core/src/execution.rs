@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::{ExecutionOutcome, RuntimeKind, StopScope, TerminalOutcome};
-use crate::ids::{AgentId, ExecutionId, GoalId, HostId, OrgId, TicketId};
+use crate::ids::{AgentId, ExecutionId, HostId, OrgId, ProjectId, TicketId};
 use crate::org::{Agent, AgentStatus, OrgRoster};
 use crate::policy::SubtaskScope;
 
@@ -27,10 +27,10 @@ pub enum ExecutionError {
         subtask_org_id: OrgId,
     },
     #[error(
-        "goal {goal_id} is already bound to organization {expected_org_id}, not {actual_org_id}"
+        "project {project_id} is already bound to organization {expected_org_id}, not {actual_org_id}"
     )]
-    GoalOrgMismatch {
-        goal_id: GoalId,
+    ProjectOrgMismatch {
+        project_id: ProjectId,
         expected_org_id: OrgId,
         actual_org_id: OrgId,
     },
@@ -54,11 +54,13 @@ pub enum ExecutionError {
         agent_id: AgentId,
         status: AgentStatus,
     },
-    #[error("ticket {ticket_id} is already bound to goal {expected_goal_id}, not {actual_goal_id}")]
-    TicketGoalMismatch {
+    #[error(
+        "ticket {ticket_id} is already bound to project {expected_project_id}, not {actual_project_id}"
+    )]
+    TicketProjectMismatch {
         ticket_id: TicketId,
-        expected_goal_id: GoalId,
-        actual_goal_id: GoalId,
+        expected_project_id: ProjectId,
+        actual_project_id: ProjectId,
     },
     #[error(
         "ticket {ticket_id} is already bound to parent {expected_parent_id}, not {actual_parent_id:?}"
@@ -75,8 +77,8 @@ pub enum ExecutionError {
         ticket_id: TicketId,
         ancestor_ticket_id: TicketId,
     },
-    #[error("dispatch blocked because goal {0} is stopped")]
-    GoalStopped(GoalId),
+    #[error("dispatch blocked because project {0} is stopped")]
+    ProjectStopped(ProjectId),
     #[error("dispatch blocked because ticket {0} is stopped")]
     TicketStopped(TicketId),
     #[error("ticket {ticket_id} already has an active or held execution: {held_by}")]
@@ -165,13 +167,13 @@ pub enum ExecutionError {
 /// Authoritative request to acquire execution ownership for a ticket run.
 ///
 /// Fields are private and constructible only via [`Self::for_subtask_and_agent`], guaranteeing
-/// that `goal_id`, `ticket_id`, `ancestor_ticket_ids`, `agent_id`, and `host_id` always come
+/// that `project_id`, `ticket_id`, `ancestor_ticket_ids`, `agent_id`, and `host_id` always come
 /// from authoritative domain objects rather than untrusted caller inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecutionRequest {
     execution_id: ExecutionId,
     org_id: OrgId,
-    goal_id: GoalId,
+    project_id: ProjectId,
     ticket_id: TicketId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ancestor_ticket_ids: Vec<TicketId>,
@@ -206,7 +208,7 @@ impl ExecutionRequest {
         Ok(Self {
             execution_id,
             org_id: subtask.org_id().clone(),
-            goal_id: subtask.goal_id().clone(),
+            project_id: subtask.project_id().clone(),
             ticket_id: subtask.ticket_id().clone(),
             ancestor_ticket_ids: subtask.ancestor_ticket_ids().to_vec(),
             agent_id: agent.id().clone(),
@@ -222,8 +224,8 @@ impl ExecutionRequest {
         &self.org_id
     }
 
-    pub fn goal_id(&self) -> &GoalId {
-        &self.goal_id
+    pub fn project_id(&self) -> &ProjectId {
+        &self.project_id
     }
 
     pub fn ticket_id(&self) -> &TicketId {
@@ -254,7 +256,7 @@ struct RawStopControl {
     reason: String,
 }
 
-/// Recorded stop control blocking future dispatches for a goal or ticket.
+/// Recorded stop control blocking future dispatches for a project or ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawStopControl")]
 pub struct StopControl {
@@ -290,7 +292,7 @@ impl StopControl {
     }
 }
 
-/// Summary of active executions affected by a `Stop Ticket` or `Stop Goal` operation.
+/// Summary of active executions affected by a `Stop Ticket` or `Stop Project` operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopReport {
@@ -305,7 +307,7 @@ pub struct StopReport {
 struct RawExecutionRecord {
     execution_id: ExecutionId,
     org_id: OrgId,
-    goal_id: GoalId,
+    project_id: ProjectId,
     ticket_id: TicketId,
     #[serde(default)]
     ancestor_ticket_ids: Vec<TicketId>,
@@ -327,7 +329,7 @@ struct RawExecutionRecord {
 pub struct ExecutionRecord {
     execution_id: ExecutionId,
     org_id: OrgId,
-    goal_id: GoalId,
+    project_id: ProjectId,
     ticket_id: TicketId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ancestor_ticket_ids: Vec<TicketId>,
@@ -391,7 +393,7 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
         Ok(Self {
             execution_id: raw.execution_id,
             org_id: raw.org_id,
-            goal_id: raw.goal_id,
+            project_id: raw.project_id,
             ticket_id: raw.ticket_id,
             ancestor_ticket_ids: raw.ancestor_ticket_ids,
             agent_id: raw.agent_id,
@@ -410,7 +412,7 @@ impl ExecutionRecord {
     pub fn from_persisted(
         execution_id: ExecutionId,
         org_id: OrgId,
-        goal_id: GoalId,
+        project_id: ProjectId,
         ticket_id: TicketId,
         ancestor_ticket_ids: Vec<TicketId>,
         agent_id: AgentId,
@@ -423,7 +425,7 @@ impl ExecutionRecord {
         Self::try_from(RawExecutionRecord {
             execution_id,
             org_id,
-            goal_id,
+            project_id,
             ticket_id,
             ancestor_ticket_ids,
             agent_id,
@@ -443,8 +445,8 @@ impl ExecutionRecord {
         &self.org_id
     }
 
-    pub fn goal_id(&self) -> &GoalId {
-        &self.goal_id
+    pub fn project_id(&self) -> &ProjectId {
+        &self.project_id
     }
 
     pub fn ticket_id(&self) -> &TicketId {
@@ -490,12 +492,12 @@ pub struct PersistedAgentBinding {
     pub host_id: Option<HostId>,
 }
 
-/// Persisted durable ticket-to-goal/org/parent binding used to rehydrate [`ExecutionLocks`].
+/// Persisted durable ticket-to-project/org/parent binding used to rehydrate [`ExecutionLocks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedTicketBinding {
     pub ticket_id: TicketId,
     pub org_id: OrgId,
-    pub goal_id: GoalId,
+    pub project_id: ProjectId,
     pub parent_ticket_id: Option<TicketId>,
 }
 
@@ -507,14 +509,14 @@ pub struct PersistedTicketBinding {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersistedExecutionState {
     pub agents: Vec<PersistedAgentBinding>,
-    pub goal_orgs: Vec<(GoalId, OrgId)>,
+    pub project_orgs: Vec<(ProjectId, OrgId)>,
     pub tickets: Vec<PersistedTicketBinding>,
     pub executions: Vec<ExecutionRecord>,
-    pub stopped_goals: Vec<(GoalId, StopControl)>,
+    pub stopped_projects: Vec<(ProjectId, StopControl)>,
     pub stopped_tickets: Vec<(TicketId, StopControl)>,
 }
 
-/// Pure domain state machine enforcing execution ownership locks, `Stop Ticket` / `Stop Goal`
+/// Pure domain state machine enforcing execution ownership locks, `Stop Ticket` / `Stop Project`
 /// controls, and honest outcome transitions.
 ///
 /// Core safety invariants:
@@ -524,7 +526,7 @@ pub struct PersistedExecutionState {
 /// - `Cancelling` and `UnknownHold` NEVER release agent or ticket ownership locks and NEVER
 ///   auto-replay.
 /// - Only confirmed terminal outcomes (`Completed`, `Failed`, `Cancelled`) release locks.
-/// - `Stop Goal` blocks all child/subtask dispatches under that goal and transitions `Running`
+/// - `Stop Project` blocks all child/subtask dispatches under that project and transitions `Running`
 ///   work cleanly to `Cancelling`.
 /// - Stopping a parent ticket blocks both existing and newly derived descendant subtasks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -532,11 +534,11 @@ pub struct ExecutionLocks {
     executions: BTreeMap<ExecutionId, ExecutionRecord>,
     agent_locks: BTreeMap<AgentId, ExecutionId>,
     ticket_locks: BTreeMap<TicketId, ExecutionId>,
-    goal_orgs: BTreeMap<GoalId, OrgId>,
+    project_orgs: BTreeMap<ProjectId, OrgId>,
     ticket_orgs: BTreeMap<TicketId, OrgId>,
-    ticket_goals: BTreeMap<TicketId, GoalId>,
+    ticket_projects: BTreeMap<TicketId, ProjectId>,
     ticket_parents: BTreeMap<TicketId, TicketId>,
-    stopped_goals: BTreeMap<GoalId, StopControl>,
+    stopped_projects: BTreeMap<ProjectId, StopControl>,
     stopped_tickets: BTreeMap<TicketId, StopControl>,
     /// Explicit descendant stop memberships keyed by `stop_ticket_tree` root ticket ID so tree
     /// stops never overwrite or clear independent direct `stopped_tickets` entries.
@@ -551,13 +553,13 @@ impl ExecutionLocks {
     /// Rehydrates [`ExecutionLocks`] from durable storage rows while validating all ownership,
     /// hierarchy, acyclicity, and stop-control invariants.
     ///
-    /// - Reconstructs `goal_orgs`, `ticket_orgs`, `ticket_goals`, `ticket_parents`,
-    ///   `stopped_goals`, and `stopped_tickets` (leaving ephemeral `stopped_ticket_trees` empty).
+    /// - Reconstructs `project_orgs`, `ticket_orgs`, `ticket_projects`, `ticket_parents`,
+    ///   `stopped_projects`, and `stopped_tickets` (leaving ephemeral `stopped_ticket_trees` empty).
     /// - Indexes `agent_locks` and `ticket_locks` strictly for non-terminal
     ///   (`Running`, `Cancelling`, `UnknownHold`) executions while retaining any archived
     ///   terminal execution records in `executions` without blocking active slots.
     /// - Fails closed on duplicate execution IDs, duplicate active agent/ticket locks,
-    ///   cross-org or cross-goal conflicts, parent mismatches, parent cycles, or mismatched
+    ///   cross-org or cross-project conflicts, parent mismatches, parent cycles, or mismatched
     ///   stop-control scopes.
     pub fn from_persisted(state: PersistedExecutionState) -> Result<Self, ExecutionError> {
         let mut locks = Self::new();
@@ -593,17 +595,17 @@ impl ExecutionLocks {
             }
         }
 
-        for (goal_id, org_id) in state.goal_orgs {
-            if let Some(existing) = locks.goal_orgs.get(&goal_id) {
+        for (project_id, org_id) in state.project_orgs {
+            if let Some(existing) = locks.project_orgs.get(&project_id) {
                 if existing != &org_id {
-                    return Err(ExecutionError::GoalOrgMismatch {
-                        goal_id,
+                    return Err(ExecutionError::ProjectOrgMismatch {
+                        project_id,
                         expected_org_id: existing.clone(),
                         actual_org_id: org_id,
                     });
                 }
             } else {
-                locks.goal_orgs.insert(goal_id, org_id);
+                locks.project_orgs.insert(project_id, org_id);
             }
         }
 
@@ -618,18 +620,18 @@ impl ExecutionLocks {
                     ancestor_ticket_id: parent.clone(),
                 });
             }
-            if let Some(existing_goal_org) = locks.goal_orgs.get(&binding.goal_id) {
-                if existing_goal_org != &binding.org_id {
-                    return Err(ExecutionError::GoalOrgMismatch {
-                        goal_id: binding.goal_id,
-                        expected_org_id: existing_goal_org.clone(),
+            if let Some(existing_project_org) = locks.project_orgs.get(&binding.project_id) {
+                if existing_project_org != &binding.org_id {
+                    return Err(ExecutionError::ProjectOrgMismatch {
+                        project_id: binding.project_id,
+                        expected_org_id: existing_project_org.clone(),
                         actual_org_id: binding.org_id,
                     });
                 }
             } else {
                 locks
-                    .goal_orgs
-                    .insert(binding.goal_id.clone(), binding.org_id.clone());
+                    .project_orgs
+                    .insert(binding.project_id.clone(), binding.org_id.clone());
             }
             if let Some(existing_org) = locks.ticket_orgs.get(&binding.ticket_id)
                 && existing_org != &binding.org_id
@@ -640,13 +642,13 @@ impl ExecutionLocks {
                     actual_org_id: binding.org_id,
                 });
             }
-            if let Some(existing_goal) = locks.ticket_goals.get(&binding.ticket_id)
-                && existing_goal != &binding.goal_id
+            if let Some(existing_project) = locks.ticket_projects.get(&binding.ticket_id)
+                && existing_project != &binding.project_id
             {
-                return Err(ExecutionError::TicketGoalMismatch {
+                return Err(ExecutionError::TicketProjectMismatch {
                     ticket_id: binding.ticket_id,
-                    expected_goal_id: existing_goal.clone(),
-                    actual_goal_id: binding.goal_id,
+                    expected_project_id: existing_project.clone(),
+                    actual_project_id: binding.project_id,
                 });
             }
             if let Some(existing_parent) = locks.ticket_parents.get(&binding.ticket_id)
@@ -671,8 +673,8 @@ impl ExecutionLocks {
                 .ticket_orgs
                 .insert(binding.ticket_id.clone(), binding.org_id);
             locks
-                .ticket_goals
-                .insert(binding.ticket_id.clone(), binding.goal_id);
+                .ticket_projects
+                .insert(binding.ticket_id.clone(), binding.project_id);
             if let Some(parent_id) = binding.parent_ticket_id {
                 locks.ticket_parents.insert(binding.ticket_id, parent_id);
             } else {
@@ -680,7 +682,7 @@ impl ExecutionLocks {
             }
         }
 
-        // Validate parent-child org/goal consistency and reject any cycles across persisted edges.
+        // Validate parent-child org/project consistency and reject any cycles across persisted edges.
         let parent_edges: Vec<(TicketId, TicketId)> = locks
             .ticket_parents
             .iter()
@@ -700,17 +702,17 @@ impl ExecutionLocks {
                     locks.ticket_orgs.insert(parent.clone(), child_org);
                 }
             }
-            if let Some(child_goal) = locks.ticket_goals.get(&child).cloned() {
-                if let Some(parent_goal) = locks.ticket_goals.get(&parent) {
-                    if parent_goal != &child_goal {
-                        return Err(ExecutionError::TicketGoalMismatch {
+            if let Some(child_project) = locks.ticket_projects.get(&child).cloned() {
+                if let Some(parent_project) = locks.ticket_projects.get(&parent) {
+                    if parent_project != &child_project {
+                        return Err(ExecutionError::TicketProjectMismatch {
                             ticket_id: child,
-                            expected_goal_id: parent_goal.clone(),
-                            actual_goal_id: child_goal,
+                            expected_project_id: parent_project.clone(),
+                            actual_project_id: child_project,
                         });
                     }
                 } else {
-                    locks.ticket_goals.insert(parent.clone(), child_goal);
+                    locks.ticket_projects.insert(parent.clone(), child_project);
                 }
             }
 
@@ -728,22 +730,22 @@ impl ExecutionLocks {
             }
         }
 
-        for (goal_id, control) in state.stopped_goals {
-            if control.scope() != StopScope::Goal {
+        for (project_id, control) in state.stopped_projects {
+            if control.scope() != StopScope::Project {
                 return Err(ExecutionError::InvalidStopScope {
-                    expected: StopScope::Goal,
+                    expected: StopScope::Project,
                     actual: control.scope(),
                 });
             }
-            if let Some(existing) = locks.stopped_goals.get(&goal_id)
+            if let Some(existing) = locks.stopped_projects.get(&project_id)
                 && existing != &control
             {
                 return Err(ExecutionError::ConflictingStopControl {
-                    scope: StopScope::Goal,
-                    target_id: goal_id.to_string(),
+                    scope: StopScope::Project,
+                    target_id: project_id.to_string(),
                 });
             }
-            locks.stopped_goals.insert(goal_id, control);
+            locks.stopped_projects.insert(project_id, control);
         }
 
         for (ticket_id, control) in state.stopped_tickets {
@@ -787,12 +789,12 @@ impl ExecutionLocks {
                     actual_host_id: record.host_id,
                 });
             }
-            if let Some(existing_goal_org) = locks.goal_orgs.get(&record.goal_id)
-                && existing_goal_org != &record.org_id
+            if let Some(existing_project_org) = locks.project_orgs.get(&record.project_id)
+                && existing_project_org != &record.org_id
             {
-                return Err(ExecutionError::GoalOrgMismatch {
-                    goal_id: record.goal_id,
-                    expected_org_id: existing_goal_org.clone(),
+                return Err(ExecutionError::ProjectOrgMismatch {
+                    project_id: record.project_id,
+                    expected_org_id: existing_project_org.clone(),
                     actual_org_id: record.org_id,
                 });
             }
@@ -808,13 +810,13 @@ impl ExecutionLocks {
                         actual_org_id: record.org_id,
                     });
                 }
-                if let Some(existing_goal) = locks.ticket_goals.get(ticket)
-                    && existing_goal != &record.goal_id
+                if let Some(existing_project) = locks.ticket_projects.get(ticket)
+                    && existing_project != &record.project_id
                 {
-                    return Err(ExecutionError::TicketGoalMismatch {
+                    return Err(ExecutionError::TicketProjectMismatch {
                         ticket_id: ticket.clone(),
-                        expected_goal_id: existing_goal.clone(),
-                        actual_goal_id: record.goal_id,
+                        expected_project_id: existing_project.clone(),
+                        actual_project_id: record.project_id,
                     });
                 }
             }
@@ -877,8 +879,8 @@ impl ExecutionLocks {
             }
 
             locks
-                .goal_orgs
-                .entry(record.goal_id.clone())
+                .project_orgs
+                .entry(record.project_id.clone())
                 .or_insert_with(|| record.org_id.clone());
             for ticket in
                 std::iter::once(&record.ticket_id).chain(record.ancestor_ticket_ids.iter())
@@ -888,9 +890,9 @@ impl ExecutionLocks {
                     .entry(ticket.clone())
                     .or_insert_with(|| record.org_id.clone());
                 locks
-                    .ticket_goals
+                    .ticket_projects
                     .entry(ticket.clone())
-                    .or_insert_with(|| record.goal_id.clone());
+                    .or_insert_with(|| record.project_id.clone());
             }
             let mut child_cursor = &record.ticket_id;
             for ancestor in &record.ancestor_ticket_ids {
@@ -917,15 +919,15 @@ impl ExecutionLocks {
             locks.executions.insert(record.execution_id.clone(), record);
         }
 
-        // Fail closed if any persisted execution remains `Running` beneath an active goal stop
+        // Fail closed if any persisted execution remains `Running` beneath an active project stop
         // or ticket stop (including ancestors via durable `ticket_parents`), preventing silent
         // stop bypasses after crash/restart.
         for record in locks.executions.values() {
             if record.outcome == ExecutionOutcome::Running {
-                if locks.is_goal_stopped(&record.goal_id) {
+                if locks.is_project_stopped(&record.project_id) {
                     return Err(ExecutionError::RunningExecutionUnderStop {
                         execution_id: record.execution_id.clone(),
-                        scope: StopScope::Goal,
+                        scope: StopScope::Project,
                     });
                 }
                 if locks.is_ticket_stopped(&record.ticket_id) {
@@ -942,9 +944,9 @@ impl ExecutionLocks {
 
     fn resolved_ticket_org(&self, ticket_id: &TicketId) -> Option<&OrgId> {
         self.ticket_orgs.get(ticket_id).or_else(|| {
-            self.ticket_goals
+            self.ticket_projects
                 .get(ticket_id)
-                .and_then(|goal_id| self.goal_orgs.get(goal_id))
+                .and_then(|project_id| self.project_orgs.get(project_id))
         })
     }
 
@@ -956,60 +958,61 @@ impl ExecutionLocks {
                 .any(|descendants| descendants.contains(ticket_id))
     }
 
-    /// Registers the authoritative `ticket_id -> goal_id` mapping ahead of dispatch so a ticket
-    /// cannot be routed under a different `goal_id` to bypass `Stop Goal`.
-    pub fn bind_ticket_to_goal(
+    /// Registers the authoritative `ticket_id -> project_id` mapping ahead of dispatch so a ticket
+    /// cannot be routed under a different `project_id` to bypass `Stop Project`.
+    pub fn bind_ticket_to_project(
         &mut self,
         ticket_id: TicketId,
-        goal_id: GoalId,
+        project_id: ProjectId,
     ) -> Result<(), ExecutionError> {
-        let goal_org = self.goal_orgs.get(&goal_id);
-        if let (Some(goal_org), Some(ticket_org)) = (goal_org, self.resolved_ticket_org(&ticket_id))
-            && goal_org != ticket_org
+        let project_org = self.project_orgs.get(&project_id);
+        if let (Some(project_org), Some(ticket_org)) =
+            (project_org, self.resolved_ticket_org(&ticket_id))
+            && project_org != ticket_org
         {
             return Err(ExecutionError::TicketOrgMismatch {
                 ticket_id,
                 expected_org_id: ticket_org.clone(),
-                actual_org_id: goal_org.clone(),
+                actual_org_id: project_org.clone(),
             });
         }
-        self.validate_binding_against_stopped_trees(&goal_id, goal_org, &[&ticket_id])?;
-        if let Some(existing) = self.ticket_goals.get(&ticket_id) {
-            if existing != &goal_id {
-                return Err(ExecutionError::TicketGoalMismatch {
+        self.validate_binding_against_stopped_trees(&project_id, project_org, &[&ticket_id])?;
+        if let Some(existing) = self.ticket_projects.get(&ticket_id) {
+            if existing != &project_id {
+                return Err(ExecutionError::TicketProjectMismatch {
                     ticket_id,
-                    expected_goal_id: existing.clone(),
-                    actual_goal_id: goal_id,
+                    expected_project_id: existing.clone(),
+                    actual_project_id: project_id,
                 });
             }
-            if let Some(goal_org) = self.goal_orgs.get(&goal_id).cloned() {
-                self.ticket_orgs.entry(ticket_id).or_insert(goal_org);
+            if let Some(project_org) = self.project_orgs.get(&project_id).cloned() {
+                self.ticket_orgs.entry(ticket_id).or_insert(project_org);
             }
             return Ok(());
         }
-        if let Some(goal_org) = self.goal_orgs.get(&goal_id).cloned() {
+        if let Some(project_org) = self.project_orgs.get(&project_id).cloned() {
             self.ticket_orgs
                 .entry(ticket_id.clone())
-                .or_insert(goal_org);
+                .or_insert(project_org);
         }
-        self.ticket_goals.insert(ticket_id, goal_id);
+        self.ticket_projects.insert(ticket_id, project_id);
         Ok(())
     }
 
     /// Registers the authoritative ticket ancestry chain (`ticket_id -> ancestor_ticket_ids[0] -> ...`)
-    /// bound to `goal_id`, validating goal bindings, parent consistency, and acyclicity.
+    /// bound to `project_id`, validating project bindings, parent consistency, and acyclicity.
     ///
     /// If any ticket in the newly linked chain (or any of its existing ancestors) is already stopped,
     /// active runs in the newly linked descendant subtree are immediately transitioned to `Cancelling`
     /// and reported in the returned [`StopReport`].
     pub fn bind_ticket_hierarchy(
         &mut self,
-        goal_id: GoalId,
+        project_id: ProjectId,
         ticket_id: TicketId,
         ancestor_ticket_ids: Vec<TicketId>,
     ) -> Result<StopReport, ExecutionError> {
-        self.validate_hierarchy(&goal_id, None, &ticket_id, &ancestor_ticket_ids)?;
-        Ok(self.commit_validated_hierarchy(&goal_id, &ticket_id, &ancestor_ticket_ids))
+        self.validate_hierarchy(&project_id, None, &ticket_id, &ancestor_ticket_ids)?;
+        Ok(self.commit_validated_hierarchy(&project_id, &ticket_id, &ancestor_ticket_ids))
     }
 
     /// Computes all tickets reachable from `start` in one or more upward steps across the
@@ -1047,11 +1050,11 @@ impl ExecutionLocks {
 
     fn validate_binding_against_stopped_trees(
         &self,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         binding_org: Option<&OrgId>,
         chain: &[&TicketId],
     ) -> Result<(), ExecutionError> {
-        let effective_org = binding_org.or_else(|| self.goal_orgs.get(goal_id));
+        let effective_org = binding_org.or_else(|| self.project_orgs.get(project_id));
 
         for (idx, &ticket) in chain.iter().enumerate() {
             for (root, descendants) in &self.stopped_ticket_trees {
@@ -1067,13 +1070,13 @@ impl ExecutionLocks {
                         actual_org_id: b_org.clone(),
                     });
                 }
-                if let Some(r_goal) = self.ticket_goals.get(root)
-                    && r_goal != goal_id
+                if let Some(r_project) = self.ticket_projects.get(root)
+                    && r_project != project_id
                 {
-                    return Err(ExecutionError::TicketGoalMismatch {
+                    return Err(ExecutionError::TicketProjectMismatch {
                         ticket_id: ticket.clone(),
-                        expected_goal_id: r_goal.clone(),
-                        actual_goal_id: goal_id.clone(),
+                        expected_project_id: r_project.clone(),
+                        actual_project_id: project_id.clone(),
                     });
                 }
                 // If `chain` assigns an explicit parent to `ticket`, that parent chain must
@@ -1120,7 +1123,7 @@ impl ExecutionLocks {
 
     fn validate_hierarchy(
         &self,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         explicit_org: Option<&OrgId>,
         ticket_id: &TicketId,
         ancestor_ticket_ids: &[TicketId],
@@ -1134,8 +1137,8 @@ impl ExecutionLocks {
             }
         }
 
-        // Validate organization binding consistency across goal and every ticket in the chain.
-        let mut chain_org = explicit_org.or_else(|| self.goal_orgs.get(goal_id));
+        // Validate organization binding consistency across project and every ticket in the chain.
+        let mut chain_org = explicit_org.or_else(|| self.project_orgs.get(project_id));
         for ticket in std::iter::once(ticket_id).chain(ancestor_ticket_ids.iter()) {
             if let Some(ticket_org) = self.resolved_ticket_org(ticket) {
                 if let Some(expected_org) = chain_org {
@@ -1152,15 +1155,15 @@ impl ExecutionLocks {
             }
         }
 
-        // Validate goal binding for the ticket and every ticket in its ancestor chain.
+        // Validate project binding for the ticket and every ticket in its ancestor chain.
         for ticket in std::iter::once(ticket_id).chain(ancestor_ticket_ids.iter()) {
-            if let Some(bound_goal) = self.ticket_goals.get(ticket)
-                && bound_goal != goal_id
+            if let Some(bound_project) = self.ticket_projects.get(ticket)
+                && bound_project != project_id
             {
-                return Err(ExecutionError::TicketGoalMismatch {
+                return Err(ExecutionError::TicketProjectMismatch {
                     ticket_id: ticket.clone(),
-                    expected_goal_id: bound_goal.clone(),
-                    actual_goal_id: goal_id.clone(),
+                    expected_project_id: bound_project.clone(),
+                    actual_project_id: project_id.clone(),
                 });
             }
         }
@@ -1199,26 +1202,26 @@ impl ExecutionLocks {
         let chain: Vec<&TicketId> = std::iter::once(ticket_id)
             .chain(ancestor_ticket_ids.iter())
             .collect();
-        self.validate_binding_against_stopped_trees(goal_id, chain_org, &chain)?;
+        self.validate_binding_against_stopped_trees(project_id, chain_org, &chain)?;
         Ok(())
     }
 
     fn commit_validated_hierarchy(
         &mut self,
-        goal_id: &GoalId,
+        project_id: &ProjectId,
         ticket_id: &TicketId,
         ancestor_ticket_ids: &[TicketId],
     ) -> StopReport {
-        // Commit validated goal bindings and parent edges, recording the child endpoints of
+        // Commit validated project bindings and parent edges, recording the child endpoints of
         // newly added parent edges so stop propagation targets only newly linked subtrees.
-        let inferred_org = self.goal_orgs.get(goal_id).cloned().or_else(|| {
+        let inferred_org = self.project_orgs.get(project_id).cloned().or_else(|| {
             std::iter::once(ticket_id)
                 .chain(ancestor_ticket_ids.iter())
                 .find_map(|ticket| self.resolved_ticket_org(ticket).cloned())
         });
         if let Some(ref org_id) = inferred_org {
-            self.goal_orgs
-                .entry(goal_id.clone())
+            self.project_orgs
+                .entry(project_id.clone())
                 .or_insert_with(|| org_id.clone());
         }
         for ticket in std::iter::once(ticket_id).chain(ancestor_ticket_ids.iter()) {
@@ -1227,9 +1230,9 @@ impl ExecutionLocks {
                     .entry(ticket.clone())
                     .or_insert_with(|| org_id.clone());
             }
-            self.ticket_goals
+            self.ticket_projects
                 .entry(ticket.clone())
-                .or_insert_with(|| goal_id.clone());
+                .or_insert_with(|| project_id.clone());
         }
         let mut newly_added_children = BTreeSet::new();
         let mut child_cursor = ticket_id;
@@ -1276,7 +1279,7 @@ impl ExecutionLocks {
     /// before acquiring agent and ticket locks.
     ///
     /// Side-effect-free on error: if this method returns `Err(...)`, no lock table,
-    /// `ticket_goals`, `ticket_parents`, or existing execution record is mutated. Callers that
+    /// `ticket_projects`, `ticket_parents`, or existing execution record is mutated. Callers that
     /// want to persist a newly learned ticket hierarchy edge under an already-stopped ancestor
     /// (and receive the resulting [`StopReport`] for remote cancellation) should call
     /// [`Self::bind_ticket_hierarchy`] explicitly.
@@ -1305,11 +1308,11 @@ impl ExecutionLocks {
         // Validate org bindings, hierarchy, stop controls, and lock availability completely before
         // mutating any state so rejected calls are strictly side-effect-free and never discard a
         // StopReport.
-        if let Some(expected_org) = self.goal_orgs.get(&request.goal_id)
+        if let Some(expected_org) = self.project_orgs.get(&request.project_id)
             && expected_org != &request.org_id
         {
-            return Err(ExecutionError::GoalOrgMismatch {
-                goal_id: request.goal_id,
+            return Err(ExecutionError::ProjectOrgMismatch {
+                project_id: request.project_id,
                 expected_org_id: expected_org.clone(),
                 actual_org_id: request.org_id,
             });
@@ -1327,14 +1330,14 @@ impl ExecutionLocks {
             }
         }
         self.validate_hierarchy(
-            &request.goal_id,
+            &request.project_id,
             Some(&request.org_id),
             &request.ticket_id,
             &request.ancestor_ticket_ids,
         )?;
 
-        if self.stopped_goals.contains_key(&request.goal_id) {
-            return Err(ExecutionError::GoalStopped(request.goal_id));
+        if self.stopped_projects.contains_key(&request.project_id) {
+            return Err(ExecutionError::ProjectStopped(request.project_id));
         }
         if self.is_ticket_explicitly_stopped(&request.ticket_id) {
             return Err(ExecutionError::TicketStopped(request.ticket_id));
@@ -1360,17 +1363,17 @@ impl ExecutionLocks {
         // All preconditions passed (including verifying org bindings and that neither the ticket
         // nor any ancestor is stopped), so committing bindings/edges cannot trigger stop
         // propagation or cancel runs.
-        self.goal_orgs
-            .entry(request.goal_id.clone())
+        self.project_orgs
+            .entry(request.project_id.clone())
             .or_insert_with(|| request.org_id.clone());
         for ticket in std::iter::once(&request.ticket_id).chain(request.ancestor_ticket_ids.iter())
         {
             self.ticket_orgs
                 .entry(ticket.clone())
                 .or_insert_with(|| request.org_id.clone());
-            self.ticket_goals
+            self.ticket_projects
                 .entry(ticket.clone())
-                .or_insert_with(|| request.goal_id.clone());
+                .or_insert_with(|| request.project_id.clone());
         }
         let mut child_cursor = &request.ticket_id;
         for ancestor in &request.ancestor_ticket_ids {
@@ -1390,7 +1393,7 @@ impl ExecutionLocks {
         let record = ExecutionRecord {
             execution_id: exec_id.clone(),
             org_id: request.org_id,
-            goal_id: request.goal_id,
+            project_id: request.project_id,
             ticket_id: request.ticket_id,
             ancestor_ticket_ids: request.ancestor_ticket_ids,
             agent_id: request.agent_id,
@@ -1433,8 +1436,8 @@ impl ExecutionLocks {
     /// Transitions a `Running` execution into `Cancelling` while retaining all ownership locks.
     ///
     /// For `UnknownHold` executions, preserves `UnknownHold` (never releasing locks) while
-    /// recording or upgrading `stop_requested` (`None -> Some(scope)`, `Ticket -> Goal`), matching
-    /// `stop_goal` and `stop_ticket`.
+    /// recording or upgrading `stop_requested` (`None -> Some(scope)`, `Ticket -> Project`), matching
+    /// `stop_project` and `stop_ticket`.
     pub fn request_cancel(
         &mut self,
         execution_id: &ExecutionId,
@@ -1452,13 +1455,13 @@ impl ExecutionLocks {
                 Ok(ExecutionOutcome::Cancelling)
             }
             ExecutionOutcome::Cancelling => {
-                if record.stop_requested.is_none() || scope == StopScope::Goal {
+                if record.stop_requested.is_none() || scope == StopScope::Project {
                     record.stop_requested = Some(scope);
                 }
                 Ok(ExecutionOutcome::Cancelling)
             }
             ExecutionOutcome::UnknownHold => {
-                if record.stop_requested.is_none() || scope == StopScope::Goal {
+                if record.stop_requested.is_none() || scope == StopScope::Project {
                     record.stop_requested = Some(scope);
                 }
                 Ok(ExecutionOutcome::UnknownHold)
@@ -1598,7 +1601,7 @@ impl ExecutionLocks {
         is_resume: bool,
     ) -> Result<(), ExecutionError> {
         let root_org = self.resolved_ticket_org(root_ticket_id);
-        let root_goal = self.ticket_goals.get(root_ticket_id);
+        let root_project = self.ticket_projects.get(root_ticket_id);
         let root_ancestors = self.combined_ancestors(root_ticket_id, &[]);
 
         for descendant in descendants {
@@ -1606,9 +1609,9 @@ impl ExecutionLocks {
                 continue;
             }
             // Non-empty tree descendant operations require `root_ticket_id` to already be bound
-            // to a goal so tree-stop memberships are always anchored to a validated goal/org
+            // to a project so tree-stop memberships are always anchored to a validated project/org
             // boundary and cannot later diverge on resume or subsequent bindings.
-            let Some(r_goal) = root_goal else {
+            let Some(r_project) = root_project else {
                 return Err(ExecutionError::InvalidTreeDescendant {
                     root_ticket_id: root_ticket_id.clone(),
                     ticket_id: descendant.clone(),
@@ -1639,13 +1642,13 @@ impl ExecutionLocks {
                     Some(_) => {}
                 }
             }
-            if let Some(d_goal) = self.ticket_goals.get(descendant)
-                && r_goal != d_goal
+            if let Some(d_project) = self.ticket_projects.get(descendant)
+                && r_project != d_project
             {
-                return Err(ExecutionError::TicketGoalMismatch {
+                return Err(ExecutionError::TicketProjectMismatch {
                     ticket_id: descendant.clone(),
-                    expected_goal_id: d_goal.clone(),
-                    actual_goal_id: r_goal.clone(),
+                    expected_project_id: d_project.clone(),
+                    actual_project_id: r_project.clone(),
                 });
             }
             if self.ticket_parents.contains_key(descendant)
@@ -1666,7 +1669,7 @@ impl ExecutionLocks {
                 });
 
             // Validate against every other active tree stop that already owns `descendant`:
-            // enforce org/goal compatibility and require durable, directional nested subtrees.
+            // enforce org/project compatibility and require durable, directional nested subtrees.
             for (other_root, other_descendants) in &self.stopped_ticket_trees {
                 if other_root == root_ticket_id || !other_descendants.contains(descendant) {
                     continue;
@@ -1689,13 +1692,13 @@ impl ExecutionLocks {
                         Some(_) => {}
                     }
                 }
-                if let Some(other_goal) = self.ticket_goals.get(other_root)
-                    && r_goal != other_goal
+                if let Some(other_project) = self.ticket_projects.get(other_root)
+                    && r_project != other_project
                 {
-                    return Err(ExecutionError::TicketGoalMismatch {
+                    return Err(ExecutionError::TicketProjectMismatch {
                         ticket_id: descendant.clone(),
-                        expected_goal_id: other_goal.clone(),
-                        actual_goal_id: r_goal.clone(),
+                        expected_project_id: other_project.clone(),
+                        actual_project_id: r_project.clone(),
                     });
                 }
                 // Co-ownership of `descendant` across two active tree stops requires a durable
@@ -1724,7 +1727,7 @@ impl ExecutionLocks {
     ///
     /// Fail-closed invariants:
     /// - Rejects blank stop reasons and invalid `descendant_ticket_ids` (recorded ancestors of
-    ///   `root_ticket_id`, cross-org/cross-goal tickets, bound tickets under an unbound root, or
+    ///   `root_ticket_id`, cross-org/cross-project tickets, bound tickets under an unbound root, or
     ///   tracked tickets outside `root_ticket_id`'s subtree) before mutating any state.
     /// - Records descendant stops under `root_ticket_id`'s tree-stop provenance so independent
     ///   direct stops placed via [`Self::stop_ticket`] are never overwritten.
@@ -1836,38 +1839,38 @@ impl ExecutionLocks {
         }
     }
 
-    /// Activates `Stop Goal`: blocks all future child/subtask dispatches under `goal_id` and
-    /// transitions all `Running` executions belonging to that goal to `Cancelling` without
+    /// Activates `Stop Project`: blocks all future child/subtask dispatches under `project_id` and
+    /// transitions all `Running` executions belonging to that project to `Cancelling` without
     /// prematurely releasing locks.
-    pub fn stop_goal(
+    pub fn stop_project(
         &mut self,
-        goal_id: GoalId,
+        project_id: ProjectId,
         reason: impl Into<String>,
     ) -> Result<StopReport, ExecutionError> {
-        let control = StopControl::new(StopScope::Goal, reason)?;
+        let control = StopControl::new(StopScope::Project, reason)?;
 
-        self.stopped_goals.insert(goal_id.clone(), control);
+        self.stopped_projects.insert(project_id.clone(), control);
 
         let mut transitioned_to_cancelling = Vec::new();
         let mut already_cancelling = Vec::new();
         let mut held_in_unknown = Vec::new();
 
         for record in self.executions.values_mut() {
-            if record.goal_id != goal_id {
+            if record.project_id != project_id {
                 continue;
             }
             match record.outcome {
                 ExecutionOutcome::Running => {
                     record.outcome = ExecutionOutcome::Cancelling;
-                    record.stop_requested = Some(StopScope::Goal);
+                    record.stop_requested = Some(StopScope::Project);
                     transitioned_to_cancelling.push(record.execution_id.clone());
                 }
                 ExecutionOutcome::Cancelling => {
-                    record.stop_requested = Some(StopScope::Goal);
+                    record.stop_requested = Some(StopScope::Project);
                     already_cancelling.push(record.execution_id.clone());
                 }
                 ExecutionOutcome::UnknownHold => {
-                    record.stop_requested = Some(StopScope::Goal);
+                    record.stop_requested = Some(StopScope::Project);
                     held_in_unknown.push(record.execution_id.clone());
                 }
                 ExecutionOutcome::Completed
@@ -1877,7 +1880,7 @@ impl ExecutionLocks {
         }
 
         Ok(StopReport {
-            scope: StopScope::Goal,
+            scope: StopScope::Project,
             transitioned_to_cancelling,
             already_cancelling,
             held_in_unknown,
@@ -1897,7 +1900,7 @@ impl ExecutionLocks {
     /// [`Self::stop_ticket_tree`] for `root_ticket_id` (never releases held locks).
     ///
     /// Fail-closed invariants:
-    /// - Validates caller-supplied `descendant_ticket_ids` with the exact same org/goal/hierarchy
+    /// - Validates caller-supplied `descendant_ticket_ids` with the exact same org/project/hierarchy
     ///   rules as [`Self::stop_ticket_tree`] before mutating any state.
     /// - Only clears `root_ticket_id`'s direct stop and tree-stop descendant memberships owned by
     ///   `root_ticket_id`; independent direct stops placed on descendants (even with an identical
@@ -1928,9 +1931,9 @@ impl ExecutionLocks {
         Ok(resumed)
     }
 
-    /// Clears a `Stop Goal` block so future dispatches may proceed (never releases held locks).
-    pub fn resume_goal(&mut self, goal_id: &GoalId) -> bool {
-        self.stopped_goals.remove(goal_id).is_some()
+    /// Clears a `Stop Project` block so future dispatches may proceed (never releases held locks).
+    pub fn resume_project(&mut self, project_id: &ProjectId) -> bool {
+        self.stopped_projects.remove(project_id).is_some()
     }
 
     pub fn execution(&self, execution_id: &ExecutionId) -> Option<&ExecutionRecord> {
@@ -1959,24 +1962,24 @@ impl ExecutionLocks {
         &self.ticket_locks
     }
 
-    pub fn goal_orgs(&self) -> &BTreeMap<GoalId, OrgId> {
-        &self.goal_orgs
+    pub fn project_orgs(&self) -> &BTreeMap<ProjectId, OrgId> {
+        &self.project_orgs
     }
 
     pub fn ticket_orgs(&self) -> &BTreeMap<TicketId, OrgId> {
         &self.ticket_orgs
     }
 
-    pub fn ticket_goals(&self) -> &BTreeMap<TicketId, GoalId> {
-        &self.ticket_goals
+    pub fn ticket_projects(&self) -> &BTreeMap<TicketId, ProjectId> {
+        &self.ticket_projects
     }
 
     pub fn ticket_parents(&self) -> &BTreeMap<TicketId, TicketId> {
         &self.ticket_parents
     }
 
-    pub fn stopped_goals(&self) -> &BTreeMap<GoalId, StopControl> {
-        &self.stopped_goals
+    pub fn stopped_projects(&self) -> &BTreeMap<ProjectId, StopControl> {
+        &self.stopped_projects
     }
 
     pub fn stopped_tickets(&self) -> &BTreeMap<TicketId, StopControl> {
@@ -1999,8 +2002,8 @@ impl ExecutionLocks {
         self.ticket_locks.contains_key(ticket_id)
     }
 
-    pub fn is_goal_stopped(&self, goal_id: &GoalId) -> bool {
-        self.stopped_goals.contains_key(goal_id)
+    pub fn is_project_stopped(&self, project_id: &ProjectId) -> bool {
+        self.stopped_projects.contains_key(project_id)
     }
 
     pub fn is_ticket_stopped(&self, ticket_id: &TicketId) -> bool {
@@ -2069,13 +2072,13 @@ impl ExecutionLocks {
 mod tests {
     use super::*;
     use crate::domain::{ActionType, RuntimeKind};
-    use crate::ids::{OrgId, ProjectId, TeamId};
+    use crate::ids::{OrgId, ProductId, TeamId};
     use crate::org::{Organization, Team};
-    use crate::policy::{GoalScope, PolicyScope, ProjectPolicy, RepoIdentifier};
+    use crate::policy::{PolicyScope, ProductPolicy, ProjectScope, RepoIdentifier};
 
     struct TestFixture {
         roster: OrgRoster,
-        project: ProjectPolicy,
+        product: ProductPolicy,
     }
 
     impl TestFixture {
@@ -2129,9 +2132,9 @@ mod tests {
                 roster.register_agent(agent).unwrap();
             }
 
-            let project = ProjectPolicy::new(
+            let product = ProductPolicy::new(
                 org,
-                ProjectId::new("proj_1").unwrap(),
+                ProductId::new("prod_1").unwrap(),
                 PolicyScope::new(
                     [RepoIdentifier::parse("acme/dispatch").unwrap()],
                     [],
@@ -2139,23 +2142,23 @@ mod tests {
                 )
                 .unwrap(),
             );
-            Self { roster, project }
+            Self { roster, product }
         }
 
-        fn goal(&self, id: &str) -> GoalScope {
-            GoalScope::derive(
-                GoalId::new(id).unwrap(),
-                &self.project,
-                self.project.scope.clone(),
+        fn project(&self, id: &str) -> ProjectScope {
+            ProjectScope::derive(
+                ProjectId::new(id).unwrap(),
+                &self.product,
+                self.product.scope.clone(),
             )
             .unwrap()
         }
 
-        fn subtask(&self, goal: &GoalScope, ticket: &str) -> SubtaskScope {
+        fn subtask(&self, project: &ProjectScope, ticket: &str) -> SubtaskScope {
             SubtaskScope::derive(
                 TicketId::new(ticket).unwrap(),
-                goal,
-                self.project.scope.clone(),
+                project,
+                self.product.scope.clone(),
             )
             .unwrap()
         }
@@ -2164,7 +2167,7 @@ mod tests {
     #[test]
     fn enforces_single_slot_per_agent_and_ticket_while_allowing_concurrent_agents_on_same_host() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("g1");
+        let g1 = fx.project("g1");
         let t1 = fx.subtask(&g1, "t1");
         let t2 = fx.subtask(&g1, "t2");
         let t3 = fx.subtask(&g1, "t3");
@@ -2248,7 +2251,7 @@ mod tests {
     #[test]
     fn cancelling_and_unknown_hold_retain_all_locks_and_never_auto_replay() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("g1");
+        let g1 = fx.project("g1");
         let t1 = fx.subtask(&g1, "t1");
         let t2 = fx.subtask(&g1, "t2");
 
@@ -2336,16 +2339,16 @@ mod tests {
     }
 
     #[test]
-    fn stop_goal_blocks_all_child_subtask_dispatches_and_transitions_active_work() {
+    fn stop_project_blocks_all_child_subtask_dispatches_and_transitions_active_work() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_1");
-        let g2 = fx.goal("goal_2");
+        let g1 = fx.project("proj_1");
+        let g2 = fx.project("proj_2");
         let sub1 = fx.subtask(&g1, "sub_1");
         let sub2 = fx.subtask(&g1, "sub_2");
         let sub3 = fx.subtask(&g1, "sub_3");
         let sub4 = fx.subtask(&g1, "sub_4");
         let sub9 = fx.subtask(&g2, "sub_9");
-        let sub1_wrong_goal = fx.subtask(&g2, "sub_1");
+        let sub1_wrong_project = fx.subtask(&g2, "sub_1");
 
         let mut locks = ExecutionLocks::new();
         locks
@@ -2378,9 +2381,9 @@ mod tests {
             .unwrap();
 
         let report = locks
-            .stop_goal(GoalId::new("goal_1").unwrap(), "operator requested halt")
+            .stop_project(ProjectId::new("proj_1").unwrap(), "operator requested halt")
             .unwrap();
-        assert_eq!(report.scope, StopScope::Goal);
+        assert_eq!(report.scope, StopScope::Project);
         assert_eq!(
             report.transitioned_to_cancelling,
             vec![ExecutionId::new("run_a").unwrap()]
@@ -2390,16 +2393,16 @@ mod tests {
             vec![ExecutionId::new("run_b").unwrap()]
         );
 
-        // Audit trail records StopScope::Goal even on UnknownHold executions.
+        // Audit trail records StopScope::Project even on UnknownHold executions.
         assert_eq!(
             locks
                 .execution(&ExecutionId::new("run_b").unwrap())
                 .unwrap()
                 .stop_requested(),
-            Some(StopScope::Goal)
+            Some(StopScope::Project)
         );
 
-        // Unrelated goal_2 execution stays Running untouched.
+        // Unrelated proj_2 execution stays Running untouched.
         assert_eq!(
             locks
                 .execution(&ExecutionId::new("run_other").unwrap())
@@ -2408,7 +2411,7 @@ mod tests {
             ExecutionOutcome::Running
         );
 
-        // Any new subtask dispatch under goal_1 is blocked immediately.
+        // Any new subtask dispatch under proj_1 is blocked immediately.
         assert_eq!(
             locks.acquire_slot_verified(
                 ExecutionId::new("run_c").unwrap(),
@@ -2416,26 +2419,28 @@ mod tests {
                 &AgentId::new("agent_4").unwrap(),
                 &fx.roster,
             ),
-            Err(ExecutionError::GoalStopped(GoalId::new("goal_1").unwrap()))
+            Err(ExecutionError::ProjectStopped(
+                ProjectId::new("proj_1").unwrap()
+            ))
         );
 
-        // Smuggling `sub_1` under a different goal_id is rejected by ticket-goal binding.
+        // Smuggling `sub_1` under a different project_id is rejected by ticket-project binding.
         assert_eq!(
             locks.acquire_slot_verified(
                 ExecutionId::new("run_smuggle").unwrap(),
-                &sub1_wrong_goal,
+                &sub1_wrong_project,
                 &AgentId::new("agent_4").unwrap(),
                 &fx.roster,
             ),
-            Err(ExecutionError::TicketGoalMismatch {
+            Err(ExecutionError::TicketProjectMismatch {
                 ticket_id: TicketId::new("sub_1").unwrap(),
-                expected_goal_id: GoalId::new("goal_1").unwrap(),
-                actual_goal_id: GoalId::new("goal_2").unwrap(),
+                expected_project_id: ProjectId::new("proj_1").unwrap(),
+                actual_project_id: ProjectId::new("proj_2").unwrap(),
             })
         );
 
-        // Locks for `run_a` (Cancelling) and `run_b` (UnknownHold) remain held even if goal resumes.
-        assert!(locks.resume_goal(&GoalId::new("goal_1").unwrap()));
+        // Locks for `run_a` (Cancelling) and `run_b` (UnknownHold) remain held even if project resumes.
+        assert!(locks.resume_project(&ProjectId::new("proj_1").unwrap()));
         assert!(locks.is_agent_locked(&AgentId::new("agent_1").unwrap()));
         assert!(locks.is_agent_locked(&AgentId::new("agent_2").unwrap()));
         assert!(matches!(
@@ -2471,10 +2476,10 @@ mod tests {
     #[test]
     fn stop_ticket_blocks_existing_and_newly_derived_descendant_subtasks() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_1");
+        let g1 = fx.project("proj_1");
         let parent_subtask = fx.subtask(&g1, "t_parent");
         let child_subtask = parent_subtask
-            .narrow_child(TicketId::new("t_child").unwrap(), fx.project.scope.clone())
+            .narrow_child(TicketId::new("t_child").unwrap(), fx.product.scope.clone())
             .unwrap();
 
         let mut locks = ExecutionLocks::new();
@@ -2515,18 +2520,18 @@ mod tests {
         // Grandchild derived through an undispatched middle ticket is also blocked by Stop Ticket.
         let t_gp = fx.subtask(&g1, "t_gp");
         let t_mid = t_gp
-            .narrow_child(TicketId::new("t_mid").unwrap(), fx.project.scope.clone())
+            .narrow_child(TicketId::new("t_mid").unwrap(), fx.product.scope.clone())
             .unwrap();
         let t_leaf_running = t_mid
             .narrow_child(
                 TicketId::new("t_leaf_running").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_leaf_late = t_mid
             .narrow_child(
                 TicketId::new("t_leaf_late").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
 
@@ -2579,27 +2584,27 @@ mod tests {
             )
             .expect("resuming root ticket symmetrically unblocks descendants");
 
-        // Ancestor goal consistency: `t_gp` is bound to `goal_1`, so a child claiming `goal_2`
+        // Ancestor project consistency: `t_gp` is bound to `proj_1`, so a child claiming `proj_2`
         // with `t_gp` in its ancestor chain is rejected.
-        let g2 = fx.goal("goal_2");
+        let g2 = fx.project("proj_2");
         let t_gp_g2 = fx.subtask(&g2, "t_gp");
-        let t_child_wrong_goal = t_gp_g2
+        let t_child_wrong_project = t_gp_g2
             .narrow_child(
-                TicketId::new("t_child_wrong_goal").unwrap(),
-                fx.project.scope.clone(),
+                TicketId::new("t_child_wrong_project").unwrap(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         assert_eq!(
             locks.acquire_slot_verified(
-                ExecutionId::new("run_wrong_goal").unwrap(),
-                &t_child_wrong_goal,
+                ExecutionId::new("run_wrong_project").unwrap(),
+                &t_child_wrong_project,
                 &AgentId::new("codex_1").unwrap(),
                 &fx.roster,
             ),
-            Err(ExecutionError::TicketGoalMismatch {
+            Err(ExecutionError::TicketProjectMismatch {
                 ticket_id: TicketId::new("t_gp").unwrap(),
-                expected_goal_id: GoalId::new("goal_1").unwrap(),
-                actual_goal_id: GoalId::new("goal_2").unwrap(),
+                expected_project_id: ProjectId::new("proj_1").unwrap(),
+                actual_project_id: ProjectId::new("proj_2").unwrap(),
             })
         );
 
@@ -2626,7 +2631,7 @@ mod tests {
         let t_leaf_truncated = t_mid_fake_root
             .narrow_child(
                 TicketId::new("t_leaf_late").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         assert_eq!(
@@ -2645,7 +2650,7 @@ mod tests {
 
         // Cyclic parent inversion (`t_gp` claiming parent `t_mid` when `t_mid -> t_gp`) is rejected.
         let t_gp_inverted = t_mid_fake_root
-            .narrow_child(TicketId::new("t_gp").unwrap(), fx.project.scope.clone())
+            .narrow_child(TicketId::new("t_gp").unwrap(), fx.product.scope.clone())
             .unwrap();
         assert_eq!(
             locks.acquire_slot_verified(
@@ -2667,7 +2672,7 @@ mod tests {
         let t_leaf_learn_1 = t_mid_learn_trunc
             .narrow_child(
                 TicketId::new("t_leaf_learn_1").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let run_learn_1 = ExecutionId::new("run_learn_1").unwrap();
@@ -2687,13 +2692,13 @@ mod tests {
         let t_mid_learn_full = t_gp_learn
             .narrow_child(
                 TicketId::new("t_mid_learn").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_leaf_learn_2 = t_mid_learn_full
             .narrow_child(
                 TicketId::new("t_leaf_learn_2").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let run_learn_2 = ExecutionId::new("run_learn_2").unwrap();
@@ -2742,7 +2747,7 @@ mod tests {
 
         // Stop-then-learn order: when `stop_ticket(t_gp_stl)` is active BEFORE `t_mid_stl ->
         // t_gp_stl` is learned, a rejected fuller dispatch `[t_mid_stl, t_gp_stl]` MUST remain
-        // strictly side-effect-free (never mutating `ticket_parents`, `ticket_goals`, or silently
+        // strictly side-effect-free (never mutating `ticket_parents`, `ticket_projects`, or silently
         // cancelling `run_stl_1` while discarding a `StopReport`). Explicitly calling
         // `bind_ticket_hierarchy` commits the edge, transitions `run_stl_1` to `Cancelling`, and
         // returns the `StopReport` directly.
@@ -2750,7 +2755,7 @@ mod tests {
         let t_leaf_stl_1 = t_mid_stl_trunc
             .narrow_child(
                 TicketId::new("t_leaf_stl_1").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let run_stl_1 = ExecutionId::new("run_stl_1").unwrap();
@@ -2777,13 +2782,13 @@ mod tests {
         let t_mid_stl_full = t_gp_stl
             .narrow_child(
                 TicketId::new("t_mid_stl").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_leaf_stl_2 = t_mid_stl_full
             .narrow_child(
                 TicketId::new("t_leaf_stl_2").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let snapshot_before_rejected_stl = locks.clone();
@@ -2810,7 +2815,7 @@ mod tests {
         // `StopReport` containing `run_stl_1` without losing remote cancel visibility.
         let stl_report = locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 TicketId::new("t_mid_stl").unwrap(),
                 vec![TicketId::new("t_gp_stl").unwrap()],
             )
@@ -2834,7 +2839,7 @@ mod tests {
         let t_leaf_stl_3 = t_mid_stl_trunc
             .narrow_child(
                 TicketId::new("t_leaf_stl_3").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         assert_eq!(
@@ -2861,7 +2866,7 @@ mod tests {
         let t_sib_bind = t_gp_bind
             .narrow_child(
                 TicketId::new("t_sib_bind").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let run_sib_bind = ExecutionId::new("run_sib_bind").unwrap();
@@ -2878,7 +2883,7 @@ mod tests {
         let t_leaf_bind = t_mid_bind_trunc
             .narrow_child(
                 TicketId::new("t_leaf_bind").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let run_bind = ExecutionId::new("run_bind").unwrap();
@@ -2899,7 +2904,7 @@ mod tests {
         );
         let report = locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 TicketId::new("t_mid_bind").unwrap(),
                 vec![TicketId::new("t_gp_bind").unwrap()],
             )
@@ -2930,13 +2935,13 @@ mod tests {
         let t_mid_fresh = t_gp_fresh
             .narrow_child(
                 TicketId::new("t_mid_fresh").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_leaf_fresh = t_mid_fresh
             .narrow_child(
                 TicketId::new("t_leaf_fresh").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         assert_eq!(
@@ -2956,7 +2961,7 @@ mod tests {
     fn execution_record_deserialize_enforces_hold_and_reconciliation_invariants() {
         let missing_org = r#"{
             "execution_id": "run_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "running"
@@ -2966,7 +2971,7 @@ mod tests {
         let missing_reason = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "unknown_hold"
@@ -2976,7 +2981,7 @@ mod tests {
         let running_with_hold = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "running",
@@ -2987,7 +2992,7 @@ mod tests {
         let cancelling_with_reconciliation = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "cancelling",
@@ -2998,7 +3003,7 @@ mod tests {
         let running_with_stop = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "running",
@@ -3009,7 +3014,7 @@ mod tests {
         let terminal_hold_without_note = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "cancelled",
@@ -3020,7 +3025,7 @@ mod tests {
         let terminal_note_without_hold = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "completed",
@@ -3031,7 +3036,7 @@ mod tests {
         let duplicate_ancestors = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "ancestor_ticket_ids": ["t0", "t0"],
             "agent_id": "a1",
@@ -3043,7 +3048,7 @@ mod tests {
         let cancelling_without_stop = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "cancelling"
@@ -3053,7 +3058,7 @@ mod tests {
         let unknown_field = r#"{
             "execution_id": "run_1",
             "org_id": "org_1",
-            "goal_id": "goal_1",
+            "project_id": "proj_1",
             "ticket_id": "t1",
             "agent_id": "a1",
             "outcome": "running",
@@ -3065,7 +3070,7 @@ mod tests {
     #[test]
     fn request_cancel_on_unknown_hold_preserves_hold_and_records_stop_scope() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_hold_cancel");
+        let g1 = fx.project("proj_hold_cancel");
         let t1 = fx.subtask(&g1, "t_hold_cancel");
         let mut locks = ExecutionLocks::new();
 
@@ -3099,14 +3104,14 @@ mod tests {
         assert!(locks.is_agent_locked(&AgentId::new("antigravity_a").unwrap()));
         assert!(locks.is_ticket_locked(&TicketId::new("t_hold_cancel").unwrap()));
 
-        // Upgrading to Goal scope upgrades stop_requested; subsequent Ticket does not downgrade.
+        // Upgrading to Project scope upgrades stop_requested; subsequent Ticket does not downgrade.
         assert_eq!(
-            locks.request_cancel(&run_id, StopScope::Goal),
+            locks.request_cancel(&run_id, StopScope::Project),
             Ok(ExecutionOutcome::UnknownHold)
         );
         assert_eq!(
             locks.execution(&run_id).unwrap().stop_requested(),
-            Some(StopScope::Goal)
+            Some(StopScope::Project)
         );
         assert_eq!(
             locks.request_cancel(&run_id, StopScope::Ticket),
@@ -3114,7 +3119,7 @@ mod tests {
         );
         assert_eq!(
             locks.execution(&run_id).unwrap().stop_requested(),
-            Some(StopScope::Goal)
+            Some(StopScope::Project)
         );
     }
 
@@ -3144,12 +3149,12 @@ mod tests {
             )
             .unwrap();
 
-        let g1 = fx.goal("goal_side_effect");
+        let g1 = fx.project("proj_side_effect");
         let parent = fx.subtask(&g1, "t_se_parent");
         let child = parent
             .narrow_child(
                 TicketId::new("t_se_child").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
 
@@ -3183,48 +3188,48 @@ mod tests {
         assert_eq!(locks, snap);
 
         // 1b. Multi-org collision protection: an org_2 subtask + org_2 agent cannot reuse
-        //     org_1's bound goal_id or ticket_id (directly or as an ancestor).
-        let org2_project = ProjectPolicy::new(
+        //     org_1's bound project_id or ticket_id (directly or as an ancestor).
+        let org2_project = ProductPolicy::new(
             org_2.clone(),
-            ProjectId::new("proj_org2").unwrap(),
-            fx.project.scope.clone(),
+            ProductId::new("proj_org2").unwrap(),
+            fx.product.scope.clone(),
         );
-        let org2_same_goal = GoalScope::derive(
-            g1.goal_id().clone(),
+        let org2_same_project = ProjectScope::derive(
+            g1.project_id().clone(),
             &org2_project,
             org2_project.scope.clone(),
         )
         .unwrap();
-        let org2_goal_collision = SubtaskScope::derive(
+        let org2_project_collision = SubtaskScope::derive(
             TicketId::new("t_org2_new").unwrap(),
-            &org2_same_goal,
+            &org2_same_project,
             org2_project.scope.clone(),
         )
         .unwrap();
         assert_eq!(
             locks.acquire_slot_verified(
-                ExecutionId::new("run_goal_org_collision").unwrap(),
-                &org2_goal_collision,
+                ExecutionId::new("run_project_org_collision").unwrap(),
+                &org2_project_collision,
                 &foreign_agent,
                 &fx.roster,
             ),
-            Err(ExecutionError::GoalOrgMismatch {
-                goal_id: g1.goal_id().clone(),
+            Err(ExecutionError::ProjectOrgMismatch {
+                project_id: g1.project_id().clone(),
                 expected_org_id: OrgId::new("org_1").unwrap(),
                 actual_org_id: org_2.clone(),
             })
         );
         assert_eq!(locks, snap);
 
-        let org2_distinct_goal = GoalScope::derive(
-            GoalId::new("goal_org2").unwrap(),
+        let org2_distinct_project = ProjectScope::derive(
+            ProjectId::new("project_org2").unwrap(),
             &org2_project,
             org2_project.scope.clone(),
         )
         .unwrap();
         let org2_ticket_collision = SubtaskScope::derive(
             TicketId::new("t_busy").unwrap(),
-            &org2_distinct_goal,
+            &org2_distinct_project,
             org2_project.scope.clone(),
         )
         .unwrap();
@@ -3249,14 +3254,14 @@ mod tests {
         );
         assert_eq!(locks, snap);
 
-        // 1c. Pre-bound ticket (`bind_ticket_to_goal` before any dispatch populates `goal_orgs`)
-        //     still resolves its org through `goal_orgs` once another ticket in that goal runs,
-        //     surfacing `TicketOrgMismatch` instead of `TicketGoalMismatch` on cross-org collision.
+        // 1c. Pre-bound ticket (`bind_ticket_to_project` before any dispatch populates `project_orgs`)
+        //     still resolves its org through `project_orgs` once another ticket in that project runs,
+        //     surfacing `TicketOrgMismatch` instead of `TicketProjectMismatch` on cross-org collision.
         let mut order_locks = ExecutionLocks::new();
-        let g_pre = fx.goal("goal_prebound");
+        let g_pre = fx.project("proj_prebound");
         let t_pre = TicketId::new("t_prebound").unwrap();
         order_locks
-            .bind_ticket_to_goal(t_pre.clone(), g_pre.goal_id().clone())
+            .bind_ticket_to_project(t_pre.clone(), g_pre.project_id().clone())
             .unwrap();
         order_locks
             .acquire_slot_verified(
@@ -3268,7 +3273,7 @@ mod tests {
             .unwrap();
         let org2_pre_collision = SubtaskScope::derive(
             t_pre.clone(),
-            &org2_distinct_goal,
+            &org2_distinct_project,
             org2_project.scope.clone(),
         )
         .unwrap();
@@ -3285,16 +3290,16 @@ mod tests {
                 actual_org_id: org_2,
             })
         );
-        // Repeating `bind_ticket_to_goal` idempotently backfills `ticket_orgs`.
+        // Repeating `bind_ticket_to_project` idempotently backfills `ticket_orgs`.
         order_locks
-            .bind_ticket_to_goal(t_pre.clone(), g_pre.goal_id().clone())
+            .bind_ticket_to_project(t_pre.clone(), g_pre.project_id().clone())
             .unwrap();
         assert_eq!(
             order_locks.ticket_orgs.get(&t_pre),
             Some(&OrgId::new("org_1").unwrap())
         );
 
-        // 2. Agent slot occupied leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
+        // 2. Agent slot occupied leaves new ticket's `ticket_projects` and `ticket_parents` untouched.
         assert_eq!(
             locks.acquire_slot_verified(
                 ExecutionId::new("run_agent_busy").unwrap(),
@@ -3309,24 +3314,24 @@ mod tests {
         );
         assert_eq!(locks, snap);
 
-        // 3. Goal stopped leaves new ticket's `ticket_goals` and `ticket_parents` untouched.
+        // 3. Project stopped leaves new ticket's `ticket_projects` and `ticket_parents` untouched.
         locks
-            .stop_goal(g1.goal_id().clone(), "halt goal for test")
+            .stop_project(g1.project_id().clone(), "halt project for test")
             .unwrap();
         let snap_stopped = locks.clone();
         assert_eq!(
             locks.acquire_slot_verified(
-                ExecutionId::new("run_goal_stopped").unwrap(),
+                ExecutionId::new("run_project_stopped").unwrap(),
                 &child,
                 &AgentId::new("codex_1").unwrap(),
                 &fx.roster,
             ),
-            Err(ExecutionError::GoalStopped(g1.goal_id().clone()))
+            Err(ExecutionError::ProjectStopped(g1.project_id().clone()))
         );
         assert_eq!(locks, snap_stopped);
         assert!(
             !locks
-                .ticket_goals
+                .ticket_projects
                 .contains_key(&TicketId::new("t_se_child").unwrap())
         );
         assert!(
@@ -3348,12 +3353,12 @@ mod tests {
 
         for blank in ["", "   ", "\t\n"] {
             assert_eq!(
-                StopControl::new(StopScope::Goal, blank),
+                StopControl::new(StopScope::Project, blank),
                 Err(ExecutionError::EmptyReason {
                     field: "stop reason",
                 })
             );
-            let bad_json = format!(r#"{{"scope":"goal","reason":{:?}}}"#, blank);
+            let bad_json = format!(r#"{{"scope":"project","reason":{:?}}}"#, blank);
             assert!(serde_json::from_str::<StopControl>(&bad_json).is_err());
         }
         assert!(
@@ -3367,37 +3372,37 @@ mod tests {
         // supplied descendants and tracked descendants, preserves stopped ancestors/siblings,
         // and never releases held locks.
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_tree");
+        let g1 = fx.project("proj_tree");
         let t_anc = fx.subtask(&g1, "t_anc");
         let t_root = t_anc
-            .narrow_child(TicketId::new("t_root").unwrap(), fx.project.scope.clone())
+            .narrow_child(TicketId::new("t_root").unwrap(), fx.product.scope.clone())
             .unwrap();
         let t_tracked_child = t_root
             .narrow_child(
                 TicketId::new("t_tracked_child").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_untracked_child = t_root
             .narrow_child(
                 TicketId::new("t_untracked_child").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_sibling = t_anc
             .narrow_child(
                 TicketId::new("t_sibling").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_independent_child = t_root
             .narrow_child(
                 TicketId::new("t_independent_child").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
-        let g2 = fx.goal("goal_other_tree");
-        let t_other_goal = fx.subtask(&g2, "t_other_goal");
+        let g2 = fx.project("proj_other_tree");
+        let t_other_project = fx.subtask(&g2, "t_other_project");
 
         let mut locks = ExecutionLocks::new();
         let run_child = ExecutionId::new("run_tracked_child").unwrap();
@@ -3409,23 +3414,23 @@ mod tests {
                 &fx.roster,
             )
             .unwrap();
-        // Register sibling, independent child, and other-goal ticket hierarchy.
+        // Register sibling, independent child, and other-project ticket hierarchy.
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 t_sibling.ticket_id().clone(),
                 t_sibling.ancestor_ticket_ids().to_vec(),
             )
             .unwrap();
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 t_independent_child.ticket_id().clone(),
                 t_independent_child.ancestor_ticket_ids().to_vec(),
             )
             .unwrap();
         locks
-            .bind_ticket_to_goal(t_other_goal.ticket_id().clone(), g2.goal_id().clone())
+            .bind_ticket_to_project(t_other_project.ticket_id().clone(), g2.project_id().clone())
             .unwrap();
 
         // Calling `resume_ticket_tree` on a non-stopped root does NOT clear an independent child stop,
@@ -3444,7 +3449,7 @@ mod tests {
         );
         assert!(locks.is_ticket_stopped(&TicketId::new("t_independent_child").unwrap()));
 
-        // `stop_ticket_tree` rejects ancestors, siblings, cross-goal, and cross-org tickets
+        // `stop_ticket_tree` rejects ancestors, siblings, cross-project, and cross-org tickets
         // before mutating any state (mirroring `resume_ticket_tree`).
         let mut fx_org2 = TestFixture::new();
         let org_2 = OrgId::new("org_2").unwrap();
@@ -3472,13 +3477,13 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let org2_project = ProjectPolicy::new(
+        let org2_project = ProductPolicy::new(
             org_2.clone(),
-            ProjectId::new("proj_org2").unwrap(),
-            fx.project.scope.clone(),
+            ProductId::new("proj_org2").unwrap(),
+            fx.product.scope.clone(),
         );
-        let g_org2 = GoalScope::derive(
-            GoalId::new("goal_org2_tree").unwrap(),
+        let g_org2 = ProjectScope::derive(
+            ProjectId::new("project_org2_tree").unwrap(),
             &org2_project,
             org2_project.scope.clone(),
         )
@@ -3524,13 +3529,13 @@ mod tests {
         assert_eq!(
             locks.stop_ticket_tree(
                 TicketId::new("t_root").unwrap(),
-                [TicketId::new("t_other_goal").unwrap()],
-                "bad goal stop",
+                [TicketId::new("t_other_project").unwrap()],
+                "bad project stop",
             ),
-            Err(ExecutionError::TicketGoalMismatch {
-                ticket_id: TicketId::new("t_other_goal").unwrap(),
-                expected_goal_id: g2.goal_id().clone(),
-                actual_goal_id: g1.goal_id().clone(),
+            Err(ExecutionError::TicketProjectMismatch {
+                ticket_id: TicketId::new("t_other_project").unwrap(),
+                expected_project_id: g2.project_id().clone(),
+                actual_project_id: g1.project_id().clone(),
             })
         );
         assert_eq!(
@@ -3567,7 +3572,10 @@ mod tests {
             .stop_ticket(TicketId::new("t_sibling").unwrap(), "halt sibling")
             .unwrap();
         locks
-            .stop_ticket(TicketId::new("t_other_goal").unwrap(), "halt other goal")
+            .stop_ticket(
+                TicketId::new("t_other_project").unwrap(),
+                "halt other project",
+            )
             .unwrap();
         locks
             .stop_ticket(TicketId::new("t_other_org").unwrap(), "halt subtree")
@@ -3578,7 +3586,7 @@ mod tests {
         assert!(locks.is_ticket_stopped(&TicketId::new("t_sibling").unwrap()));
         assert!(locks.is_ticket_locked(&TicketId::new("t_tracked_child").unwrap()));
 
-        // Passing an ancestor, sibling, cross-goal, or cross-org ticket in `descendant_ticket_ids`
+        // Passing an ancestor, sibling, cross-project, or cross-org ticket in `descendant_ticket_ids`
         // fails closed without mutating any stop state.
         let snap_before_bad_resume = locks.clone();
         assert_eq!(
@@ -3604,12 +3612,12 @@ mod tests {
         assert_eq!(
             locks.resume_ticket_tree(
                 &TicketId::new("t_root").unwrap(),
-                [TicketId::new("t_other_goal").unwrap()],
+                [TicketId::new("t_other_project").unwrap()],
             ),
-            Err(ExecutionError::TicketGoalMismatch {
-                ticket_id: TicketId::new("t_other_goal").unwrap(),
-                expected_goal_id: g2.goal_id().clone(),
-                actual_goal_id: g1.goal_id().clone(),
+            Err(ExecutionError::TicketProjectMismatch {
+                ticket_id: TicketId::new("t_other_project").unwrap(),
+                expected_project_id: g2.project_id().clone(),
+                actual_project_id: g1.project_id().clone(),
             })
         );
         assert_eq!(
@@ -3682,14 +3690,14 @@ mod tests {
         assert!(locks.is_ticket_stopped(&TicketId::new("t_other_org").unwrap()));
 
         // Stop-then-bind consistency: while `t_untracked_child` is an active member of
-        // `stopped_ticket_trees[t_root]` (`org_1`/`g1`), later `bind_ticket_to_goal` or
-        // `bind_ticket_hierarchy` calls cannot bind it to another org/goal, invert it into an
+        // `stopped_ticket_trees[t_root]` (`org_1`/`g1`), later `bind_ticket_to_project` or
+        // `bind_ticket_hierarchy` calls cannot bind it to another org/project, invert it into an
         // ancestor of `t_root` (even transitively via `t_anc`), or reparent it outside `t_root`.
         let snap_stop_then_bind = locks.clone();
         assert_eq!(
-            locks.bind_ticket_to_goal(
+            locks.bind_ticket_to_project(
                 TicketId::new("t_untracked_child").unwrap(),
-                g_org2.goal_id().clone(),
+                g_org2.project_id().clone(),
             ),
             Err(ExecutionError::TicketOrgMismatch {
                 ticket_id: TicketId::new("t_untracked_child").unwrap(),
@@ -3699,7 +3707,7 @@ mod tests {
         );
         assert_eq!(
             locks.bind_ticket_hierarchy(
-                g_org2.goal_id().clone(),
+                g_org2.project_id().clone(),
                 TicketId::new("t_leaf_org2").unwrap(),
                 vec![TicketId::new("t_untracked_child").unwrap()],
             ),
@@ -3711,7 +3719,7 @@ mod tests {
         );
         assert_eq!(
             locks.bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 TicketId::new("t_anc").unwrap(),
                 vec![TicketId::new("t_untracked_child").unwrap()],
             ),
@@ -3722,7 +3730,7 @@ mod tests {
         );
         assert_eq!(
             locks.bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 TicketId::new("t_untracked_child").unwrap(),
                 vec![
                     TicketId::new("t_sibling").unwrap(),
@@ -3749,7 +3757,7 @@ mod tests {
 
         // Resuming the tree clears root and descendant memberships owned by `t_root`, while
         // preserving `t_independent_child`'s independent direct stop (despite identical reason),
-        // `t_sibling`, `t_other_goal`, `t_other_org`, and `run_child`'s locks.
+        // `t_sibling`, `t_other_project`, `t_other_org`, and `run_child`'s locks.
         let resumed = locks
             .resume_ticket_tree(
                 &TicketId::new("t_root").unwrap(),
@@ -3769,7 +3777,7 @@ mod tests {
         assert!(!locks.is_ticket_stopped(&TicketId::new("t_untracked_child").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_independent_child").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_sibling").unwrap()));
-        assert!(locks.is_ticket_stopped(&TicketId::new("t_other_goal").unwrap()));
+        assert!(locks.is_ticket_stopped(&TicketId::new("t_other_project").unwrap()));
         assert!(locks.is_ticket_stopped(&TicketId::new("t_other_org").unwrap()));
         assert!(locks.is_ticket_locked(&TicketId::new("t_tracked_child").unwrap()));
 
@@ -3865,14 +3873,14 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let org2_project = ProjectPolicy::new(
+        let org2_project = ProductPolicy::new(
             org_2.clone(),
-            ProjectId::new("proj_org2").unwrap(),
-            fx.project.scope.clone(),
+            ProductId::new("proj_org2").unwrap(),
+            fx.product.scope.clone(),
         );
-        let g1 = fx.goal("goal_comb_1");
-        let g2 = GoalScope::derive(
-            GoalId::new("goal_comb_2").unwrap(),
+        let g1 = fx.project("proj_comb_1");
+        let g2 = ProjectScope::derive(
+            ProjectId::new("proj_comb_2").unwrap(),
             &org2_project,
             org2_project.scope.clone(),
         )
@@ -3882,13 +3890,13 @@ mod tests {
         let t_root_1 = t_anc
             .narrow_child(
                 TicketId::new("t_comb_root_1").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_root_2 = t_anc
             .narrow_child(
                 TicketId::new("t_comb_root_2").unwrap(),
-                fx.project.scope.clone(),
+                fx.product.scope.clone(),
             )
             .unwrap();
         let t_org2_root = SubtaskScope::derive(
@@ -3909,7 +3917,7 @@ mod tests {
             .unwrap();
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 t_root_2.ticket_id().clone(),
                 t_root_2.ancestor_ticket_ids().to_vec(),
             )
@@ -3972,10 +3980,10 @@ mod tests {
         let t_a = TicketId::new("t_cyc_a").unwrap();
         let t_b = TicketId::new("t_cyc_b").unwrap();
         locks
-            .bind_ticket_to_goal(t_a.clone(), g1.goal_id().clone())
+            .bind_ticket_to_project(t_a.clone(), g1.project_id().clone())
             .unwrap();
         locks
-            .bind_ticket_to_goal(t_b.clone(), g1.goal_id().clone())
+            .bind_ticket_to_project(t_b.clone(), g1.project_id().clone())
             .unwrap();
         locks
             .stop_ticket_tree(t_a.clone(), [t_b.clone()], "stop a->b")
@@ -3991,7 +3999,7 @@ mod tests {
         // Mixed cycle: `t_root_1 -> t_anc`, `t_root_1` stops `[t_untracked]`, then `t_untracked`
         // bound to `g1` cannot stop `[t_anc]`.
         locks
-            .bind_ticket_to_goal(t_untracked.clone(), g1.goal_id().clone())
+            .bind_ticket_to_project(t_untracked.clone(), g1.project_id().clone())
             .unwrap();
         assert_eq!(
             locks.stop_ticket_tree(
@@ -4018,7 +4026,7 @@ mod tests {
         let snap_chained = locks.clone();
         assert_eq!(
             locks.bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 t_anc.ticket_id().clone(),
                 vec![t_grandchild],
             ),
@@ -4033,7 +4041,7 @@ mod tests {
     #[test]
     fn stopped_ticket_trees_require_durable_ancestry_for_bindings_and_coownership() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_durable");
+        let g1 = fx.project("proj_durable");
         let mut locks = ExecutionLocks::new();
 
         // 1. Ephemeral `stopped_ticket_trees` memberships cannot authorize durable `ticket_parents`
@@ -4044,14 +4052,14 @@ mod tests {
         let d1 = TicketId::new("t_dur_d1").unwrap();
         let d2 = TicketId::new("t_dur_d2").unwrap();
         locks
-            .bind_ticket_to_goal(r1.clone(), g1.goal_id().clone())
+            .bind_ticket_to_project(r1.clone(), g1.project_id().clone())
             .unwrap();
         locks
             .stop_ticket_tree(r1.clone(), [d1.clone(), d2.clone()], "halt r1")
             .unwrap();
         let snap = locks.clone();
         assert_eq!(
-            locks.bind_ticket_hierarchy(g1.goal_id().clone(), d1.clone(), vec![d2.clone()]),
+            locks.bind_ticket_hierarchy(g1.project_id().clone(), d1.clone(), vec![d2.clone()]),
             Err(ExecutionError::InvalidTreeDescendant {
                 root_ticket_id: r1.clone(),
                 ticket_id: d1.clone(),
@@ -4069,23 +4077,23 @@ mod tests {
         let r2 = TicketId::new("t_dur_r2").unwrap();
         let mid = TicketId::new("t_dur_mid").unwrap();
         locks
-            .bind_ticket_hierarchy(g1.goal_id().clone(), r1.clone(), vec![anc.clone()])
+            .bind_ticket_hierarchy(g1.project_id().clone(), r1.clone(), vec![anc.clone()])
             .unwrap();
         locks
-            .bind_ticket_hierarchy(g1.goal_id().clone(), r2.clone(), vec![anc])
+            .bind_ticket_hierarchy(g1.project_id().clone(), r2.clone(), vec![anc])
             .unwrap();
         locks
             .stop_ticket_tree(r1.clone(), [mid.clone(), d1.clone()], "halt r1")
             .unwrap();
         locks
-            .bind_ticket_to_goal(mid.clone(), g1.goal_id().clone())
+            .bind_ticket_to_project(mid.clone(), g1.project_id().clone())
             .unwrap();
         locks
             .stop_ticket_tree(mid.clone(), [d2.clone()], "halt mid")
             .unwrap();
         let snap_mid = locks.clone();
         assert_eq!(
-            locks.bind_ticket_hierarchy(g1.goal_id().clone(), d1.clone(), vec![d2.clone()]),
+            locks.bind_ticket_hierarchy(g1.project_id().clone(), d1.clone(), vec![d2.clone()]),
             Err(ExecutionError::InvalidTreeDescendant {
                 root_ticket_id: r1.clone(),
                 ticket_id: d1.clone(),
@@ -4103,7 +4111,7 @@ mod tests {
         let ed = TicketId::new("t_eph_d").unwrap();
         for t in [&e1, &e2, &e3] {
             locks
-                .bind_ticket_to_goal(t.clone(), g1.goal_id().clone())
+                .bind_ticket_to_project(t.clone(), g1.project_id().clone())
                 .unwrap();
         }
         locks
@@ -4152,7 +4160,7 @@ mod tests {
         let tracked_leaf = TicketId::new("t_nest_leaf").unwrap();
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 tracked_leaf.clone(),
                 vec![inner.clone(), outer.clone()],
             )
@@ -4224,7 +4232,7 @@ mod tests {
         let ld = TicketId::new("t_lvl_d").unwrap();
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 l3.clone(),
                 vec![l2.clone(), l1.clone()],
             )
@@ -4269,7 +4277,7 @@ mod tests {
     #[test]
     fn keyed_exec_id_release_isolation_prevents_stale_eviction() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_iso");
+        let g1 = fx.project("proj_iso");
         let t1 = fx.subtask(&g1, "t_iso_1");
         let mut locks = ExecutionLocks::new();
 
@@ -4318,7 +4326,7 @@ mod tests {
     #[test]
     fn stop_requested_is_monotonic_across_cancelling_unknown_hold_and_reconcile_failed() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_mono");
+        let g1 = fx.project("proj_mono");
         let t1 = fx.subtask(&g1, "t_mono");
         let mut locks = ExecutionLocks::new();
 
@@ -4356,14 +4364,14 @@ mod tests {
         assert!(locks.is_ticket_locked(t1.ticket_id()));
         assert!(!locks.can_auto_replay(&run_id));
 
-        // Goal stop upgrades Ticket -> Goal while staying UnknownHold; Ticket never downgrades it.
+        // Project stop upgrades Ticket -> Project while staying UnknownHold; Ticket never downgrades it.
         assert_eq!(
-            locks.request_cancel(&run_id, StopScope::Goal),
+            locks.request_cancel(&run_id, StopScope::Project),
             Ok(ExecutionOutcome::UnknownHold)
         );
         assert_eq!(
             locks.execution(&run_id).unwrap().stop_requested(),
-            Some(StopScope::Goal)
+            Some(StopScope::Project)
         );
         assert_eq!(
             locks.request_cancel(&run_id, StopScope::Ticket),
@@ -4371,7 +4379,7 @@ mod tests {
         );
         assert_eq!(
             locks.execution(&run_id).unwrap().stop_requested(),
-            Some(StopScope::Goal)
+            Some(StopScope::Project)
         );
 
         // ReconcileFailed transitions to Failed, preserves stop_requested, releases locks, and
@@ -4385,7 +4393,7 @@ mod tests {
             .unwrap();
         let record = locks.execution(&run_id).unwrap();
         assert_eq!(record.outcome(), ExecutionOutcome::Failed);
-        assert_eq!(record.stop_requested(), Some(StopScope::Goal));
+        assert_eq!(record.stop_requested(), Some(StopScope::Project));
         assert!(!locks.can_auto_replay(&run_id));
         assert!(!locks.is_agent_locked(&agent_a));
         assert!(!locks.is_ticket_locked(t1.ticket_id()));
@@ -4394,7 +4402,7 @@ mod tests {
     #[test]
     fn from_persisted_rehydrates_active_locks_separately_from_terminal_history() {
         let org = OrgId::new("org_1").unwrap();
-        let goal = GoalId::new("goal_rehydrate").unwrap();
+        let project = ProjectId::new("proj_rehydrate").unwrap();
         let root_ticket = TicketId::new("t_root").unwrap();
         let child_ticket = TicketId::new("t_child").unwrap();
         let stopped_ticket = TicketId::new("t_stopped").unwrap();
@@ -4405,7 +4413,7 @@ mod tests {
         let completed_run = ExecutionRecord::from_persisted(
             ExecutionId::new("run_archived").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             root_ticket.clone(),
             vec![],
             agent_a.clone(),
@@ -4420,7 +4428,7 @@ mod tests {
         let active_run = ExecutionRecord::from_persisted(
             ExecutionId::new("run_active").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             child_ticket.clone(),
             vec![root_ticket.clone()],
             agent_a.clone(),
@@ -4434,29 +4442,29 @@ mod tests {
 
         let locks = ExecutionLocks::from_persisted(PersistedExecutionState {
             agents: vec![],
-            goal_orgs: vec![(goal.clone(), org.clone())],
+            project_orgs: vec![(project.clone(), org.clone())],
             tickets: vec![
                 PersistedTicketBinding {
                     ticket_id: root_ticket.clone(),
                     org_id: org.clone(),
-                    goal_id: goal.clone(),
+                    project_id: project.clone(),
                     parent_ticket_id: None,
                 },
                 PersistedTicketBinding {
                     ticket_id: child_ticket.clone(),
                     org_id: org.clone(),
-                    goal_id: goal.clone(),
+                    project_id: project.clone(),
                     parent_ticket_id: Some(root_ticket.clone()),
                 },
                 PersistedTicketBinding {
                     ticket_id: stopped_ticket.clone(),
                     org_id: org.clone(),
-                    goal_id: goal.clone(),
+                    project_id: project.clone(),
                     parent_ticket_id: None,
                 },
             ],
             executions: vec![completed_run.clone(), active_run.clone()],
-            stopped_goals: vec![],
+            stopped_projects: vec![],
             stopped_tickets: vec![(
                 stopped_ticket.clone(),
                 StopControl::new(StopScope::Ticket, "operator pause").unwrap(),
@@ -4486,16 +4494,16 @@ mod tests {
             locks.ticket_parents().get(&child_ticket),
             Some(&root_ticket)
         );
-        assert_eq!(locks.goal_orgs().get(&goal), Some(&org));
+        assert_eq!(locks.project_orgs().get(&project), Some(&org));
         assert_eq!(locks.ticket_orgs().get(&child_ticket), Some(&org));
-        assert_eq!(locks.ticket_goals().get(&child_ticket), Some(&goal));
+        assert_eq!(locks.ticket_projects().get(&child_ticket), Some(&project));
         assert_eq!(locks.stopped_tickets().len(), 1);
     }
 
     #[test]
     fn from_persisted_rejects_duplicate_active_locks_cycles_and_bad_scopes() {
         let org = OrgId::new("org_1").unwrap();
-        let goal = GoalId::new("goal_bad").unwrap();
+        let project = ProjectId::new("proj_bad").unwrap();
         let t1 = TicketId::new("t1").unwrap();
         let t2 = TicketId::new("t2").unwrap();
         let agent_a = AgentId::new("agent_a").unwrap();
@@ -4504,18 +4512,18 @@ mod tests {
 
         // Cycle in persisted ticket_parents
         let cycle_err = ExecutionLocks::from_persisted(PersistedExecutionState {
-            goal_orgs: vec![(goal.clone(), org.clone())],
+            project_orgs: vec![(project.clone(), org.clone())],
             tickets: vec![
                 PersistedTicketBinding {
                     ticket_id: t1.clone(),
                     org_id: org.clone(),
-                    goal_id: goal.clone(),
+                    project_id: project.clone(),
                     parent_ticket_id: Some(t2.clone()),
                 },
                 PersistedTicketBinding {
                     ticket_id: t2.clone(),
                     org_id: org.clone(),
-                    goal_id: goal.clone(),
+                    project_id: project.clone(),
                     parent_ticket_id: Some(t1.clone()),
                 },
             ],
@@ -4531,7 +4539,7 @@ mod tests {
         let run1 = ExecutionRecord::from_persisted(
             ExecutionId::new("run_1").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             t1.clone(),
             vec![],
             agent_a.clone(),
@@ -4545,7 +4553,7 @@ mod tests {
         let run2 = ExecutionRecord::from_persisted(
             ExecutionId::new("run_2").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             t2.clone(),
             vec![],
             agent_b.clone(),
@@ -4565,8 +4573,8 @@ mod tests {
 
         // Mismatched stop scope
         let scope_err = ExecutionLocks::from_persisted(PersistedExecutionState {
-            stopped_goals: vec![(
-                goal.clone(),
+            stopped_projects: vec![(
+                project.clone(),
                 StopControl::new(StopScope::Ticket, "wrong scope").unwrap(),
             )],
             ..Default::default()
@@ -4575,7 +4583,7 @@ mod tests {
         assert_eq!(
             scope_err,
             ExecutionError::InvalidStopScope {
-                expected: StopScope::Goal,
+                expected: StopScope::Project,
                 actual: StopScope::Ticket,
             }
         );
@@ -4587,7 +4595,7 @@ mod tests {
         let exec_cycle = ExecutionRecord::from_persisted(
             ExecutionId::new("run_cyc").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             t_a.clone(),
             vec![t_b, t_c.clone()],
             agent_a.clone(),
@@ -4602,7 +4610,7 @@ mod tests {
             tickets: vec![PersistedTicketBinding {
                 ticket_id: t_c.clone(),
                 org_id: org.clone(),
-                goal_id: goal.clone(),
+                project_id: project.clone(),
                 parent_ticket_id: Some(t_a.clone()),
             }],
             executions: vec![exec_cycle],
@@ -4623,7 +4631,7 @@ mod tests {
         let exec_trunc = ExecutionRecord::from_persisted(
             ExecutionId::new("run_trunc").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             t_child.clone(),
             vec![],
             agent_a,
@@ -4638,7 +4646,7 @@ mod tests {
             tickets: vec![PersistedTicketBinding {
                 ticket_id: t_child.clone(),
                 org_id: org.clone(),
-                goal_id: goal.clone(),
+                project_id: project.clone(),
                 parent_ticket_id: Some(t_parent.clone()),
             }],
             executions: vec![exec_trunc],
@@ -4660,7 +4668,7 @@ mod tests {
         let exec_fake_parent = ExecutionRecord::from_persisted(
             ExecutionId::new("run_fake_parent").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             t_root_only.clone(),
             vec![t_fake_parent.clone()],
             agent_b.clone(),
@@ -4675,7 +4683,7 @@ mod tests {
             tickets: vec![PersistedTicketBinding {
                 ticket_id: t_root_only.clone(),
                 org_id: org.clone(),
-                goal_id: goal.clone(),
+                project_id: project.clone(),
                 parent_ticket_id: None,
             }],
             executions: vec![exec_fake_parent],
@@ -4696,7 +4704,7 @@ mod tests {
         let exec_no_anc = ExecutionRecord::from_persisted(
             ExecutionId::new("run_ord_1").unwrap(),
             org.clone(),
-            goal.clone(),
+            project.clone(),
             t_ord_child.clone(),
             vec![],
             agent_b.clone(),
@@ -4710,7 +4718,7 @@ mod tests {
         let exec_with_anc = ExecutionRecord::from_persisted(
             ExecutionId::new("run_ord_2").unwrap(),
             org,
-            goal,
+            project,
             t_ord_child.clone(),
             vec![t_ord_parent.clone()],
             agent_b,
@@ -4738,7 +4746,7 @@ mod tests {
     #[test]
     fn resume_ticket_tree_retry_is_idempotent_while_outer_root_still_coowns_untracked() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_retry");
+        let g1 = fx.project("proj_retry");
         let outer = fx.subtask(&g1, "t_outer");
         let inner = outer
             .narrow_child(TicketId::new("t_inner").unwrap(), outer.scope().clone())
@@ -4749,13 +4757,13 @@ mod tests {
 
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 inner.ticket_id().clone(),
                 vec![outer.ticket_id().clone()],
             )
             .unwrap();
         locks
-            .bind_ticket_to_goal(sibling.ticket_id().clone(), g1.goal_id().clone())
+            .bind_ticket_to_project(sibling.ticket_id().clone(), g1.project_id().clone())
             .unwrap();
 
         locks
@@ -4793,14 +4801,14 @@ mod tests {
     #[test]
     fn validate_binding_against_stopped_trees_rejects_terminal_element_omitting_root() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_term");
+        let g1 = fx.project("proj_term");
         let root = fx.subtask(&g1, "t_root");
         let untracked_desc = TicketId::new("t_untracked_desc").unwrap();
         let child = TicketId::new("t_child_of_desc").unwrap();
         let mut locks = ExecutionLocks::new();
 
         locks
-            .bind_ticket_to_goal(root.ticket_id().clone(), g1.goal_id().clone())
+            .bind_ticket_to_project(root.ticket_id().clone(), g1.project_id().clone())
             .unwrap();
         locks
             .stop_ticket_tree(
@@ -4810,15 +4818,15 @@ mod tests {
             )
             .unwrap();
 
-        // Single-element bind_ticket_to_goal still succeeds for the same goal.
+        // Single-element bind_ticket_to_project still succeeds for the same project.
         locks
-            .bind_ticket_to_goal(untracked_desc.clone(), g1.goal_id().clone())
-            .expect("bind_ticket_to_goal on stopped descendant should succeed");
+            .bind_ticket_to_project(untracked_desc.clone(), g1.project_id().clone())
+            .expect("bind_ticket_to_project on stopped descendant should succeed");
 
         // Multi-element hierarchy asserting untracked_desc as terminal root (omitting `root`) must fail.
         let err = locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 child.clone(),
                 vec![untracked_desc.clone()],
             )
@@ -4834,7 +4842,7 @@ mod tests {
         // Including `root` at the top of the chain succeeds.
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 child,
                 vec![untracked_desc, root.ticket_id().clone()],
             )
@@ -4844,7 +4852,7 @@ mod tests {
     #[test]
     fn collect_tracked_descendants_traverses_stopped_ticket_trees_edges() {
         let fx = TestFixture::new();
-        let g1 = fx.goal("goal_collect");
+        let g1 = fx.project("proj_collect");
         let outer = fx.subtask(&g1, "t_outer");
         let inner = outer
             .narrow_child(TicketId::new("t_inner").unwrap(), outer.scope().clone())
@@ -4854,7 +4862,7 @@ mod tests {
 
         locks
             .bind_ticket_hierarchy(
-                g1.goal_id().clone(),
+                g1.project_id().clone(),
                 inner.ticket_id().clone(),
                 vec![outer.ticket_id().clone()],
             )
@@ -4874,8 +4882,8 @@ mod tests {
     fn from_persisted_rejects_duplicate_ids_slot_conflicts_org_host_and_running_under_stop() {
         let org_a = OrgId::new("org_fp_a").unwrap();
         let org_b = OrgId::new("org_fp_b").unwrap();
-        let goal_a = GoalId::new("goal_fp_a").unwrap();
-        let goal_b = GoalId::new("goal_fp_b").unwrap();
+        let proj_a = ProjectId::new("proj_fp_a").unwrap();
+        let proj_b = ProjectId::new("proj_fp_b").unwrap();
         let t1 = TicketId::new("t_fp_1").unwrap();
         let t2 = TicketId::new("t_fp_2").unwrap();
         let t_parent = TicketId::new("t_fp_parent").unwrap();
@@ -4888,7 +4896,7 @@ mod tests {
 
         let mk_exec = |id: &str,
                        org: &OrgId,
-                       goal: &GoalId,
+                       project: &ProjectId,
                        ticket: &TicketId,
                        ancestors: Vec<TicketId>,
                        agent: &AgentId,
@@ -4899,7 +4907,7 @@ mod tests {
             ExecutionRecord::from_persisted(
                 ExecutionId::new(id).unwrap(),
                 org.clone(),
-                goal.clone(),
+                project.clone(),
                 ticket.clone(),
                 ancestors,
                 agent.clone(),
@@ -4918,7 +4926,7 @@ mod tests {
                 mk_exec(
                     "run_dup",
                     &org_a,
-                    &goal_a,
+                    &proj_a,
                     &t1,
                     vec![],
                     &agent_a,
@@ -4928,7 +4936,7 @@ mod tests {
                 mk_exec(
                     "run_dup",
                     &org_a,
-                    &goal_a,
+                    &proj_a,
                     &t2,
                     vec![],
                     &agent_b,
@@ -4950,7 +4958,7 @@ mod tests {
                 mk_exec(
                     "run_as_1",
                     &org_a,
-                    &goal_a,
+                    &proj_a,
                     &t1,
                     vec![],
                     &agent_a,
@@ -4960,7 +4968,7 @@ mod tests {
                 mk_exec(
                     "run_as_2",
                     &org_a,
-                    &goal_a,
+                    &proj_a,
                     &t2,
                     vec![],
                     &agent_a,
@@ -4985,7 +4993,7 @@ mod tests {
                 mk_exec(
                     "run_ts_1",
                     &org_a,
-                    &goal_a,
+                    &proj_a,
                     &t1,
                     vec![],
                     &agent_a,
@@ -4995,7 +5003,7 @@ mod tests {
                 mk_exec(
                     "run_ts_2",
                     &org_a,
-                    &goal_a,
+                    &proj_a,
                     &t1,
                     vec![],
                     &agent_b,
@@ -5025,7 +5033,7 @@ mod tests {
             executions: vec![mk_exec(
                 "run_aorg",
                 &org_a,
-                &goal_a,
+                &proj_a,
                 &t1,
                 vec![],
                 &agent_a,
@@ -5044,18 +5052,18 @@ mod tests {
             }
         );
 
-        // 5. Cross-org goal mismatch
-        let goal_org_err = ExecutionLocks::from_persisted(PersistedExecutionState {
+        // 5. Cross-org project mismatch
+        let project_org_err = ExecutionLocks::from_persisted(PersistedExecutionState {
             tickets: vec![PersistedTicketBinding {
                 ticket_id: t1.clone(),
                 org_id: org_a.clone(),
-                goal_id: goal_a.clone(),
+                project_id: proj_a.clone(),
                 parent_ticket_id: None,
             }],
             executions: vec![mk_exec(
                 "run_gorg",
                 &org_b,
-                &goal_a,
+                &proj_a,
                 &t2,
                 vec![],
                 &agent_b,
@@ -5064,11 +5072,11 @@ mod tests {
             )],
             ..Default::default()
         })
-        .expect_err("cross-org goal binding must fail");
+        .expect_err("cross-org project binding must fail");
         assert_eq!(
-            goal_org_err,
-            ExecutionError::GoalOrgMismatch {
-                goal_id: goal_a.clone(),
+            project_org_err,
+            ExecutionError::ProjectOrgMismatch {
+                project_id: proj_a.clone(),
                 expected_org_id: org_a.clone(),
                 actual_org_id: org_b.clone(),
             }
@@ -5079,13 +5087,13 @@ mod tests {
             tickets: vec![PersistedTicketBinding {
                 ticket_id: t1.clone(),
                 org_id: org_a.clone(),
-                goal_id: goal_a.clone(),
+                project_id: proj_a.clone(),
                 parent_ticket_id: None,
             }],
             executions: vec![mk_exec(
                 "run_torg",
                 &org_b,
-                &goal_b,
+                &proj_b,
                 &t1,
                 vec![],
                 &agent_b,
@@ -5115,7 +5123,7 @@ mod tests {
             executions: vec![mk_exec(
                 "run_agent_wrong_host",
                 &org_a,
-                &goal_a,
+                &proj_a,
                 &t1,
                 vec![],
                 &hosted_agent,
@@ -5164,51 +5172,51 @@ mod tests {
 
         // 9. Conflicting duplicate stop controls
         let dup_stop_err = ExecutionLocks::from_persisted(PersistedExecutionState {
-            stopped_goals: vec![
+            stopped_projects: vec![
                 (
-                    goal_a.clone(),
-                    StopControl::new(StopScope::Goal, "stop 1").unwrap(),
+                    proj_a.clone(),
+                    StopControl::new(StopScope::Project, "stop 1").unwrap(),
                 ),
                 (
-                    goal_a.clone(),
-                    StopControl::new(StopScope::Goal, "stop 2").unwrap(),
+                    proj_a.clone(),
+                    StopControl::new(StopScope::Project, "stop 2").unwrap(),
                 ),
             ],
             ..Default::default()
         })
-        .expect_err("conflicting duplicate goal stop controls must fail");
+        .expect_err("conflicting duplicate project stop controls must fail");
         assert_eq!(
             dup_stop_err,
             ExecutionError::ConflictingStopControl {
-                scope: StopScope::Goal,
-                target_id: goal_a.to_string(),
+                scope: StopScope::Project,
+                target_id: proj_a.to_string(),
             }
         );
 
-        // 10. Running execution under stopped goal
-        let running_under_goal_stop = ExecutionLocks::from_persisted(PersistedExecutionState {
+        // 10. Running execution under stopped project
+        let running_under_project_stop = ExecutionLocks::from_persisted(PersistedExecutionState {
             executions: vec![mk_exec(
                 "run_under_gstop",
                 &org_a,
-                &goal_a,
+                &proj_a,
                 &t1,
                 vec![],
                 &agent_a,
                 None,
                 ExecutionOutcome::Running,
             )],
-            stopped_goals: vec![(
-                goal_a.clone(),
-                StopControl::new(StopScope::Goal, "halt goal").unwrap(),
+            stopped_projects: vec![(
+                proj_a.clone(),
+                StopControl::new(StopScope::Project, "halt project").unwrap(),
             )],
             ..Default::default()
         })
-        .expect_err("running execution under stopped goal must fail");
+        .expect_err("running execution under stopped project must fail");
         assert_eq!(
-            running_under_goal_stop,
+            running_under_project_stop,
             ExecutionError::RunningExecutionUnderStop {
                 execution_id: ExecutionId::new("run_under_gstop").unwrap(),
-                scope: StopScope::Goal,
+                scope: StopScope::Project,
             }
         );
 
@@ -5218,20 +5226,20 @@ mod tests {
                 PersistedTicketBinding {
                     ticket_id: t_parent.clone(),
                     org_id: org_a.clone(),
-                    goal_id: goal_a.clone(),
+                    project_id: proj_a.clone(),
                     parent_ticket_id: None,
                 },
                 PersistedTicketBinding {
                     ticket_id: t_child.clone(),
                     org_id: org_a.clone(),
-                    goal_id: goal_a.clone(),
+                    project_id: proj_a.clone(),
                     parent_ticket_id: Some(t_parent.clone()),
                 },
             ],
             executions: vec![mk_exec(
                 "run_under_tstop",
                 &org_a,
-                &goal_a,
+                &proj_a,
                 &t_child,
                 vec![t_parent.clone()],
                 &agent_a,
@@ -5259,20 +5267,20 @@ mod tests {
                 PersistedTicketBinding {
                     ticket_id: t_parent.clone(),
                     org_id: org_a.clone(),
-                    goal_id: goal_a.clone(),
+                    project_id: proj_a.clone(),
                     parent_ticket_id: None,
                 },
                 PersistedTicketBinding {
                     ticket_id: t_child.clone(),
                     org_id: org_a.clone(),
-                    goal_id: goal_a.clone(),
+                    project_id: proj_a.clone(),
                     parent_ticket_id: Some(t_parent.clone()),
                 },
             ],
             executions: vec![mk_exec(
                 "run_cancelling_ok",
                 &org_a,
-                &goal_a,
+                &proj_a,
                 &t_child,
                 vec![t_parent.clone()],
                 &agent_a,

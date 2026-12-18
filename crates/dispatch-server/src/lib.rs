@@ -23,7 +23,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{
-    ConfigError, ExecutionGuardrails, GoalGuardrails, ObjectStoreBackend, RuntimeKind,
+    ConfigError, ExecutionGuardrails, ObjectStoreBackend, ProjectGuardrails, RuntimeKind,
     ServerConfig, TicketStage,
 };
 use serde::Serialize;
@@ -311,7 +311,7 @@ pub struct MetaResponse {
     pub object_store_backend: ObjectStoreBackend,
     pub log_retention_days: u32,
     pub execution_guardrails: ExecutionGuardrails,
-    pub goal_guardrails: GoalGuardrails,
+    pub project_guardrails: ProjectGuardrails,
 }
 
 macro_rules! define_api_routes {
@@ -428,17 +428,17 @@ define_api_routes!(
         "/api/v1/agents/roster-requests",
         owner::handlers::create_roster_request
     ),
-    (get, "/api/v1/goals", owner::handlers::list_goals),
-    (post, "/api/v1/goals", owner::handlers::create_goal),
+    (get, "/api/v1/projects", owner::handlers::list_projects),
+    (post, "/api/v1/projects", owner::handlers::create_project),
     (
         post,
-        "/api/v1/goals/{goal_id}/stop",
-        owner::handlers::stop_goal
+        "/api/v1/projects/{project_id}/stop",
+        owner::handlers::stop_project
     ),
     (
         delete,
-        "/api/v1/goals/{goal_id}/stop",
-        owner::handlers::resume_goal
+        "/api/v1/projects/{project_id}/stop",
+        owner::handlers::resume_project
     ),
     (get, "/api/v1/routines", owner::handlers::list_routines),
     (post, "/api/v1/routines", owner::handlers::create_routine),
@@ -447,11 +447,11 @@ define_api_routes!(
         "/api/v1/routines/{routine_id}",
         owner::handlers::update_routine
     ),
-    (get, "/api/v1/projects", owner::handlers::list_projects),
+    (get, "/api/v1/products", owner::handlers::list_products),
     (
         patch,
-        "/api/v1/projects/{project_id}/policy",
-        owner::handlers::update_project_policy
+        "/api/v1/products/{product_id}/policy",
+        owner::handlers::update_product_policy
     ),
     (get, "/api/v1/settings", owner::handlers::get_settings),
     (
@@ -590,7 +590,7 @@ pub(crate) async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
         object_store_backend: cfg.object_store.backend,
         log_retention_days: cfg.object_store.log_retention_days,
         execution_guardrails: cfg.execution_guardrails,
-        goal_guardrails: cfg.goal_guardrails,
+        project_guardrails: cfg.project_guardrails,
     })
 }
 

@@ -3,11 +3,11 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { formatProjectLabel, formatRuntimeLabel } from "../lib/format";
+import { formatProductLabel, formatRuntimeLabel } from "../lib/format";
 import type {
-  DashboardGoalSummary,
+  DashboardProjectSummary,
   OwnerAgentSummary,
-  OwnerProjectSummary,
+  OwnerProductSummary,
   TicketKind,
   TicketStage,
 } from "../types";
@@ -16,8 +16,8 @@ export interface QuickAddModalProps {
   open: boolean;
   onClose: () => void;
   orgId?: string;
-  projects: OwnerProjectSummary[];
-  goals: DashboardGoalSummary[];
+  products: OwnerProductSummary[];
+  projects: DashboardProjectSummary[];
   agents: OwnerAgentSummary[];
 }
 
@@ -25,8 +25,8 @@ export function QuickAddModal({
   open,
   onClose,
   orgId,
+  products,
   projects,
-  goals,
   agents,
 }: QuickAddModalProps) {
   const api = useWorkspaceApi();
@@ -35,8 +35,8 @@ export function QuickAddModal({
 
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [productId, setProductId] = useState("");
   const [projectId, setProjectId] = useState("");
-  const [goalId, setGoalId] = useState("");
   const [kind, setKind] = useState<TicketKind>("code");
   const [stage, setStage] = useState<TicketStage>("backlog");
   const [assignedAgentId, setAssignedAgentId] = useState("");
@@ -54,19 +54,21 @@ export function QuickAddModal({
     if (!open) {
       return;
     }
-    const defaultProject = projects[0]?.project_id ?? "";
-    const resolvedProject = projectId || defaultProject;
-    if (resolvedProject && resolvedProject !== projectId) {
-      setProjectId(resolvedProject);
+    const defaultProduct = products[0]?.product_id ?? "";
+    const resolvedProduct = productId || defaultProduct;
+    if (resolvedProduct && resolvedProduct !== productId) {
+      setProductId(resolvedProduct);
     }
-    const matchingGoals = goals.filter((g) => g.project_id === resolvedProject);
+    const matchingProjects = projects.filter(
+      (p) => p.product_id === resolvedProduct,
+    );
     if (
-      matchingGoals.length > 0 &&
-      !matchingGoals.some((g) => g.id === goalId)
+      matchingProjects.length > 0 &&
+      !matchingProjects.some((p) => p.id === projectId)
     ) {
-      setGoalId(matchingGoals[0]?.id ?? "");
+      setProjectId(matchingProjects[0]?.id ?? "");
     }
-  }, [open, projects, goals, projectId, goalId]);
+  }, [open, products, projects, productId, projectId]);
 
   useEffect(() => {
     if (!open) return;
@@ -85,8 +87,8 @@ export function QuickAddModal({
       void vars.session;
       return api.createTicket({
         org_id: orgId || undefined,
+        product_id: productId.trim(),
         project_id: projectId.trim(),
-        goal_id: goalId.trim(),
         title: title.trim(),
         description: description.trim() || undefined,
         kind,
@@ -123,9 +125,9 @@ export function QuickAddModal({
     return null;
   }
 
-  const goalsForProject = projectId
-    ? goals.filter((g) => g.project_id === projectId)
-    : goals;
+  const projectsForProduct = productId
+    ? projects.filter((p) => p.product_id === productId)
+    : projects;
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -133,7 +135,7 @@ export function QuickAddModal({
       setErrorMessage("Title is required.");
       return;
     }
-    if (!projectId.trim() || !goalId.trim()) {
+    if (!productId.trim() || !projectId.trim()) {
       setErrorMessage("Product and Project are required.");
       return;
     }
@@ -190,24 +192,52 @@ export function QuickAddModal({
 
             <div className="form-row-2">
               <div className="form-field">
-                <label htmlFor="qa-project">Product</label>
-                {projects.length > 0 ? (
+                <label htmlFor="qa-product">Product</label>
+                {products.length > 0 ? (
+                  <select
+                    id="qa-product"
+                    className="field-select"
+                    value={productId}
+                    onChange={(e) => {
+                      const nextProduct = e.target.value;
+                      setProductId(nextProduct);
+                      const firstProject = projects.find(
+                        (p) => p.product_id === nextProduct,
+                      );
+                      setProjectId(firstProject?.id ?? "");
+                    }}
+                  >
+                    {products.map((p) => (
+                      <option key={p.product_id} value={p.product_id}>
+                        {formatProductLabel(p.product_id)}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id="qa-product"
+                    className="field-input"
+                    type="text"
+                    value={productId}
+                    onChange={(e) => setProductId(e.target.value)}
+                    placeholder="prod_core"
+                    required
+                  />
+                )}
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="qa-project">Project</label>
+                {projectsForProduct.length > 0 ? (
                   <select
                     id="qa-project"
                     className="field-select"
                     value={projectId}
-                    onChange={(e) => {
-                      const nextProject = e.target.value;
-                      setProjectId(nextProject);
-                      const firstGoal = goals.find(
-                        (g) => g.project_id === nextProject,
-                      );
-                      setGoalId(firstGoal?.id ?? "");
-                    }}
+                    onChange={(e) => setProjectId(e.target.value)}
                   >
-                    {projects.map((p) => (
-                      <option key={p.project_id} value={p.project_id}>
-                        {formatProjectLabel(p.project_id)}
+                    {projectsForProduct.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.title}
                       </option>
                     ))}
                   </select>
@@ -218,35 +248,7 @@ export function QuickAddModal({
                     type="text"
                     value={projectId}
                     onChange={(e) => setProjectId(e.target.value)}
-                    placeholder="proj_core"
-                    required
-                  />
-                )}
-              </div>
-
-              <div className="form-field">
-                <label htmlFor="qa-goal">Project</label>
-                {goalsForProject.length > 0 ? (
-                  <select
-                    id="qa-goal"
-                    className="field-select"
-                    value={goalId}
-                    onChange={(e) => setGoalId(e.target.value)}
-                  >
-                    {goalsForProject.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.title}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    id="qa-goal"
-                    className="field-input"
-                    type="text"
-                    value={goalId}
-                    onChange={(e) => setGoalId(e.target.value)}
-                    placeholder="goal_1"
+                    placeholder="proj_1"
                     required
                   />
                 )}

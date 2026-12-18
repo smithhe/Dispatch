@@ -9,12 +9,13 @@ use axum::http::{Method, Request, StatusCode, header};
 use chrono::Utc;
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, BlockerState, ExecutionId, ExecutionOutcome,
-    ExecutionRecord, GitCommitSha, GoalId, GoalScope, GoalUsage, OrgId, Organization, PolicyScope,
-    ProjectId, ProjectPolicy, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
-    ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, StopControl, StopScope, SubtaskScope,
-    TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
+    ExecutionRecord, GitCommitSha, OrgId, Organization, PolicyScope, ProductId, ProductPolicy,
+    ProjectId, ProjectScope, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId,
+    ReviewPolicy, ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, StopControl, StopScope,
+    SubtaskScope, TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage,
+    TicketWorkflow,
 };
-use dispatch_server::db::{GoalRecord, GoalStatus, TicketRecord};
+use dispatch_server::db::{ProjectRecord, ProjectStatus, TicketRecord};
 use dispatch_server::storage::{ArtifactStore, ArtifactStoreOptions};
 use dispatch_server::worker::InMemoryWorkerBackend;
 use dispatch_server::{AppState, build_router};
@@ -27,8 +28,8 @@ struct TestHarness {
     backend: Arc<InMemoryWorkerBackend>,
     artifacts: Arc<ArtifactStore>,
     org_id: OrgId,
+    product_id: ProductId,
     project_id: ProjectId,
-    goal_id: GoalId,
     ticket_id: TicketId,
     other_ticket_id: TicketId,
     lead_id: AgentId,
@@ -62,8 +63,8 @@ async fn setup_harness() -> TestHarness {
     let other_org_id = OrgId::new("org_beta").unwrap();
     let team_id = TeamId::new("team_core").unwrap();
     let other_team_id = TeamId::new("team_beta").unwrap();
-    let project_id = ProjectId::new("proj_api").unwrap();
-    let goal_id = GoalId::new("goal_1").unwrap();
+    let product_id = ProductId::new("prod_api").unwrap();
+    let project_id = ProjectId::new("project_1").unwrap();
     let ticket_id = TicketId::new("ticket_1").unwrap();
     let other_ticket_id = TicketId::new("ticket_2").unwrap();
     let lead_id = AgentId::new("agent_lead").unwrap();
@@ -167,7 +168,7 @@ async fn setup_harness() -> TestHarness {
     backend.seed_agent(other_org_agent).await.unwrap();
 
     let allowed_repo = RepoIdentifier::parse("example-org/dispatch-demo").unwrap();
-    let project_scope = PolicyScope::new(
+    let product_scope = PolicyScope::new(
         [allowed_repo.clone()],
         [
             TargetEnvironment::development(),
@@ -182,31 +183,32 @@ async fn setup_harness() -> TestHarness {
         ],
     )
     .unwrap();
-    let project_policy =
-        ProjectPolicy::new(org_id.clone(), project_id.clone(), project_scope.clone());
-    backend.seed_project_policy(project_policy.clone()).await;
+    let product_policy =
+        ProductPolicy::new(org_id.clone(), product_id.clone(), product_scope.clone());
+    backend.seed_product_policy(product_policy.clone()).await;
 
     let now = Utc::now();
     backend
-        .seed_goal(GoalRecord {
-            id: goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: project_id.clone(),
             org_id: org_id.clone(),
-            project_id: project_id.clone(),
+            product_id: product_id.clone(),
             title: "Ship worker API".to_string(),
             description: "Implement authenticated worker API endpoints".to_string(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await;
 
-    let goal_scope = GoalScope::derive(goal_id.clone(), &project_policy, project_scope).unwrap();
-    backend.seed_goal_scope(goal_scope.clone()).await;
+    let project_scope =
+        ProjectScope::derive(project_id.clone(), &product_policy, product_scope).unwrap();
+    backend.seed_project_scope(project_scope.clone()).await;
 
     let subtask_scope = SubtaskScope::derive(
         ticket_id.clone(),
-        &goal_scope,
+        &project_scope,
         PolicyScope::new(
             [allowed_repo],
             [TargetEnvironment::development()],
@@ -226,8 +228,8 @@ async fn setup_harness() -> TestHarness {
         .seed_ticket(TicketRecord {
             id: ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(worker_id.clone()),
             linear_issue_id: None,
@@ -244,8 +246,8 @@ async fn setup_harness() -> TestHarness {
         .seed_ticket(TicketRecord {
             id: other_ticket_id.clone(),
             org_id: org_id.clone(),
+            product_id: product_id.clone(),
             project_id: project_id.clone(),
-            goal_id: goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(lead_id.clone()),
             linear_issue_id: None,
@@ -261,7 +263,7 @@ async fn setup_harness() -> TestHarness {
     let exec_record = ExecutionRecord::from_persisted(
         execution_id.clone(),
         org_id.clone(),
-        goal_id.clone(),
+        project_id.clone(),
         ticket_id.clone(),
         Vec::new(),
         worker_id.clone(),
@@ -329,8 +331,8 @@ async fn setup_harness() -> TestHarness {
         backend,
         artifacts,
         org_id,
+        product_id,
         project_id,
-        goal_id,
         ticket_id,
         other_ticket_id,
         lead_id,
@@ -396,7 +398,7 @@ async fn context_endpoint_enforces_auth_isolation_and_returns_full_task_context(
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ticket"]["id"], h.ticket_id.as_str());
     assert_eq!(body["ticket"]["stage"], "in_progress");
-    assert_eq!(body["goal"]["id"], h.goal_id.as_str());
+    assert_eq!(body["project"]["id"], h.project_id.as_str());
     assert_eq!(body["active_execution_id"], h.execution_id.as_str());
     assert_eq!(body["directives"]["should_stop"], false);
     assert_eq!(
@@ -411,8 +413,8 @@ async fn context_endpoint_enforces_auth_isolation_and_returns_full_task_context(
         .seed_ticket(TicketRecord {
             id: blocked_ticket_id.clone(),
             org_id: h.org_id.clone(),
+            product_id: h.product_id.clone(),
             project_id: h.project_id.clone(),
-            goal_id: h.goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.worker_id.clone()),
             linear_issue_id: None,
@@ -462,7 +464,7 @@ async fn context_endpoint_enforces_auth_isolation_and_returns_full_task_context(
 }
 
 #[tokio::test]
-async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_directives() {
+async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_project_directives() {
     let h = setup_harness().await;
     let uri = format!("/api/v1/worker/tasks/{}/progress", h.ticket_id);
 
@@ -495,7 +497,7 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Happy path increments goal active_secs.
+    // Happy path increments project active_secs.
     let (status, body) = send_json(
         &h.app,
         Method::POST,
@@ -509,7 +511,7 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["goal_usage"]["active_secs"], 120);
+    assert_eq!(body["project_usage"]["active_secs"], 120);
     assert_eq!(body["directives"]["should_stop"], false);
 
     // Heartbeat with an idempotency_key records delta once and ignores duplicate replays.
@@ -526,7 +528,7 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(first["goal_usage"]["active_secs"], 145);
+    assert_eq!(first["project_usage"]["active_secs"], 145);
 
     let (status, replay) = send_json(
         &h.app,
@@ -541,7 +543,7 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(replay["goal_usage"]["active_secs"], 145);
+    assert_eq!(replay["project_usage"]["active_secs"], 145);
     assert_eq!(replay["directives"]["should_stop"], false);
 
     // Retrying the same idempotency_key after the active execution completes (Some(exec_id) -> None)
@@ -549,7 +551,7 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     let completed_exec = ExecutionRecord::from_persisted(
         h.execution_id.clone(),
         h.org_id.clone(),
-        h.goal_id.clone(),
+        h.project_id.clone(),
         h.ticket_id.clone(),
         Vec::new(),
         h.worker_id.clone(),
@@ -574,13 +576,13 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(post_exec_replay["goal_usage"]["active_secs"], 145);
+    assert_eq!(post_exec_replay["project_usage"]["active_secs"], 145);
 
     // Restore running execution for subsequent stop-directive assertions.
     let running_exec = ExecutionRecord::from_persisted(
         h.execution_id.clone(),
         h.org_id.clone(),
-        h.goal_id.clone(),
+        h.project_id.clone(),
         h.ticket_id.clone(),
         Vec::new(),
         h.worker_id.clone(),
@@ -629,7 +631,7 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["goal_usage"]["active_secs"], 175);
+    assert_eq!(body["project_usage"]["active_secs"], 175);
     assert_eq!(body["directives"]["should_stop"], true);
     assert_eq!(body["directives"]["stop_scope"], "ticket");
     assert_eq!(
@@ -637,12 +639,12 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
         "Pause for review"
     );
 
-    // Stop Goal escalates stop_scope to goal.
+    // Stop Project escalates stop_scope to project.
     h.backend
-        .set_goal_stop(
+        .set_project_stop(
             h.org_id.clone(),
-            h.goal_id.clone(),
-            StopControl::new(StopScope::Goal, "Goal halted by operator").unwrap(),
+            h.project_id.clone(),
+            StopControl::new(StopScope::Project, "Project halted by operator").unwrap(),
         )
         .await
         .unwrap();
@@ -652,14 +654,14 @@ async fn progress_endpoint_records_usage_and_surfaces_stop_ticket_and_stop_goal_
         &uri,
         Some(&h.worker_token),
         Some(json!({
-            "note": "Heartbeat after goal stop",
+            "note": "Heartbeat after project stop",
             "elapsed_secs_delta": 0
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["directives"]["should_stop"], true);
-    assert_eq!(body["directives"]["stop_scope"], "goal");
+    assert_eq!(body["directives"]["stop_scope"], "project");
 }
 
 #[tokio::test]
@@ -802,7 +804,7 @@ async fn child_tickets_enforce_monotonic_scope_attenuation_and_stop_blocks() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body["ticket"]["parent_ticket_id"], h.ticket_id.as_str());
-    assert_eq!(body["ticket"]["goal_id"], h.goal_id.as_str());
+    assert_eq!(body["ticket"]["project_id"], h.project_id.as_str());
     assert_eq!(
         body["subtask_scope"]["ancestor_ticket_ids"][0],
         h.ticket_id.as_str()
@@ -1147,32 +1149,32 @@ async fn council_round_1_hardening_regression_checks() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"], "delegation_rejected");
 
-    // 2. Narrowed child scope fails closed when a project-policy-only goal lacks a GoalScope.
-    let no_goal_scope_goal = GoalId::new("goal_no_scope").unwrap();
-    let no_goal_scope_ticket = TicketId::new("ticket_no_goal_scope").unwrap();
+    // 2. Narrowed child scope fails closed when a product-policy-only project lacks a ProjectScope.
+    let no_project_scope_project = ProjectId::new("project_no_scope").unwrap();
+    let no_project_scope_ticket = TicketId::new("ticket_no_project_scope").unwrap();
     h.backend
-        .seed_goal(GoalRecord {
-            id: no_goal_scope_goal.clone(),
+        .seed_project(ProjectRecord {
+            id: no_project_scope_project.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            title: "Goal without GoalScope".into(),
+            product_id: h.product_id.clone(),
+            title: "Project without ProjectScope".into(),
             description: String::new(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
         .await;
     h.backend
         .seed_ticket(TicketRecord {
-            id: no_goal_scope_ticket.clone(),
+            id: no_project_scope_ticket.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            goal_id: no_goal_scope_goal.clone(),
+            product_id: h.product_id.clone(),
+            project_id: no_project_scope_project.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.worker_id.clone()),
             linear_issue_id: None,
-            title: "Parent without goal_scope".into(),
+            title: "Parent without project_scope".into(),
             description: String::new(),
             workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
                 .unwrap(),
@@ -1183,10 +1185,10 @@ async fn council_round_1_hardening_regression_checks() {
     let (status, body) = send_json(
         &h.app,
         Method::POST,
-        &format!("/api/v1/worker/tasks/{no_goal_scope_ticket}/child-tickets"),
+        &format!("/api/v1/worker/tasks/{no_project_scope_ticket}/child-tickets"),
         Some(&h.worker_token),
         Some(json!({
-            "title": "Narrowed child without persistable goal_scope",
+            "title": "Narrowed child without persistable project_scope",
             "scope": {
                 "repositories": ["example-org/dispatch-demo"],
                 "environments": [{"name": "development", "tier": "development"}],
@@ -1241,8 +1243,8 @@ async fn council_round_1_hardening_regression_checks() {
         .seed_ticket(TicketRecord {
             id: peer_ticket.clone(),
             org_id: h.org_id.clone(),
+            product_id: h.product_id.clone(),
             project_id: h.project_id.clone(),
-            goal_id: h.goal_id.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.peer_id.clone()),
             linear_issue_id: None,
@@ -1446,16 +1448,16 @@ async fn council_round_1_hardening_regression_checks() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "ticket_stopped");
 
-    // 6. Paused goal sets should_stop = true and stop_scope = "goal" in directives.
+    // 6. Paused project sets should_stop = true and stop_scope = "project" in directives.
     h.backend
-        .seed_goal(GoalRecord {
-            id: no_goal_scope_goal.clone(),
+        .seed_project(ProjectRecord {
+            id: no_project_scope_project.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            title: "Paused goal".into(),
+            product_id: h.product_id.clone(),
+            title: "Paused project".into(),
             description: String::new(),
-            status: GoalStatus::Paused,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Paused,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
@@ -1463,14 +1465,14 @@ async fn council_round_1_hardening_regression_checks() {
     let (status, paused_ctx) = send_json(
         &h.app,
         Method::GET,
-        &format!("/api/v1/worker/tasks/{no_goal_scope_ticket}/context"),
+        &format!("/api/v1/worker/tasks/{no_project_scope_ticket}/context"),
         Some(&h.worker_token),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(paused_ctx["directives"]["should_stop"], true);
-    assert_eq!(paused_ctx["directives"]["stop_scope"], "goal");
+    assert_eq!(paused_ctx["directives"]["stop_scope"], "project");
 }
 
 #[tokio::test]
@@ -1530,9 +1532,9 @@ async fn council_round_2_hardening_regression_checks() {
         "https://github.com/example-org/dispatch-demo/pull/61"
     );
 
-    // 2. Stale parent_subtask_scope_to_materialize against a narrowed GoalScope fails closed
+    // 2. Stale parent_subtask_scope_to_materialize against a narrowed ProjectScope fails closed
     //    inside InMemoryWorkerBackend::create_child_ticket without persisting child or parent rows.
-    let stale_goal_id = GoalId::new("goal_stale_scope").unwrap();
+    let stale_project_id = ProjectId::new("project_stale_scope").unwrap();
     let stale_parent_id = TicketId::new("tkt_stale_parent").unwrap();
     let stale_child_id = TicketId::new("tkt_stale_child").unwrap();
     let repo = RepoIdentifier::parse("example-org/dispatch-demo").unwrap();
@@ -1553,29 +1555,37 @@ async fn council_round_2_hardening_regression_checks() {
     )
     .unwrap();
 
-    let project_policy = h
+    let product_policy = h
         .backend
-        .get_project_policy(&h.org_id, &h.project_id)
+        .get_product_policy(&h.org_id, &h.product_id)
         .await
         .unwrap()
         .unwrap();
-    let old_goal_scope =
-        GoalScope::derive(stale_goal_id.clone(), &project_policy, wide_scope.clone()).unwrap();
-    let narrowed_goal_scope =
-        GoalScope::derive(stale_goal_id.clone(), &project_policy, narrow_scope.clone()).unwrap();
+    let old_project_scope = ProjectScope::derive(
+        stale_project_id.clone(),
+        &product_policy,
+        wide_scope.clone(),
+    )
+    .unwrap();
+    let narrowed_project_scope = ProjectScope::derive(
+        stale_project_id.clone(),
+        &product_policy,
+        narrow_scope.clone(),
+    )
+    .unwrap();
     let stale_parent_scope =
-        SubtaskScope::derive(stale_parent_id.clone(), &old_goal_scope, wide_scope).unwrap();
+        SubtaskScope::derive(stale_parent_id.clone(), &old_project_scope, wide_scope).unwrap();
     let child_scope = stale_parent_scope
         .narrow_child(stale_child_id.clone(), narrow_scope)
         .unwrap();
 
-    // Seed the narrowed GoalScope as authoritative before attempting to materialize stale parent.
-    h.backend.seed_goal_scope(narrowed_goal_scope).await;
+    // Seed the narrowed ProjectScope as authoritative before attempting to materialize stale parent.
+    h.backend.seed_project_scope(narrowed_project_scope).await;
     let stale_child = TicketRecord {
         id: stale_child_id.clone(),
         org_id: h.org_id.clone(),
-        project_id: h.project_id.clone(),
-        goal_id: stale_goal_id.clone(),
+        product_id: h.product_id.clone(),
+        project_id: stale_project_id.clone(),
         parent_ticket_id: Some(stale_parent_id.clone()),
         assigned_agent_id: Some(h.worker_id.clone()),
         linear_issue_id: None,
@@ -1589,7 +1599,7 @@ async fn council_round_2_hardening_regression_checks() {
         .backend
         .create_child_ticket(&stale_child, Some(&stale_parent_scope), Some(&child_scope))
         .await
-        .expect_err("stale parent scope wider than authoritative goal scope must fail closed");
+        .expect_err("stale parent scope wider than authoritative project scope must fail closed");
     assert!(matches!(err, WorkerError::ScopeViolation(_)));
     assert!(
         h.backend
@@ -1606,20 +1616,20 @@ async fn council_round_2_hardening_regression_checks() {
             .is_none()
     );
 
-    // 3. GoalGuardrailStatus::Exceeded blocks consult_agent, create_child_ticket, and
-    //    report_pull_request with 409 ticket_stopped even when goal.status == Active.
-    let exceeded_goal = GoalId::new("goal_exceeded").unwrap();
+    // 3. ProjectGuardrailStatus::Exceeded blocks consult_agent, create_child_ticket, and
+    //    report_pull_request with 409 ticket_stopped even when project.status == Active.
+    let exceeded_project = ProjectId::new("project_exceeded").unwrap();
     let exceeded_ticket = TicketId::new("tkt_exceeded").unwrap();
     h.backend
-        .seed_goal(GoalRecord {
-            id: exceeded_goal.clone(),
+        .seed_project(ProjectRecord {
+            id: exceeded_project.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            title: "Exceeded goal".into(),
+            product_id: h.product_id.clone(),
+            title: "Exceeded project".into(),
             description: String::new(),
-            status: GoalStatus::Active,
-            usage: GoalUsage {
-                active_secs: project_policy.goal_guardrails.max_active_secs(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage {
+                active_secs: product_policy.project_guardrails.max_active_secs(),
                 attempts: 0,
                 review_rounds: 0,
             },
@@ -1631,12 +1641,12 @@ async fn council_round_2_hardening_regression_checks() {
         .seed_ticket(TicketRecord {
             id: exceeded_ticket.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            goal_id: exceeded_goal.clone(),
+            product_id: h.product_id.clone(),
+            project_id: exceeded_project.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.worker_id.clone()),
             linear_issue_id: None,
-            title: "Exceeded goal ticket".into(),
+            title: "Exceeded project ticket".into(),
             description: String::new(),
             workflow: TicketWorkflow::new_with_kind(TicketStage::InProgress, TicketKind::Code)
                 .unwrap(),
@@ -1650,7 +1660,7 @@ async fn council_round_2_hardening_regression_checks() {
         Method::POST,
         &format!("/api/v1/worker/tasks/{exceeded_ticket}/child-tickets"),
         Some(&h.worker_token),
-        Some(json!({ "title": "Blocked by goal guardrail" })),
+        Some(json!({ "title": "Blocked by project guardrail" })),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1663,7 +1673,7 @@ async fn council_round_2_hardening_regression_checks() {
         Some(&h.worker_token),
         Some(json!({
             "target_agent_id": h.peer_id.as_str(),
-            "topic": "Blocked by goal guardrail",
+            "topic": "Blocked by project guardrail",
             "prompt": "Should fail closed"
         })),
     )
@@ -1689,18 +1699,18 @@ async fn council_round_2_hardening_regression_checks() {
     assert_eq!(body["error"], "ticket_stopped");
 
     // 4. Execution HardCeilingReached blocks mutating endpoints with 409 ticket_stopped.
-    let hard_exec_goal = GoalId::new("goal_hard_ceiling").unwrap();
+    let hard_exec_project = ProjectId::new("project_hard_ceiling").unwrap();
     let hard_exec_ticket = TicketId::new("tkt_hard_ceiling").unwrap();
     let hard_exec_id = ExecutionId::new("exe_hard_ceiling").unwrap();
     h.backend
-        .seed_goal(GoalRecord {
-            id: hard_exec_goal.clone(),
+        .seed_project(ProjectRecord {
+            id: hard_exec_project.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            title: "Active goal with hard-ceiling run".into(),
+            product_id: h.product_id.clone(),
+            title: "Active project with hard-ceiling run".into(),
             description: String::new(),
-            status: GoalStatus::Active,
-            usage: GoalUsage::default(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
             created_at: now,
             updated_at: now,
         })
@@ -1709,8 +1719,8 @@ async fn council_round_2_hardening_regression_checks() {
         .seed_ticket(TicketRecord {
             id: hard_exec_ticket.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            goal_id: hard_exec_goal.clone(),
+            product_id: h.product_id.clone(),
+            project_id: hard_exec_project.clone(),
             parent_ticket_id: None,
             assigned_agent_id: Some(h.worker_id.clone()),
             linear_issue_id: None,
@@ -1725,7 +1735,7 @@ async fn council_round_2_hardening_regression_checks() {
     let hard_exec = ExecutionRecord::from_persisted(
         hard_exec_id,
         h.org_id.clone(),
-        hard_exec_goal,
+        hard_exec_project,
         hard_exec_ticket.clone(),
         vec![],
         h.worker_id.clone(),
@@ -1740,7 +1750,7 @@ async fn council_round_2_hardening_regression_checks() {
         .seed_execution(
             hard_exec,
             now - chrono::Duration::seconds(
-                project_policy.execution_guardrails.hard_ceiling_secs() + 60,
+                product_policy.execution_guardrails.hard_ceiling_secs() + 60,
             ),
         )
         .await;
@@ -1756,18 +1766,18 @@ async fn council_round_2_hardening_regression_checks() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "ticket_stopped");
 
-    // 5. InMemoryWorkerBackend honors persisted per-goal guardrail overrides (parity with Postgres).
-    let tight_goal_id = GoalId::new("goal_inmem_override").unwrap();
+    // 5. InMemoryWorkerBackend honors persisted per-project guardrail overrides (parity with Postgres).
+    let tight_project_id = ProjectId::new("project_inmem_override").unwrap();
     let tight_ticket_id = TicketId::new("tkt_inmem_override").unwrap();
     h.backend
-        .seed_goal(GoalRecord {
-            id: tight_goal_id.clone(),
+        .seed_project(ProjectRecord {
+            id: tight_project_id.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            title: "Goal with narrowed in-memory guardrails".into(),
+            product_id: h.product_id.clone(),
+            title: "Project with narrowed in-memory guardrails".into(),
             description: String::new(),
-            status: GoalStatus::Active,
-            usage: GoalUsage {
+            status: ProjectStatus::Active,
+            usage: ProjectUsage {
                 active_secs: 1800,
                 attempts: 4,
                 review_rounds: 1,
@@ -1777,18 +1787,18 @@ async fn council_round_2_hardening_regression_checks() {
         })
         .await;
     h.backend
-        .seed_goal_guardrails(
+        .seed_project_guardrails(
             h.org_id.clone(),
-            tight_goal_id.clone(),
-            dispatch_core::GoalGuardrails::new(3600, 3, 2).unwrap(),
+            tight_project_id.clone(),
+            dispatch_core::ProjectGuardrails::new(3600, 3, 2).unwrap(),
         )
         .await;
     h.backend
         .seed_ticket(TicketRecord {
             id: tight_ticket_id.clone(),
             org_id: h.org_id.clone(),
-            project_id: h.project_id.clone(),
-            goal_id: tight_goal_id,
+            product_id: h.product_id.clone(),
+            project_id: tight_project_id,
             parent_ticket_id: None,
             assigned_agent_id: Some(h.worker_id.clone()),
             linear_issue_id: None,
@@ -1809,6 +1819,6 @@ async fn council_round_2_hardening_regression_checks() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(ctx_body["goal_guardrails"]["max_attempts"], 3);
+    assert_eq!(ctx_body["project_guardrails"]["max_attempts"], 3);
     assert_eq!(ctx_body["directives"]["should_stop"], true);
 }

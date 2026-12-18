@@ -63,8 +63,8 @@ export interface MutationRequestOptions {
 
 export interface TicketListParams {
   org_id?: string;
+  product_id?: string;
   project_id?: string;
-  goal_id?: string;
   stage?: components["schemas"]["TicketStage"];
   agent_id?: string;
   kind?: components["schemas"]["TicketKind"];
@@ -83,14 +83,14 @@ export interface InboxListParams {
   org_id?: string;
   status?: components["schemas"]["InboxStatusFilter"];
   kind?: components["schemas"]["OwnerDecisionCardKind"];
+  product_id?: string;
   project_id?: string;
-  goal_id?: string;
 }
 
-export interface GoalListParams {
+export interface ProjectListParams {
   org_id?: string;
-  project_id?: string;
-  status?: components["schemas"]["OwnerGoalStatus"];
+  product_id?: string;
+  status?: components["schemas"]["OwnerProjectStatus"];
 }
 
 function isErrorResponse(value: unknown): value is ErrorResponse {
@@ -299,24 +299,24 @@ export interface DispatchApiClient {
     options?: MutationRequestOptions,
   ): Promise<JsonResponse<"/api/v1/agents/roster-requests", "post", 201>>;
 
-  // Goals & Routines
-  listGoals(
-    params?: GoalListParams,
+  // Projects & Routines
+  listProjects(
+    params?: ProjectListParams,
     signal?: AbortSignal,
-  ): Promise<JsonResponse<"/api/v1/goals", "get">>;
-  createGoal(
-    body: JsonRequestBody<"/api/v1/goals", "post">,
+  ): Promise<JsonResponse<"/api/v1/projects", "get">>;
+  createProject(
+    body: JsonRequestBody<"/api/v1/projects", "post">,
     options?: MutationRequestOptions,
-  ): Promise<JsonResponse<"/api/v1/goals", "post", 201>>;
-  stopGoal(
-    goalId: components["schemas"]["GoalId"],
-    body?: JsonRequestBody<"/api/v1/goals/{goal_id}/stop", "post">,
+  ): Promise<JsonResponse<"/api/v1/projects", "post", 201>>;
+  stopProject(
+    projectId: components["schemas"]["ProjectId"],
+    body?: JsonRequestBody<"/api/v1/projects/{project_id}/stop", "post">,
     options?: MutationRequestOptions & { orgId?: string },
-  ): Promise<JsonResponse<"/api/v1/goals/{goal_id}/stop", "post">>;
-  resumeGoal(
-    goalId: components["schemas"]["GoalId"],
+  ): Promise<JsonResponse<"/api/v1/projects/{project_id}/stop", "post">>;
+  resumeProject(
+    projectId: components["schemas"]["ProjectId"],
     options?: MutationRequestOptions & { orgId?: string },
-  ): Promise<JsonResponse<"/api/v1/goals/{goal_id}/stop", "delete">>;
+  ): Promise<JsonResponse<"/api/v1/projects/{project_id}/stop", "delete">>;
   listRoutines(
     orgId?: string,
     signal?: AbortSignal,
@@ -331,16 +331,16 @@ export interface DispatchApiClient {
     options?: MutationRequestOptions & { orgId?: string },
   ): Promise<JsonResponse<"/api/v1/routines/{routine_id}", "patch">>;
 
-  // Projects & Settings
-  listProjects(
+  // Products & Settings
+  listProducts(
     orgId?: string,
     signal?: AbortSignal,
-  ): Promise<JsonResponse<"/api/v1/projects", "get">>;
-  updateProjectPolicy(
-    projectId: components["schemas"]["ProjectId"],
-    body: JsonRequestBody<"/api/v1/projects/{project_id}/policy", "patch">,
+  ): Promise<JsonResponse<"/api/v1/products", "get">>;
+  updateProductPolicy(
+    productId: components["schemas"]["ProductId"],
+    body: JsonRequestBody<"/api/v1/products/{product_id}/policy", "patch">,
     options?: MutationRequestOptions & { orgId?: string },
-  ): Promise<JsonResponse<"/api/v1/projects/{project_id}/policy", "patch">>;
+  ): Promise<JsonResponse<"/api/v1/products/{product_id}/policy", "patch">>;
   getSettings(
     orgId?: string,
     signal?: AbortSignal,
@@ -581,8 +581,8 @@ export function createApiClient(
     listTickets(params, signal) {
       const qs = buildQueryString({
         org_id: params?.org_id,
+        product_id: params?.product_id,
         project_id: params?.project_id,
-        goal_id: params?.goal_id,
         stage: params?.stage,
         agent_id: params?.agent_id,
         kind: params?.kind,
@@ -720,8 +720,8 @@ export function createApiClient(
         org_id: params?.org_id,
         status: params?.status,
         kind: params?.kind,
+        product_id: params?.product_id,
         project_id: params?.project_id,
-        goal_id: params?.goal_id,
       });
       return requestJson(`/api/v1/inbox${qs}`, {
         method: "GET",
@@ -790,20 +790,20 @@ export function createApiClient(
       });
     },
 
-    listGoals(params, signal) {
+    listProjects(params, signal) {
       const qs = buildQueryString({
         org_id: params?.org_id,
-        project_id: params?.project_id,
+        product_id: params?.product_id,
         status: params?.status,
       });
-      return requestJson(`/api/v1/goals${qs}`, {
+      return requestJson(`/api/v1/projects${qs}`, {
         method: "GET",
         auth: "owner",
         signal,
       });
     },
-    createGoal(body, opts) {
-      return requestJson("/api/v1/goals", {
+    createProject(body, opts) {
+      return requestJson("/api/v1/projects", {
         method: "POST",
         auth: "owner",
         body,
@@ -811,11 +811,11 @@ export function createApiClient(
         signal: opts?.signal,
       });
     },
-    async stopGoal(goalId, body = {}, opts) {
-      assertValidDomainId(goalId, "goalId");
+    async stopProject(projectId, body = {}, opts) {
+      assertValidDomainId(projectId, "projectId");
       const qs = buildQueryString({ org_id: opts?.orgId });
       return requestJson(
-        `/api/v1/goals/${encodeURIComponent(goalId)}/stop${qs}`,
+        `/api/v1/projects/${encodeURIComponent(projectId)}/stop${qs}`,
         {
           method: "POST",
           auth: "owner",
@@ -825,11 +825,11 @@ export function createApiClient(
         },
       );
     },
-    async resumeGoal(goalId, opts) {
-      assertValidDomainId(goalId, "goalId");
+    async resumeProject(projectId, opts) {
+      assertValidDomainId(projectId, "projectId");
       const qs = buildQueryString({ org_id: opts?.orgId });
       return requestJson(
-        `/api/v1/goals/${encodeURIComponent(goalId)}/stop${qs}`,
+        `/api/v1/projects/${encodeURIComponent(projectId)}/stop${qs}`,
         {
           method: "DELETE",
           auth: "owner",
@@ -870,19 +870,19 @@ export function createApiClient(
       );
     },
 
-    listProjects(orgId, signal) {
+    listProducts(orgId, signal) {
       const qs = buildQueryString({ org_id: orgId });
-      return requestJson(`/api/v1/projects${qs}`, {
+      return requestJson(`/api/v1/products${qs}`, {
         method: "GET",
         auth: "owner",
         signal,
       });
     },
-    async updateProjectPolicy(projectId, body, opts) {
-      assertValidDomainId(projectId, "projectId");
+    async updateProductPolicy(productId, body, opts) {
+      assertValidDomainId(productId, "productId");
       const qs = buildQueryString({ org_id: opts?.orgId });
       return requestJson(
-        `/api/v1/projects/${encodeURIComponent(projectId)}/policy${qs}`,
+        `/api/v1/products/${encodeURIComponent(productId)}/policy${qs}`,
         {
           method: "PATCH",
           auth: "owner",

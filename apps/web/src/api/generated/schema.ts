@@ -284,57 +284,12 @@ export interface paths {
         };
         /**
          * `GET /api/v1/dashboard` — returns Attention Required counts & top items, Agent Pulse across
-         *     Dispatch's three runtimes, Active Goals with guardrail usage, and stage counts across the org.
+         *     Dispatch's three runtimes, Active Projects with guardrail usage, and stage counts across the org.
          */
         get: operations["get_dashboard"];
         put?: never;
         post?: never;
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/goals": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * `GET /api/v1/goals` — lists goals with scope inheritance, guardrail usage, ticket counts,
-         *     and active stop controls.
-         */
-        get: operations["list_goals"];
-        put?: never;
-        /**
-         * `POST /api/v1/goals` — creates a manual goal validating scope narrowing and guardrail ceilings
-         *     against the parent project policy.
-         */
-        post: operations["create_goal"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/goals/{goal_id}/stop": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * `POST /api/v1/goals/{goal_id}/stop` — triggers `Stop Goal` (`StopScope::Goal`), propagating
-         *     cancellation atomically across all active executions under the goal.
-         */
-        post: operations["stop_goal"];
-        /** `DELETE /api/v1/goals/{goal_id}/stop` — clears a project halt control so new runs may start. */
-        delete: operations["resume_goal"];
         options?: never;
         head?: never;
         patch?: never;
@@ -394,15 +349,15 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/projects": {
+    "/api/v1/products": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** `GET /api/v1/projects` — lists project scope policies and per-repo auto-merge opt-in settings. */
-        get: operations["list_projects"];
+        /** `GET /api/v1/products` — lists product scope policies and per-repo auto-merge opt-in settings. */
+        get: operations["list_products"];
         put?: never;
         post?: never;
         delete?: never;
@@ -411,7 +366,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/projects/{project_id}/policy": {
+    "/api/v1/products/{product_id}/policy": {
         parameters: {
             query?: never;
             header?: never;
@@ -425,10 +380,55 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * `PATCH /api/v1/projects/{project_id}/policy` — updates a project's scope policy, guardrails,
-         *     and generic per-repo auto-merge opt-in flags without stranding child goal scopes.
+         * `PATCH /api/v1/products/{product_id}/policy` — updates a product's scope policy, guardrails,
+         *     and generic per-repo auto-merge opt-in flags without stranding child project scopes.
          */
-        patch: operations["update_project_policy"];
+        patch: operations["update_product_policy"];
+        trace?: never;
+    };
+    "/api/v1/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/projects` — lists projects with scope inheritance, guardrail usage, ticket counts,
+         *     and active stop controls.
+         */
+        get: operations["list_projects"];
+        put?: never;
+        /**
+         * `POST /api/v1/projects` — creates a manual project validating scope narrowing and guardrail ceilings
+         *     against the parent product policy.
+         */
+        post: operations["create_project"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/projects/{project_id}/stop` — triggers `Stop Project` (`StopScope::Project`), propagating
+         *     cancellation atomically across all active executions under the project.
+         */
+        post: operations["stop_project"];
+        /** `DELETE /api/v1/projects/{project_id}/stop` — clears a project halt control so new runs may start. */
+        delete: operations["resume_project"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/routines": {
@@ -511,7 +511,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** `GET /api/v1/search` — searches tickets, goals, projects, and agents within the organization. */
+        /** `GET /api/v1/search` — searches tickets, projects, products, and agents within the organization. */
         get: operations["search_workspace"];
         put?: never;
         post?: never;
@@ -692,7 +692,7 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/v1/worker/tasks/{ticket_id}/child-tickets` — creates a bounded child ticket under
-         *     the same organization, project, and goal while enforcing monotonic scope attenuation.
+         *     the same organization, product, and project while enforcing monotonic scope attenuation.
          */
         post: operations["create_child_ticket"];
         delete?: never;
@@ -823,7 +823,7 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
-         * @description Canonical action types governed by project policy scopes and agent permissions.
+         * @description Canonical action types governed by product policy scopes and agent permissions.
          * @enum {string}
          */
         ActionType: "read_repo" | "create_branch" | "push_code" | "open_pull_request" | "comment_pull_request" | "merge_pull_request" | "run_tests" | "deploy_staging" | "deploy_production" | "modify_infrastructure" | "manage_tickets";
@@ -832,9 +832,9 @@ export interface components {
             agent_id: components["schemas"]["AgentId"];
             agent_name: string;
             execution_id: components["schemas"]["ExecutionId"];
-            goal_id: components["schemas"]["GoalId"];
             hold_reason?: string;
             outcome: components["schemas"]["ExecutionOutcome"];
+            project_id: components["schemas"]["ProjectId"];
             runtime: components["schemas"]["RuntimeKind"];
             /** Format: date-time */
             started_at: string;
@@ -892,9 +892,9 @@ export interface components {
             /** Format: date-time */
             created_at?: string;
             decision_card_id?: components["schemas"]["DecisionCardId"];
-            goal_id?: components["schemas"]["GoalId"];
             id: string;
             kind: components["schemas"]["AttentionItemKind"];
+            product_id?: components["schemas"]["ProductId"];
             project_id?: components["schemas"]["ProjectId"];
             severity: components["schemas"]["AttentionSeverity"];
             summary: string;
@@ -929,18 +929,18 @@ export interface components {
          * @enum {string}
          */
         BoardLayoutMode: "board" | "list";
-        /** @description Request body for `POST /api/v1/goals`. */
-        CreateGoalRequest: {
-            /** @description Optional action subset narrowing the project's `allowed_actions`. */
+        /** @description Request body for `POST /api/v1/projects`. */
+        CreateProjectRequest: {
+            /** @description Optional action subset narrowing the product's `allowed_actions`. */
             allowed_actions?: components["schemas"]["ActionType"][] | null;
-            /** @description Optional environment subset narrowing the project's `allowed_environments`. */
+            /** @description Optional environment subset narrowing the product's `allowed_environments`. */
             allowed_environments?: components["schemas"]["TargetEnvironment"][] | null;
-            /** @description Optional repository subset narrowing the project's `allowed_repositories`. */
+            /** @description Optional repository subset narrowing the product's `allowed_repositories`. */
             allowed_repositories?: string[] | null;
             description?: string | null;
-            guardrails?: components["schemas"]["GoalGuardrails"] | null;
+            guardrails?: components["schemas"]["ProjectGuardrails"] | null;
             org_id?: components["schemas"]["OrgId"] | null;
-            project_id: components["schemas"]["ProjectId"];
+            product_id: components["schemas"]["ProductId"];
             title: string;
         };
         /** @description Request body for `POST /api/v1/agents/roster-requests`. */
@@ -948,7 +948,7 @@ export interface components {
             action: components["schemas"]["RosterChangeAction"];
             justification: string;
             org_id?: components["schemas"]["OrgId"] | null;
-            project_id?: components["schemas"]["ProjectId"] | null;
+            product_id?: components["schemas"]["ProductId"] | null;
             proposed_name?: string | null;
             proposed_role?: string | null;
             proposed_runtime?: components["schemas"]["RuntimeKind"] | null;
@@ -963,10 +963,10 @@ export interface components {
         CreateRoutineRequest: {
             assigned_agent_id?: components["schemas"]["AgentId"] | null;
             enabled?: boolean | null;
-            goal_id?: components["schemas"]["GoalId"] | null;
             name: string;
             org_id?: components["schemas"]["OrgId"] | null;
-            project_id: components["schemas"]["ProjectId"];
+            product_id: components["schemas"]["ProductId"];
+            project_id?: components["schemas"]["ProjectId"] | null;
             prompt_template: string;
             schedule_cron: string;
         };
@@ -981,10 +981,10 @@ export interface components {
         CreateTicketRequest: {
             assigned_agent_id?: components["schemas"]["AgentId"] | null;
             description?: string | null;
-            goal_id: components["schemas"]["GoalId"];
             kind?: components["schemas"]["TicketKind"] | null;
             org_id?: components["schemas"]["OrgId"] | null;
             parent_ticket_id?: components["schemas"]["TicketId"] | null;
+            product_id: components["schemas"]["ProductId"];
             project_id: components["schemas"]["ProjectId"];
             stage?: components["schemas"]["TicketStage"] | null;
             title: string;
@@ -1007,43 +1007,43 @@ export interface components {
             /** Format: int64 */
             pending_questions: number;
             /** Format: int64 */
-            stopped_goals: number;
+            stopped_projects: number;
             /** Format: int64 */
             stopped_tickets: number;
             /** Format: int64 */
             total_attention_count: number;
         };
-        /** @description Active goal summary paired with guardrail ceilings and ticket completion progress. */
-        DashboardGoalSummary: {
+        /** @description Active project summary paired with guardrail ceilings and ticket completion progress. */
+        DashboardProjectSummary: {
             /** Format: int64 */
             blocked_tickets: number;
             description: string;
             /** Format: int64 */
             done_tickets: number;
-            guardrail_status: components["schemas"]["GoalGuardrailStatus"];
-            guardrails: components["schemas"]["GoalGuardrails"];
-            id: components["schemas"]["GoalId"];
+            guardrail_status: components["schemas"]["ProjectGuardrailStatus"];
+            guardrails: components["schemas"]["ProjectGuardrails"];
+            id: components["schemas"]["ProjectId"];
             /** Format: int64 */
             in_progress_tickets: number;
-            project_id: components["schemas"]["ProjectId"];
-            status: components["schemas"]["OwnerGoalStatus"];
+            product_id: components["schemas"]["ProductId"];
+            status: components["schemas"]["OwnerProjectStatus"];
             stopped: boolean;
             title: string;
             /** Format: int64 */
             total_tickets: number;
             /** Format: date-time */
             updated_at: string;
-            usage: components["schemas"]["GoalUsage"];
+            usage: components["schemas"]["ProjectUsage"];
         };
         /** @description Response returned by `GET /api/v1/dashboard`. */
         DashboardResponse: {
-            active_goals: components["schemas"]["DashboardGoalSummary"][];
+            active_projects: components["schemas"]["DashboardProjectSummary"][];
             agent_pulse: components["schemas"]["AgentPulseSummary"];
             agents: components["schemas"]["OwnerAgentSummary"][];
             attention: components["schemas"]["DashboardAttentionSummary"];
             org_id?: components["schemas"]["OrgId"];
             org_name?: string;
-            projects: components["schemas"]["OwnerProjectSummary"][];
+            products: components["schemas"]["OwnerProductSummary"][];
             stage_counts: components["schemas"]["StageCount"][];
         };
         /** @description Strongly typed Decision Inbox card identifier. */
@@ -1126,77 +1126,13 @@ export interface components {
         ExecutionOutcome: "running" | "cancelling" | "completed" | "failed" | "cancelled" | "unknown_hold";
         /** @description Canonical lowercase hexadecimal Git commit SHA (40-char SHA-1 or 64-char SHA-256). */
         GitCommitSha: string;
-        /** @description Result of evaluating cumulative goal usage against [`GoalGuardrails`]. */
-        GoalGuardrailStatus: {
-            /** @enum {string} */
-            status: "within_allowance";
-        } | {
-            reasons: components["schemas"]["GoalLimitExceeded"][];
-            /** @enum {string} */
-            status: "exceeded";
-        };
-        /**
-         * @description Goal-wide default allowances before pausing to the Decision Inbox.
-         *
-         *     Uses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.
-         */
-        GoalGuardrails: {
-            /**
-             * Format: int64
-             * @description Maximum active execution time across subtasks (default: 4h).
-             */
-            max_active_secs: number;
-            /**
-             * Format: int32
-             * @description Maximum scheduled execution attempts across subtasks (default: 15).
-             */
-            max_attempts: number;
-            /**
-             * Format: int32
-             * @description Maximum unsuccessful review-and-fix rounds before escalation (default: 3).
-             */
-            max_review_rounds: number;
-        };
-        /** @description Strongly typed goal identifier. */
-        GoalId: string;
-        /**
-         * @description Individual goal guardrail limit reached.
-         * @enum {string}
-         */
-        GoalLimitExceeded: "max_active_secs" | "max_attempts" | "max_review_rounds";
-        /** @description Response returned by `GET /api/v1/goals`. */
-        GoalListResponse: {
-            goals: components["schemas"]["OwnerGoalDetail"][];
-            org_id?: components["schemas"]["OrgId"];
-        };
-        /**
-         * @description Policy scope derived for a goal under a [`ProjectPolicy`].
-         *
-         *     Invariant: a goal's scope must always belong to the same organization and project and be a
-         *     subset of (or equal to) its parent project's scope.
-         */
-        GoalScope: {
-            goal_id: components["schemas"]["GoalId"];
-            org_id: components["schemas"]["OrgId"];
-            project_id: components["schemas"]["ProjectId"];
-            scope: components["schemas"]["PolicyScope"];
-        };
-        /** @description Cumulative active usage recorded for a goal across all subtasks. */
-        GoalUsage: {
-            /** Format: int64 */
-            active_secs: number;
-            /** Format: int32 */
-            attempts: number;
-            /** Format: int32 */
-            review_rounds: number;
-        };
-        /** @description Default execution & goal guardrails plus artifact retention summary. */
+        /** @description Default execution & project guardrails plus artifact retention summary. */
         GuardrailDefaultsSummary: {
             execution_guardrails: components["schemas"]["ExecutionGuardrails"];
-            goal_guardrails: components["schemas"]["GoalGuardrails"];
             /** Format: int32 */
             log_retention_days: number;
             object_store_backend: components["schemas"]["ObjectStoreBackend"];
+            project_guardrails: components["schemas"]["ProjectGuardrails"];
         };
         /** @description Liveness health check response payload. */
         HealthResponse: {
@@ -1214,8 +1150,6 @@ export interface components {
             evidence: components["schemas"]["InboxEvidenceItem"][];
             execution_id?: components["schemas"]["ExecutionId"];
             follow_up_questions?: components["schemas"]["InboxFollowUpQuestion"][];
-            goal_id?: components["schemas"]["GoalId"];
-            goal_title?: string;
             id: components["schemas"]["DecisionCardId"];
             impact: string;
             is_unknown_outcome_hold: boolean;
@@ -1223,7 +1157,9 @@ export interface components {
             options: string[];
             org_id: components["schemas"]["OrgId"];
             plan_sha256?: components["schemas"]["Sha256Digest"];
-            project_id: components["schemas"]["ProjectId"];
+            product_id: components["schemas"]["ProductId"];
+            project_id?: components["schemas"]["ProjectId"];
+            project_title?: string;
             recommendation: string;
             repository?: string;
             requested_by?: components["schemas"]["AgentId"];
@@ -1323,11 +1259,11 @@ export interface components {
         /** @description Public server architecture capabilities, defaults, and guardrails metadata. */
         MetaResponse: {
             execution_guardrails: components["schemas"]["ExecutionGuardrails"];
-            goal_guardrails: components["schemas"]["GoalGuardrails"];
             /** Format: int32 */
             log_retention_days: number;
             object_store_backend: components["schemas"]["ObjectStoreBackend"];
             oidc_configured: boolean;
+            project_guardrails: components["schemas"]["ProjectGuardrails"];
             runtimes: components["schemas"]["RuntimeKind"][];
             service: string;
             stages: components["schemas"]["TicketStage"][];
@@ -1390,38 +1326,6 @@ export interface components {
          * @enum {string}
          */
         OwnerDecisionCardKind: "clarification_question" | "plan_action_approval" | "infra_exact_plan_approval" | "escalation_hold_resolution";
-        /** @description Goal detail entry returned by `GET /api/v1/goals` and `POST /api/v1/goals`. */
-        OwnerGoalDetail: {
-            /** Format: int64 */
-            blocked_tickets: number;
-            /** Format: date-time */
-            created_at: string;
-            description: string;
-            /** Format: int64 */
-            done_tickets: number;
-            guardrail_status: components["schemas"]["GoalGuardrailStatus"];
-            guardrails: components["schemas"]["GoalGuardrails"];
-            id: components["schemas"]["GoalId"];
-            /** Format: int64 */
-            in_progress_tickets: number;
-            org_id: components["schemas"]["OrgId"];
-            project_id: components["schemas"]["ProjectId"];
-            scope: components["schemas"]["PolicyScopeSummary"];
-            status: components["schemas"]["OwnerGoalStatus"];
-            stop_reason?: string;
-            stopped: boolean;
-            title: string;
-            /** Format: int64 */
-            total_tickets: number;
-            /** Format: date-time */
-            updated_at: string;
-            usage: components["schemas"]["GoalUsage"];
-        };
-        /**
-         * @description Goal lifecycle status exposed in owner workspace API payloads.
-         * @enum {string}
-         */
-        OwnerGoalStatus: "active" | "paused" | "completed" | "cancelled";
         /** @description Summary of the currently authenticated owner session. */
         OwnerMeResponse: {
             auth_method: components["schemas"]["SessionKind"];
@@ -1432,33 +1336,65 @@ export interface components {
             session_id: string;
             subject: string;
         };
-        /** @description Detailed project policy returned by `GET /api/v1/projects` and `PATCH /api/v1/projects/{project_id}/policy`. */
-        OwnerProjectDetail: {
+        /** @description Detailed product policy returned by `GET /api/v1/products` and `PATCH /api/v1/products/{product_id}/policy`. */
+        OwnerProductDetail: {
             allowed_actions: components["schemas"]["ActionType"][];
             allowed_environments: components["schemas"]["TargetEnvironment"][];
             allowed_repositories: string[];
             /** @description Subset of `allowed_repositories` with explicit opt-in auto-merge enabled. */
             auto_merge_repositories: string[];
             execution_guardrails: components["schemas"]["ExecutionGuardrails"];
-            /** Format: int64 */
-            goal_count: number;
-            goal_guardrails: components["schemas"]["GoalGuardrails"];
             org_id: components["schemas"]["OrgId"];
-            project_id: components["schemas"]["ProjectId"];
+            product_id: components["schemas"]["ProductId"];
+            /** Format: int64 */
+            project_count: number;
+            project_guardrails: components["schemas"]["ProjectGuardrails"];
             /** Format: int64 */
             ticket_count: number;
         };
-        /** @description Project summary exposed for workspace navigation and filter selectors. */
-        OwnerProjectSummary: {
+        /** @description Product summary exposed for workspace navigation and filter selectors. */
+        OwnerProductSummary: {
             allowed_repositories: string[];
             execution_guardrails: components["schemas"]["ExecutionGuardrails"];
+            product_id: components["schemas"]["ProductId"];
             /** Format: int64 */
-            goal_count: number;
-            goal_guardrails: components["schemas"]["GoalGuardrails"];
-            project_id: components["schemas"]["ProjectId"];
+            project_count: number;
+            project_guardrails: components["schemas"]["ProjectGuardrails"];
             /** Format: int64 */
             ticket_count: number;
         };
+        /** @description Project detail entry returned by `GET /api/v1/projects` and `POST /api/v1/projects`. */
+        OwnerProjectDetail: {
+            /** Format: int64 */
+            blocked_tickets: number;
+            /** Format: date-time */
+            created_at: string;
+            description: string;
+            /** Format: int64 */
+            done_tickets: number;
+            guardrail_status: components["schemas"]["ProjectGuardrailStatus"];
+            guardrails: components["schemas"]["ProjectGuardrails"];
+            id: components["schemas"]["ProjectId"];
+            /** Format: int64 */
+            in_progress_tickets: number;
+            org_id: components["schemas"]["OrgId"];
+            product_id: components["schemas"]["ProductId"];
+            scope: components["schemas"]["PolicyScopeSummary"];
+            status: components["schemas"]["OwnerProjectStatus"];
+            stop_reason?: string;
+            stopped: boolean;
+            title: string;
+            /** Format: int64 */
+            total_tickets: number;
+            /** Format: date-time */
+            updated_at: string;
+            usage: components["schemas"]["ProjectUsage"];
+        };
+        /**
+         * @description Project lifecycle status exposed in owner workspace API payloads.
+         * @enum {string}
+         */
+        OwnerProjectStatus: "active" | "paused" | "completed" | "cancelled";
         /**
          * @description Pending question status exposed in ticket detail payloads.
          * @enum {string}
@@ -1471,7 +1407,6 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             enabled: boolean;
-            goal_id?: components["schemas"]["GoalId"];
             id: string;
             /** Format: date-time */
             last_run_at?: string;
@@ -1479,7 +1414,8 @@ export interface components {
             /** Format: date-time */
             next_run_at?: string;
             org_id: components["schemas"]["OrgId"];
-            project_id: components["schemas"]["ProjectId"];
+            product_id: components["schemas"]["ProductId"];
+            project_id?: components["schemas"]["ProjectId"];
             prompt_template: string;
             schedule_cron: string;
             /** Format: date-time */
@@ -1524,8 +1460,6 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             description: string;
-            goal_id: components["schemas"]["GoalId"];
-            goal_title?: string;
             id: components["schemas"]["TicketId"];
             kind: components["schemas"]["TicketKind"];
             linear_issue_id?: string;
@@ -1533,7 +1467,9 @@ export interface components {
             parent_ticket_id?: components["schemas"]["TicketId"];
             /** Format: int64 */
             pending_question_count: number;
+            product_id: components["schemas"]["ProductId"];
             project_id: components["schemas"]["ProjectId"];
+            project_title?: string;
             stage: components["schemas"]["TicketStage"];
             stopped: boolean;
             title: string;
@@ -1552,19 +1488,83 @@ export interface components {
             environments: components["schemas"]["TargetEnvironment"][];
             repositories: components["schemas"]["RepoIdentifier"][];
         };
-        /** @description Effective policy scope summary rendered on Goals and Projects. */
+        /** @description Effective policy scope summary rendered on Projects and Products. */
         PolicyScopeSummary: {
             allowed_actions: components["schemas"]["ActionType"][];
             allowed_environments: components["schemas"]["TargetEnvironment"][];
             allowed_repositories: string[];
-            inherited_from_project: boolean;
+            inherited_from_product: boolean;
+        };
+        /** @description Strongly typed product identifier. */
+        ProductId: string;
+        /** @description Response returned by `GET /api/v1/products`. */
+        ProductListResponse: {
+            org_id?: components["schemas"]["OrgId"];
+            products: components["schemas"]["OwnerProductDetail"][];
+        };
+        /** @description Result of evaluating cumulative project usage against [`ProjectGuardrails`]. */
+        ProjectGuardrailStatus: {
+            /** @enum {string} */
+            status: "within_allowance";
+        } | {
+            reasons: components["schemas"]["ProjectLimitExceeded"][];
+            /** @enum {string} */
+            status: "exceeded";
+        };
+        /**
+         * @description Project-wide default allowances before pausing to the Decision Inbox.
+         *
+         *     Uses signed `i64`/`i32` bounds so all validated values fit natively in PostgreSQL / SQLx.
+         */
+        ProjectGuardrails: {
+            /**
+             * Format: int64
+             * @description Maximum active execution time across subtasks (default: 4h).
+             */
+            max_active_secs: number;
+            /**
+             * Format: int32
+             * @description Maximum scheduled execution attempts across subtasks (default: 15).
+             */
+            max_attempts: number;
+            /**
+             * Format: int32
+             * @description Maximum unsuccessful review-and-fix rounds before escalation (default: 3).
+             */
+            max_review_rounds: number;
         };
         /** @description Strongly typed project identifier. */
         ProjectId: string;
+        /**
+         * @description Individual project guardrail limit reached.
+         * @enum {string}
+         */
+        ProjectLimitExceeded: "max_active_secs" | "max_attempts" | "max_review_rounds";
         /** @description Response returned by `GET /api/v1/projects`. */
         ProjectListResponse: {
             org_id?: components["schemas"]["OrgId"];
             projects: components["schemas"]["OwnerProjectDetail"][];
+        };
+        /**
+         * @description Policy scope derived for a project under a [`ProductPolicy`].
+         *
+         *     Invariant: a project's scope must always belong to the same organization and product and be a
+         *     subset of (or equal to) its parent product's scope.
+         */
+        ProjectScope: {
+            org_id: components["schemas"]["OrgId"];
+            product_id: components["schemas"]["ProductId"];
+            project_id: components["schemas"]["ProjectId"];
+            scope: components["schemas"]["PolicyScope"];
+        };
+        /** @description Cumulative active usage recorded for a project across all subtasks. */
+        ProjectUsage: {
+            /** Format: int64 */
+            active_secs: number;
+            /** Format: int32 */
+            attempts: number;
+            /** Format: int32 */
+            review_rounds: number;
         };
         /** @description Canonical lowercase `<owner>/<repo>` repository identifier. */
         RepoIdentifier: string;
@@ -1584,9 +1584,9 @@ export interface components {
             card: components["schemas"]["InboxCardItem"];
             ticket_unblocked: boolean;
         };
-        /** @description Response returned by `DELETE /api/v1/goals/{goal_id}/stop`. */
-        ResumeGoalResponse: {
-            goal_id: components["schemas"]["GoalId"];
+        /** @description Response returned by `DELETE /api/v1/projects/{project_id}/stop`. */
+        ResumeProjectResponse: {
+            project_id: components["schemas"]["ProjectId"];
             resumed: boolean;
             /** Format: date-time */
             resumed_at: string;
@@ -1666,9 +1666,9 @@ export interface components {
         SavedViewFilters: {
             agent_id?: components["schemas"]["AgentId"];
             blocked_only?: boolean;
-            goal_id?: components["schemas"]["GoalId"];
             include_completed?: boolean;
             kind?: components["schemas"]["TicketKind"];
+            product_id?: components["schemas"]["ProductId"];
             project_id?: components["schemas"]["ProjectId"];
             q?: string;
             stage?: components["schemas"]["TicketStage"];
@@ -1698,23 +1698,23 @@ export interface components {
             runtime: components["schemas"]["RuntimeKind"];
             status: components["schemas"]["OwnerAgentStatus"];
         };
-        /** @description Goal match returned by `GET /api/v1/search`. */
-        SearchGoalHit: {
-            id: components["schemas"]["GoalId"];
-            project_id: components["schemas"]["ProjectId"];
-            status: components["schemas"]["OwnerGoalStatus"];
-            title: string;
+        /** @description Product match returned by `GET /api/v1/search`. */
+        SearchProductHit: {
+            allowed_repositories: string[];
+            product_id: components["schemas"]["ProductId"];
         };
         /** @description Project match returned by `GET /api/v1/search`. */
         SearchProjectHit: {
-            allowed_repositories: string[];
-            project_id: components["schemas"]["ProjectId"];
+            id: components["schemas"]["ProjectId"];
+            product_id: components["schemas"]["ProductId"];
+            status: components["schemas"]["OwnerProjectStatus"];
+            title: string;
         };
         /** @description Ticket match returned by `GET /api/v1/search`. */
         SearchTicketHit: {
-            goal_id: components["schemas"]["GoalId"];
             id: components["schemas"]["TicketId"];
             kind: components["schemas"]["TicketKind"];
+            product_id: components["schemas"]["ProductId"];
             project_id: components["schemas"]["ProjectId"];
             stage: components["schemas"]["TicketStage"];
             title: string;
@@ -1732,15 +1732,15 @@ export interface components {
             count: number;
             stage: components["schemas"]["TicketStage"];
         };
-        /** @description Request body for `POST /api/v1/goals/{goal_id}/stop`. */
-        StopGoalRequest: {
+        /** @description Request body for `POST /api/v1/projects/{project_id}/stop`. */
+        StopProjectRequest: {
             reason?: string | null;
         };
-        /** @description Response returned by `POST /api/v1/goals/{goal_id}/stop`. */
-        StopGoalResponse: {
+        /** @description Response returned by `POST /api/v1/projects/{project_id}/stop`. */
+        StopProjectResponse: {
             /** Format: int64 */
             affected_executions: number;
-            goal_id: components["schemas"]["GoalId"];
+            project_id: components["schemas"]["ProjectId"];
             reason: string;
             scope: components["schemas"]["StopScope"];
             /** Format: date-time */
@@ -1750,7 +1750,7 @@ export interface components {
          * @description Scope of an operator stop request.
          * @enum {string}
          */
-        StopScope: "goal" | "ticket";
+        StopScope: "project" | "ticket";
         /** @description Request body for `POST /api/v1/tickets/{ticket_id}/stop`. */
         StopTicketRequest: {
             /** @description Reason recorded on the durable `StopControl` entry. */
@@ -1767,9 +1767,9 @@ export interface components {
             ticket_id: components["schemas"]["TicketId"];
         };
         /**
-         * @description Policy scope derived for a ticket/subtask under a [`GoalScope`] or parent [`SubtaskScope`].
+         * @description Policy scope derived for a ticket/subtask under a [`ProjectScope`] or parent [`SubtaskScope`].
          *
-         *     Invariant: decomposing work into subtasks preserves organization/project/goal binding and may
+         *     Invariant: decomposing work into subtasks preserves organization/product/project binding and may
          *     narrow or preserve scope, never widen it. Nested subtasks retain their full
          *     `ancestor_ticket_ids` chain (ordered from immediate parent up to the top-level subtask). When
          *     restoring persisted subtasks, callers should use [`Self::validate_restored`] /
@@ -1778,8 +1778,8 @@ export interface components {
          */
         SubtaskScope: {
             ancestor_ticket_ids: components["schemas"]["TicketId"][];
-            goal_id: components["schemas"]["GoalId"];
             org_id: components["schemas"]["OrgId"];
+            product_id: components["schemas"]["ProductId"];
             project_id: components["schemas"]["ProjectId"];
             scope: components["schemas"]["PolicyScope"];
             ticket_id: components["schemas"]["TicketId"];
@@ -1870,7 +1870,7 @@ export interface components {
          * @enum {string}
          */
         TicketStage: "backlog" | "ready" | "in_progress" | "blocked" | "in_review" | "done";
-        /** @description Active stop control affecting a ticket (either directly, via an ancestor ticket, or via its goal). */
+        /** @description Active stop control affecting a ticket (either directly, via an ancestor ticket, or via its project). */
         TicketStopControlItem: {
             reason: string;
             scope: components["schemas"]["StopScope"];
@@ -1909,24 +1909,24 @@ export interface components {
         UpdateLinearMappingsRequest: {
             mappings: components["schemas"]["LinearStageMappingEntry"][];
         };
-        /** @description Request body for `PATCH /api/v1/projects/{project_id}/policy`. */
-        UpdateProjectPolicyRequest: {
+        /** @description Request body for `PATCH /api/v1/products/{product_id}/policy`. */
+        UpdateProductPolicyRequest: {
             allowed_actions?: components["schemas"]["ActionType"][] | null;
             allowed_environments?: components["schemas"]["TargetEnvironment"][] | null;
             allowed_repositories?: string[] | null;
             /** @description Generic per-repository auto-merge opt-in list (must be a subset of `allowed_repositories`). */
             auto_merge_repositories?: string[] | null;
             execution_guardrails?: components["schemas"]["ExecutionGuardrails"] | null;
-            goal_guardrails?: components["schemas"]["GoalGuardrails"] | null;
+            project_guardrails?: components["schemas"]["ProjectGuardrails"] | null;
         };
         /** @description Request body for `PATCH /api/v1/routines/{routine_id}`. */
         UpdateRoutineRequest: {
             assigned_agent_id?: components["schemas"]["AgentId"] | null;
             clear_assigned_agent_id?: boolean;
-            clear_goal_id?: boolean;
+            clear_project_id?: boolean;
             enabled?: boolean | null;
-            goal_id?: components["schemas"]["GoalId"] | null;
             name?: string | null;
+            project_id?: components["schemas"]["ProjectId"] | null;
             prompt_template?: string | null;
             schedule_cron?: string | null;
         };
@@ -2017,27 +2017,14 @@ export interface components {
         };
         /** @description Current stop, hold, and guardrail checkpoint directives observed by a worker. */
         WorkerDirectives: {
-            goal_guardrail_status: components["schemas"]["GoalGuardrailStatus"];
             hard_ceiling_reached: boolean;
             hold_reason?: string;
+            project_guardrail_status: components["schemas"]["ProjectGuardrailStatus"];
             /** @description True when the worker must stop immediately due to a stop control, hold, or hard ceiling. */
             should_stop: boolean;
             soft_checkpoint_reached: boolean;
             stop_controls?: components["schemas"]["WorkerStopDirective"][];
             stop_scope?: components["schemas"]["StopScope"];
-        };
-        /**
-         * @description OpenAPI-friendly mirror of [`GoalStatus`].
-         * @enum {string}
-         */
-        WorkerGoalStatus: "active" | "paused" | "completed" | "cancelled";
-        /** @description Summary of the parent goal returned in worker task context. */
-        WorkerGoalSummary: {
-            description: string;
-            id: components["schemas"]["GoalId"];
-            status: components["schemas"]["WorkerGoalStatus"];
-            title: string;
-            usage: components["schemas"]["GoalUsage"];
         };
         /** @description Authenticated worker principal metadata returned by `/api/v1/worker/me`. */
         WorkerMeResponse: {
@@ -2089,10 +2076,23 @@ export interface components {
         WorkerProgressResponse: {
             directives: components["schemas"]["WorkerDirectives"];
             execution_id?: components["schemas"]["ExecutionId"];
-            goal_usage: components["schemas"]["GoalUsage"];
+            project_usage: components["schemas"]["ProjectUsage"];
             /** Format: date-time */
             recorded_at: string;
             ticket_id: components["schemas"]["TicketId"];
+        };
+        /**
+         * @description OpenAPI-friendly mirror of [`ProjectStatus`].
+         * @enum {string}
+         */
+        WorkerProjectStatus: "active" | "paused" | "completed" | "cancelled";
+        /** @description Summary of the parent project returned in worker task context. */
+        WorkerProjectSummary: {
+            description: string;
+            id: components["schemas"]["ProjectId"];
+            status: components["schemas"]["WorkerProjectStatus"];
+            title: string;
+            usage: components["schemas"]["ProjectUsage"];
         };
         /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/pull-requests`. */
         WorkerReportPullRequestRequest: {
@@ -2127,7 +2127,7 @@ export interface components {
          * @enum {string}
          */
         WorkerReviewGateStatus: "ready_to_merge" | "blocked";
-        /** @description Active stop control directive applying to a goal, ticket, or ancestor ticket. */
+        /** @description Active stop control directive applying to a project, ticket, or ancestor ticket. */
         WorkerStopDirective: {
             reason: string;
             scope: components["schemas"]["StopScope"];
@@ -2140,10 +2140,10 @@ export interface components {
             directives: components["schemas"]["WorkerDirectives"];
             effective_scope: components["schemas"]["PolicyScope"];
             execution_guardrails: components["schemas"]["ExecutionGuardrails"];
-            goal: components["schemas"]["WorkerGoalSummary"];
-            goal_guardrails: components["schemas"]["GoalGuardrails"];
-            goal_scope?: components["schemas"]["GoalScope"];
             pending_questions?: components["schemas"]["WorkerPendingQuestionSummary"][];
+            project: components["schemas"]["WorkerProjectSummary"];
+            project_guardrails: components["schemas"]["ProjectGuardrails"];
+            project_scope?: components["schemas"]["ProjectScope"];
             subtask_scope?: components["schemas"]["SubtaskScope"];
             ticket: components["schemas"]["WorkerTicketSummary"];
         };
@@ -2154,13 +2154,13 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             description: string;
-            goal_id: components["schemas"]["GoalId"];
             id: components["schemas"]["TicketId"];
             kind: components["schemas"]["TicketKind"];
             linear_issue_id?: string;
             org_id: components["schemas"]["OrgId"];
             parent_ticket_id?: components["schemas"]["TicketId"];
             prior_stage?: components["schemas"]["TicketStage"];
+            product_id: components["schemas"]["ProductId"];
             project_id: components["schemas"]["ProjectId"];
             stage: components["schemas"]["TicketStage"];
             title: string;
@@ -2218,7 +2218,7 @@ export interface components {
         /** @description Optional workspace context hint grounding `POST /api/v1/ai/chat` within the owner's `org_id`. */
         WorkspaceAiContextHint: {
             decision_card_id?: components["schemas"]["DecisionCardId"] | null;
-            goal_id?: components["schemas"]["GoalId"] | null;
+            product_id?: components["schemas"]["ProductId"] | null;
             project_id?: components["schemas"]["ProjectId"] | null;
             route?: string | null;
             ticket_id?: components["schemas"]["TicketId"] | null;
@@ -2231,8 +2231,8 @@ export interface components {
         /** @description Response returned by `GET /api/v1/search`. */
         WorkspaceSearchResponse: {
             agents: components["schemas"]["SearchAgentHit"][];
-            goals: components["schemas"]["SearchGoalHit"][];
             org_id?: components["schemas"]["OrgId"];
+            products: components["schemas"]["SearchProductHit"][];
             projects: components["schemas"]["SearchProjectHit"][];
             query: string;
             tickets: components["schemas"]["SearchTicketHit"][];
@@ -2353,7 +2353,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Organization, project, team, or target agent not found */
+            /** @description Organization, product, team, or target agent not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3026,245 +3026,6 @@ export interface operations {
             };
         };
     };
-    list_goals: {
-        parameters: {
-            query?: {
-                org_id?: string;
-                project_id?: string;
-                status?: components["schemas"]["OwnerGoalStatus"];
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Organization goals with scope inheritance and guardrail usage */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["GoalListResponse"];
-                };
-            };
-            /** @description Invalid goal filter parameters */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Owner authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Requested organization not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    create_goal: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateGoalRequest"];
-            };
-        };
-        responses: {
-            /** @description Goal created with validated policy scope */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OwnerGoalDetail"];
-                };
-            };
-            /** @description Invalid goal payload or scope widening rejected */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Owner authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description CSRF verification failed */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Organization or project not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    stop_goal: {
-        parameters: {
-            query?: {
-                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
-                org_id?: string;
-            };
-            header?: never;
-            path: {
-                /** @description Goal identifier to stop */
-                goal_id: components["schemas"]["GoalId"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["StopGoalRequest"];
-            };
-        };
-        responses: {
-            /** @description Goal stop control recorded and propagated */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["StopGoalResponse"];
-                };
-            };
-            /** @description Invalid goal identifier or stop reason */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Owner authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description CSRF verification failed */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Goal or organization not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    resume_goal: {
-        parameters: {
-            query?: {
-                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
-                org_id?: string;
-            };
-            header?: never;
-            path: {
-                /** @description Target goal identifier */
-                goal_id: components["schemas"]["GoalId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Project halt control cleared */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ResumeGoalResponse"];
-                };
-            };
-            /** @description Invalid goal identifier */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Owner authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description CSRF verification failed */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Goal or organization not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
     list_inbox: {
         parameters: {
             query?: {
@@ -3274,10 +3035,10 @@ export interface operations {
                 status?: components["schemas"]["InboxStatusFilter"];
                 /** @description Filter by decision card kind. */
                 kind?: components["schemas"]["OwnerDecisionCardKind"];
+                /** @description Filter by product identifier. */
+                product_id?: string;
                 /** @description Filter by project identifier. */
                 project_id?: string;
-                /** @description Filter by goal identifier. */
-                goal_id?: string;
             };
             header?: never;
             path?: never;
@@ -3418,7 +3179,7 @@ export interface operations {
             };
         };
     };
-    list_projects: {
+    list_products: {
         parameters: {
             query?: {
                 /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
@@ -3430,13 +3191,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Organization project policies */
+            /** @description Organization product policies */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProjectListResponse"];
+                    "application/json": components["schemas"]["ProductListResponse"];
                 };
             };
             /** @description Invalid organization query parameter */
@@ -3468,7 +3229,7 @@ export interface operations {
             };
         };
     };
-    update_project_policy: {
+    update_product_policy: {
         parameters: {
             query?: {
                 /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
@@ -3476,19 +3237,139 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Project identifier whose policy will be updated */
-                project_id: components["schemas"]["ProjectId"];
+                /** @description Product identifier whose policy will be updated */
+                product_id: components["schemas"]["ProductId"];
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["UpdateProjectPolicyRequest"];
+                "application/json": components["schemas"]["UpdateProductPolicyRequest"];
             };
         };
         responses: {
-            /** @description Updated project scope policy */
+            /** @description Updated product scope policy */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerProductDetail"];
+                };
+            };
+            /** @description Invalid policy repositories, environments, or auto-merge subset */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Product or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Policy narrowing would invalidate existing child project scopes */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_projects: {
+        parameters: {
+            query?: {
+                org_id?: string;
+                product_id?: string;
+                status?: components["schemas"]["OwnerProjectStatus"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Organization projects with scope inheritance and guardrail usage */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectListResponse"];
+                };
+            };
+            /** @description Invalid project filter parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Requested organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_project: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Project created with validated policy scope */
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3496,7 +3377,73 @@ export interface operations {
                     "application/json": components["schemas"]["OwnerProjectDetail"];
                 };
             };
-            /** @description Invalid policy repositories, environments, or auto-merge subset */
+            /** @description Invalid project payload or scope widening rejected */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization or product not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    stop_project: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Project identifier to stop */
+                project_id: components["schemas"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StopProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Project stop control recorded and propagated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StopProjectResponse"];
+                };
+            };
+            /** @description Invalid project identifier or stop reason */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3532,8 +3479,61 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Policy narrowing would invalidate existing child goal scopes */
-            409: {
+        };
+    };
+    resume_project: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Target project identifier */
+                project_id: components["schemas"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project halt control cleared */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResumeProjectResponse"];
+                };
+            };
+            /** @description Invalid project identifier */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Project or organization not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3642,7 +3642,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Organization, project, or goal not found */
+            /** @description Organization, product, or project not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3651,7 +3651,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Target goal is completed or cancelled */
+            /** @description Target project is completed or cancelled */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3717,7 +3717,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Routine, goal, or organization not found */
+            /** @description Routine, project, or organization not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -3726,7 +3726,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Routine references a completed or cancelled goal */
+            /** @description Routine references a completed or cancelled project */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3914,7 +3914,7 @@ export interface operations {
             query?: {
                 /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
                 org_id?: string;
-                /** @description Non-empty search text matched across tickets, goals, projects, and agents. */
+                /** @description Non-empty search text matched across tickets, projects, products, and agents. */
                 q?: string;
                 /** @description Optional maximum number of matches returned per entity category (1..=50, default 20). */
                 limit?: number;
@@ -4084,10 +4084,10 @@ export interface operations {
             query?: {
                 /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
                 org_id?: string;
+                /** @description Filter tickets belonging to a specific product. */
+                product_id?: string;
                 /** @description Filter tickets belonging to a specific project. */
                 project_id?: string;
-                /** @description Filter tickets belonging to a specific goal. */
-                goal_id?: string;
                 /** @description Filter tickets currently in a canonical workflow stage. */
                 stage?: components["schemas"]["TicketStage"];
                 /** @description Filter tickets assigned to a specific agent. */
@@ -4097,8 +4097,8 @@ export interface operations {
                 /** @description Restrict results to tickets in the `blocked` stage. */
                 blocked_only?: boolean;
                 /**
-                 * @description Include tickets belonging to completed or cancelled goals.
-                 *     Defaults to `false` unless an explicit `goal_id` filter is provided.
+                 * @description Include tickets belonging to completed or cancelled projects.
+                 *     Defaults to `false` unless an explicit `project_id` filter is provided.
                  */
                 include_completed?: boolean;
                 /** @description Case-insensitive substring query matching ticket ID, title, description, or blocker details. */
@@ -4197,7 +4197,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Organization, project, goal, or parent ticket not found */
+            /** @description Organization, product, project, or parent ticket not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -4206,7 +4206,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Target goal is completed or cancelled */
+            /** @description Target project is completed or cancelled */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4728,7 +4728,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Goal or parent ticket is currently stopped */
+            /** @description Project or parent ticket is currently stopped */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4800,7 +4800,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Goal or ticket stop control is active */
+            /** @description Project or ticket stop control is active */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4994,7 +4994,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Goal/ticket is stopped or pull request gate is unbound or bound to another ticket */
+            /** @description Project/ticket is stopped or pull request gate is unbound or bound to another ticket */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -6,7 +6,7 @@ import {
   buildTrackerIssueUrl,
   formatAgentInitials,
   formatOutcomeLabel,
-  formatProjectLabel,
+  formatProductLabel,
   formatRelativeTime,
   formatRuntimeLabel,
   formatStageLabel,
@@ -426,7 +426,7 @@ export function TicketDetailPane({
             {ticket ? (
               <>
                 <span className="detail-project-crumb">
-                  {formatProjectLabel(ticket.project_id)}
+                  {formatProductLabel(ticket.product_id)}
                 </span>
                 <span className="detail-crumb-sep" aria-hidden="true">
                   /
@@ -498,7 +498,7 @@ export function TicketDetailPane({
               }
               if (ticket.stopped || directTicketStop || inheritedStop) {
                 const label =
-                  inheritedStop?.scope === "goal"
+                  inheritedStop?.scope === "project"
                     ? "Halted by project"
                     : inheritedStop?.scope === "ticket"
                       ? "Halted by parent ticket"
@@ -642,7 +642,7 @@ export function TicketDetailPane({
                         className="detail-stop-row"
                       >
                         <strong>
-                          {stop.scope === "goal" ? "Project Stop" : "Ticket Stop"}:
+                          {stop.scope === "project" ? "Project Stop" : "Ticket Stop"}:
                         </strong>{" "}
                         <span>{stop.reason}</span>
                       </div>
@@ -1301,14 +1301,14 @@ export function TicketDetailPane({
                 <div className="detail-prop-row">
                   <span className="detail-prop-label">Product</span>
                   <span className="detail-prop-value">
-                    {formatProjectLabel(ticket.project_id)}
+                    {formatProductLabel(ticket.product_id)}
                   </span>
                 </div>
 
                 <div className="detail-prop-row">
                   <span className="detail-prop-label">Project</span>
                   <span className="detail-prop-value">
-                    {ticket.goal_title ?? ticket.goal_id}
+                    {ticket.project_title ?? ticket.project_id}
                   </span>
                 </div>
 
