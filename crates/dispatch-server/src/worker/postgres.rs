@@ -828,6 +828,41 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
+        // Lock the parent product `FOR SHARE` first (strict top-down lock order: `products` ->
+        // `decision_cards` -> `pending_questions`) and reject inserting decision cards or
+        // questions under an archived product.
+        if question.org_id != *card.org_id() || question.product_id != *card.product_id() {
+            return Err(WorkerError::ScopeViolation(
+                "question org/product does not match decision card",
+            ));
+        }
+        let product_row = sqlx::query(
+            r#"
+            SELECT status
+            FROM products
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(card.org_id().as_str())
+        .bind(card.product_id().as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(DbError::from(err)))?;
+        let Some(product_row) = product_row else {
+            return Err(WorkerError::ScopeViolation(
+                "product does not exist for decision card",
+            ));
+        };
+        let product_status: String = product_row
+            .try_get("status")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        if product_status == "archived" {
+            return Err(WorkerError::ScopeViolation(
+                "cannot create decision cards under an archived product",
+            ));
+        }
+
         sqlx::query(
             r#"
             INSERT INTO decision_cards (

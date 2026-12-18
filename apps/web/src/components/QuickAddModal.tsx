@@ -76,15 +76,7 @@ export function QuickAddModal({
         ? projects.filter((p) => p.product_id === nextProduct)
         : [];
       if (matchingProjects.length === 0) {
-        const belongsToDifferentProduct =
-          projectId !== "" &&
-          projects.some(
-            (p) => p.id === projectId && p.product_id !== nextProduct,
-          );
-        if (
-          projectId !== "" &&
-          (!nextProduct || productChanged || belongsToDifferentProduct)
-        ) {
+        if (projectId !== "" && (!nextProduct || productChanged)) {
           setProjectId("");
         }
       } else if (!matchingProjects.some((p) => p.id === projectId)) {

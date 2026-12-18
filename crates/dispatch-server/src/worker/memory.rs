@@ -592,6 +592,30 @@ impl WorkerBackend for InMemoryWorkerBackend {
         question: &PendingQuestionRecord,
     ) -> Result<(), WorkerError> {
         let mut guard = self.inner.write().await;
+        if question.org_id != *card.org_id() || question.product_id != *card.product_id() {
+            return Err(WorkerError::ScopeViolation(
+                "question org/product does not match decision card",
+            ));
+        }
+        let product_key = (card.org_id().clone(), card.product_id().clone());
+        let product_status = guard
+            .product_statuses
+            .get(&product_key)
+            .copied()
+            .or_else(|| {
+                guard
+                    .product_policies
+                    .contains_key(&product_key)
+                    .then_some(ProductStatus::Active)
+            })
+            .ok_or(WorkerError::ScopeViolation(
+                "product does not exist for decision card",
+            ))?;
+        if product_status == ProductStatus::Archived {
+            return Err(WorkerError::ScopeViolation(
+                "cannot create decision cards under an archived product",
+            ));
+        }
         let card_key = (card.org_id().clone(), card.id().clone());
         let q_key = (question.org_id.clone(), question.id.clone());
         if guard.decision_cards.contains_key(&card_key)

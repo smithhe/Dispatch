@@ -5706,6 +5706,29 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
         .await
         .expect("create root ticket under active website_a");
 
+    // Seed an enabled routine under active `website_a_id` so we can verify defensive pause-only
+    // semantics once the product is re-archived.
+    let website_routine_id = "rtn_website_archive_guard";
+    repos
+        .work()
+        .create_routine(&RoutineRecord {
+            id: website_routine_id.into(),
+            org_id: org_a.clone(),
+            product_id: website_a_id.clone(),
+            project_id: Some(website_proj_id.clone()),
+            assigned_agent_id: None,
+            name: "Website Nightly Check".into(),
+            schedule_cron: "0 3 * * *".into(),
+            prompt_template: "Verify links".into(),
+            enabled: true,
+            last_run_at: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create routine under active website_a");
+
     // Re-archive `website_a_id` (no active executions).
     backend
         .mutate_product(
@@ -5772,6 +5795,50 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
             ),
             "create_child_ticket(..., None, None) must reject archived products"
         );
+
+        // 5b2. `PostgresWorkerBackend::create_decision_card_and_question` locks `products FOR SHARE`
+        //      and rejects inserting worker decision cards/questions under an archived product.
+        let worker_blocked_card = DecisionCard::new(
+            DecisionCardId::new("card_pg_worker_archived_guard").unwrap(),
+            org_a.clone(),
+            website_a_id.clone(),
+            "Worker card on archived product",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Should worker question fail?".into(),
+                options: vec!["Yes".into()],
+            },
+        )
+        .unwrap();
+        let worker_blocked_question = PendingQuestionRecord {
+            id: "q_pg_worker_archived_guard".into(),
+            org_id: org_a.clone(),
+            product_id: website_a_id.clone(),
+            project_id: Some(website_proj_id.clone()),
+            ticket_id: Some(website_root_ticket_id.clone()),
+            execution_id: None,
+            decision_card_id: Some(worker_blocked_card.id().clone()),
+            asked_by: None,
+            question: "Should worker question fail?".into(),
+            options: vec!["Yes".into()],
+            status: PendingQuestionStatus::Pending,
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(
+            matches!(
+                pg_worker
+                    .create_decision_card_and_question(
+                        &worker_blocked_card,
+                        &worker_blocked_question
+                    )
+                    .await,
+                Err(WorkerError::ScopeViolation(_))
+            ),
+            "create_decision_card_and_question must reject archived products"
+        );
     }
 
     // 5c. `PostgresOwnerBackend::create_decision_card_with_metadata` locks `products FOR SHARE`
@@ -5796,6 +5863,60 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
         ),
         "create_decision_card_with_metadata must reject archived products"
     );
+
+    // 5d. `PostgresOwnerBackend::mutate_routine` permits defensive pause-only (`enabled: false`
+    //     with no other fields) under an archived product, while rejecting `enabled: true` and
+    //     any multi-field/non-pause mutation with `OwnerError::Conflict`.
+    {
+        use dispatch_server::owner::backend::RoutineMutation;
+        assert!(
+            backend
+                .mutate_routine(
+                    &org_a,
+                    website_routine_id,
+                    &RoutineMutation {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("defensive routine pause must succeed under archived product"),
+            "routine row should exist and be paused"
+        );
+        assert!(
+            matches!(
+                backend
+                    .mutate_routine(
+                        &org_a,
+                        website_routine_id,
+                        &RoutineMutation {
+                            enabled: Some(true),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                Err(dispatch_server::owner::OwnerError::Conflict(_))
+            ),
+            "re-enabling a routine under an archived product must fail with 409 Conflict"
+        );
+        assert!(
+            matches!(
+                backend
+                    .mutate_routine(
+                        &org_a,
+                        website_routine_id,
+                        &RoutineMutation {
+                            enabled: Some(false),
+                            name: Some("Cannot edit while pausing".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+                Err(dispatch_server::owner::OwnerError::Conflict(_))
+            ),
+            "multi-field routine edit under an archived product must fail with 409 Conflict"
+        );
+    }
 
     pool.close().await;
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))

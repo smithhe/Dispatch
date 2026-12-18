@@ -656,12 +656,20 @@ impl RoutineMutation {
     /// without altering any other field, mirroring defensive stop semantics under an archived
     /// product.
     pub fn is_defensive_pause_only(&self) -> bool {
-        self.enabled == Some(false)
-            && self.name.is_none()
-            && self.schedule_cron.is_none()
-            && self.prompt_template.is_none()
-            && self.project_id.is_none()
-            && self.assigned_agent_id.is_none()
+        let Self {
+            name,
+            schedule_cron,
+            prompt_template,
+            enabled,
+            project_id,
+            assigned_agent_id,
+        } = self;
+        *enabled == Some(false)
+            && name.is_none()
+            && schedule_cron.is_none()
+            && prompt_template.is_none()
+            && project_id.is_none()
+            && assigned_agent_id.is_none()
     }
 }
 

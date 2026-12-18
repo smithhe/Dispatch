@@ -917,6 +917,62 @@ async fn child_tickets_enforce_monotonic_scope_attenuation_and_stop_blocks() {
         .await,
         Err(dispatch_server::worker::WorkerError::ScopeViolation(_))
     ));
+
+    // Archived products also block worker-side decision card / question creation via both
+    // HTTP `ask_question` and direct `InMemoryWorkerBackend::create_decision_card_and_question`.
+    let q_uri = format!("/api/v1/worker/tasks/{}/questions", h.ticket_id);
+    let (q_status, q_body) = send_json(
+        &h.app,
+        Method::POST,
+        &q_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "question": "Should this fail while product is archived?",
+            "options": ["Yes", "No"]
+        })),
+    )
+    .await;
+    assert_eq!(q_status, StatusCode::FORBIDDEN);
+    assert_eq!(q_body["error"], "scope_violation");
+
+    let direct_card = dispatch_core::DecisionCard::new(
+        dispatch_core::DecisionCardId::new("card_worker_archived_direct").unwrap(),
+        h.org_id.clone(),
+        h.product_id.clone(),
+        "Direct archived worker card",
+        dispatch_core::DecisionCardKind::ClarificationQuestion {
+            question: "Should fail?".into(),
+            options: vec!["Yes".into()],
+        },
+    )
+    .unwrap();
+    let direct_question = dispatch_server::db::PendingQuestionRecord {
+        id: "q_worker_archived_direct".into(),
+        org_id: h.org_id.clone(),
+        product_id: h.product_id.clone(),
+        project_id: Some(h.project_id.clone()),
+        ticket_id: Some(h.ticket_id.clone()),
+        execution_id: None,
+        decision_card_id: Some(direct_card.id().clone()),
+        asked_by: Some(h.worker_id.clone()),
+        question: "Should fail?".into(),
+        options: vec!["Yes".into()],
+        status: dispatch_server::db::PendingQuestionStatus::Pending,
+        answer: None,
+        answered_by: None,
+        answered_at: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert!(matches!(
+        dispatch_server::worker::WorkerBackend::create_decision_card_and_question(
+            h.backend.as_ref(),
+            &direct_card,
+            &direct_question,
+        )
+        .await,
+        Err(dispatch_server::worker::WorkerError::ScopeViolation(_))
+    ));
 }
 
 #[tokio::test]

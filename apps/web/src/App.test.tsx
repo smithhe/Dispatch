@@ -3508,8 +3508,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     );
     const manualProjectInput = within(qaMixed).getByLabelText("Project");
     expect(manualProjectInput).not.toBeDisabled();
-    await user.type(manualProjectInput, "proj_billing_manual");
-    expect(manualProjectInput).toHaveValue("proj_billing_manual");
+    // Typing a project ID whose prefix matches another product's project (`proj_1`) must not wipe mid-typing.
+    await user.type(manualProjectInput, "proj_1_manual");
+    expect(manualProjectInput).toHaveValue("proj_1_manual");
     mixedBoardRender.unmount();
 
     //    Now test all-archived workspace -> submit & #qa-project disabled + inline notice across all 3 modals.
