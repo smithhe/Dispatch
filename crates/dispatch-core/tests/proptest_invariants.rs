@@ -807,9 +807,9 @@ proptest! {
     ) {
         let org_a = OrgId::new("org_alpha").unwrap();
         let org_b = OrgId::new("org_beta").unwrap();
-        let proj_id = ProductId::new("prod_1").unwrap();
-        let product = ProductPolicy::new(org_a.clone(), proj_id.clone(), prod_scope.clone());
-        let other_org_project = ProductPolicy::new(org_b.clone(), proj_id, prod_scope.clone());
+        let prod_id = ProductId::new("prod_1").unwrap();
+        let product = ProductPolicy::new(org_a.clone(), prod_id.clone(), prod_scope.clone());
+        let other_org_product = ProductPolicy::new(org_b.clone(), prod_id, prod_scope.clone());
 
         // Intersection (clamping) is always a valid subset of both operands.
         let clamped_project = prod_scope.intersect(&project_req);
@@ -861,7 +861,7 @@ proptest! {
 
         // Cross-org validation fails closed.
         prop_assert_eq!(
-            project.validate_against_product(&other_org_project),
+            project.validate_against_product(&other_org_product),
             Err(PolicyError::OrgMismatch {
                 expected: org_b,
                 actual: org_a,
@@ -869,8 +869,8 @@ proptest! {
         );
 
         // Serde round-trip for ProductPolicy, ProjectScope, SubtaskScope, and PolicyScope.
-        let proj_rt: ProductPolicy = serde_json::from_str(&serde_json::to_string(&product).unwrap()).unwrap();
-        prop_assert_eq!(proj_rt, product);
+        let prod_rt: ProductPolicy = serde_json::from_str(&serde_json::to_string(&product).unwrap()).unwrap();
+        prop_assert_eq!(prod_rt, product);
         let project_rt: ProjectScope = serde_json::from_str(&serde_json::to_string(&project).unwrap()).unwrap();
         prop_assert_eq!(project_rt, project);
         let child_rt: SubtaskScope = serde_json::from_str(&serde_json::to_string(&child).unwrap()).unwrap();

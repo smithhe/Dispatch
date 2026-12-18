@@ -126,7 +126,7 @@ export function ProjectsView() {
   const selectedProduct =
     products.find((p) => p.product_id === projectProductId) ?? products[0] ?? null;
 
-  // Sync default product when `projects` finishes loading while `+ New Project` is open.
+  // Sync default product when `products` finishes loading while `+ New Project` is open.
   // Scope and guardrails stay explicitly unselected until the owner chooses them.
   useEffect(() => {
     const first = products[0];
@@ -201,8 +201,8 @@ export function ProjectsView() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [newProjectOpen, stopTarget]);
 
-  function handleSelectProjectProduct(projectId: string) {
-    setProjectProductId(projectId);
+  function handleSelectProjectProduct(productId: string) {
+    setProjectProductId(productId);
     setSelectedRepos([]);
     setSelectedEnvNames([]);
     setSelectedActions([]);

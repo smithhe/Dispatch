@@ -1492,18 +1492,18 @@ impl OwnerBackend for PostgresOwnerBackend {
             let Some(project_row) = project_row else {
                 return Err(OwnerError::NotFound("project not found in organization"));
             };
-            let g_proj: String = project_row
+            let project_product_id: String = project_row
                 .try_get("product_id")
                 .map_err(|e| map_db_err(e.into()))?;
-            if g_proj != routine.product_id.as_str() {
+            if project_product_id != routine.product_id.as_str() {
                 return Err(OwnerError::BadRequest(
                     "project does not belong to the specified product",
                 ));
             }
-            let g_status: String = project_row
+            let project_status: String = project_row
                 .try_get("status")
                 .map_err(|e| map_db_err(e.into()))?;
-            if matches!(g_status.as_str(), "completed" | "cancelled") {
+            if matches!(project_status.as_str(), "completed" | "cancelled") {
                 return Err(OwnerError::Conflict(
                     "cannot attach routine to a completed or cancelled project",
                 ));
@@ -1629,18 +1629,18 @@ impl OwnerBackend for PostgresOwnerBackend {
             let Some(project_row) = project_row else {
                 return Err(OwnerError::NotFound("project not found in organization"));
             };
-            let g_proj: String = project_row
+            let project_product_id: String = project_row
                 .try_get("product_id")
                 .map_err(|e| map_db_err(e.into()))?;
-            if g_proj != product_id {
+            if project_product_id != product_id {
                 return Err(OwnerError::BadRequest(
                     "project does not belong to the routine's product",
                 ));
             }
-            let g_status: String = project_row
+            let project_status: String = project_row
                 .try_get("status")
                 .map_err(|e| map_db_err(e.into()))?;
-            if matches!(g_status.as_str(), "completed" | "cancelled") {
+            if matches!(project_status.as_str(), "completed" | "cancelled") {
                 return Err(OwnerError::Conflict(
                     "cannot attach routine to a completed or cancelled project",
                 ));

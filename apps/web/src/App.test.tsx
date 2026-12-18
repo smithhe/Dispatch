@@ -565,6 +565,8 @@ function createMockClient() {
     getDashboard: vi.fn(async () => dashboard),
     listTickets: vi.fn(async (params) => {
       const filtered = tickets.filter((t) => {
+        if (params?.product_id && t.product_id !== params.product_id) return false;
+        if (params?.project_id && t.project_id !== params.project_id) return false;
         if (params?.blocked_only && t.stage !== "blocked") return false;
         if (params?.stage && t.stage !== params.stage) return false;
         if (params?.q) {
@@ -2812,5 +2814,168 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       setItemSpy.mockRestore();
       writeWorkspacePreferences({ theme: "dark", showBacklogByDefault: false });
     }
+  });
+
+  it("enforces productId/projectId wire parity across GlobalSearch, Board saved views, and legacy route redirects", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    vi.mocked(client.searchWorkspace).mockResolvedValue({
+      org_id: "org_demo",
+      query: "core",
+      tickets: [],
+      projects: [
+        {
+          id: "proj_1",
+          product_id: "prod_core",
+          title: "Ship Kanban Workspace",
+          status: "active",
+        },
+      ],
+      products: [
+        {
+          product_id: "prod_core",
+          allowed_repositories: ["acme/dispatch"],
+        },
+      ],
+      agents: [],
+    });
+
+    // 1. GlobalSearch clicking a Product result navigates to /board?productId=... and passes product_id on the wire.
+    const searchHistory = createMemoryHistory({
+      initialEntries: ["/dashboard"],
+    });
+    const searchRender = render(
+      <App apiClient={client} history={searchHistory} />,
+    );
+    const searchInput = await screen.findByLabelText("Global search");
+    await user.type(searchInput, "core");
+
+    const resultsRegion = await screen.findByRole("region", {
+      name: "Search results",
+    });
+    await user.click(
+      await within(resultsRegion).findByRole("button", {
+        name: /Core\s+1 repos/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(searchHistory.location.pathname).toBe("/board");
+      expect(searchHistory.location.search).toContain("productId=prod_core");
+      expect(searchHistory.location.search).not.toContain("projectId=");
+      expect(client.listTickets).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          product_id: "prod_core",
+          project_id: undefined,
+        }),
+        expect.anything(),
+      );
+    });
+
+    // 2. GlobalSearch clicking a Project result navigates to /board?projectId=... and passes project_id on the wire.
+    await user.clear(searchInput);
+    await user.type(searchInput, "ship");
+    const resultsRegion2 = await screen.findByRole("region", {
+      name: "Search results",
+    });
+    await user.click(
+      await within(resultsRegion2).findByRole("button", {
+        name: /Ship Kanban Workspace/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(searchHistory.location.pathname).toBe("/board");
+      expect(searchHistory.location.search).toContain("projectId=proj_1");
+      expect(searchHistory.location.search).not.toContain("productId=");
+      expect(client.listTickets).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          product_id: undefined,
+          project_id: "proj_1",
+        }),
+        expect.anything(),
+      );
+    });
+    searchRender.unmount();
+
+    // 3. /board?productId=...&projectId=... hydrates both filters and roundtrips cleanly through Saved Views.
+    const boardHistory = createMemoryHistory({
+      initialEntries: ["/board?productId=prod_core&projectId=proj_1"],
+    });
+    const boardRender = render(
+      <App apiClient={client} history={boardHistory} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("Filter by product")).toHaveValue(
+        "prod_core",
+      );
+      expect(screen.getByLabelText("Filter by project")).toHaveValue("proj_1");
+      expect(client.listTickets).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          product_id: "prod_core",
+          project_id: "proj_1",
+        }),
+        expect.anything(),
+      );
+    });
+
+    await user.click(screen.getByRole("button", { name: "+ Save View" }));
+    const viewNameInput = await screen.findByLabelText("Saved view name");
+    await user.type(viewNameInput, "Core Project Scope");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(client.createSavedView).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Core Project Scope",
+          filters: expect.objectContaining({
+            product_id: "prod_core",
+            project_id: "proj_1",
+          }),
+        }),
+      );
+    });
+
+    // Clear filters, then click the saved view to confirm both productId and projectId restore cleanly.
+    await user.click(screen.getByRole("button", { name: "Clear Filters" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Filter by product")).toHaveValue("");
+      expect(screen.getByLabelText("Filter by project")).toHaveValue("");
+    });
+    await user.click(
+      await screen.findByRole("button", { name: "Core Project Scope" }),
+    );
+    await waitFor(() => {
+      expect(boardHistory.location.search).toContain("productId=prod_core");
+      expect(boardHistory.location.search).toContain("projectId=proj_1");
+      expect(screen.getByLabelText("Filter by product")).toHaveValue(
+        "prod_core",
+      );
+      expect(screen.getByLabelText("Filter by project")).toHaveValue("proj_1");
+    });
+    boardRender.unmount();
+
+    // 4. Legacy route redirects (/goals -> /projects and /schedules -> /routines) stay intact.
+    const goalsRedirectHistory = createMemoryHistory({
+      initialEntries: ["/goals"],
+    });
+    const goalsRedirectRender = render(
+      <App apiClient={client} history={goalsRedirectHistory} />,
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Projects" }),
+    ).toBeInTheDocument();
+    expect(goalsRedirectHistory.location.pathname).toBe("/projects");
+    goalsRedirectRender.unmount();
+
+    const schedulesRedirectHistory = createMemoryHistory({
+      initialEntries: ["/schedules"],
+    });
+    const schedulesRedirectRender = render(
+      <App apiClient={client} history={schedulesRedirectHistory} />,
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Routines" }),
+    ).toBeInTheDocument();
+    expect(schedulesRedirectHistory.location.pathname).toBe("/routines");
+    schedulesRedirectRender.unmount();
   });
 });

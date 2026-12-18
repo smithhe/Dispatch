@@ -150,6 +150,21 @@ describe("createApiClient", () => {
           total: 0,
         });
       }
+      if (url.startsWith("/api/v1/projects?")) {
+        return jsonResponse({
+          org_id: "org_1",
+          projects: [],
+        });
+      }
+      if (url.startsWith("/api/v1/inbox?")) {
+        return jsonResponse({
+          org_id: "org_1",
+          cards: [],
+          pending_count: 0,
+          resolved_count: 0,
+          total: 0,
+        });
+      }
       return jsonResponse(
         { error: "conflict", message: "ticket workflow transition rejected" },
         409,
@@ -163,11 +178,12 @@ describe("createApiClient", () => {
 
     await client.listTickets({
       product_id: "prod_1",
+      project_id: "proj_1",
       blocked_only: true,
       q: "oidc",
     });
     expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
-      "/api/v1/tickets?product_id=prod_1&blocked_only=true&q=oidc",
+      "/api/v1/tickets?product_id=prod_1&project_id=proj_1&blocked_only=true&q=oidc",
     );
 
     await client.listTickets({
@@ -175,6 +191,23 @@ describe("createApiClient", () => {
     });
     expect(String(fetchImpl.mock.calls[1]?.[0])).toBe(
       "/api/v1/tickets?include_completed=true",
+    );
+
+    await client.listProjects({
+      product_id: "prod_1",
+      status: "active",
+    });
+    expect(String(fetchImpl.mock.calls[2]?.[0])).toBe(
+      "/api/v1/projects?product_id=prod_1&status=active",
+    );
+
+    await client.listInbox({
+      product_id: "prod_1",
+      project_id: "proj_1",
+      status: "pending",
+    });
+    expect(String(fetchImpl.mock.calls[3]?.[0])).toBe(
+      "/api/v1/inbox?status=pending&product_id=prod_1&project_id=proj_1",
     );
 
     await expect(

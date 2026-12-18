@@ -569,6 +569,28 @@ impl ServerConfig {
             )?,
         )?;
 
+        for (legacy_key, replacement_key) in [
+            (
+                "DISPATCH_GOAL_MAX_ACTIVE_SECS",
+                "DISPATCH_PROJECT_MAX_ACTIVE_SECS",
+            ),
+            (
+                "DISPATCH_GOAL_MAX_ATTEMPTS",
+                "DISPATCH_PROJECT_MAX_ATTEMPTS",
+            ),
+            (
+                "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
+                "DISPATCH_PROJECT_MAX_REVIEW_ROUNDS",
+            ),
+        ] {
+            if reader.get_non_empty(legacy_key)?.is_some() {
+                return Err(ConfigError::InvalidValue {
+                    key: legacy_key,
+                    value: format!("legacy variable removed; rename to {replacement_key}"),
+                });
+            }
+        }
+
         let default_project = ProjectGuardrails::default();
         let project_guardrails = ProjectGuardrails::new(
             reader.parse_i64(
@@ -1488,6 +1510,42 @@ mod tests {
                 value: "2147483648".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn legacy_goal_guardrail_env_vars_fail_fast_with_rename_guidance() {
+        for (legacy, replacement) in [
+            (
+                "DISPATCH_GOAL_MAX_ACTIVE_SECS",
+                "DISPATCH_PROJECT_MAX_ACTIVE_SECS",
+            ),
+            (
+                "DISPATCH_GOAL_MAX_ATTEMPTS",
+                "DISPATCH_PROJECT_MAX_ATTEMPTS",
+            ),
+            (
+                "DISPATCH_GOAL_MAX_REVIEW_ROUNDS",
+                "DISPATCH_PROJECT_MAX_REVIEW_ROUNDS",
+            ),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(legacy.into(), "5".into());
+            let err = ServerConfig::from_map(&env)
+                .expect_err("legacy goal guardrail env var must fail fast");
+            assert_eq!(
+                err,
+                ConfigError::InvalidValue {
+                    key: legacy,
+                    value: format!("legacy variable removed; rename to {replacement}"),
+                }
+            );
+            assert!(err.to_string().contains(replacement));
+        }
+
+        // Blank/empty legacy env vars remain ignored (treated as unset).
+        let mut blank = HashMap::new();
+        blank.insert("DISPATCH_GOAL_MAX_ATTEMPTS".into(), "   ".into());
+        assert!(ServerConfig::from_map(&blank).is_ok());
     }
 
     #[test]

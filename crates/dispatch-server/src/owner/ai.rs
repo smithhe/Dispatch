@@ -564,7 +564,7 @@ pub(crate) fn build_workspace_ai_prompt(req: &WorkspaceAiPromptRequest) -> Strin
             .min(MAX_AI_PROMPT_BYTES),
     );
     prompt.push_str(
-        "You are Dispatch's concise, grounded workspace assistant helping the workspace owner inspect tickets, projects, agents, decisions, and guardrails.\n",
+        "You are Dispatch's concise, grounded workspace assistant helping the workspace owner inspect tickets, products, projects, agents, decisions, and guardrails.\n",
     );
     prompt.push_str(&format!("Organization: {}\n", req.org_id));
     prompt.push_str(&format!(

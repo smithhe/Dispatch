@@ -4801,3 +4801,403 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn migration_0009_rewrites_existing_pre_rename_data() {
+    let Some(url) = test_database_url() else {
+        return;
+    };
+
+    let schema = format!("dispatch_mig0009_{:016x}", rand::random::<u64>());
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&url)
+        .await
+        .expect("connect admin pool to TEST_DATABASE_URL");
+
+    sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated schema for migration 0009 test");
+
+    let schema_for_hook = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |conn, _meta| {
+            let stmt = format!(r#"SET search_path TO "{schema_for_hook}""#);
+            Box::pin(async move {
+                sqlx::query(&stmt).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect schema-scoped pool");
+
+    // Apply pre-rename migrations 0001..=0008 in exact order.
+    let pre_migrations = [
+        include_str!("../migrations/0001_initial_schema.sql"),
+        include_str!("../migrations/0002_review_record_dismissals.sql"),
+        include_str!("../migrations/0003_linear_sync_state.sql"),
+        include_str!("../migrations/0004_linear_agent_identities.sql"),
+        include_str!("../migrations/0005_runtime_sessions.sql"),
+        include_str!("../migrations/0006_drop_hermes_runtime.sql"),
+        include_str!("../migrations/0007_saved_views.sql"),
+        include_str!("../migrations/0008_workspace_extensions.sql"),
+    ];
+    for (idx, sql) in pre_migrations.iter().enumerate() {
+        let mut tx = pool.begin().await.expect("begin pre-migration tx");
+        sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|err| panic!("pre-migration {:04} failed: {err}", idx + 1));
+        tx.commit().await.expect("commit pre-migration tx");
+    }
+
+    // Seed realistic pre-rename rows across all tables touched by 0009.
+    sqlx::query(
+        r#"
+        INSERT INTO organizations (id, name, slug)
+        VALUES ('org_mig9', 'Migration Org', 'mig-org')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed org");
+
+    sqlx::query(
+        r#"
+        INSERT INTO teams (id, org_id, name, team_key)
+        VALUES ('team_mig9', 'org_mig9', 'Core', 'MIG')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed team");
+
+    sqlx::query(
+        r#"
+        INSERT INTO agents (id, org_id, team_id, name, role, runtime_kind, status)
+        VALUES ('agent_mig9', 'org_mig9', 'team_mig9', 'Mig Builder', 'engineer', 'codex', 'active')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed agent");
+
+    sqlx::query(
+        r#"
+        INSERT INTO project_policies (
+            project_id, org_id, allowed_repositories, allowed_actions, auto_merge_repositories,
+            stall_timeout_secs, soft_checkpoint_secs, hard_ceiling_secs,
+            max_active_secs, max_attempts, max_review_rounds
+        )
+        VALUES (
+            'prod_1', 'org_mig9', ARRAY['acme/dispatch'], ARRAY['read_repo', 'open_pull_request'],
+            ARRAY['acme/dispatch'], 600, 2700, 5400, 14400, 15, 3
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed project_policies");
+
+    sqlx::query(
+        r#"
+        INSERT INTO project_policy_environments (project_id, environment_name, environment_tier)
+        VALUES ('prod_1', 'staging', 'staging')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed project_policy_environments");
+
+    sqlx::query(
+        r#"
+        INSERT INTO goals (
+            id, org_id, project_id, title, description, status,
+            active_secs, attempts, review_rounds,
+            max_active_secs, max_attempts, max_review_rounds
+        )
+        VALUES (
+            'proj_1', 'org_mig9', 'prod_1', 'Pre-Rename Goal', 'Legacy row', 'active',
+            120, 2, 1, 7200, 10, 2
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed goals");
+
+    sqlx::query(
+        r#"
+        INSERT INTO goal_scopes (goal_id, org_id, project_id, allowed_repositories, allowed_actions)
+        VALUES ('proj_1', 'org_mig9', 'prod_1', ARRAY['acme/dispatch'], ARRAY['read_repo'])
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed goal_scopes");
+
+    sqlx::query(
+        r#"
+        INSERT INTO goal_scope_environments (goal_id, environment_name, environment_tier)
+        VALUES ('proj_1', 'staging', 'staging')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed goal_scope_environments");
+
+    sqlx::query(
+        r#"
+        INSERT INTO tickets (
+            id, org_id, project_id, goal_id, assigned_agent_id, title, description, kind, stage
+        )
+        VALUES (
+            'tkt_mig9', 'org_mig9', 'prod_1', 'proj_1', 'agent_mig9',
+            'Pre-Rename Ticket', 'Legacy ticket', 'code', 'in_progress'
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed tickets");
+
+    sqlx::query(
+        r#"
+        INSERT INTO routines (
+            id, org_id, project_id, goal_id, assigned_agent_id,
+            name, schedule_cron, prompt_template, enabled
+        )
+        VALUES (
+            'rtn_mig9', 'org_mig9', 'prod_1', 'proj_1', 'agent_mig9',
+            'Nightly Check', '0 9 * * 1-5', 'Run nightly verification', TRUE
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed routines");
+
+    sqlx::query(
+        r#"
+        INSERT INTO execution_runs (
+            id, org_id, goal_id, ticket_id, agent_id, outcome, stop_requested
+        )
+        VALUES (
+            'exec_mig9', 'org_mig9', 'proj_1', 'tkt_mig9', 'agent_mig9', 'cancelling', 'goal'
+        )
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed execution_runs with stop_requested = 'goal'");
+
+    sqlx::query(
+        r#"
+        INSERT INTO stop_controls (org_id, scope, goal_id, ticket_id, reason)
+        VALUES ('org_mig9', 'goal', 'proj_1', NULL, 'Pre-rename goal halt')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed stop_controls with scope = 'goal'");
+
+    sqlx::query(
+        r#"
+        INSERT INTO saved_views (id, org_id, name, layout, filters)
+        VALUES
+            ('view_both', 'org_mig9', 'Both Keys', 'board', '{"project_id": "prod_1", "goal_id": "proj_1", "blocked_only": true}'::jsonb),
+            ('view_prod_only', 'org_mig9', 'Product Only', 'list', '{"project_id": "prod_1"}'::jsonb),
+            ('view_proj_only', 'org_mig9', 'Project Only', 'board', '{"goal_id": "proj_1"}'::jsonb)
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed saved_views with pre-rename JSONB filter keys");
+
+    // Apply migration 0009 transactionally against the populated pre-rename schema.
+    let mut tx = pool.begin().await.expect("begin migration 0009 tx");
+    sqlx::raw_sql(include_str!(
+        "../migrations/0009_rename_products_and_projects.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .expect("migration 0009 must succeed against populated pre-rename data");
+    tx.commit().await.expect("commit migration 0009 tx");
+
+    let repos = Repositories::new(pool.clone());
+    let org_id = OrgId::new("org_mig9").unwrap();
+    let prod_id = ProductId::new("prod_1").unwrap();
+    let proj_id = ProjectId::new("proj_1").unwrap();
+    let ticket_id = TicketId::new("tkt_mig9").unwrap();
+    let exec_id = ExecutionId::new("exec_mig9").unwrap();
+
+    // 1. Policy, Work, and Routine rows read cleanly through Repositories.
+    let policy = repos
+        .policy()
+        .get_product_policy(&org_id, &prod_id)
+        .await
+        .expect("get_product_policy")
+        .expect("product policy exists after 0009");
+    assert_eq!(policy.product_id, prod_id);
+    assert!(
+        policy
+            .scope
+            .repositories()
+            .contains(&RepoIdentifier::parse("acme/dispatch").unwrap())
+    );
+    assert!(
+        policy
+            .scope
+            .environments()
+            .contains(&TargetEnvironment::new("staging", EnvironmentTier::Staging).unwrap())
+    );
+
+    let project_scope = repos
+        .policy()
+        .get_project_scope(&org_id, &proj_id)
+        .await
+        .expect("get_project_scope")
+        .expect("project scope exists after 0009");
+    assert_eq!(project_scope.product_id(), &prod_id);
+    assert_eq!(project_scope.project_id(), &proj_id);
+
+    let project = repos
+        .work()
+        .get_project(&org_id, &proj_id)
+        .await
+        .expect("get_project")
+        .expect("project exists after 0009");
+    assert_eq!(project.product_id, prod_id);
+    assert_eq!(project.usage.active_secs, 120);
+    assert_eq!(project.usage.attempts, 2);
+    assert_eq!(project.usage.review_rounds, 1);
+
+    let ticket = repos
+        .work()
+        .get_ticket(&org_id, &ticket_id)
+        .await
+        .expect("get_ticket")
+        .expect("ticket exists after 0009");
+    assert_eq!(ticket.product_id, prod_id);
+    assert_eq!(ticket.project_id, proj_id);
+
+    let routine = repos
+        .work()
+        .get_routine(&org_id, "rtn_mig9")
+        .await
+        .expect("get_routine")
+        .expect("routine exists after 0009");
+    assert_eq!(routine.product_id, prod_id);
+    assert_eq!(routine.project_id.as_ref(), Some(&proj_id));
+
+    // 2. Execution run and stop control rows migrated 'goal' -> 'project' cleanly.
+    let exec = repos
+        .work()
+        .get_execution_run(&org_id, &exec_id)
+        .await
+        .expect("get_execution_run")
+        .expect("execution exists after 0009");
+    assert_eq!(exec.project_id(), &proj_id);
+    assert_eq!(exec.outcome(), ExecutionOutcome::Cancelling);
+    assert_eq!(exec.stop_requested(), Some(StopScope::Project));
+
+    let stops = repos
+        .work()
+        .list_stop_controls(&org_id)
+        .await
+        .expect("list_stop_controls");
+    assert_eq!(stops.projects.len(), 1);
+    assert_eq!(stops.projects[0].0, proj_id);
+    assert_eq!(stops.projects[0].1.scope(), StopScope::Project);
+    assert_eq!(stops.projects[0].1.reason(), "Pre-rename goal halt");
+
+    let stop_scope_raw: String =
+        sqlx::query_scalar("SELECT scope FROM stop_controls WHERE project_id = 'proj_1'")
+            .fetch_one(&pool)
+            .await
+            .expect("query raw stop_controls.scope");
+    assert_eq!(stop_scope_raw, "project");
+
+    let exec_stop_raw: String =
+        sqlx::query_scalar("SELECT stop_requested FROM execution_runs WHERE id = 'exec_mig9'")
+            .fetch_one(&pool)
+            .await
+            .expect("query raw execution_runs.stop_requested");
+    assert_eq!(exec_stop_raw, "project");
+
+    // 3. Saved view JSONB filters rewrote both keys atomically without clobbering.
+    let views = repos
+        .saved_views()
+        .list_saved_views_for_org(&org_id)
+        .await
+        .expect("list_saved_views_for_org");
+    assert_eq!(views.len(), 3);
+    let view_both = views
+        .iter()
+        .find(|v| v.id == "view_both")
+        .expect("view_both");
+    assert_eq!(view_both.filters.product_id.as_ref(), Some(&prod_id));
+    assert_eq!(view_both.filters.project_id.as_ref(), Some(&proj_id));
+    assert!(view_both.filters.blocked_only);
+
+    let view_prod = views
+        .iter()
+        .find(|v| v.id == "view_prod_only")
+        .expect("view_prod_only");
+    assert_eq!(view_prod.filters.product_id.as_ref(), Some(&prod_id));
+    assert_eq!(view_prod.filters.project_id, None);
+
+    let view_proj = views
+        .iter()
+        .find(|v| v.id == "view_proj_only")
+        .expect("view_proj_only");
+    assert_eq!(view_proj.filters.product_id, None);
+    assert_eq!(view_proj.filters.project_id.as_ref(), Some(&proj_id));
+
+    // 4. Attempting to write legacy 'goal' stop values fails with SQLSTATE 23514 (check_violation).
+    let stop_err = sqlx::query(
+        r#"
+        INSERT INTO stop_controls (org_id, scope, project_id, ticket_id, reason)
+        VALUES ('org_mig9', 'goal', 'proj_1', NULL, 'legacy goal scope must fail')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect_err("stop_controls CHECK constraint must reject 'goal'");
+    assert_eq!(
+        stop_err
+            .as_database_error()
+            .and_then(|db_err| db_err.code())
+            .as_deref(),
+        Some("23514")
+    );
+
+    let exec_err = sqlx::query(
+        r#"
+        UPDATE execution_runs
+        SET stop_requested = 'goal'
+        WHERE id = 'exec_mig9'
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect_err("execution_runs CHECK constraint must reject 'goal'");
+    assert_eq!(
+        exec_err
+            .as_database_error()
+            .and_then(|db_err| db_err.code())
+            .as_deref(),
+        Some("23514")
+    );
+
+    pool.close().await;
+    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+}
