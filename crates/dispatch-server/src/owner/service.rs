@@ -145,6 +145,7 @@ impl OwnerService {
         };
 
         let agents = self.backend.list_agents_for_org(&org_id).await?;
+        let product_records = self.backend.list_products_for_org(&org_id).await?;
         let policies = self.backend.list_product_policies_for_org(&org_id).await?;
         let projects = self.backend.list_projects_for_org(&org_id).await?;
         let tickets = self.backend.list_tickets_for_org(&org_id).await?;
@@ -159,6 +160,14 @@ impl OwnerService {
         let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
         let ticket_by_id: HashMap<&TicketId, &TicketRecord> =
             tickets.iter().map(|t| (&t.id, t)).collect();
+        let product_by_id: HashMap<&ProductId, &crate::db::ProductRecord> = product_records
+            .iter()
+            .map(|p| (p.product.id(), p))
+            .collect();
+        let product_name_by_id: HashMap<&ProductId, &str> = product_records
+            .iter()
+            .map(|p| (p.product.id(), p.product.name()))
+            .collect();
         let policy_by_product: HashMap<&ProductId, &dispatch_core::ProductPolicy> =
             policies.iter().map(|p| (&p.product_id, p)).collect();
         let stopped_project_ids: HashSet<&ProjectId> =
@@ -334,6 +343,9 @@ impl OwnerService {
             active_projects.push(DashboardProjectSummary {
                 id: project.id.clone(),
                 product_id: project.product_id.clone(),
+                product_name: product_name_by_id
+                    .get(&project.product_id)
+                    .map(|name| (*name).to_string()),
                 title: project.title.clone(),
                 description: project.description.clone(),
                 status: project.status.into(),
@@ -349,28 +361,38 @@ impl OwnerService {
             });
         }
 
-        let products: Vec<OwnerProductSummary> = policies
+        let products: Vec<OwnerProductSummary> = product_records
             .iter()
-            .map(|p| OwnerProductSummary {
-                product_id: p.product_id.clone(),
-                allowed_repositories: p
-                    .scope
-                    .repositories()
-                    .iter()
-                    .map(|r| r.as_str().to_string())
-                    .collect(),
-                execution_guardrails: p.execution_guardrails,
-                project_guardrails: p.project_guardrails,
-                project_count: product_project_counts
-                    .get(&p.product_id)
-                    .copied()
-                    .unwrap_or(0),
-                ticket_count: product_ticket_counts
-                    .get(&p.product_id)
-                    .copied()
-                    .unwrap_or(0),
+            .map(|rec| {
+                let prod = &rec.product;
+                let policy = policy_by_product.get(prod.id()).copied();
+                OwnerProductSummary {
+                    product_id: prod.id().clone(),
+                    name: prod.name().to_string(),
+                    slug: prod.slug().to_string(),
+                    description: prod.description().to_string(),
+                    status: prod.status(),
+                    allowed_repositories: policy
+                        .map(|p| {
+                            p.scope
+                                .repositories()
+                                .iter()
+                                .map(|r| r.as_str().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    execution_guardrails: policy
+                        .map(|p| p.execution_guardrails)
+                        .unwrap_or(self.config.execution_guardrails),
+                    project_guardrails: policy
+                        .map(|p| p.project_guardrails)
+                        .unwrap_or(self.config.project_guardrails),
+                    project_count: product_project_counts.get(prod.id()).copied().unwrap_or(0),
+                    ticket_count: product_ticket_counts.get(prod.id()).copied().unwrap_or(0),
+                }
             })
             .collect();
+        let _ = product_by_id;
 
         // Build Attention Required items (highest priority first).
         let mut attention_items = Vec::new();
@@ -394,6 +416,9 @@ impl OwnerService {
                         .unwrap_or("Requires explicit operator reconciliation before lock release.")
                         .to_string(),
                     product_id: ticket.map(|t| t.product_id.clone()),
+                    product_name: ticket
+                        .and_then(|t| product_name_by_id.get(&t.product_id).copied())
+                        .map(str::to_string),
                     project_id: Some(run.record.project_id().clone()),
                     ticket_id: Some(run.record.ticket_id().clone()),
                     decision_card_id: None,
@@ -419,6 +444,9 @@ impl OwnerService {
                         blocker.reason, blocker.owner, blocker.next_action
                     ),
                     product_id: Some(ticket.product_id.clone()),
+                    product_name: product_name_by_id
+                        .get(&ticket.product_id)
+                        .map(|n| (*n).to_string()),
                     project_id: Some(ticket.project_id.clone()),
                     ticket_id: Some(ticket.id.clone()),
                     decision_card_id: None,
@@ -435,6 +463,9 @@ impl OwnerService {
                 title: card.title().to_string(),
                 summary: "Pending owner decision card in Inbox.".to_string(),
                 product_id: Some(card.product_id().clone()),
+                product_name: product_name_by_id
+                    .get(card.product_id())
+                    .map(|n| (*n).to_string()),
                 project_id: card.project_id().cloned(),
                 ticket_id: card.ticket_id().cloned(),
                 decision_card_id: Some(card.id().clone()),
@@ -456,6 +487,9 @@ impl OwnerService {
                 ),
                 summary: ctrl.reason().to_string(),
                 product_id: project.map(|g| g.product_id.clone()),
+                product_name: project
+                    .and_then(|g| product_name_by_id.get(&g.product_id).copied())
+                    .map(str::to_string),
                 project_id: Some(project_id.clone()),
                 ticket_id: None,
                 decision_card_id: None,
@@ -475,6 +509,9 @@ impl OwnerService {
                     .map(|a| format!("Clarification requested by {}", a.as_str()))
                     .unwrap_or_else(|| "Clarification question awaiting owner reply.".to_string()),
                 product_id: Some(question.product_id.clone()),
+                product_name: product_name_by_id
+                    .get(&question.product_id)
+                    .map(|n| (*n).to_string()),
                 project_id: question.project_id.clone(),
                 ticket_id: question.ticket_id.clone(),
                 decision_card_id: question.decision_card_id.clone(),
@@ -496,6 +533,9 @@ impl OwnerService {
                 ),
                 summary: ctrl.reason().to_string(),
                 product_id: ticket.map(|t| t.product_id.clone()),
+                product_name: ticket
+                    .and_then(|t| product_name_by_id.get(&t.product_id).copied())
+                    .map(str::to_string),
                 project_id: ticket.map(|t| t.project_id.clone()),
                 ticket_id: Some(ticket_id.clone()),
                 decision_card_id: None,
@@ -673,7 +713,17 @@ impl OwnerService {
         let workflow = TicketWorkflow::new_with_kind(initial_stage, kind)
             .map_err(|_| OwnerError::BadRequest("invalid initial ticket workflow"))?;
 
-        // Validate product and project belong to org and match.
+        // Validate product and project belong to org, are active/paused, and match.
+        let product_record = self
+            .backend
+            .get_product(&org_id, &req.product_id)
+            .await?
+            .ok_or(OwnerError::NotFound("product not found in organization"))?;
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create tickets under an archived product",
+            ));
+        }
         let product = self
             .backend
             .get_product_policy(&org_id, &req.product_id)
@@ -1085,6 +1135,18 @@ impl OwnerService {
 
         let needle = trimmed_q.to_ascii_lowercase();
 
+        let product_records = self.backend.list_products_for_org(&org_id).await?;
+        let product_policies = self.backend.list_product_policies_for_org(&org_id).await?;
+        let policy_by_product: HashMap<&ProductId, &dispatch_core::ProductPolicy> =
+            product_policies
+                .iter()
+                .map(|p| (&p.product_id, p))
+                .collect();
+        let product_name_by_id: HashMap<&ProductId, &str> = product_records
+            .iter()
+            .map(|p| (p.product.id(), p.product.name()))
+            .collect();
+
         let tickets: Vec<SearchTicketHit> = self
             .backend
             .list_tickets_for_org(&org_id)
@@ -1093,6 +1155,9 @@ impl OwnerService {
             .filter(|t| ticket_matches_query(t, &needle))
             .take(limit)
             .map(|t| SearchTicketHit {
+                product_name: product_name_by_id
+                    .get(&t.product_id)
+                    .map(|name| (*name).to_string()),
                 id: t.id,
                 product_id: t.product_id,
                 project_id: t.project_id,
@@ -1108,13 +1173,20 @@ impl OwnerService {
             .await?
             .into_iter()
             .filter(|g| {
+                let prod_name_matches = product_name_by_id
+                    .get(&g.product_id)
+                    .is_some_and(|name| contains_ci(name, &needle));
                 contains_ci(g.id.as_str(), &needle)
                     || contains_ci(&g.title, &needle)
                     || contains_ci(&g.description, &needle)
                     || contains_ci(g.product_id.as_str(), &needle)
+                    || prod_name_matches
             })
             .take(limit)
             .map(|g| SearchProjectHit {
+                product_name: product_name_by_id
+                    .get(&g.product_id)
+                    .map(|name| (*name).to_string()),
                 id: g.id,
                 product_id: g.product_id,
                 title: g.title,
@@ -1122,27 +1194,41 @@ impl OwnerService {
             })
             .collect();
 
-        let products: Vec<SearchProductHit> = self
-            .backend
-            .list_product_policies_for_org(&org_id)
-            .await?
-            .into_iter()
-            .filter(|p| {
-                contains_ci(p.product_id.as_str(), &needle)
-                    || p.scope
+        let products: Vec<SearchProductHit> = product_records
+            .iter()
+            .filter(|rec| {
+                let prod = &rec.product;
+                let repos_match = policy_by_product.get(prod.id()).is_some_and(|p| {
+                    p.scope
                         .repositories()
                         .iter()
                         .any(|r| contains_ci(r.as_str(), &needle))
+                });
+                contains_ci(prod.id().as_str(), &needle)
+                    || contains_ci(prod.name(), &needle)
+                    || contains_ci(prod.slug(), &needle)
+                    || contains_ci(prod.description(), &needle)
+                    || repos_match
             })
             .take(limit)
-            .map(|p| SearchProductHit {
-                product_id: p.product_id,
-                allowed_repositories: p
-                    .scope
-                    .repositories()
-                    .iter()
-                    .map(|r| r.as_str().to_string())
-                    .collect(),
+            .map(|rec| {
+                let prod = &rec.product;
+                SearchProductHit {
+                    product_id: prod.id().clone(),
+                    name: prod.name().to_string(),
+                    slug: prod.slug().to_string(),
+                    status: prod.status(),
+                    allowed_repositories: policy_by_product
+                        .get(prod.id())
+                        .map(|p| {
+                            p.scope
+                                .repositories()
+                                .iter()
+                                .map(|r| r.as_str().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                }
             })
             .collect();
 
@@ -1286,6 +1372,7 @@ impl OwnerService {
         all_tickets: &[TicketRecord],
     ) -> Result<TicketEnrichmentContext, OwnerError> {
         let agents = self.backend.list_agents_for_org(org_id).await?;
+        let products = self.backend.list_products_for_org(org_id).await?;
         let projects = self.backend.list_projects_for_org(org_id).await?;
         let executions = self
             .backend
@@ -1296,6 +1383,10 @@ impl OwnerService {
 
         let agent_by_id: HashMap<AgentId, Agent> =
             agents.into_iter().map(|a| (a.id().clone(), a)).collect();
+        let product_name_by_id: HashMap<ProductId, String> = products
+            .into_iter()
+            .map(|p| (p.product.id().clone(), p.product.name().to_string()))
+            .collect();
         let active_project_ids: HashSet<ProjectId> = projects
             .iter()
             .filter(|g| matches!(g.status, ProjectStatus::Active | ProjectStatus::Paused))
@@ -1336,6 +1427,7 @@ impl OwnerService {
 
         Ok(TicketEnrichmentContext {
             agent_by_id,
+            product_name_by_id,
             active_project_ids,
             project_title_by_id,
             active_outcome_by_ticket,
@@ -1351,6 +1443,7 @@ impl OwnerService {
 
 struct TicketEnrichmentContext {
     agent_by_id: HashMap<AgentId, Agent>,
+    product_name_by_id: HashMap<ProductId, String>,
     active_project_ids: HashSet<ProjectId>,
     project_title_by_id: HashMap<ProjectId, String>,
     active_outcome_by_ticket: HashMap<TicketId, ExecutionOutcome>,
@@ -1394,6 +1487,7 @@ impl TicketEnrichmentContext {
             id: ticket.id.clone(),
             org_id: ticket.org_id.clone(),
             product_id: ticket.product_id.clone(),
+            product_name: self.product_name_by_id.get(&ticket.product_id).cloned(),
             project_id: ticket.project_id.clone(),
             project_title: self.project_title_by_id.get(&ticket.project_id).cloned(),
             parent_ticket_id: ticket.parent_ticket_id.clone(),

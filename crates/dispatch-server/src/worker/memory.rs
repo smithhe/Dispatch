@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionRecord, GitCommitSha,
-    OrgId, OrgRoster, Organization, ProductId, ProductPolicy, ProjectGuardrails, ProjectId,
-    ProjectScope, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, RosterError,
+    OrgId, OrgRoster, Organization, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails,
+    ProjectId, ProjectScope, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, RosterError,
     StopControl, StopScope, SubtaskScope, Team, TicketId,
 };
 use tokio::sync::RwLock;
@@ -55,6 +55,7 @@ impl OrgProgressIdempotency {
 #[derive(Default)]
 struct MemoryState {
     roster: OrgRoster,
+    product_statuses: HashMap<(OrgId, ProductId), ProductStatus>,
     product_policies: HashMap<(OrgId, ProductId), ProductPolicy>,
     projects: HashMap<(OrgId, ProjectId), ProjectRecord>,
     project_scopes: HashMap<(OrgId, ProjectId), ProjectScope>,
@@ -103,11 +104,26 @@ impl InMemoryWorkerBackend {
     }
 
     pub async fn seed_product_policy(&self, policy: ProductPolicy) {
+        let mut guard = self.inner.write().await;
+        let key = (policy.org_id.clone(), policy.product_id.clone());
+        guard
+            .product_statuses
+            .entry(key.clone())
+            .or_insert(ProductStatus::Active);
+        guard.product_policies.insert(key, policy);
+    }
+
+    pub async fn set_product_status(
+        &self,
+        org_id: OrgId,
+        product_id: ProductId,
+        status: ProductStatus,
+    ) {
         self.inner
             .write()
             .await
-            .product_policies
-            .insert((policy.org_id.clone(), policy.product_id.clone()), policy);
+            .product_statuses
+            .insert((org_id, product_id), status);
     }
 
     pub async fn seed_project(&self, project: ProjectRecord) {
@@ -576,6 +592,30 @@ impl WorkerBackend for InMemoryWorkerBackend {
         question: &PendingQuestionRecord,
     ) -> Result<(), WorkerError> {
         let mut guard = self.inner.write().await;
+        if question.org_id != *card.org_id() || question.product_id != *card.product_id() {
+            return Err(WorkerError::ScopeViolation(
+                "question org/product does not match decision card",
+            ));
+        }
+        let product_key = (card.org_id().clone(), card.product_id().clone());
+        let product_status = guard
+            .product_statuses
+            .get(&product_key)
+            .copied()
+            .or_else(|| {
+                guard
+                    .product_policies
+                    .contains_key(&product_key)
+                    .then_some(ProductStatus::Active)
+            })
+            .ok_or(WorkerError::ScopeViolation(
+                "product does not exist for decision card",
+            ))?;
+        if product_status == ProductStatus::Archived {
+            return Err(WorkerError::ScopeViolation(
+                "cannot create decision cards under an archived product",
+            ));
+        }
         let card_key = (card.org_id().clone(), card.id().clone());
         let q_key = (question.org_id.clone(), question.id.clone());
         if guard.decision_cards.contains_key(&card_key)
@@ -595,6 +635,26 @@ impl WorkerBackend for InMemoryWorkerBackend {
         child_subtask_scope: Option<&SubtaskScope>,
     ) -> Result<(), WorkerError> {
         let mut guard = self.inner.write().await;
+        let product_key = (ticket.org_id.clone(), ticket.product_id.clone());
+        let product_status = guard
+            .product_statuses
+            .get(&product_key)
+            .copied()
+            .or_else(|| {
+                guard
+                    .product_policies
+                    .contains_key(&product_key)
+                    .then_some(ProductStatus::Active)
+            })
+            .ok_or(WorkerError::ScopeViolation(
+                "product does not exist for child ticket",
+            ))?;
+        if product_status == ProductStatus::Archived {
+            return Err(WorkerError::ScopeViolation(
+                "cannot create child tickets under an archived product",
+            ));
+        }
+
         let key = (ticket.org_id.clone(), ticket.id.clone());
         if guard.tickets.contains_key(&key) {
             return Err(WorkerError::Conflict("child ticket already exists"));

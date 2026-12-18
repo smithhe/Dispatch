@@ -279,6 +279,9 @@ describe("createApiClient", () => {
         client.updateRoutine(badId, { enabled: false }),
       ).rejects.toBeInstanceOf(TypeError);
       await expect(
+        client.updateProduct(badId, { name: "Test" }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
         client.updateProductPolicy(badId, {
           allowed_repositories: [],
           auto_merge_repositories: [],
@@ -301,5 +304,10 @@ describe("createApiClient", () => {
     await client.sendAiChat({ message: "Hello" });
     const aiHeaders = fetchImpl.mock.calls[3]?.[1]?.headers as Headers;
     expect(aiHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_atlas_999");
+
+    await client.createProduct({ name: "Website", description: "Public site" });
+    expect(String(fetchImpl.mock.calls[5]?.[0])).toBe("/api/v1/products");
+    const prodHeaders = fetchImpl.mock.calls[5]?.[1]?.headers as Headers;
+    expect(prodHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_atlas_999");
   });
 });

@@ -7,25 +7,26 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dispatch_core::{
     Agent, AgentId, DecisionCard, DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    OrgId, OrgRoster, Organization, ProductId, ProductPolicy, ProjectGuardrails, ProjectId,
-    ProjectScope, RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, Team, TeamId,
-    TicketId, TicketStage,
+    OrgId, OrgRoster, Organization, Product, ProductId, ProductPolicy, ProductStatus,
+    ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RosterError,
+    StopControl, StopScope, Team, TeamId, TicketId, TicketStage, default_product_name_from_id,
+    slugify_product_name,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
 use crate::db::{
     ArtifactReference, ExecutionRunRecord, LinearTeamStatusMapping, PendingQuestionRecord,
-    PendingQuestionStatus, PersistedStopControls, ProjectRecord, ProjectStatus, RoutineRecord,
-    SavedViewRecord, TicketRecord,
+    PendingQuestionStatus, PersistedStopControls, ProductRecord, ProjectRecord, ProjectStatus,
+    RoutineRecord, SavedViewRecord, TicketRecord,
 };
 
 use super::OwnerError;
 use super::backend::{
     AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
-    OwnerBackend, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, TicketMutation, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
+    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ struct MemoryOwnerState {
     teams: HashMap<(OrgId, TeamId), Team>,
     agents: HashMap<(OrgId, AgentId), Agent>,
     agent_metadata: HashMap<(OrgId, AgentId), AgentMetadata>,
+    products: HashMap<(OrgId, ProductId), ProductRecord>,
     product_policies: HashMap<(OrgId, ProductId), ProductPolicy>,
     product_auto_merge: HashMap<(OrgId, ProductId), Vec<String>>,
     projects: HashMap<(OrgId, ProjectId), ProjectRecord>,
@@ -104,12 +106,52 @@ impl InMemoryOwnerBackend {
         Ok(())
     }
 
+    pub async fn seed_product(&self, product: Product) {
+        let now = Utc::now();
+        self.inner.write().await.products.insert(
+            (product.org_id().clone(), product.id().clone()),
+            ProductRecord {
+                product,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+    }
+
     pub async fn seed_product_policy(&self, policy: ProductPolicy) {
-        self.inner
-            .write()
-            .await
-            .product_policies
-            .insert((policy.org_id.clone(), policy.product_id.clone()), policy);
+        let mut guard = self.inner.write().await;
+        let key = (policy.org_id.clone(), policy.product_id.clone());
+        if !guard.products.contains_key(&key) {
+            let name = default_product_name_from_id(&policy.product_id);
+            let base_slug = slugify_product_name(&name);
+            let mut slug = base_slug.clone();
+            let mut suffix = 2usize;
+            while guard.products.values().any(|existing| {
+                existing.product.org_id() == &policy.org_id && existing.product.slug() == slug
+            }) {
+                slug = format!("{base_slug}-{suffix}");
+                suffix += 1;
+            }
+            let now = Utc::now();
+            if let Ok(product) = Product::new(
+                policy.product_id.clone(),
+                policy.org_id.clone(),
+                name,
+                slug,
+                "",
+                ProductStatus::Active,
+            ) {
+                guard.products.insert(
+                    key.clone(),
+                    ProductRecord {
+                        product,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                );
+            }
+        }
+        guard.product_policies.insert(key, policy);
     }
 
     pub async fn seed_project(&self, project: ProjectRecord) {
@@ -287,6 +329,128 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .cloned())
     }
 
+    async fn list_products_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ProductRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut products: Vec<ProductRecord> = guard
+            .products
+            .values()
+            .filter(|p| p.product.org_id() == org_id)
+            .cloned()
+            .collect();
+        products.sort_by(|a, b| {
+            (a.created_at, a.product.id().as_str()).cmp(&(b.created_at, b.product.id().as_str()))
+        });
+        Ok(products)
+    }
+
+    async fn get_product(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+    ) -> Result<Option<ProductRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .products
+            .get(&(org_id.clone(), product_id.clone()))
+            .cloned())
+    }
+
+    async fn create_product_with_policy(
+        &self,
+        product: &Product,
+        policy: &ProductPolicy,
+        auto_merge_repos: &[String],
+    ) -> Result<ProductRecord, OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard.organizations.contains_key(product.org_id()) {
+            return Err(OwnerError::NotFound("organization not found"));
+        }
+        if guard.products.keys().any(|(_, id)| id == product.id()) {
+            return Err(OwnerError::Conflict("product identifier already exists"));
+        }
+        let target_slug = product.slug().to_ascii_lowercase();
+        if guard.products.values().any(|existing| {
+            existing.product.org_id() == product.org_id()
+                && existing.product.slug().eq_ignore_ascii_case(&target_slug)
+        }) {
+            return Err(OwnerError::Conflict(
+                "a product with this slug already exists in the organization",
+            ));
+        }
+
+        let now = Utc::now();
+        let record = ProductRecord {
+            product: product.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        let key = (product.org_id().clone(), product.id().clone());
+        guard.products.insert(key.clone(), record.clone());
+        guard.product_policies.insert(key.clone(), policy.clone());
+        guard
+            .product_auto_merge
+            .insert(key, auto_merge_repos.to_vec());
+        Ok(record)
+    }
+
+    async fn mutate_product(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+        mutation: &ProductMutation,
+    ) -> Result<Option<ProductRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), product_id.clone());
+        let Some(existing) = guard.products.get(&key).cloned() else {
+            return Ok(None);
+        };
+
+        if mutation.status == Some(ProductStatus::Archived) {
+            let product_project_ids: HashSet<&ProjectId> = guard
+                .projects
+                .values()
+                .filter(|p| &p.org_id == org_id && &p.product_id == product_id)
+                .map(|p| &p.id)
+                .collect();
+            let has_active_execution = guard.executions.values().any(|run| {
+                run.record.org_id() == org_id
+                    && product_project_ids.contains(run.record.project_id())
+                    && run.record.outcome().holds_ownership_lock()
+            });
+            if has_active_execution {
+                return Err(OwnerError::Conflict(
+                    "cannot archive product while projects or tickets have active or held executions",
+                ));
+            }
+        }
+
+        let mut next_product = existing.product;
+        if let Some(ref name) = mutation.name {
+            next_product
+                .set_name(name.clone())
+                .map_err(|_| OwnerError::BadRequest("invalid product name"))?;
+        }
+        if let Some(ref description) = mutation.description {
+            next_product
+                .set_description(description.clone())
+                .map_err(|_| OwnerError::BadRequest("invalid product description"))?;
+        }
+        if let Some(status) = mutation.status {
+            next_product.set_status(status);
+        }
+
+        let updated = ProductRecord {
+            product: next_product,
+            created_at: existing.created_at,
+            updated_at: Utc::now(),
+        };
+        guard.products.insert(key, updated.clone());
+        Ok(Some(updated))
+    }
+
     async fn list_product_policies_for_org(
         &self,
         org_id: &OrgId,
@@ -378,6 +542,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
 
     async fn create_ticket(&self, ticket: &TicketRecord) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
+        let Some(product) = guard
+            .products
+            .get(&(ticket.org_id.clone(), ticket.product_id.clone()))
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create tickets under an archived product",
+            ));
+        }
         let Some(project) = guard
             .projects
             .get(&(ticket.org_id.clone(), ticket.project_id.clone()))
@@ -413,13 +588,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
 
-        let Some(existing_workflow) = guard
+        let Some((existing_product_id, existing_workflow)) = guard
             .tickets
             .get(&(org_id.clone(), ticket_id.clone()))
-            .map(|t| t.workflow.clone())
+            .map(|t| (t.product_id.clone(), t.workflow.clone()))
         else {
             return Ok(false);
         };
+        if guard
+            .products
+            .get(&(org_id.clone(), existing_product_id))
+            .is_some_and(|p| p.product.status().is_archived())
+        {
+            return Err(OwnerError::Conflict(
+                "cannot modify tickets under an archived product",
+            ));
+        }
 
         if let Some(Some(ref agent_id)) = mutation.assign_agent
             && !guard
@@ -628,11 +812,21 @@ impl OwnerBackend for InMemoryOwnerBackend {
         ticket_id: &TicketId,
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
-        if !guard
+        let Some(ticket_product_id) = guard
             .tickets
-            .contains_key(&(org_id.clone(), ticket_id.clone()))
-        {
+            .get(&(org_id.clone(), ticket_id.clone()))
+            .map(|t| t.product_id.clone())
+        else {
             return Err(OwnerError::NotFound("ticket not found"));
+        };
+        if guard
+            .products
+            .get(&(org_id.clone(), ticket_product_id))
+            .is_some_and(|p| p.product.status().is_archived())
+        {
+            return Err(OwnerError::Conflict(
+                "cannot resume tickets under an archived product",
+            ));
         }
         Ok(guard
             .ticket_stops
@@ -889,6 +1083,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
         inbox_metadata: &Value,
     ) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
+        let Some(product_record) = guard
+            .products
+            .get(&(card.org_id().clone(), card.product_id().clone()))
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create decision cards under an archived product",
+            ));
+        }
         let key = (card.org_id().clone(), card.id().clone());
         if guard.decision_cards.contains_key(&key) {
             return Err(OwnerError::Conflict(
@@ -1144,6 +1349,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
         guardrails: Option<ProjectGuardrails>,
     ) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
+        let product = guard
+            .products
+            .get(&(project.org_id.clone(), project.product_id.clone()))
+            .ok_or(OwnerError::NotFound("product not found in organization"))?;
+        if product.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create projects under an archived product",
+            ));
+        }
         let policy = guard
             .product_policies
             .get(&(project.org_id.clone(), project.product_id.clone()))
@@ -1240,11 +1454,21 @@ impl OwnerBackend for InMemoryOwnerBackend {
         project_id: &ProjectId,
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
-        if !guard
+        let Some(project_product_id) = guard
             .projects
-            .contains_key(&(org_id.clone(), project_id.clone()))
-        {
+            .get(&(org_id.clone(), project_id.clone()))
+            .map(|p| p.product_id.clone())
+        else {
             return Err(OwnerError::NotFound("project not found"));
+        };
+        if guard
+            .products
+            .get(&(org_id.clone(), project_product_id))
+            .is_some_and(|p| p.product.status().is_archived())
+        {
+            return Err(OwnerError::Conflict(
+                "cannot resume projects under an archived product",
+            ));
         }
         Ok(guard
             .project_stops
@@ -1281,6 +1505,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
 
     async fn create_routine(&self, routine: &RoutineRecord) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
+        let Some(product) = guard
+            .products
+            .get(&(routine.org_id.clone(), routine.product_id.clone()))
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create routines under an archived product",
+            ));
+        }
         if !guard
             .product_policies
             .contains_key(&(routine.org_id.clone(), routine.product_id.clone()))
@@ -1335,6 +1570,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
         else {
             return Ok(false);
         };
+        if guard
+            .products
+            .get(&(org_id.clone(), existing_product_id.clone()))
+            .is_some_and(|p| p.product.status().is_archived())
+            && !mutation.is_defensive_pause_only()
+        {
+            return Err(OwnerError::Conflict(
+                "cannot modify routines under an archived product",
+            ));
+        }
 
         if let Some(Some(ref project_id)) = mutation.project_id {
             let project = guard
@@ -1410,6 +1655,14 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<Option<(ProductPolicy, Vec<String>)>, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), product_id.clone());
+        let Some(product_record) = guard.products.get(&key) else {
+            return Ok(None);
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot update policy of an archived product",
+            ));
+        }
         let Some(existing) = guard.product_policies.get(&key).cloned() else {
             return Ok(None);
         };

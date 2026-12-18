@@ -6,11 +6,11 @@ import {
   buildTrackerIssueUrl,
   formatAgentInitials,
   formatOutcomeLabel,
-  formatProductLabel,
   formatRelativeTime,
   formatRuntimeLabel,
   formatStageLabel,
   outcomePillClass,
+  resolveProductName,
   stagePillClass,
 } from "../lib/format";
 import {
@@ -426,7 +426,7 @@ export function TicketDetailPane({
             {ticket ? (
               <>
                 <span className="detail-project-crumb">
-                  {formatProductLabel(ticket.product_id)}
+                  {resolveProductName(ticket.product_id, ticket.product_name)}
                 </span>
                 <span className="detail-crumb-sep" aria-hidden="true">
                   /
@@ -1301,7 +1301,7 @@ export function TicketDetailPane({
                 <div className="detail-prop-row">
                   <span className="detail-prop-label">Product</span>
                   <span className="detail-prop-value">
-                    {formatProductLabel(ticket.product_id)}
+                    {resolveProductName(ticket.product_id, ticket.product_name)}
                   </span>
                 </div>
 

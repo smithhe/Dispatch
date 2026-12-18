@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   formatAgentInitials,
-  formatProductLabel,
   formatRelativeTime,
+  resolveProductName,
 } from "../lib/format";
 
 function formatCronSummary(cron: string): string | null {
@@ -97,27 +97,43 @@ export function SchedulesView() {
   const routineModalSessionRef = useRef(0);
   const toggleRoutineSeqRef = useRef(0);
 
-  const products = productsQuery.data?.products ?? [];
+  const products = useMemo(
+    () => productsQuery.data?.products ?? [],
+    [productsQuery.data?.products],
+  );
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.status !== "archived"),
+    [products],
+  );
+  const allProductsArchived =
+    products.length > 0 && activeProducts.length === 0;
   const projects = projectsQuery.data?.projects ?? [];
   const routines = routinesQuery.data?.routines ?? [];
   const projectsById = new Map(projects.map((p) => [p.id, p]));
 
   // Sync default product when `products` finishes loading while `+ New Routine` is open.
   useEffect(() => {
-    const first = products[0];
-    if (!newRoutineOpen || !first) return;
+    if (!newRoutineOpen) return;
+    const firstActive = activeProducts[0];
+    if (!firstActive) {
+      if (routineProductId !== "") {
+        setRoutineProductId("");
+        setRoutineProjectId("");
+      }
+      return;
+    }
     if (
       !routineProductId ||
-      !products.some((p) => p.product_id === routineProductId)
+      !activeProducts.some((p) => p.product_id === routineProductId)
     ) {
-      setRoutineProductId(first.product_id);
+      setRoutineProductId(firstActive.product_id);
       setRoutineProjectId("");
     }
-  }, [newRoutineOpen, products, routineProductId]);
+  }, [newRoutineOpen, activeProducts, routineProductId]);
 
   function openNewRoutineModal() {
     routineModalSessionRef.current += 1;
-    setRoutineProductId(products[0]?.product_id ?? "");
+    setRoutineProductId(activeProducts[0]?.product_id ?? "");
     setRoutineProjectId("");
     setRoutineAgentId("");
     setRoutineName("");
@@ -162,6 +178,7 @@ export function SchedulesView() {
         `Scheduled routine "${created.name}" (${created.schedule_cron}).`,
       );
       void queryClient.invalidateQueries({ queryKey: ["routines"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
     },
     onError: (err, variables) => {
       if (routineModalSessionRef.current !== variables.sessionId) {
@@ -187,6 +204,7 @@ export function SchedulesView() {
         setRoutineToggleError(null);
       }
       void queryClient.invalidateQueries({ queryKey: ["routines"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
     },
     onError: (err, variables) => {
       if (toggleRoutineSeqRef.current !== variables.seq) {
@@ -203,10 +221,19 @@ export function SchedulesView() {
   function handleRoutineSubmit(event: FormEvent) {
     event.preventDefault();
     setRoutineError(null);
+    if (allProductsArchived) {
+      setRoutineError(
+        "All products are archived. Unarchive or create a product before scheduling routines.",
+      );
+      return;
+    }
     const effectiveProductId =
-      routineProductId || products[0]?.product_id || "";
+      activeProducts.find((p) => p.product_id === routineProductId)
+        ?.product_id ??
+      activeProducts[0]?.product_id ??
+      "";
     if (!effectiveProductId) {
-      setRoutineError("Select a product first.");
+      setRoutineError("Select an active product first.");
       return;
     }
     if (!routineName.trim() || !routineCron.trim() || !routinePrompt.trim()) {
@@ -427,7 +454,12 @@ export function SchedulesView() {
                           strokeLinejoin="round"
                         />
                       </svg>
-                      <span>{formatProductLabel(routine.product_id)}</span>
+                      <span>
+                        {resolveProductName(
+                          routine.product_id,
+                          routine.product_name,
+                        )}
+                      </span>
                     </span>
 
                     {linkedProject ? (
@@ -510,17 +542,32 @@ export function SchedulesView() {
                     id="routine-product"
                     className="field-select inbox-field-control"
                     value={routineProductId}
+                    disabled={allProductsArchived}
                     onChange={(e) => {
                       setRoutineProductId(e.target.value);
                       setRoutineProjectId("");
                     }}
                   >
+                    {allProductsArchived ? (
+                      <option value="">No active products available</option>
+                    ) : null}
                     {products.map((p) => (
-                      <option key={p.product_id} value={p.product_id}>
-                        {formatProductLabel(p.product_id)}
+                      <option
+                        key={p.product_id}
+                        value={p.product_id}
+                        disabled={p.status === "archived"}
+                      >
+                        {resolveProductName(p.product_id, p.name)}
+                        {p.status === "archived" ? " (Archived)" : ""}
                       </option>
                     ))}
                   </select>
+                  {allProductsArchived ? (
+                    <span className="field-hint" role="status">
+                      All products are archived. Unarchive or create a product
+                      to schedule routines.
+                    </span>
+                  ) : null}
                 </div>
                 <div className="form-field">
                   <label htmlFor="routine-cron">Cron (5-field)</label>
@@ -616,7 +663,9 @@ export function SchedulesView() {
               <button
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
-                disabled={createRoutineMutation.isPending}
+                disabled={
+                  createRoutineMutation.isPending || activeProducts.length === 0
+                }
               >
                 Create Routine
               </button>

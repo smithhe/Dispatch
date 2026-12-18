@@ -431,9 +431,11 @@ fn map_db_error(err: DbError) -> WorkerError {
         DbError::Execution(_) => {
             WorkerError::TicketStopped("execution is stopped or cannot proceed")
         }
-        DbError::Guardrail(_) | DbError::Decision(_) | DbError::Id(_) | DbError::Digest(_) => {
-            WorkerError::BadRequest("invalid worker domain input")
-        }
+        DbError::Guardrail(_)
+        | DbError::Decision(_)
+        | DbError::Id(_)
+        | DbError::Digest(_)
+        | DbError::Product(_) => WorkerError::BadRequest("invalid worker domain input"),
         DbError::ReviewGate(_) | DbError::Workflow(_) => {
             WorkerError::Conflict("workflow or review gate invariant violation")
         }
@@ -826,6 +828,41 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
+        // Lock the parent product `FOR SHARE` first (strict top-down lock order: `products` ->
+        // `decision_cards` -> `pending_questions`) and reject inserting decision cards or
+        // questions under an archived product.
+        if question.org_id != *card.org_id() || question.product_id != *card.product_id() {
+            return Err(WorkerError::ScopeViolation(
+                "question org/product does not match decision card",
+            ));
+        }
+        let product_row = sqlx::query(
+            r#"
+            SELECT status
+            FROM products
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(card.org_id().as_str())
+        .bind(card.product_id().as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(DbError::from(err)))?;
+        let Some(product_row) = product_row else {
+            return Err(WorkerError::ScopeViolation(
+                "product does not exist for decision card",
+            ));
+        };
+        let product_status: String = product_row
+            .try_get("status")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        if product_status == "archived" {
+            return Err(WorkerError::ScopeViolation(
+                "cannot create decision cards under an archived product",
+            ));
+        }
+
         sqlx::query(
             r#"
             INSERT INTO decision_cards (
@@ -921,9 +958,40 @@ impl WorkerBackend for PostgresWorkerBackend {
             .await
             .map_err(|err| map_db_error(DbError::from(err)))?;
 
-        // Lock policy hierarchy strictly top-down (`product_policies` -> `project_scopes` -> parent
-        // `subtask_scopes`) and reload authoritative scopes so concurrent narrowing cannot race
-        // with parent materialization or child scope creation.
+        // Unconditionally lock the parent product `FOR SHARE` first (strict top-down order:
+        // `products` -> `product_policies` -> `project_scopes` -> parent `subtask_scopes` ->
+        // `tickets`) and reject child-ticket creation under an archived product even when no
+        // explicit narrowed subtask scopes are materialized.
+        let product_row = sqlx::query(
+            r#"
+            SELECT status
+            FROM products
+            WHERE org_id = $1 AND id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(ticket.org_id.as_str())
+        .bind(ticket.product_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_db_error(DbError::from(err)))?;
+        let Some(product_row) = product_row else {
+            return Err(WorkerError::ScopeViolation(
+                "product does not exist for child ticket",
+            ));
+        };
+        let product_status: String = product_row
+            .try_get("status")
+            .map_err(|err| map_db_error(DbError::from(err)))?;
+        if product_status == "archived" {
+            return Err(WorkerError::ScopeViolation(
+                "cannot create child tickets under an archived product",
+            ));
+        }
+
+        // Lock policy hierarchy strictly top-down (`product_policies` -> `project_scopes` ->
+        // parent `subtask_scopes`) and reload authoritative scopes so concurrent narrowing cannot
+        // race with parent materialization or child scope creation.
         let authoritative_project_scope =
             if parent_subtask_scope_to_materialize.is_some() || child_subtask_scope.is_some() {
                 let prod_exists = sqlx::query(

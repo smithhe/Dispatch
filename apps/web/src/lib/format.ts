@@ -1,4 +1,10 @@
-import type { ActionType, RuntimeKind, TargetEnvironment, TicketStage } from "../types";
+import type {
+  ActionType,
+  ProductStatus,
+  RuntimeKind,
+  TargetEnvironment,
+  TicketStage,
+} from "../types";
 
 export const RUNTIME_LABELS: Record<RuntimeKind, string> = {
   codex: "Codex",
@@ -49,6 +55,54 @@ export function formatProductLabel(productId: string): string {
     .filter(Boolean)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
     .join(" ");
+}
+
+/**
+ * Resolves a human-friendly Product display name, preferring the authoritative `productName`
+ * returned by the server and falling back to `formatProductLabel(productId)` only when absent.
+ */
+export function resolveProductName(
+  productId: string,
+  productName?: string | null,
+): string {
+  const trimmed = productName?.trim();
+  if (trimmed) return trimmed;
+  return formatProductLabel(productId);
+}
+
+/**
+ * Derives a valid lowercase hyphenated slug matching backend `Product` slug rules.
+ */
+export function slugifyProductName(raw: string): string {
+  const normalized = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 128)
+    .replace(/-+$/g, "");
+  return normalized || "product";
+}
+
+export function formatProductStatusLabel(status: ProductStatus): string {
+  switch (status) {
+    case "active":
+      return "Active";
+    case "paused":
+      return "Paused";
+    case "archived":
+      return "Archived";
+  }
+}
+
+export function productStatusPillClass(status: ProductStatus): string {
+  switch (status) {
+    case "active":
+      return "pill pill-done";
+    case "paused":
+      return "pill pill-blocked";
+    case "archived":
+      return "pill";
+  }
 }
 
 export function formatOutcomeLabel(outcome: string): string {

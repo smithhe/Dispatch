@@ -869,6 +869,110 @@ async fn child_tickets_enforce_monotonic_scope_attenuation_and_stop_blocks() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "ticket_stopped");
+
+    // Clear ticket stop and archive the product -> both HTTP child-ticket creation and direct
+    // `InMemoryWorkerBackend::create_child_ticket(..., None, None)` must reject with scope_violation.
+    h.backend.clear_ticket_stop(&h.org_id, &h.ticket_id).await;
+    h.backend
+        .set_product_status(
+            h.org_id.clone(),
+            h.product_id.clone(),
+            dispatch_core::ProductStatus::Archived,
+        )
+        .await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "title": "Should be blocked by archived product"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "scope_violation");
+
+    let direct_child = TicketRecord {
+        id: TicketId::new("tkt_child_archived_direct").unwrap(),
+        org_id: h.org_id.clone(),
+        product_id: h.product_id.clone(),
+        project_id: h.project_id.clone(),
+        parent_ticket_id: Some(h.ticket_id.clone()),
+        assigned_agent_id: None,
+        linear_issue_id: None,
+        title: "Direct child under archived product".into(),
+        description: String::new(),
+        workflow: TicketWorkflow::new(TicketStage::Ready).unwrap(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert!(matches!(
+        dispatch_server::worker::WorkerBackend::create_child_ticket(
+            h.backend.as_ref(),
+            &direct_child,
+            None,
+            None,
+        )
+        .await,
+        Err(dispatch_server::worker::WorkerError::ScopeViolation(_))
+    ));
+
+    // Archived products also block worker-side decision card / question creation via both
+    // HTTP `ask_question` and direct `InMemoryWorkerBackend::create_decision_card_and_question`.
+    let q_uri = format!("/api/v1/worker/tasks/{}/questions", h.ticket_id);
+    let (q_status, q_body) = send_json(
+        &h.app,
+        Method::POST,
+        &q_uri,
+        Some(&h.worker_token),
+        Some(json!({
+            "question": "Should this fail while product is archived?",
+            "options": ["Yes", "No"]
+        })),
+    )
+    .await;
+    assert_eq!(q_status, StatusCode::FORBIDDEN);
+    assert_eq!(q_body["error"], "scope_violation");
+
+    let direct_card = dispatch_core::DecisionCard::new(
+        dispatch_core::DecisionCardId::new("card_worker_archived_direct").unwrap(),
+        h.org_id.clone(),
+        h.product_id.clone(),
+        "Direct archived worker card",
+        dispatch_core::DecisionCardKind::ClarificationQuestion {
+            question: "Should fail?".into(),
+            options: vec!["Yes".into()],
+        },
+    )
+    .unwrap();
+    let direct_question = dispatch_server::db::PendingQuestionRecord {
+        id: "q_worker_archived_direct".into(),
+        org_id: h.org_id.clone(),
+        product_id: h.product_id.clone(),
+        project_id: Some(h.project_id.clone()),
+        ticket_id: Some(h.ticket_id.clone()),
+        execution_id: None,
+        decision_card_id: Some(direct_card.id().clone()),
+        asked_by: Some(h.worker_id.clone()),
+        question: "Should fail?".into(),
+        options: vec!["Yes".into()],
+        status: dispatch_server::db::PendingQuestionStatus::Pending,
+        answer: None,
+        answered_by: None,
+        answered_at: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert!(matches!(
+        dispatch_server::worker::WorkerBackend::create_decision_card_and_question(
+            h.backend.as_ref(),
+            &direct_card,
+            &direct_question,
+        )
+        .await,
+        Err(dispatch_server::worker::WorkerError::ScopeViolation(_))
+    ));
 }
 
 #[tokio::test]

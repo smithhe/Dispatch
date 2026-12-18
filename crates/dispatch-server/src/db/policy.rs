@@ -1,22 +1,33 @@
-//! Product policy, project scope, and subtask scope repository.
+//! First-class product, product policy, project scope, and subtask scope repository.
 //!
 //! Persists explicit `org_id` foreign keys and normalized `(environment_name, environment_tier)`
 //! rows (`development`, `staging`, `production`), validates narrowing chains transactionally
-//! under deterministic top-down row locks (`product_policies` -> `project_scopes` ->
-//! `subtask_scopes`), and prevents parent updates from stranding existing child scopes.
+//! under deterministic top-down row locks (`organizations` -> `products` -> `product_policies` ->
+//! `project_scopes` -> `subtask_scopes`), and prevents parent updates from stranding existing child
+//! scopes.
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 
+use chrono::{DateTime, Utc};
 use dispatch_core::{
-    ExecutionGuardrails, OrgId, PolicyError, PolicyScope, ProductId, ProductPolicy,
-    ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, SubtaskScope, TargetEnvironment,
-    TicketId,
+    ExecutionGuardrails, OrgId, PolicyError, PolicyScope, Product, ProductId, ProductPolicy,
+    ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, SubtaskScope,
+    TargetEnvironment, TicketId,
 };
 use sqlx::{PgPool, Row};
 
 use super::{
     DbError, action_type_from_str, action_type_to_str, environment_tier_from_str, map_write_error,
 };
+
+/// Persisted first-class [`Product`] row paired with creation and update timestamps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductRecord {
+    pub product: Product,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone)]
 pub struct PolicyRepository {
@@ -26,6 +37,109 @@ pub struct PolicyRepository {
 impl PolicyRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Creates a first-class [`Product`] and its initial attached [`ProductPolicy`] atomically
+    /// under top-down locks (`organizations` -> `products` -> `product_policies`).
+    pub async fn create_product_with_policy(
+        &self,
+        product: &Product,
+        policy: &ProductPolicy,
+        auto_merge_repos: &[String],
+    ) -> Result<ProductRecord, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let record =
+            create_product_with_policy_in_tx(&mut tx, product, policy, auto_merge_repos).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    /// Inserts or updates a first-class [`Product`] row under top-down locks
+    /// (`organizations` -> `products`), rejecting cross-organization overwrites.
+    pub async fn upsert_product(&self, product: &Product) -> Result<ProductRecord, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let org_exists = sqlx::query("SELECT 1 FROM organizations WHERE id = $1 FOR SHARE")
+            .bind(product.org_id().as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if org_exists.is_none() {
+            return Err(DbError::NotFound {
+                entity: "organization",
+                id: product.org_id().to_string(),
+            });
+        }
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO products (id, org_id, name, slug, description, status)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                slug = EXCLUDED.slug,
+                description = EXCLUDED.description,
+                status = EXCLUDED.status,
+                updated_at = NOW()
+            WHERE products.org_id = EXCLUDED.org_id
+            RETURNING id, org_id, name, slug, description, status, created_at, updated_at
+            "#,
+        )
+        .bind(product.id().as_str())
+        .bind(product.org_id().as_str())
+        .bind(product.name())
+        .bind(product.slug())
+        .bind(product.description())
+        .bind(product.status().as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+
+        let Some(row) = row else {
+            return Err(DbError::Conflict(format!(
+                "product `{}` belongs to a different organization",
+                product.id()
+            )));
+        };
+
+        let record = map_product_record_row(&row)?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    pub async fn get_product(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+    ) -> Result<Option<ProductRecord>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, org_id, name, slug, description, status, created_at, updated_at
+            FROM products
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(product_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_product_record_row).transpose()
+    }
+
+    pub async fn list_products_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ProductRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, org_id, name, slug, description, status, created_at, updated_at
+            FROM products
+            WHERE org_id = $1
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_product_record_row).collect()
     }
 
     /// Inserts or updates a [`ProductPolicy`] and its normalized environment tier rows atomically,
@@ -126,7 +240,13 @@ impl PolicyRepository {
     pub async fn upsert_subtask_scope(&self, subtask_scope: &SubtaskScope) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
-        // Lock top-down: product_policies -> project_scopes -> tickets -> ancestor subtask_scopes.
+        // Lock top-down: products -> product_policies -> project_scopes -> tickets -> ancestor subtask_scopes.
+        lock_product_exists_for_share_in_tx(
+            &mut tx,
+            subtask_scope.org_id(),
+            subtask_scope.product_id(),
+        )
+        .await?;
         let product = get_product_policy_in_tx(&mut tx, None, subtask_scope.product_id(), true)
             .await?
             .ok_or_else(|| DbError::NotFound {
@@ -325,6 +445,8 @@ pub(crate) async fn upsert_project_scope_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     project_scope: &ProjectScope,
 ) -> Result<(), DbError> {
+    lock_product_exists_for_share_in_tx(tx, project_scope.org_id(), project_scope.product_id())
+        .await?;
     let product = get_product_policy_in_tx(tx, None, project_scope.product_id(), true)
         .await?
         .ok_or_else(|| DbError::NotFound {
@@ -437,11 +559,185 @@ pub(crate) async fn upsert_project_scope_in_tx(
     Ok(())
 }
 
+pub(crate) async fn create_product_with_policy_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    product: &Product,
+    policy: &ProductPolicy,
+    auto_merge_repos: &[String],
+) -> Result<ProductRecord, DbError> {
+    if product.org_id() != &policy.org_id {
+        return Err(PolicyError::OrgMismatch {
+            expected: product.org_id().clone(),
+            actual: policy.org_id.clone(),
+        }
+        .into());
+    }
+    if product.id() != &policy.product_id {
+        return Err(PolicyError::ProductMismatch {
+            expected: product.id().clone(),
+            actual: policy.product_id.clone(),
+        }
+        .into());
+    }
+
+    // Lock top-down: organizations -> products -> product_policies.
+    let org_exists = sqlx::query("SELECT 1 FROM organizations WHERE id = $1 FOR SHARE")
+        .bind(product.org_id().as_str())
+        .fetch_optional(&mut **tx)
+        .await?;
+    if org_exists.is_none() {
+        return Err(DbError::NotFound {
+            entity: "organization",
+            id: product.org_id().to_string(),
+        });
+    }
+
+    let row = sqlx::query(
+        r#"
+        INSERT INTO products (id, org_id, name, slug, description, status)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id, org_id, name, slug, description, status, created_at, updated_at
+        "#,
+    )
+    .bind(product.id().as_str())
+    .bind(product.org_id().as_str())
+    .bind(product.name())
+    .bind(product.slug())
+    .bind(product.description())
+    .bind(product.status().as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_write_error)?;
+
+    let record = map_product_record_row(&row)?;
+    upsert_product_policy_with_auto_merge_in_tx(tx, policy, Some(auto_merge_repos)).await?;
+    Ok(record)
+}
+
+pub(crate) async fn lock_product_for_share_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    product_id: &ProductId,
+) -> Result<Option<ProductRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, org_id, name, slug, description, status, created_at, updated_at
+        FROM products
+        WHERE org_id = $1 AND id = $2
+        FOR SHARE
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(product_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(map_product_record_row).transpose()
+}
+
+pub(crate) async fn lock_product_for_update_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    product_id: &ProductId,
+) -> Result<Option<ProductRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, org_id, name, slug, description, status, created_at, updated_at
+        FROM products
+        WHERE org_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(product_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(map_product_record_row).transpose()
+}
+
+pub(crate) async fn update_product_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    product: &Product,
+) -> Result<ProductRecord, DbError> {
+    let row = sqlx::query(
+        r#"
+        UPDATE products
+        SET name = $3,
+            description = $4,
+            status = $5,
+            updated_at = NOW()
+        WHERE org_id = $1 AND id = $2
+        RETURNING id, org_id, name, slug, description, status, created_at, updated_at
+        "#,
+    )
+    .bind(product.org_id().as_str())
+    .bind(product.id().as_str())
+    .bind(product.name())
+    .bind(product.description())
+    .bind(product.status().as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_write_error)?;
+
+    let Some(row) = row else {
+        return Err(DbError::NotFound {
+            entity: "product",
+            id: product.id().to_string(),
+        });
+    };
+    map_product_record_row(&row)
+}
+
+async fn lock_product_exists_for_share_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    product_id: &ProductId,
+) -> Result<(), DbError> {
+    let row = sqlx::query("SELECT org_id FROM products WHERE id = $1 FOR SHARE")
+        .bind(product_id.as_str())
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(row) = row else {
+        return Err(DbError::NotFound {
+            entity: "product",
+            id: product_id.to_string(),
+        });
+    };
+    let persisted_org: String = row.try_get("org_id")?;
+    if persisted_org != org_id.as_str() {
+        return Err(DbError::Conflict(format!(
+            "product `{product_id}` belongs to a different organization"
+        )));
+    }
+    Ok(())
+}
+
+fn map_product_record_row(row: &sqlx::postgres::PgRow) -> Result<ProductRecord, DbError> {
+    let id = ProductId::new(row.try_get::<String, _>("id")?)?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let name: String = row.try_get("name")?;
+    let slug: String = row.try_get("slug")?;
+    let description: String = row.try_get("description")?;
+    let status_raw: String = row.try_get("status")?;
+    let status = ProductStatus::from_str(&status_raw)?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+    let product = Product::new(id, org_id, name, slug, description, status)?;
+    Ok(ProductRecord {
+        product,
+        created_at,
+        updated_at,
+    })
+}
+
 pub(crate) async fn upsert_product_policy_with_auto_merge_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     policy: &ProductPolicy,
     auto_merge_repos: Option<&[String]>,
 ) -> Result<(), DbError> {
+    // Lock parent product row FOR SHARE first to preserve top-down lock ordering
+    // (`organizations` -> `products` -> `product_policies` -> `project_scopes` -> `subtask_scopes`).
+    lock_product_exists_for_share_in_tx(tx, &policy.org_id, &policy.product_id).await?;
+
     let repos = encode_repos(&policy.scope);
     let actions = encode_actions(&policy.scope);
 

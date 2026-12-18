@@ -4,9 +4,9 @@ use chrono::{DateTime, Utc};
 use dispatch_core::{
     ActionType, AgentId, AgentStatus, BlockerState, CredentialId, DecisionCardId,
     ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, HostId, ObjectStoreBackend,
-    OrgId, ProductId, ProjectGuardrailStatus, ProjectGuardrails, ProjectId, ProjectUsage,
-    RuntimeKind, Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome, TicketId,
-    TicketKind, TicketStage,
+    OrgId, ProductId, ProductStatus, ProjectGuardrailStatus, ProjectGuardrails, ProjectId,
+    ProjectUsage, RuntimeKind, Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome,
+    TicketId, TicketKind, TicketStage,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -185,6 +185,9 @@ pub struct AttentionItem {
     pub product_id: Option<ProductId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
+    pub product_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub project_id: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -258,6 +261,9 @@ pub struct AgentPulseSummary {
 pub struct DashboardProjectSummary {
     pub id: ProjectId,
     pub product_id: ProductId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_name: Option<String>,
     pub title: String,
     pub description: String,
     pub status: OwnerProjectStatus,
@@ -276,6 +282,10 @@ pub struct DashboardProjectSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct OwnerProductSummary {
     pub product_id: ProductId,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub status: ProductStatus,
     pub allowed_repositories: Vec<String>,
     pub execution_guardrails: ExecutionGuardrails,
     pub project_guardrails: ProjectGuardrails,
@@ -320,6 +330,9 @@ pub struct OwnerTicketSummary {
     pub id: TicketId,
     pub org_id: OrgId,
     pub product_id: ProductId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_name: Option<String>,
     pub project_id: ProjectId,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -554,6 +567,9 @@ pub struct OwnerTicketDetailResponse {
 pub struct SearchTicketHit {
     pub id: TicketId,
     pub product_id: ProductId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_name: Option<String>,
     pub project_id: ProjectId,
     pub title: String,
     pub stage: TicketStage,
@@ -565,6 +581,9 @@ pub struct SearchTicketHit {
 pub struct SearchProjectHit {
     pub id: ProjectId,
     pub product_id: ProductId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_name: Option<String>,
     pub title: String,
     pub status: OwnerProjectStatus,
 }
@@ -573,6 +592,9 @@ pub struct SearchProjectHit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SearchProductHit {
     pub product_id: ProductId,
+    pub name: String,
+    pub slug: String,
+    pub status: ProductStatus,
     pub allowed_repositories: Vec<String>,
 }
 
@@ -742,6 +764,9 @@ pub struct InboxCardItem {
     pub id: DecisionCardId,
     pub org_id: OrgId,
     pub product_id: ProductId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub project_id: Option<ProjectId>,
@@ -1053,6 +1078,9 @@ pub struct OwnerProjectDetail {
     pub id: ProjectId,
     pub org_id: OrgId,
     pub product_id: ProductId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_name: Option<String>,
     pub title: String,
     pub description: String,
     pub status: OwnerProjectStatus,
@@ -1137,6 +1165,9 @@ pub struct OwnerRoutineItem {
     pub product_id: ProductId,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
+    pub product_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub project_id: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -1209,11 +1240,19 @@ pub struct UpdateRoutineRequest {
 // Products & Settings (`/api/v1/products*`, `/api/v1/settings*`)
 // ---------------------------------------------------------------------------
 
-/// Detailed product policy returned by `GET /api/v1/products` and `PATCH /api/v1/products/{product_id}/policy`.
+/// First-class Product summary with identity, work rollups, and attached safety policy returned
+/// by `GET /api/v1/products`, `POST /api/v1/products`, `PATCH /api/v1/products/{product_id}`, and
+/// `PATCH /api/v1/products/{product_id}/policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct OwnerProductDetail {
     pub product_id: ProductId,
     pub org_id: OrgId,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub status: ProductStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub allowed_repositories: Vec<String>,
     /// Subset of `allowed_repositories` with explicit opt-in auto-merge enabled.
     pub auto_merge_repositories: Vec<String>,
@@ -1222,7 +1261,12 @@ pub struct OwnerProductDetail {
     pub execution_guardrails: ExecutionGuardrails,
     pub project_guardrails: ProjectGuardrails,
     pub project_count: u64,
+    pub active_project_count: u64,
     pub ticket_count: u64,
+    pub in_progress_tickets: u64,
+    pub blocked_tickets: u64,
+    pub done_tickets: u64,
+    pub routine_count: u64,
 }
 
 /// Response returned by `GET /api/v1/products`.
@@ -1234,8 +1278,56 @@ pub struct ProductListResponse {
     pub products: Vec<OwnerProductDetail>,
 }
 
+/// Request body for `POST /api/v1/products`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProductRequest {
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
+    pub name: String,
+    /// Optional editable lowercase slug; auto-derived from `name` when omitted.
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional initial lifecycle status (defaults to `active`).
+    #[serde(default)]
+    pub status: Option<ProductStatus>,
+    /// Optional initial allowed repositories (defaults to empty).
+    #[serde(default)]
+    pub allowed_repositories: Option<Vec<String>>,
+    /// Optional per-repository auto-merge opt-in list (must be a subset of `allowed_repositories`).
+    #[serde(default)]
+    pub auto_merge_repositories: Option<Vec<String>>,
+    /// Optional initial allowed target environments (defaults to empty).
+    #[serde(default)]
+    pub allowed_environments: Option<Vec<TargetEnvironment>>,
+    /// Optional initial allowed actions (defaults to empty).
+    #[serde(default)]
+    pub allowed_actions: Option<Vec<ActionType>>,
+    /// Optional execution guardrail ceilings (defaults to server defaults).
+    #[serde(default)]
+    pub execution_guardrails: Option<ExecutionGuardrails>,
+    /// Optional project guardrail ceilings (defaults to server defaults).
+    #[serde(default)]
+    pub project_guardrails: Option<ProjectGuardrails>,
+}
+
+/// Request body for `PATCH /api/v1/products/{product_id}` updating Product identity and status.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProductRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub status: Option<ProductStatus>,
+}
+
 /// Request body for `PATCH /api/v1/products/{product_id}/policy`.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateProductPolicyRequest {
     #[serde(default)]
     pub allowed_repositories: Option<Vec<String>>,

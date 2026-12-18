@@ -10,6 +10,7 @@ pub mod guardrails;
 pub mod ids;
 pub mod org;
 pub mod policy;
+pub mod product;
 pub mod review;
 pub mod workflow;
 
@@ -39,6 +40,10 @@ pub use org::{Agent, AgentStatus, OrgRoster, Organization, RosterError, Team};
 pub use policy::{
     EnvironmentTier, PolicyError, PolicyScope, ProductPolicy, ProjectScope, RepoIdentifier,
     ScopeCheck, SubtaskScope, TargetEnvironment,
+};
+pub use product::{
+    MAX_PRODUCT_DESCRIPTION_LEN, MAX_PRODUCT_NAME_LEN, MAX_PRODUCT_SLUG_LEN, Product, ProductError,
+    ProductStatus, default_product_name_from_id, slugify_product_name, validate_product_slug,
 };
 pub use review::{
     PullRequestRef, RecordedReview, ReviewGate, ReviewGateBlockReason, ReviewGateDecision,

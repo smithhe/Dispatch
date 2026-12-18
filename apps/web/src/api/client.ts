@@ -336,6 +336,15 @@ export interface DispatchApiClient {
     orgId?: string,
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/products", "get">>;
+  createProduct(
+    body: JsonRequestBody<"/api/v1/products", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/products", "post", 201>>;
+  updateProduct(
+    productId: components["schemas"]["ProductId"],
+    body: JsonRequestBody<"/api/v1/products/{product_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/products/{product_id}", "patch">>;
   updateProductPolicy(
     productId: components["schemas"]["ProductId"],
     body: JsonRequestBody<"/api/v1/products/{product_id}/policy", "patch">,
@@ -877,6 +886,29 @@ export function createApiClient(
         auth: "owner",
         signal,
       });
+    },
+    createProduct(body, opts) {
+      return requestJson("/api/v1/products", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async updateProduct(productId, body, opts) {
+      assertValidDomainId(productId, "productId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/products/${encodeURIComponent(productId)}${qs}`,
+        {
+          method: "PATCH",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
     },
     async updateProductPolicy(productId, body, opts) {
       assertValidDomainId(productId, "productId");
