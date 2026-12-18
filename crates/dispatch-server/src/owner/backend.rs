@@ -651,6 +651,20 @@ pub struct RoutineMutation {
     pub assigned_agent_id: Option<Option<AgentId>>,
 }
 
+impl RoutineMutation {
+    /// Returns `true` when the mutation strictly disables (`enabled = Some(false)`) a routine
+    /// without altering any other field, mirroring defensive stop semantics under an archived
+    /// product.
+    pub fn is_defensive_pause_only(&self) -> bool {
+        self.enabled == Some(false)
+            && self.name.is_none()
+            && self.schedule_cron.is_none()
+            && self.prompt_template.is_none()
+            && self.project_id.is_none()
+            && self.assigned_agent_id.is_none()
+    }
+}
+
 /// Atomic partial product identity update evaluated inside a single DB transaction (`FOR UPDATE`)
 /// or in-memory write lock so archiving cannot race with active executions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

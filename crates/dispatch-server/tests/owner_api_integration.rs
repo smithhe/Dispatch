@@ -3887,11 +3887,13 @@ async fn first_class_products_crud_rollups_archive_guard_and_friendly_names() {
     assert_eq!(policy_archived_status, StatusCode::CONFLICT);
 
     // 7. Existing-entity mutations under an archived product return 409 Conflict, while
-    //    defensive stops (`POST .../stop`) remain allowed and resumes (`DELETE .../stop`) fail 409.
+    //    defensive stops (`POST .../stop`) and defensive routine pause (`enabled: false`-only)
+    //    remain allowed, and resumes / re-enables / other edits fail 409.
     let tkt_id = tkt["id"].as_str().unwrap().to_string();
     let rtn_id = rtn["id"].as_str().unwrap().to_string();
 
-    let (upd_rtn_status, _) = send_json(
+    // Defensive routine pause (`enabled: false`-only) succeeds under an archived product.
+    let (pause_rtn_status, paused_rtn) = send_json(
         &h.app,
         Method::PATCH,
         &format!("/api/v1/routines/{rtn_id}?org_id={}", h.org_a),
@@ -3899,7 +3901,51 @@ async fn first_class_products_crud_rollups_archive_guard_and_friendly_names() {
         Some(json!({ "enabled": false })),
     )
     .await;
-    assert_eq!(upd_rtn_status, StatusCode::CONFLICT);
+    assert_eq!(pause_rtn_status, StatusCode::OK);
+    assert_eq!(paused_rtn["enabled"], false);
+
+    // Re-enabling or editing any other routine field under an archived product fails with 409.
+    let (enable_rtn_status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/routines/{rtn_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(enable_rtn_status, StatusCode::CONFLICT);
+
+    let (edit_rtn_status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/routines/{rtn_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "enabled": false, "name": "Cannot rename while pausing" })),
+    )
+    .await;
+    assert_eq!(edit_rtn_status, StatusCode::CONFLICT);
+
+    // Direct backend `create_decision_card_with_metadata` also rejects archived products atomically.
+    {
+        use dispatch_server::owner::backend::OwnerBackend;
+        let archived_card = DecisionCard::new(
+            DecisionCardId::new("card_archived_product_guard").unwrap(),
+            h.org_a.clone(),
+            ProductId::new(website_a_id.clone()).unwrap(),
+            "Should be rejected on archived product",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Continue?".into(),
+                options: vec!["Yes".into()],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            h.backend
+                .create_decision_card_with_metadata(&archived_card, &json!({}))
+                .await,
+            Err(dispatch_server::owner::OwnerError::Conflict(_))
+        ));
+    }
 
     let (upd_tkt_status, _) = send_json(
         &h.app,
@@ -4055,15 +4101,16 @@ async fn first_class_products_crud_rollups_archive_guard_and_friendly_names() {
     .await;
     assert_eq!(resume_tkt_ok, StatusCode::OK);
 
-    let (upd_rtn_ok, _) = send_json(
+    let (upd_rtn_ok, reenabled_rtn) = send_json(
         &h.app,
         Method::PATCH,
         &format!("/api/v1/routines/{rtn_id}?org_id={}", h.org_a),
         Some(&h.owner_bearer),
-        Some(json!({ "enabled": false })),
+        Some(json!({ "enabled": true })),
     )
     .await;
     assert_eq!(upd_rtn_ok, StatusCode::OK);
+    assert_eq!(reenabled_rtn["enabled"], true);
 
     // 10. Archiving MUST also be refused with 409 Conflict for `cancelling` and `unknown_hold` runs.
     use dispatch_core::StopScope;

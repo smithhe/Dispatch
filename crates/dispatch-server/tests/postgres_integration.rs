@@ -5774,6 +5774,29 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
         );
     }
 
+    // 5c. `PostgresOwnerBackend::create_decision_card_with_metadata` locks `products FOR SHARE`
+    //     and rejects inserting decision cards under an archived product.
+    let blocked_card = DecisionCard::new(
+        DecisionCardId::new("card_pg_archived_guard").unwrap(),
+        org_a.clone(),
+        website_a_id.clone(),
+        "Blocked card on archived product",
+        DecisionCardKind::ClarificationQuestion {
+            question: "Should this fail?".into(),
+            options: vec!["Yes".into()],
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            backend
+                .create_decision_card_with_metadata(&blocked_card, &serde_json::json!({}))
+                .await,
+            Err(dispatch_server::owner::OwnerError::Conflict(_))
+        ),
+        "create_decision_card_with_metadata must reject archived products"
+    );
+
     pool.close().await;
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
         .execute(&admin_pool)

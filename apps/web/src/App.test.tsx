@@ -3491,7 +3491,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     prodRender.unmount();
 
     // 4. Archived product excluded/blocked in QuickAddModal, SchedulesView, and ProjectsView.
-    //    First test mixed (1 archived first, 1 active second) -> active product is auto-selected.
+    //    First test mixed (1 archived first, 1 active second with 0 projects) -> active product is
+    //    auto-selected AND typing a manual project ID into #qa-project is preserved across keystrokes.
     const mixedBoardRender = render(
       <App
         apiClient={client}
@@ -3505,9 +3506,13 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(within(qaMixed).getByLabelText("Product")).toHaveValue(
       "prod_billing",
     );
+    const manualProjectInput = within(qaMixed).getByLabelText("Project");
+    expect(manualProjectInput).not.toBeDisabled();
+    await user.type(manualProjectInput, "proj_billing_manual");
+    expect(manualProjectInput).toHaveValue("proj_billing_manual");
     mixedBoardRender.unmount();
 
-    //    Now test all-archived workspace -> submit disabled + inline notice across all 3 modals.
+    //    Now test all-archived workspace -> submit & #qa-project disabled + inline notice across all 3 modals.
     mockProductsList = [archivedProduct];
 
     // QuickAddModal
@@ -3524,6 +3529,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       await within(qaArchived).findByText(/All products are archived/i),
     ).toBeInTheDocument();
+    expect(within(qaArchived).getByLabelText("Project")).toBeDisabled();
     expect(
       within(qaArchived).getByRole("button", { name: "Create Ticket" }),
     ).toBeDisabled();

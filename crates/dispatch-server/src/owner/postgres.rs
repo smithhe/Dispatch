@@ -999,6 +999,31 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|_| OwnerError::Internal)?;
         let resolved_at: Option<DateTime<Utc>> = resolution.as_ref().map(|_| Utc::now());
 
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Acquire `products FOR SHARE` first (strict top-down lock order) and reject inserting
+        // decision cards under an archived product so concurrent archiving cannot race.
+        let Some(product_record) = crate::db::policy::lock_product_for_share_in_tx(
+            &mut tx,
+            card.org_id(),
+            card.product_id(),
+        )
+        .await
+        .map_err(map_db_err)?
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create decision cards under an archived product",
+            ));
+        }
+
         sqlx::query(
             r#"
             INSERT INTO decision_cards (
@@ -1030,10 +1055,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(resolution.map(sqlx::types::Json))
         .bind(resolved_at)
         .bind(sqlx::types::Json(inbox_metadata))
-        .execute(self.repos.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(())
     }
 
@@ -1941,7 +1967,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         else {
             return Err(OwnerError::NotFound("product not found in organization"));
         };
-        if product_record.product.status().is_archived() {
+        if product_record.product.status().is_archived() && !mutation.is_defensive_pause_only() {
             return Err(OwnerError::Conflict(
                 "cannot modify routines under an archived product",
             ));

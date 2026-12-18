@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -50,7 +50,10 @@ export function QuickAddModal({
     setErrorMessage(null);
   }, [open]);
 
-  const activeProducts = products.filter((p) => p.status !== "archived");
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.status !== "archived"),
+    [products],
+  );
   const allProductsArchived =
     products.length > 0 && activeProducts.length === 0;
 
@@ -65,14 +68,23 @@ export function QuickAddModal({
       const nextProduct = currentIsActive
         ? productId
         : (activeProducts[0]?.product_id ?? "");
-      if (nextProduct !== productId) {
+      const productChanged = nextProduct !== productId;
+      if (productChanged) {
         setProductId(nextProduct);
       }
       const matchingProjects = nextProduct
         ? projects.filter((p) => p.product_id === nextProduct)
         : [];
       if (matchingProjects.length === 0) {
-        if (projectId !== "") {
+        const belongsToDifferentProduct =
+          projectId !== "" &&
+          projects.some(
+            (p) => p.id === projectId && p.product_id !== nextProduct,
+          );
+        if (
+          projectId !== "" &&
+          (!nextProduct || productChanged || belongsToDifferentProduct)
+        ) {
           setProjectId("");
         }
       } else if (!matchingProjects.some((p) => p.id === projectId)) {
@@ -148,9 +160,12 @@ export function QuickAddModal({
     return null;
   }
 
-  const projectsForProduct = productId
-    ? projects.filter((p) => p.product_id === productId)
-    : projects;
+  const projectsForProduct =
+    allProductsArchived || (products.length > 0 && !productId)
+      ? []
+      : productId
+        ? projects.filter((p) => p.product_id === productId)
+        : projects;
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -284,6 +299,7 @@ export function QuickAddModal({
                     id="qa-project"
                     className="field-select"
                     value={projectId}
+                    disabled={allProductsArchived}
                     onChange={(e) => setProjectId(e.target.value)}
                   >
                     {projectsForProduct.map((p) => (
@@ -298,6 +314,7 @@ export function QuickAddModal({
                     className="field-input"
                     type="text"
                     value={projectId}
+                    disabled={allProductsArchived}
                     onChange={(e) => setProjectId(e.target.value)}
                     placeholder="proj_1"
                     required

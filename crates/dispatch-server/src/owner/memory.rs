@@ -1083,6 +1083,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
         inbox_metadata: &Value,
     ) -> Result<(), OwnerError> {
         let mut guard = self.inner.write().await;
+        let Some(product_record) = guard
+            .products
+            .get(&(card.org_id().clone(), card.product_id().clone()))
+        else {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        };
+        if product_record.product.status().is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot create decision cards under an archived product",
+            ));
+        }
         let key = (card.org_id().clone(), card.id().clone());
         if guard.decision_cards.contains_key(&key) {
             return Err(OwnerError::Conflict(
@@ -1563,6 +1574,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .products
             .get(&(org_id.clone(), existing_product_id.clone()))
             .is_some_and(|p| p.product.status().is_archived())
+            && !mutation.is_defensive_pause_only()
         {
             return Err(OwnerError::Conflict(
                 "cannot modify routines under an archived product",

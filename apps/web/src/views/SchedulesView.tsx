@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -97,8 +97,14 @@ export function SchedulesView() {
   const routineModalSessionRef = useRef(0);
   const toggleRoutineSeqRef = useRef(0);
 
-  const products = productsQuery.data?.products ?? [];
-  const activeProducts = products.filter((p) => p.status !== "archived");
+  const products = useMemo(
+    () => productsQuery.data?.products ?? [],
+    [productsQuery.data?.products],
+  );
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.status !== "archived"),
+    [products],
+  );
   const allProductsArchived =
     products.length > 0 && activeProducts.length === 0;
   const projects = projectsQuery.data?.projects ?? [];

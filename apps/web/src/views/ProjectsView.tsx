@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -130,8 +130,14 @@ export function ProjectsView({
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const stopModalSessionRef = useRef(0);
 
-  const products = productsQuery.data?.products ?? [];
-  const activeProducts = products.filter((p) => p.status !== "archived");
+  const products = useMemo(
+    () => productsQuery.data?.products ?? [],
+    [productsQuery.data?.products],
+  );
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.status !== "archived"),
+    [products],
+  );
   const selectableProducts = activeProducts;
   const allProductsArchived =
     products.length > 0 && selectableProducts.length === 0;
