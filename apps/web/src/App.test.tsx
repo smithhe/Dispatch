@@ -4467,14 +4467,42 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       within(reopenedDrawer).queryByText(/Waiting for Codex Builder to reply/i),
     ).not.toBeInTheDocument();
+
+    // 4. Send again, close drawer so it rejects OFF-SCREEN while unmounted, then reopen:
+    //    the unrecovered send error must still surface on reopen!
+    const retryComposer = within(reopenedDrawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(retryComposer, "Off-screen error check{Enter}");
+    expect(
+      await within(reopenedDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+    pendingPost.reject?.(
+      new ApiError(503, "service_unavailable", "off-screen runtime error"),
+    );
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+    const thirdDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    expect(
+      await within(thirdDrawer).findByText("off-screen runtime error"),
+    ).toBeInTheDocument();
   });
 
   it("deterministically unlocks composer and Archive when an unchanged unpaired owner message expires past 120s", async () => {
     const { client } = createMockClient();
     const baseDetail = await client.getChatSession("chat_prod_core_1");
-    // Seed an unpaired owner message ~119.75s old so it starts inside the 120s window
-    // and expires cleanly via the scheduled setTimeout even with identical poll payloads.
-    const nearExpiryCreatedAt = new Date(Date.now() - 119_750).toISOString();
+    // Seed an unpaired owner message ~119.1s old (~900ms remaining) so initial render +
+    // query waterfall have wide headroom under CI load while expiry still runs quickly.
+    const nearExpiryCreatedAt = new Date(Date.now() - 119_100).toISOString();
     const stuckDetail = {
       ...baseDetail,
       messages: [
@@ -4516,14 +4544,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(screen.getByLabelText("Message Codex Builder")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Archive" })).toBeDisabled();
 
-    // After the scheduled expiry timeout (~250ms), composer & Archive unlock with no new data.
+    // After the scheduled expiry timeout (~900ms), composer & Archive unlock with no new data.
     await waitFor(
       () => {
         expect(
           screen.queryByText(/Waiting for Codex Builder to reply/i),
         ).not.toBeInTheDocument();
       },
-      { timeout: 2_000 },
+      { timeout: 3_000 },
     );
     expect(screen.getByLabelText("Message Codex Builder")).not.toBeDisabled();
     expect(screen.getByRole("button", { name: "Archive" })).not.toBeDisabled();

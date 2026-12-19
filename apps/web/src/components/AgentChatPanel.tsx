@@ -178,7 +178,7 @@ export function AgentChatPanel({
   // Composer state
   const [messageDraft, setMessageDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
-  const [, setServerTurnExpiryTick] = useState(0);
+  const [serverTurnExpiryTick, setServerTurnExpiryTick] = useState(0);
 
   // Refs for mount lifecycle, active scope/session targeting, and synchronous double-submit guarding.
   const isMountedRef = useRef(true);
@@ -727,6 +727,56 @@ export function AgentChatPanel({
     });
   }, [queryClient]);
 
+  // Surface the latest unrecovered send error for `(orgId, activeSessionId)` when mounting
+  // or returning to a session whose send rejected while the drawer was closed or off-screen.
+  useEffect(() => {
+    if (!activeSessionId) {
+      return;
+    }
+    const targetOrgId = orgId ?? null;
+    const matching = queryClient
+      .getMutationCache()
+      .findAll({ mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY })
+      .filter((mutation) => {
+        const vars = mutation.state.variables as
+          | { requestOrgId: string | null; sessionId: string }
+          | undefined;
+        return (
+          vars !== undefined &&
+          vars.requestOrgId === targetOrgId &&
+          vars.sessionId === activeSessionId
+        );
+      });
+    const latest = matching.reduce<(typeof matching)[number] | null>(
+      (best, curr) =>
+        !best || curr.mutationId > best.mutationId ? curr : best,
+      null,
+    );
+    if (!latest || latest.state.status !== "error") {
+      return;
+    }
+    const cachedDetail =
+      queryClient.getQueryData<AgentChatSessionDetailResponse>([
+        "chat-session-detail",
+        activeSessionId,
+        targetOrgId,
+      ]);
+    const latestCachedMsg =
+      cachedDetail?.messages[cachedDetail.messages.length - 1];
+    if (
+      latestCachedMsg?.role === "agent" &&
+      Date.parse(latestCachedMsg.created_at) >= latest.state.submittedAt
+    ) {
+      return;
+    }
+    const err = latest.state.error;
+    setSendError(
+      err instanceof ApiError
+        ? err.message
+        : "Failed to send message to agent.",
+    );
+  }, [activeSessionId, orgId, queryClient]);
+
   // Read pending sends from TanStack Query's MutationCache so in-flight state survives
   // drawer unmount/remount within the same QueryClient without leaking across sessions.
   const pendingSendKeys = useMutationState({
@@ -805,21 +855,19 @@ export function AgentChatPanel({
   const isSendingCurrentSession = isClientSendPending || isServerTurnPending;
 
   // Deterministically re-render when the 120s unpaired-owner window expires so the
-  // composer and Archive button always unlock even if polls return an identical payload.
+  // composer and Archive button always unlock even if polls return an identical payload,
+  // render-to-effect crosses the boundary, or setTimeout fires ~1ms early.
   useEffect(() => {
-    if (Number.isNaN(serverTurnCreatedMs)) {
+    if (!isServerTurnPending || Number.isNaN(serverTurnCreatedMs)) {
       return;
     }
     const remainingMs =
       serverTurnCreatedMs + SERVER_TURN_PENDING_WINDOW_MS - Date.now();
-    if (remainingMs <= 0) {
-      return;
-    }
     const timerId = window.setTimeout(() => {
       setServerTurnExpiryTick((tick) => tick + 1);
-    }, remainingMs);
+    }, Math.max(0, remainingMs));
     return () => window.clearTimeout(timerId);
-  }, [serverTurnCreatedMs]);
+  }, [isServerTurnPending, serverTurnCreatedMs, serverTurnExpiryTick]);
 
   // Clear stale send errors once a paired agent reply arrives in the active session
   // (e.g., after background polling recovers a detached server turn).
