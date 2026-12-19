@@ -435,7 +435,8 @@ fn map_db_error(err: DbError) -> WorkerError {
         | DbError::Decision(_)
         | DbError::Id(_)
         | DbError::Digest(_)
-        | DbError::Product(_) => WorkerError::BadRequest("invalid worker domain input"),
+        | DbError::Product(_)
+        | DbError::Chat(_) => WorkerError::BadRequest("invalid worker domain input"),
         DbError::ReviewGate(_) | DbError::Workflow(_) => {
             WorkerError::Conflict("workflow or review gate invariant violation")
         }

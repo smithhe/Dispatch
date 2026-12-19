@@ -5,11 +5,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use dispatch_core::{
-    ActionType, AgentId, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
+    ActionType, AgentId, AgentStatus, ChatMessageId, ChatMessageRole, ChatMessageStatus,
+    ChatScopeKind, ChatSessionId, DecisionCard, DecisionCardId, DecisionCardKind,
     DecisionResolution, MAX_PRODUCT_DESCRIPTION_LEN, MAX_PRODUCT_NAME_LEN, OperatorId, OrgId,
     PolicyScope, Product, ProductId, ProductPolicy, ProductStatus, ProjectId, ProjectScope,
-    ProjectUsage, RepoIdentifier, RuntimeKind, StopControl, StopScope, TeamId, TicketStage,
-    slugify_product_name, validate_product_slug,
+    ProjectUsage, RepoIdentifier, RuntimeKind, StopControl, StopScope, TeamId, TicketId,
+    TicketStage, default_chat_session_title, slugify_product_name, validate_chat_message_content,
+    validate_chat_scope_binding, validate_chat_session_title, validate_product_slug,
 };
 use serde_json::{Value, json};
 
@@ -22,28 +24,32 @@ use crate::storage::Redactor;
 use crate::writing::WritingPipeline;
 
 use super::OwnerError;
-use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
+use super::ai::{AgentChatPersona, WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
-    AgentConfigMutation, DecisionCardRecord, DecisionCardResolutionPlan, ProductMutation,
-    ProductPolicyMutation, ResolveDecisionCardInput, RoutineMutation, effective_project_guardrails,
-    extract_card_options, resolve_locked_decision_card,
+    AgentChatMessageRecord, AgentChatSessionRecord, AgentConfigMutation, AppendChatMessageInput,
+    ChatSessionMutation, DecisionCardRecord, DecisionCardResolutionPlan, NewChatSessionInput,
+    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, RoutineMutation,
+    effective_project_guardrails, extract_card_options, resolve_locked_decision_card,
 };
 use super::service::{
     OwnerService, generate_random_hex_id, parse_optional_product_id, parse_optional_project_id,
     validate_non_empty_bounded,
 };
 use super::types::{
-    ActiveExecutionSummary, AgentPresenceState, AgentWorkerTokenMetadata, AgentsTeamsResponse,
-    AiChatRole, CreateProductRequest, CreateProjectRequest, CreateRosterRequest,
-    CreateRosterRequestResponse, CreateRoutineRequest, GuardrailDefaultsSummary, InboxCardItem,
-    InboxCardStatus, InboxEvidenceItem, InboxFollowUpQuestion, InboxListQuery, InboxListResponse,
+    ActiveExecutionSummary, AgentChatMessageItem, AgentChatSessionDetailResponse,
+    AgentChatSessionSummary, AgentPresenceState, AgentWorkerTokenMetadata, AgentsTeamsResponse,
+    AiChatRole, ChatSessionListQuery, ChatSessionListResponse, CreateChatSessionRequest,
+    CreateProductRequest, CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse,
+    CreateRoutineRequest, GuardrailDefaultsSummary, InboxCardItem, InboxCardStatus,
+    InboxEvidenceItem, InboxFollowUpQuestion, InboxListQuery, InboxListResponse,
     InboxResolutionAction, InboxResolutionSummary, InboxStatusFilter, LinearStageMappingEntry,
-    OidcSettingsSummary, OwnerAgentDetail, OwnerDecisionCardKind, OwnerProductDetail,
-    OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTeamItem, PolicyScopeSummary,
-    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest,
-    ResolveInboxCardResponse, ResumeProjectResponse, RosterChangeAction, RotateAgentTokenRequest,
-    RotateAgentTokenResponse, RoutineListResponse, StopProjectRequest, StopProjectResponse,
-    TeamLinearMappingsItem, UpdateAgentConfigRequest, UpdateLinearMappingsRequest,
+    OidcSettingsSummary, OwnerAgentDetail, OwnerAgentStatus, OwnerDecisionCardKind,
+    OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTeamItem,
+    PolicyScopeSummary, PostChatMessageRequest, PostChatMessageResponse, ProductListResponse,
+    ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
+    ResumeProjectResponse, RosterChangeAction, RotateAgentTokenRequest, RotateAgentTokenResponse,
+    RoutineListResponse, StopProjectRequest, StopProjectResponse, TeamLinearMappingsItem,
+    UpdateAgentConfigRequest, UpdateChatSessionRequest, UpdateLinearMappingsRequest,
     UpdateProductPolicyRequest, UpdateProductRequest, UpdateRoutineRequest, WorkspaceAiChatRequest,
     WorkspaceAiChatResponse, WorkspaceAiChatStatus, WritingPipelineStatusSummary,
 };
@@ -62,6 +68,9 @@ const MAX_AI_CONTEXT_BYTES: usize = 8192;
 const MAX_AI_HISTORY_TURN_LEN: usize = 4096;
 const MAX_LINEAR_FIELD_LEN: usize = 128;
 const MAX_ROUTINE_ID_LEN: usize = 128;
+const MAX_AGENT_CHAT_HISTORY_TURNS: usize = 16;
+const MAX_AGENT_CHAT_CONTEXT_PROJECTS: usize = 12;
+const MAX_AGENT_CHAT_CONTEXT_TICKETS: usize = 10;
 
 impl OwnerService {
     // -----------------------------------------------------------------------
@@ -2290,6 +2299,745 @@ impl OwnerService {
     }
 
     // -----------------------------------------------------------------------
+    // 6. Interactive Agent Chat Sessions (`/api/v1/chat/sessions*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/chat/sessions`
+    pub async fn list_chat_sessions(
+        &self,
+        query: ChatSessionListQuery,
+    ) -> Result<ChatSessionListResponse, OwnerError> {
+        let agent_filter = match query
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                Some(AgentId::new(raw).map_err(|_| OwnerError::BadRequest("invalid agent_id"))?)
+            }
+            None => None,
+        };
+        let product_filter = parse_optional_product_id(query.product_id.as_deref())?;
+        let project_filter = parse_optional_project_id(query.project_id.as_deref())?;
+        let ticket_filter = match query
+            .ticket_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                Some(TicketId::new(raw).map_err(|_| OwnerError::BadRequest("invalid ticket_id"))?)
+            }
+            None => None,
+        };
+        let include_archived = query.include_archived.unwrap_or(false);
+
+        let Some((org_id, _)) = self.resolve_org(query.org_id.as_deref()).await? else {
+            return Ok(ChatSessionListResponse {
+                org_id: None,
+                sessions: Vec::new(),
+            });
+        };
+
+        let records = self.backend.list_chat_sessions_for_org(&org_id).await?;
+        let enrichment = self.load_chat_enrichment(&org_id).await?;
+
+        let mut sessions = Vec::new();
+        for rec in &records {
+            if !include_archived && rec.status.is_archived() {
+                continue;
+            }
+            if let Some(ref agent_id) = agent_filter
+                && &rec.agent_id != agent_id
+            {
+                continue;
+            }
+            if let Some(scope_kind) = query.scope_kind
+                && rec.scope_kind != scope_kind
+            {
+                continue;
+            }
+            if let Some(ref product_id) = product_filter
+                && rec.product_id.as_ref() != Some(product_id)
+            {
+                continue;
+            }
+            if let Some(ref project_id) = project_filter
+                && rec.project_id.as_ref() != Some(project_id)
+            {
+                continue;
+            }
+            if let Some(ref ticket_id) = ticket_filter
+                && rec.ticket_id.as_ref() != Some(ticket_id)
+            {
+                continue;
+            }
+            sessions.push(enrichment.format_session(rec));
+        }
+
+        Ok(ChatSessionListResponse {
+            org_id: Some(org_id),
+            sessions,
+        })
+    }
+
+    /// `POST /api/v1/chat/sessions`
+    pub async fn create_chat_session(
+        &self,
+        req: CreateChatSessionRequest,
+    ) -> Result<AgentChatSessionDetailResponse, OwnerError> {
+        validate_chat_scope_binding(
+            req.scope_kind,
+            req.product_id.as_ref(),
+            req.project_id.as_ref(),
+            req.ticket_id.as_ref(),
+        )
+        .map_err(|_| OwnerError::BadRequest("invalid chat session scope binding"))?;
+
+        let explicit_title = match req.title.as_deref() {
+            Some(raw) => Some(
+                validate_chat_session_title(raw)
+                    .map_err(|_| OwnerError::BadRequest("invalid chat session title"))?,
+            ),
+            None => None,
+        };
+
+        let Some((org_id, _)) = self
+            .resolve_org(req.org_id.as_ref().map(OrgId::as_str))
+            .await?
+        else {
+            return Err(OwnerError::NotFound("organization not found"));
+        };
+
+        let agent = self
+            .backend
+            .get_agent(&org_id, &req.agent_id)
+            .await?
+            .ok_or(OwnerError::NotFound("agent not found in organization"))?;
+
+        let scope_label = match req.scope_kind {
+            ChatScopeKind::Workspace => None,
+            ChatScopeKind::Product => {
+                if let Some(ref pid) = req.product_id {
+                    self.backend
+                        .get_product(&org_id, pid)
+                        .await?
+                        .map(|p| p.product.name().to_string())
+                } else {
+                    None
+                }
+            }
+            ChatScopeKind::Project => {
+                if let Some(ref proj_id) = req.project_id {
+                    self.backend
+                        .get_project(&org_id, proj_id)
+                        .await?
+                        .map(|p| p.title)
+                } else {
+                    None
+                }
+            }
+            ChatScopeKind::Ticket => {
+                if let Some(ref tkt_id) = req.ticket_id {
+                    self.backend
+                        .get_ticket(&org_id, tkt_id)
+                        .await?
+                        .map(|t| t.title)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let title = explicit_title
+            .unwrap_or_else(|| default_chat_session_title(agent.name(), scope_label.as_deref()));
+        let session_id = ChatSessionId::new(generate_random_hex_id("chat_")?)
+            .map_err(|_| OwnerError::Internal)?;
+
+        let input = NewChatSessionInput {
+            id: session_id,
+            org_id: org_id.clone(),
+            agent_id: req.agent_id,
+            scope_kind: req.scope_kind,
+            product_id: req.product_id,
+            project_id: req.project_id,
+            ticket_id: req.ticket_id,
+            title,
+            pinned: req.pinned.unwrap_or(false),
+        };
+        let created = self.backend.create_chat_session(&input).await?;
+        let enrichment = self.load_chat_enrichment(&org_id).await?;
+
+        Ok(AgentChatSessionDetailResponse {
+            session: enrichment.format_session(&created),
+            messages: Vec::new(),
+        })
+    }
+
+    /// `GET /api/v1/chat/sessions/{session_id}`
+    pub async fn get_chat_session(
+        &self,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+    ) -> Result<AgentChatSessionDetailResponse, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        let Some(session_rec) = self.backend.get_chat_session(&org_id, session_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let messages_raw = self
+            .backend
+            .list_chat_messages_for_session(&org_id, session_id)
+            .await?;
+        let enrichment = self.load_chat_enrichment(&org_id).await?;
+
+        Ok(AgentChatSessionDetailResponse {
+            session: enrichment.format_session(&session_rec),
+            messages: messages_raw.into_iter().map(format_chat_message).collect(),
+        })
+    }
+
+    /// `PATCH /api/v1/chat/sessions/{session_id}`
+    pub async fn update_chat_session(
+        &self,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        req: UpdateChatSessionRequest,
+    ) -> Result<AgentChatSessionSummary, OwnerError> {
+        if req.title.is_none() && req.pinned.is_none() && req.status.is_none() {
+            return Err(OwnerError::BadRequest(
+                "at least one field (title, pinned, or status) must be provided",
+            ));
+        }
+
+        let validated_title = match req.title.as_deref() {
+            Some(raw) => Some(
+                validate_chat_session_title(raw)
+                    .map_err(|_| OwnerError::BadRequest("invalid chat session title"))?,
+            ),
+            None => None,
+        };
+
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        let mutation = ChatSessionMutation {
+            title: validated_title,
+            pinned: req.pinned,
+            status: req.status,
+        };
+        let Some(updated) = self
+            .backend
+            .mutate_chat_session(&org_id, session_id, &mutation)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        let enrichment = self.load_chat_enrichment(&org_id).await?;
+        Ok(enrichment.format_session(&updated))
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/messages`
+    pub async fn post_chat_message(
+        &self,
+        ai_service: &WorkspaceAiService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        req: PostChatMessageRequest,
+    ) -> Result<PostChatMessageResponse, OwnerError> {
+        let content = validate_chat_message_content(&req.content).map_err(|err| match err {
+            dispatch_core::ChatError::EmptyField { .. } => {
+                OwnerError::BadRequest("message content must not be empty")
+            }
+            dispatch_core::ChatError::TooLong { .. } => {
+                OwnerError::BadRequest("message content exceeds maximum length")
+            }
+            _ => OwnerError::BadRequest("invalid chat message content"),
+        })?;
+
+        let Some((org_id, org_name)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        // 1. Durably persist the owner's message first with atomic monotonic sequence allocation.
+        let owner_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+            .map_err(|_| OwnerError::Internal)?;
+        let (session_after_owner, owner_msg_rec) = self
+            .backend
+            .append_owner_chat_message(&AppendChatMessageInput {
+                id: owner_msg_id,
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                role: ChatMessageRole::Owner,
+                content: content.clone(),
+                model: None,
+                status: ChatMessageStatus::Completed,
+            })
+            .await?;
+
+        // 2. Assemble bounded prior transcript + grounded agent & scope context.
+        let all_messages = self
+            .backend
+            .list_chat_messages_for_session(&org_id, session_id)
+            .await?;
+        let history: Vec<(String, String)> = all_messages
+            .iter()
+            .filter(|m| m.seq < owner_msg_rec.seq)
+            .rev()
+            .take(MAX_AGENT_CHAT_HISTORY_TURNS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let role_label = match m.role {
+                    ChatMessageRole::Owner => "owner",
+                    ChatMessageRole::Agent => "agent",
+                    ChatMessageRole::System => "system",
+                };
+                (
+                    role_label.to_string(),
+                    truncate_utf8_bytes(&m.content, MAX_AI_HISTORY_TURN_LEN),
+                )
+            })
+            .collect();
+
+        let (persona, grounded_context) = self
+            .build_agent_chat_grounding(&org_id, &org_name, &session_after_owner)
+            .await?;
+
+        // 3. Invoke the sandboxed AI harness.
+        let (ai_result, _redacted) = ai_service
+            .ask_agent(
+                org_id.as_str().to_string(),
+                persona,
+                grounded_context,
+                history,
+                content,
+            )
+            .await;
+
+        let (assistant_status, reply_status, reply_text, reply_model) = match ai_result {
+            Ok(resp) => (
+                WorkspaceAiChatStatus::Answered,
+                ChatMessageStatus::Completed,
+                resp.reply,
+                resp.model,
+            ),
+            Err(WorkspaceAiHarnessError::Unconfigured) => (
+                WorkspaceAiChatStatus::Unconfigured,
+                ChatMessageStatus::Unavailable,
+                "Interactive agent chat is not configured on this server. Set DISPATCH_AI_CHAT_ENABLED=true with a local ACP binary to enable live agent replies.".to_string(),
+                None,
+            ),
+            Err(WorkspaceAiHarnessError::Saturated) => (
+                WorkspaceAiChatStatus::Unavailable,
+                ChatMessageStatus::Unavailable,
+                "The agent chat runtime is currently busy handling other requests. Your message was saved; please retry shortly.".to_string(),
+                None,
+            ),
+            Err(WorkspaceAiHarnessError::Timeout) => (
+                WorkspaceAiChatStatus::Unavailable,
+                ChatMessageStatus::Error,
+                "The agent timed out before completing a reply. Your message was saved; please try again with a shorter prompt.".to_string(),
+                None,
+            ),
+            Err(WorkspaceAiHarnessError::Unavailable { reason }) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    session_id = %session_id,
+                    reason = %reason,
+                    "interactive agent chat harness unavailable"
+                );
+                (
+                    WorkspaceAiChatStatus::Unavailable,
+                    ChatMessageStatus::Unavailable,
+                    "The agent chat runtime is temporarily unavailable. Your message was saved; check server ACP harness configuration and logs.".to_string(),
+                    None,
+                )
+            }
+        };
+
+        // 4. Durably persist the agent reply or honest unavailable/error turn.
+        let agent_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+            .map_err(|_| OwnerError::Internal)?;
+        let (final_session, agent_msg_rec) = self
+            .backend
+            .append_agent_chat_reply(&AppendChatMessageInput {
+                id: agent_msg_id,
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                role: ChatMessageRole::Agent,
+                content: reply_text,
+                model: reply_model,
+                status: reply_status,
+            })
+            .await?;
+
+        let enrichment = self.load_chat_enrichment(&org_id).await?;
+        Ok(PostChatMessageResponse {
+            session: enrichment.format_session(&final_session),
+            owner_message: format_chat_message(owner_msg_rec),
+            agent_message: format_chat_message(agent_msg_rec),
+            assistant_status,
+        })
+    }
+
+    async fn load_chat_enrichment(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<ChatEnrichmentContext, OwnerError> {
+        let agents = self.backend.list_agents_for_org(org_id).await?;
+        let agent_metadata = self.backend.list_agent_metadata_for_org(org_id).await?;
+        let products = self.backend.list_products_for_org(org_id).await?;
+
+        let agent_by_id: HashMap<AgentId, dispatch_core::Agent> =
+            agents.into_iter().map(|a| (a.id().clone(), a)).collect();
+        let product_name_by_id: HashMap<ProductId, String> = products
+            .into_iter()
+            .map(|p| (p.product.id().clone(), p.product.name().to_string()))
+            .collect();
+
+        Ok(ChatEnrichmentContext {
+            agent_by_id,
+            agent_metadata,
+            product_name_by_id,
+        })
+    }
+
+    async fn build_agent_chat_grounding(
+        &self,
+        org_id: &OrgId,
+        org_name: &str,
+        session: &AgentChatSessionRecord,
+    ) -> Result<(AgentChatPersona, String), OwnerError> {
+        let agents = self.backend.list_agents_for_org(org_id).await?;
+        let teams = self.backend.list_teams_for_org(org_id).await?;
+        let agent_meta = self.backend.list_agent_metadata_for_org(org_id).await?;
+
+        let agent = agents
+            .iter()
+            .find(|a| a.id() == &session.agent_id)
+            .ok_or(OwnerError::NotFound("agent not found in organization"))?;
+        let meta = agent_meta.get(agent.id());
+        let team_name = teams
+            .iter()
+            .find(|t| t.id() == agent.team_id())
+            .map(|t| t.name().to_string());
+        let reports_to_name = agent.reports_to().and_then(|mgr_id| {
+            agents
+                .iter()
+                .find(|a| a.id() == mgr_id)
+                .map(|a| a.name().to_string())
+        });
+
+        let mut context_lines = Vec::new();
+        context_lines.push(format!("Organization: {org_name} ({})", org_id.as_str()));
+        context_lines.push(format!(
+            "Target Agent: {} (id={}, role='{}', runtime={}, status={:?})",
+            agent.name(),
+            agent.id(),
+            agent.role(),
+            crate::db::runtime_kind_to_str(agent.runtime()),
+            agent.status()
+        ));
+        if let Some(ref t_name) = team_name {
+            context_lines.push(format!("Agent Team: {t_name}"));
+        }
+        if let Some(ref mgr) = reports_to_name {
+            context_lines.push(format!("Agent Reports To: {mgr}"));
+        }
+        if let Some(host_id) = agent.host_id() {
+            context_lines.push(format!("Agent Host: {host_id}"));
+        }
+        if let Some(m) = meta.and_then(|m| m.model.as_deref()) {
+            context_lines.push(format!("Agent Model: {m}"));
+        }
+        if let Some(p) = meta.and_then(|m| m.profile.as_deref()) {
+            context_lines.push(format!("Agent Profile: {p}"));
+        }
+
+        let scope_label = match session.scope_kind {
+            ChatScopeKind::Workspace => {
+                let products = self.backend.list_products_for_org(org_id).await?;
+                let projects = self.backend.list_projects_for_org(org_id).await?;
+                let tickets = self.backend.list_tickets_for_org(org_id).await?;
+                let pending_cards = self.backend.list_pending_decision_cards(org_id).await?;
+                let blocked_count = tickets
+                    .iter()
+                    .filter(|t| t.workflow.stage() == TicketStage::Blocked)
+                    .count();
+                context_lines.push(format!(
+                    "Workspace Overview: {} products, {} projects, {} tickets ({} blocked), {} agents, {} pending inbox decisions.",
+                    products.len(),
+                    projects.len(),
+                    tickets.len(),
+                    blocked_count,
+                    agents.len(),
+                    pending_cards.len()
+                ));
+                format!("Workspace ({org_name})")
+            }
+            ChatScopeKind::Product => {
+                let mut label = "Product".to_string();
+                if let Some(ref product_id) = session.product_id {
+                    self.append_product_grounding_lines(
+                        org_id,
+                        product_id,
+                        &mut context_lines,
+                        &mut label,
+                    )
+                    .await?;
+                }
+                label
+            }
+            ChatScopeKind::Project => {
+                let mut label = "Project".to_string();
+                if let Some(ref product_id) = session.product_id {
+                    let mut prod_label = String::new();
+                    self.append_product_grounding_lines(
+                        org_id,
+                        product_id,
+                        &mut context_lines,
+                        &mut prod_label,
+                    )
+                    .await?;
+                }
+                if let Some(ref project_id) = session.project_id
+                    && let Some(project) = self.backend.get_project(org_id, project_id).await?
+                {
+                    label = format!("Project: {} ({})", project.title, project.id);
+                    context_lines.push(format!(
+                        "Scoped Project {} ('{}', status={:?}, active_secs={}, attempts={}, review_rounds={})",
+                        project.id,
+                        project.title,
+                        project.status,
+                        project.usage.active_secs,
+                        project.usage.attempts,
+                        project.usage.review_rounds
+                    ));
+                    if !project.description.trim().is_empty() {
+                        let snippet: String = project.description.chars().take(600).collect();
+                        context_lines.push(format!("Project Description: {snippet}"));
+                    }
+                    let tickets = self.backend.list_tickets_for_org(org_id).await?;
+                    let project_tickets: Vec<&TicketRecord> = tickets
+                        .iter()
+                        .filter(|t| &t.project_id == project_id)
+                        .collect();
+                    let blocked = project_tickets
+                        .iter()
+                        .filter(|t| t.workflow.stage() == TicketStage::Blocked)
+                        .count();
+                    let in_progress = project_tickets
+                        .iter()
+                        .filter(|t| t.workflow.stage() == TicketStage::InProgress)
+                        .count();
+                    let done = project_tickets
+                        .iter()
+                        .filter(|t| t.workflow.stage() == TicketStage::Done)
+                        .count();
+                    context_lines.push(format!(
+                        "Project Ticket Rollup: {} total ({} in_progress, {} blocked, {} done)",
+                        project_tickets.len(),
+                        in_progress,
+                        blocked,
+                        done
+                    ));
+                    for tkt in project_tickets.iter().take(MAX_AGENT_CHAT_CONTEXT_TICKETS) {
+                        context_lines.push(format!(
+                            "- Ticket {} [{}]: {}",
+                            tkt.id,
+                            tkt.workflow.stage().as_str(),
+                            tkt.title
+                        ));
+                    }
+                }
+                label
+            }
+            ChatScopeKind::Ticket => {
+                let mut label = "Ticket".to_string();
+                if let Some(ref product_id) = session.product_id {
+                    let mut prod_label = String::new();
+                    self.append_product_grounding_lines(
+                        org_id,
+                        product_id,
+                        &mut context_lines,
+                        &mut prod_label,
+                    )
+                    .await?;
+                }
+                if let Some(ref project_id) = session.project_id
+                    && let Some(project) = self.backend.get_project(org_id, project_id).await?
+                {
+                    context_lines.push(format!(
+                        "Scoped Project {} ('{}', status={:?})",
+                        project.id, project.title, project.status
+                    ));
+                }
+                if let Some(ref ticket_id) = session.ticket_id
+                    && let Some(ticket) = self.backend.get_ticket(org_id, ticket_id).await?
+                {
+                    label = format!("Ticket: {} ({})", ticket.title, ticket.id);
+                    context_lines.push(format!(
+                        "Scoped Ticket {} ('{}', stage={}, kind={:?})",
+                        ticket.id,
+                        ticket.title,
+                        ticket.workflow.stage().as_str(),
+                        ticket.workflow.kind()
+                    ));
+                    if let Some(blocker) = ticket.workflow.blocker() {
+                        context_lines.push(format!(
+                            "Ticket Blocker: reason='{}', owner='{}', next_action='{}', prior_stage='{}'",
+                            blocker.reason,
+                            blocker.owner,
+                            blocker.next_action,
+                            blocker.prior_stage.as_str()
+                        ));
+                    }
+                    if !ticket.description.trim().is_empty() {
+                        let snippet: String = ticket.description.chars().take(600).collect();
+                        context_lines.push(format!("Ticket Description: {snippet}"));
+                    }
+                }
+                label
+            }
+        };
+
+        let persona = AgentChatPersona {
+            agent_id: agent.id().as_str().to_string(),
+            name: agent.name().to_string(),
+            role: agent.role().to_string(),
+            runtime: crate::db::runtime_kind_to_str(agent.runtime()).to_string(),
+            model: meta.and_then(|m| m.model.clone()),
+            profile: meta.and_then(|m| m.profile.clone()),
+            team_name,
+            reports_to_name,
+            scope_label,
+        };
+        let grounded_context = truncate_utf8_bytes(&context_lines.join("\n"), MAX_AI_CONTEXT_BYTES);
+        Ok((persona, grounded_context))
+    }
+
+    async fn append_product_grounding_lines(
+        &self,
+        org_id: &OrgId,
+        product_id: &ProductId,
+        context_lines: &mut Vec<String>,
+        scope_label: &mut String,
+    ) -> Result<(), OwnerError> {
+        let product_record = self.backend.get_product(org_id, product_id).await?;
+        let policy = self.backend.get_product_policy(org_id, product_id).await?;
+        let projects = self.backend.list_projects_for_org(org_id).await?;
+        let tickets = self.backend.list_tickets_for_org(org_id).await?;
+
+        let repos_summary = match policy {
+            Some(ref p) => {
+                let all_repos = p.scope.repositories();
+                let mut repos: Vec<String> = all_repos
+                    .iter()
+                    .take(MAX_AI_CONTEXT_REPOS)
+                    .map(|r| r.as_str().to_string())
+                    .collect();
+                if all_repos.len() > MAX_AI_CONTEXT_REPOS {
+                    repos.push(format!(
+                        "... (+{} more)",
+                        all_repos.len() - MAX_AI_CONTEXT_REPOS
+                    ));
+                }
+                repos.join(", ")
+            }
+            None => String::new(),
+        };
+
+        if let Some(ref rec) = product_record {
+            let prod = &rec.product;
+            *scope_label = format!("Product: {} ({})", prod.name(), prod.slug());
+            context_lines.push(format!(
+                "Scoped Product {} ('{}', slug='{}', status='{}'): linked_repositories=[{}]",
+                prod.id(),
+                prod.name(),
+                prod.slug(),
+                prod.status().as_str(),
+                repos_summary
+            ));
+            if !prod.description().trim().is_empty() {
+                let snippet: String = prod.description().chars().take(600).collect();
+                context_lines.push(format!("Product Description: {snippet}"));
+            }
+        } else {
+            *scope_label = format!("Product ({product_id})");
+            context_lines.push(format!(
+                "Scoped Product {product_id}: linked_repositories=[{repos_summary}]"
+            ));
+        }
+
+        let product_projects: Vec<&ProjectRecord> = projects
+            .iter()
+            .filter(|p| &p.product_id == product_id)
+            .collect();
+        let active_projects = product_projects
+            .iter()
+            .filter(|p| p.status == ProjectStatus::Active)
+            .count();
+        context_lines.push(format!(
+            "Product Projects: {} total ({} active)",
+            product_projects.len(),
+            active_projects
+        ));
+        for proj in product_projects
+            .iter()
+            .take(MAX_AGENT_CHAT_CONTEXT_PROJECTS)
+        {
+            context_lines.push(format!(
+                "- Project {} [{:?}]: {}",
+                proj.id, proj.status, proj.title
+            ));
+        }
+
+        let product_tickets: Vec<&TicketRecord> = tickets
+            .iter()
+            .filter(|t| &t.product_id == product_id)
+            .collect();
+        let in_progress = product_tickets
+            .iter()
+            .filter(|t| t.workflow.stage() == TicketStage::InProgress)
+            .count();
+        let blocked = product_tickets
+            .iter()
+            .filter(|t| t.workflow.stage() == TicketStage::Blocked)
+            .count();
+        let in_review = product_tickets
+            .iter()
+            .filter(|t| t.workflow.stage() == TicketStage::InReview)
+            .count();
+        let done = product_tickets
+            .iter()
+            .filter(|t| t.workflow.stage() == TicketStage::Done)
+            .count();
+        context_lines.push(format!(
+            "Product Tickets: {} total ({} in_progress, {} blocked, {} in_review, {} done)",
+            product_tickets.len(),
+            in_progress,
+            blocked,
+            in_review,
+            done
+        ));
+        for tkt in product_tickets
+            .iter()
+            .filter(|t| t.workflow.stage() == TicketStage::Blocked)
+            .take(MAX_AGENT_CHAT_CONTEXT_TICKETS)
+        {
+            context_lines.push(format!("- Blocked Ticket {}: {}", tkt.id, tkt.title));
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // Private enrichment helpers
     // -----------------------------------------------------------------------
 
@@ -2333,6 +3081,73 @@ impl OwnerService {
             agent_name_by_id,
             artifacts_by_ticket,
         })
+    }
+}
+
+struct ChatEnrichmentContext {
+    agent_by_id: HashMap<AgentId, dispatch_core::Agent>,
+    agent_metadata: HashMap<AgentId, super::backend::AgentMetadata>,
+    product_name_by_id: HashMap<ProductId, String>,
+}
+
+impl ChatEnrichmentContext {
+    fn format_session(&self, rec: &AgentChatSessionRecord) -> AgentChatSessionSummary {
+        let agent = self.agent_by_id.get(&rec.agent_id);
+        let agent_name = agent
+            .map(|a| a.name().to_string())
+            .unwrap_or_else(|| rec.agent_id.as_str().to_string());
+        let agent_role = agent
+            .map(|a| a.role().to_string())
+            .unwrap_or_else(|| "agent".to_string());
+        let agent_runtime_kind = agent.map(|a| a.runtime()).unwrap_or(RuntimeKind::Codex);
+        let agent_status = agent
+            .map(|a| OwnerAgentStatus::from(a.status()))
+            .unwrap_or(OwnerAgentStatus::Disabled);
+        let agent_model = self
+            .agent_metadata
+            .get(&rec.agent_id)
+            .and_then(|m| m.model.clone());
+        let product_name = rec
+            .product_id
+            .as_ref()
+            .and_then(|pid| self.product_name_by_id.get(pid).cloned());
+
+        AgentChatSessionSummary {
+            id: rec.id.clone(),
+            org_id: rec.org_id.clone(),
+            agent_id: rec.agent_id.clone(),
+            agent_name,
+            agent_role,
+            agent_runtime_kind,
+            agent_status,
+            agent_model,
+            scope_kind: rec.scope_kind,
+            product_id: rec.product_id.clone(),
+            product_name,
+            project_id: rec.project_id.clone(),
+            ticket_id: rec.ticket_id.clone(),
+            title: rec.title.clone(),
+            pinned: rec.pinned,
+            status: rec.status,
+            message_count: rec.message_count,
+            last_message_preview: rec.last_message_preview.clone(),
+            created_at: rec.created_at,
+            updated_at: rec.updated_at,
+            last_message_at: rec.last_message_at,
+        }
+    }
+}
+
+fn format_chat_message(rec: AgentChatMessageRecord) -> AgentChatMessageItem {
+    AgentChatMessageItem {
+        id: rec.id,
+        session_id: rec.session_id,
+        seq: rec.seq,
+        role: rec.role,
+        content: rec.content,
+        model: rec.model,
+        status: rec.status,
+        created_at: rec.created_at,
     }
 }
 

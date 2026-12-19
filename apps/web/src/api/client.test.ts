@@ -310,4 +310,77 @@ describe("createApiClient", () => {
     const prodHeaders = fetchImpl.mock.calls[5]?.[1]?.headers as Headers;
     expect(prodHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_atlas_999");
   });
+
+  it("validates chat session IDs, encodes filter queries, and attaches CSRF tokens on chat mutations", async () => {
+    const fetchImpl = vi.fn(
+      async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/auth/csrf")) {
+          return jsonResponse({ csrf_token: "csrf_chat_777" });
+        }
+        return jsonResponse({ ok: true });
+      },
+    );
+
+    const client = createApiClient({
+      fetchImpl,
+      credentials: "same-origin",
+      getCsrfToken: async () => null,
+    });
+
+    for (const badId of ["", "   ", "../etc", "a/b", "id?x=1", "id#frag"]) {
+      await expect(client.getChatSession(badId)).rejects.toBeInstanceOf(
+        TypeError,
+      );
+      await expect(
+        client.updateChatSession(badId, { pinned: true }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.postChatMessage(badId, { content: "hi" }),
+      ).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    await client.listChatSessions({
+      org_id: "org_demo",
+      agent_id: "agent_codex",
+      scope_kind: "product",
+      product_id: "prod_core",
+      include_archived: true,
+    });
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
+      "/api/v1/chat/sessions?org_id=org_demo&agent_id=agent_codex&scope_kind=product&product_id=prod_core&include_archived=true",
+    );
+
+    await client.createChatSession({
+      agent_id: "agent_codex",
+      scope_kind: "product",
+      product_id: "prod_core",
+      pinned: true,
+    });
+    expect(String(fetchImpl.mock.calls[1]?.[0])).toBe("/api/v1/auth/csrf");
+    expect(String(fetchImpl.mock.calls[2]?.[0])).toBe("/api/v1/chat/sessions");
+    const createHeaders = fetchImpl.mock.calls[2]?.[1]?.headers as Headers;
+    expect(createHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_chat_777");
+
+    await client.updateChatSession(
+      "chat_abc123",
+      { title: "Pinned Review", pinned: false },
+      { orgId: "org_demo" },
+    );
+    expect(String(fetchImpl.mock.calls[4]?.[0])).toBe(
+      "/api/v1/chat/sessions/chat_abc123?org_id=org_demo",
+    );
+    expect(fetchImpl.mock.calls[4]?.[1]?.method).toBe("PATCH");
+
+    await client.postChatMessage(
+      "chat_abc123",
+      { content: "Check blockers" },
+      { orgId: "org_demo" },
+    );
+    expect(String(fetchImpl.mock.calls[6]?.[0])).toBe(
+      "/api/v1/chat/sessions/chat_abc123/messages?org_id=org_demo",
+    );
+    expect(fetchImpl.mock.calls[6]?.[1]?.method).toBe("POST");
+  });
 });

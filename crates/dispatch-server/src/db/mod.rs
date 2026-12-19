@@ -17,9 +17,10 @@ pub mod work;
 use std::time::Duration;
 
 use dispatch_core::{
-    ActionType, AgentStatus, DecisionError, DigestError, EnvironmentTier, ExecutionError,
-    ExecutionOutcome, GuardrailError, IdError, PolicyError, ProductError, ReviewGateError,
-    ReviewVerdict, RosterError, RuntimeKind, StopScope, TicketKind, TicketStage, WorkflowError,
+    ActionType, AgentStatus, ChatError, DecisionError, DigestError, EnvironmentTier,
+    ExecutionError, ExecutionOutcome, GuardrailError, IdError, PolicyError, ProductError,
+    ReviewGateError, ReviewVerdict, RosterError, RuntimeKind, StopScope, TicketKind, TicketStage,
+    WorkflowError,
 };
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -87,6 +88,8 @@ pub enum DbError {
     Policy(#[from] PolicyError),
     #[error(transparent)]
     Product(#[from] ProductError),
+    #[error(transparent)]
+    Chat(#[from] ChatError),
     #[error(transparent)]
     Execution(#[from] ExecutionError),
     #[error(transparent)]

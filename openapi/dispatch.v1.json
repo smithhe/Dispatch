@@ -69,6 +69,157 @@
         ],
         "type": "object"
       },
+      "AgentChatMessageItem": {
+        "description": "Single persisted message turn within an interactive agent chat session.",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ChatMessageId"
+          },
+          "model": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ChatMessageRole"
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ChatMessageStatus"
+          }
+        },
+        "required": [
+          "id",
+          "session_id",
+          "seq",
+          "role",
+          "content",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AgentChatSessionDetailResponse": {
+        "description": "Session metadata paired with its ordered message transcript returned by\n`POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.",
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/AgentChatMessageItem"
+            },
+            "type": "array"
+          },
+          "session": {
+            "$ref": "#/components/schemas/AgentChatSessionSummary"
+          }
+        },
+        "required": [
+          "session",
+          "messages"
+        ],
+        "type": "object"
+      },
+      "AgentChatSessionSummary": {
+        "description": "Summary metadata for a persistent interactive agent chat session.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "agent_model": {
+            "type": "string"
+          },
+          "agent_name": {
+            "type": "string"
+          },
+          "agent_role": {
+            "type": "string"
+          },
+          "agent_runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "agent_status": {
+            "$ref": "#/components/schemas/OwnerAgentStatus"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "last_message_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_message_preview": {
+            "type": "string"
+          },
+          "message_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "product_name": {
+            "type": "string"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "scope_kind": {
+            "$ref": "#/components/schemas/ChatScopeKind"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ChatSessionStatus"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "agent_id",
+          "agent_name",
+          "agent_role",
+          "agent_runtime_kind",
+          "agent_status",
+          "scope_kind",
+          "title",
+          "pinned",
+          "status",
+          "message_count",
+          "created_at",
+          "updated_at",
+          "last_message_at"
+        ],
+        "type": "object"
+      },
       "AgentId": {
         "description": "Strongly typed persistent agent identifier.",
         "maxLength": 128,
@@ -320,6 +471,144 @@
           "list"
         ],
         "type": "string"
+      },
+      "ChatMessageId": {
+        "description": "Strongly typed interactive agent chat message identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "ChatMessageRole": {
+        "description": "Participant role of a persisted interactive agent chat message.",
+        "enum": [
+          "owner",
+          "agent",
+          "system"
+        ],
+        "type": "string"
+      },
+      "ChatMessageStatus": {
+        "description": "Delivery/completion status of a persisted interactive agent chat message.",
+        "enum": [
+          "completed",
+          "unavailable",
+          "error"
+        ],
+        "type": "string"
+      },
+      "ChatScopeKind": {
+        "description": "Entity scope kind attached to a persistent interactive agent chat session.",
+        "enum": [
+          "workspace",
+          "product",
+          "project",
+          "ticket"
+        ],
+        "type": "string"
+      },
+      "ChatSessionId": {
+        "description": "Strongly typed interactive agent chat session identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "ChatSessionListResponse": {
+        "description": "Response returned by `GET /api/v1/chat/sessions`.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/AgentChatSessionSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "type": "object"
+      },
+      "ChatSessionStatus": {
+        "description": "Lifecycle status of an interactive agent chat session.",
+        "enum": [
+          "active",
+          "archived"
+        ],
+        "type": "string"
+      },
+      "CreateChatSessionRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/chat/sessions`.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pinned": {
+            "description": "Pin this session to the top of its scope list (default `false`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "product_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProductId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope_kind": {
+            "$ref": "#/components/schemas/ChatScopeKind"
+          },
+          "ticket_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TicketId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "description": "Optional human-readable title; auto-generated from agent and scope when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "agent_id"
+        ],
+        "type": "object"
       },
       "CreateProductRequest": {
         "additionalProperties": false,
@@ -2459,6 +2748,43 @@
         ],
         "type": "object"
       },
+      "PostChatMessageRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/chat/sessions/{session_id}/messages`.",
+        "properties": {
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      },
+      "PostChatMessageResponse": {
+        "description": "Response returned by `POST /api/v1/chat/sessions/{session_id}/messages`.",
+        "properties": {
+          "agent_message": {
+            "$ref": "#/components/schemas/AgentChatMessageItem"
+          },
+          "assistant_status": {
+            "$ref": "#/components/schemas/WorkspaceAiChatStatus"
+          },
+          "owner_message": {
+            "$ref": "#/components/schemas/AgentChatMessageItem"
+          },
+          "session": {
+            "$ref": "#/components/schemas/AgentChatSessionSummary"
+          }
+        },
+        "required": [
+          "session",
+          "owner_message",
+          "agent_message",
+          "assistant_status"
+        ],
+        "type": "object"
+      },
       "ProductId": {
         "description": "Strongly typed product identifier.",
         "maxLength": 128,
@@ -3685,6 +4011,35 @@
               {
                 "type": "null"
               }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateChatSessionRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `PATCH /api/v1/chat/sessions/{session_id}`.",
+        "properties": {
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatSessionStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
             ]
           }
         },
@@ -5970,6 +6325,515 @@
         "summary": "`POST /api/v1/auth/worker-tokens/{token_id}/revoke` — owner-only immediate worker token revocation.",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions": {
+      "get": {
+        "operationId": "list_chat_sessions",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter chat sessions attached to a specific roster agent.",
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter chat sessions by entity scope kind (`workspace`, `product`, `project`, or `ticket`).",
+            "in": "query",
+            "name": "scope_kind",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ChatScopeKind"
+            }
+          },
+          {
+            "description": "Filter chat sessions attached to a specific product.",
+            "in": "query",
+            "name": "product_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter chat sessions attached to a specific project.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter chat sessions attached to a specific ticket.",
+            "in": "query",
+            "name": "ticket_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When `true`, include archived sessions alongside active sessions (default `false`).",
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSessionListResponse"
+                }
+              }
+            },
+            "description": "Filtered interactive agent chat sessions"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid filter query parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/sessions` — lists persistent interactive agent chat sessions ordered by\npinned first, then most recently active.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "create_chat_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateChatSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentChatSessionDetailResponse"
+                }
+              }
+            },
+            "description": "Created interactive agent chat session"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid scope binding, title, or request body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization, agent, or scoped entity not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target product is archived, target agent is disabled, or entity hierarchy mismatches"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions` — creates a persistent interactive chat session targeting an\nattached roster agent with optional entity scoping and pinning.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}": {
+      "get": {
+        "operationId": "get_chat_session",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentChatSessionDetailResponse"
+                }
+              }
+            },
+            "description": "Interactive chat session detail and message transcript"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/sessions/{session_id}` — fetches a chat session's metadata and ordered\nmessage transcript (`seq ASC`).",
+        "tags": [
+          "owner"
+        ]
+      },
+      "patch": {
+        "operationId": "update_chat_session",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateChatSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentChatSessionSummary"
+                }
+              }
+            },
+            "description": "Updated chat session summary"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id, title, or empty update payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Parent product is archived (only defensive archiving is permitted)"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/chat/sessions/{session_id}` — updates title, pinned state, and/or archived status\nof an interactive agent chat session.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/messages": {
+      "post": {
+        "operationId": "post_chat_message",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PostChatMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostChatMessageResponse"
+                }
+              }
+            },
+            "description": "Persisted owner message, agent reply/status, and updated session summary"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or empty/oversized message content"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session is archived, parent product is archived, or target agent is disabled"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/messages` — durably appends an owner message, invokes\nthe sandboxed agent chat harness with grounded agent and entity context, and persists the\nresulting agent reply or honest unavailable/error status.",
+        "tags": [
+          "owner"
         ]
       }
     },

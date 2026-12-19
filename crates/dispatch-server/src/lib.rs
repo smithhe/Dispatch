@@ -466,6 +466,31 @@ define_api_routes!(
         owner::handlers::update_linear_mappings
     ),
     (post, "/api/v1/ai/chat", owner::handlers::workspace_ai_chat),
+    (
+        get,
+        "/api/v1/chat/sessions",
+        owner::handlers::list_chat_sessions
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions",
+        owner::handlers::create_chat_session
+    ),
+    (
+        get,
+        "/api/v1/chat/sessions/{session_id}",
+        owner::handlers::get_chat_session
+    ),
+    (
+        patch,
+        "/api/v1/chat/sessions/{session_id}",
+        owner::handlers::update_chat_session
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/messages",
+        owner::handlers::post_chat_message
+    ),
     (get, "/api/v1/worker/me", auth::handlers::worker_me),
     (
         get,

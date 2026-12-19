@@ -7,7 +7,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, PRAGMA};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use dispatch_core::{AgentId, DecisionCardId, ProductId, ProjectId, TeamId, TicketId};
+use dispatch_core::{
+    AgentId, ChatSessionId, DecisionCardId, ProductId, ProjectId, TeamId, TicketId,
+};
 use serde::Serialize;
 
 use crate::AppState;
@@ -15,19 +17,21 @@ use crate::auth::{ErrorResponse, OwnerPrincipal};
 
 use super::OwnerError;
 use super::types::{
-    AgentsTeamsResponse, CreateProductRequest, CreateProjectRequest, CreateRosterRequest,
-    CreateRosterRequestResponse, CreateRoutineRequest, CreateSavedViewRequest, CreateTicketRequest,
-    DashboardResponse, DeleteSavedViewResponse, InboxListQuery, InboxListResponse, OrgScopeQuery,
-    OwnerAgentDetail, OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem,
-    OwnerSettingsResponse, OwnerTicketDetailResponse, OwnerTicketSummary, ProductListResponse,
+    AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
+    ChatSessionListQuery, ChatSessionListResponse, CreateChatSessionRequest, CreateProductRequest,
+    CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse, CreateRoutineRequest,
+    CreateSavedViewRequest, CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse,
+    InboxListQuery, InboxListResponse, OrgScopeQuery, OwnerAgentDetail, OwnerProductDetail,
+    OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTicketDetailResponse,
+    OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse, ProductListResponse,
     ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
     ResumeProjectResponse, ResumeTicketResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
     RoutineListResponse, SavedViewItem, SavedViewListResponse, StopProjectRequest,
     StopProjectResponse, StopTicketRequest, StopTicketResponse, TeamLinearMappingsItem,
     TicketListQuery, TicketListResponse, TransitionTicketStageRequest, UpdateAgentConfigRequest,
-    UpdateLinearMappingsRequest, UpdateProductPolicyRequest, UpdateProductRequest,
-    UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
-    WorkspaceSearchQuery, WorkspaceSearchResponse,
+    UpdateChatSessionRequest, UpdateLinearMappingsRequest, UpdateProductPolicyRequest,
+    UpdateProductRequest, UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest,
+    WorkspaceAiChatResponse, WorkspaceSearchQuery, WorkspaceSearchResponse,
 };
 
 fn parse_ticket_id(path: Result<Path<String>, PathRejection>) -> Result<TicketId, OwnerError> {
@@ -71,6 +75,14 @@ fn parse_routine_id(path: Result<Path<String>, PathRejection>) -> Result<String,
 fn parse_view_id(path: Result<Path<String>, PathRejection>) -> Result<String, OwnerError> {
     let Path(raw) = path.map_err(|_| OwnerError::BadRequest("invalid view_id path parameter"))?;
     Ok(raw)
+}
+
+fn parse_chat_session_id(
+    path: Result<Path<String>, PathRejection>,
+) -> Result<ChatSessionId, OwnerError> {
+    let Path(raw) =
+        path.map_err(|_| OwnerError::BadRequest("invalid session_id path parameter"))?;
+    ChatSessionId::new(raw).map_err(|_| OwnerError::BadRequest("invalid session_id format"))
 }
 
 fn parse_query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, OwnerError> {
@@ -1193,5 +1205,186 @@ pub async fn workspace_ai_chat(
 ) -> Result<Response, OwnerError> {
     let body = parse_json(payload)?;
     let response = state.owner.workspace_ai_chat(&state.ai_chat, body).await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Agent Chat Session Handlers (`/api/v1/chat/sessions*`)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/chat/sessions` — lists persistent interactive agent chat sessions ordered by
+/// pinned first, then most recently active.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/sessions",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(ChatSessionListQuery),
+    responses(
+        (status = 200, description = "Filtered interactive agent chat sessions", body = ChatSessionListResponse),
+        (status = 400, description = "Invalid filter query parameters", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_chat_sessions(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<ChatSessionListQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state.owner.list_chat_sessions(query).await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions` — creates a persistent interactive chat session targeting an
+/// attached roster agent with optional entity scoping and pinning.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = CreateChatSessionRequest,
+    responses(
+        (status = 201, description = "Created interactive agent chat session", body = AgentChatSessionDetailResponse),
+        (status = 400, description = "Invalid scope binding, title, or request body", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization, agent, or scoped entity not found", body = ErrorResponse),
+        (status = 409, description = "Target product is archived, target agent is disabled, or entity hierarchy mismatches", body = ErrorResponse)
+    )
+)]
+pub async fn create_chat_session(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    payload: Result<Json<CreateChatSessionRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let body = parse_json(payload)?;
+    let response = state.owner.create_chat_session(body).await?;
+    Ok(no_store_json(StatusCode::CREATED, response))
+}
+
+/// `GET /api/v1/chat/sessions/{session_id}` — fetches a chat session's metadata and ordered
+/// message transcript (`seq ASC`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/sessions/{session_id}",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Interactive chat session detail and message transcript", body = AgentChatSessionDetailResponse),
+        (status = 400, description = "Invalid session_id or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_chat_session(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .owner
+        .get_chat_session(query.org_id.as_deref(), &session_id)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `PATCH /api/v1/chat/sessions/{session_id}` — updates title, pinned state, and/or archived status
+/// of an interactive agent chat session.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/chat/sessions/{session_id}",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        OrgScopeQuery
+    ),
+    request_body = UpdateChatSessionRequest,
+    responses(
+        (status = 200, description = "Updated chat session summary", body = AgentChatSessionSummary),
+        (status = 400, description = "Invalid session_id, title, or empty update payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse),
+        (status = 409, description = "Parent product is archived (only defensive archiving is permitted)", body = ErrorResponse)
+    )
+)]
+pub async fn update_chat_session(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateChatSessionRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .update_chat_session(query.org_id.as_deref(), &session_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/messages` — durably appends an owner message, invokes
+/// the sandboxed agent chat harness with grounded agent and entity context, and persists the
+/// resulting agent reply or honest unavailable/error status.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/messages",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        OrgScopeQuery
+    ),
+    request_body = PostChatMessageRequest,
+    responses(
+        (status = 200, description = "Persisted owner message, agent reply/status, and updated session summary", body = PostChatMessageResponse),
+        (status = 400, description = "Invalid session_id or empty/oversized message content", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse),
+        (status = 409, description = "Chat session is archived, parent product is archived, or target agent is disabled", body = ErrorResponse)
+    )
+)]
+pub async fn post_chat_message(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<PostChatMessageRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .post_chat_message(&state.ai_chat, query.org_id.as_deref(), &session_id, body)
+        .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

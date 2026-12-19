@@ -5,9 +5,12 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, DecisionCard, DecisionCardId, DecisionCardKind, HostId, OrgId, Organization,
-    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    ReviewGate, StopControl, Team, TeamId, TicketId, TicketStage, WorkflowError,
+    Agent, AgentId, AgentStatus, ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind,
+    ChatSessionId, ChatSessionStatus, DecisionCard, DecisionCardId, DecisionCardKind, HostId,
+    OrgId, Organization, Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails,
+    ProjectId, ProjectScope, ReviewGate, StopControl, Team, TeamId, TicketId, TicketStage,
+    WorkflowError, validate_chat_message_content, validate_chat_scope_binding,
+    validate_chat_session_title,
 };
 use serde_json::{Value, json};
 
@@ -16,16 +19,19 @@ use crate::db::work::{insert_ticket_in_tx, map_ticket_row, split_blocker};
 use crate::db::{
     ArtifactReference, DbError, ExecutionRunRecord, LinearTeamStatusMapping, PendingQuestionRecord,
     PersistedStopControls, ProductRecord, ProjectRecord, Repositories, RoutineRecord,
-    SavedViewRecord, TicketRecord, agent_status_to_str, map_write_error, runtime_kind_to_str,
+    SavedViewRecord, TicketRecord, agent_status_from_str, agent_status_to_str, map_write_error,
+    runtime_kind_to_str,
 };
 use sqlx::Row;
 
 use super::OwnerError;
 use super::backend::{
-    AgentConfigMutation, AgentMetadata, DecisionCardRecord, DecisionCardResolutionPlan,
-    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
-    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, merge_locked_product_policy,
-    resolve_locked_decision_card, resolve_locked_workflow,
+    AgentChatMessageRecord, AgentChatSessionRecord, AgentConfigMutation, AgentMetadata,
+    AppendChatMessageInput, ChatSessionMutation, DecisionCardRecord, DecisionCardResolutionPlan,
+    NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
+    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation, TicketMutation,
+    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
+    resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -52,6 +58,7 @@ fn map_db_err(err: DbError) -> OwnerError {
         },
         DbError::Policy(_) => OwnerError::Conflict("policy scope constraint rejected"),
         DbError::Product(_) => OwnerError::BadRequest("invalid product attributes"),
+        DbError::Chat(_) => OwnerError::BadRequest("invalid chat session or message attributes"),
         DbError::Conflict(msg) => {
             if msg.contains("idx_products_org_lower_slug") {
                 OwnerError::Conflict("a product with this slug already exists in the organization")
@@ -2228,6 +2235,777 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(map_db_err)
     }
+
+    async fn list_chat_sessions_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<AgentChatSessionRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                s.id,
+                s.org_id,
+                s.agent_id,
+                s.scope_kind,
+                s.product_id,
+                s.project_id,
+                s.ticket_id,
+                s.title,
+                s.pinned,
+                s.status,
+                s.created_at,
+                s.updated_at,
+                s.last_message_at,
+                COALESCE(stats.message_count, 0) AS message_count,
+                last_msg.content AS last_message_content
+            FROM agent_chat_sessions s
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*)::BIGINT AS message_count
+                FROM agent_chat_messages m
+                WHERE m.org_id = s.org_id AND m.session_id = s.id
+            ) stats ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT m.content
+                FROM agent_chat_messages m
+                WHERE m.org_id = s.org_id AND m.session_id = s.id
+                ORDER BY m.seq DESC
+                LIMIT 1
+            ) last_msg ON TRUE
+            WHERE s.org_id = $1
+            ORDER BY s.pinned DESC, s.last_message_at DESC, s.id DESC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_chat_session_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_chat_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                s.id,
+                s.org_id,
+                s.agent_id,
+                s.scope_kind,
+                s.product_id,
+                s.project_id,
+                s.ticket_id,
+                s.title,
+                s.pinned,
+                s.status,
+                s.created_at,
+                s.updated_at,
+                s.last_message_at,
+                COALESCE(stats.message_count, 0) AS message_count,
+                last_msg.content AS last_message_content
+            FROM agent_chat_sessions s
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*)::BIGINT AS message_count
+                FROM agent_chat_messages m
+                WHERE m.org_id = s.org_id AND m.session_id = s.id
+            ) stats ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT m.content
+                FROM agent_chat_messages m
+                WHERE m.org_id = s.org_id AND m.session_id = s.id
+                ORDER BY m.seq DESC
+                LIMIT 1
+            ) last_msg ON TRUE
+            WHERE s.org_id = $1 AND s.id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_chat_session_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn list_chat_messages_for_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatMessageRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, org_id, session_id, seq, role, content, model, status, created_at
+            FROM agent_chat_messages
+            WHERE org_id = $1 AND session_id = $2
+            ORDER BY seq ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_chat_message_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn create_chat_session(
+        &self,
+        input: &NewChatSessionInput,
+    ) -> Result<AgentChatSessionRecord, OwnerError> {
+        validate_chat_scope_binding(
+            input.scope_kind,
+            input.product_id.as_ref(),
+            input.project_id.as_ref(),
+            input.ticket_id.as_ref(),
+        )
+        .map_err(|_| OwnerError::BadRequest("invalid chat session scope binding"))?;
+        let title = validate_chat_session_title(&input.title)
+            .map_err(|_| OwnerError::BadRequest("invalid chat session title"))?;
+
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Strict top-down lock order: acquire `products FOR SHARE` FIRST when product-scoped.
+        if let Some(ref product_id) = input.product_id {
+            let Some(product_rec) =
+                crate::db::policy::lock_product_for_share_in_tx(&mut tx, &input.org_id, product_id)
+                    .await
+                    .map_err(map_db_err)?
+            else {
+                return Err(OwnerError::NotFound("product not found in organization"));
+            };
+            if product_rec.product.status().is_archived() {
+                return Err(OwnerError::Conflict(
+                    "cannot create chat session under an archived product",
+                ));
+            }
+        }
+
+        // Validate target agent exists in org_id and is not disabled.
+        let agent_row =
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(input.org_id.as_str())
+                .bind(input.agent_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(agent_row) = agent_row else {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        };
+        let agent_status_raw: String = agent_row
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let agent_status = agent_status_from_str(&agent_status_raw).map_err(map_db_err)?;
+        if agent_status == AgentStatus::Disabled {
+            return Err(OwnerError::Conflict(
+                "cannot create chat session with a disabled agent",
+            ));
+        }
+
+        if let Some(ref project_id) = input.project_id {
+            let project_row = sqlx::query(
+                "SELECT product_id FROM projects WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(input.org_id.as_str())
+            .bind(project_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            let Some(project_row) = project_row else {
+                return Err(OwnerError::NotFound("project not found in organization"));
+            };
+            let proj_product_id: String = project_row
+                .try_get("product_id")
+                .map_err(|e| map_db_err(e.into()))?;
+            if input.product_id.as_ref().map(ProductId::as_str) != Some(proj_product_id.as_str()) {
+                return Err(OwnerError::Conflict(
+                    "project does not belong to the specified product",
+                ));
+            }
+        }
+
+        if let Some(ref ticket_id) = input.ticket_id {
+            let ticket_row = sqlx::query(
+                "SELECT product_id, project_id FROM tickets WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(input.org_id.as_str())
+            .bind(ticket_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            let Some(ticket_row) = ticket_row else {
+                return Err(OwnerError::NotFound("ticket not found in organization"));
+            };
+            let tkt_product_id: String = ticket_row
+                .try_get("product_id")
+                .map_err(|e| map_db_err(e.into()))?;
+            let tkt_project_id: String = ticket_row
+                .try_get("project_id")
+                .map_err(|e| map_db_err(e.into()))?;
+            if input.product_id.as_ref().map(ProductId::as_str) != Some(tkt_product_id.as_str())
+                || input.project_id.as_ref().map(ProjectId::as_str) != Some(tkt_project_id.as_str())
+            {
+                return Err(OwnerError::Conflict(
+                    "ticket does not belong to the specified product and project",
+                ));
+            }
+        }
+
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO agent_chat_sessions (
+                id,
+                org_id,
+                agent_id,
+                scope_kind,
+                product_id,
+                project_id,
+                ticket_id,
+                title,
+                pinned,
+                status,
+                created_at,
+                updated_at,
+                last_message_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $10, $10)
+            "#,
+        )
+        .bind(input.id.as_str())
+        .bind(input.org_id.as_str())
+        .bind(input.agent_id.as_str())
+        .bind(input.scope_kind.as_str())
+        .bind(input.product_id.as_ref().map(ProductId::as_str))
+        .bind(input.project_id.as_ref().map(ProjectId::as_str))
+        .bind(input.ticket_id.as_ref().map(TicketId::as_str))
+        .bind(&title)
+        .bind(input.pinned)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+
+        Ok(AgentChatSessionRecord {
+            id: input.id.clone(),
+            org_id: input.org_id.clone(),
+            agent_id: input.agent_id.clone(),
+            scope_kind: input.scope_kind,
+            product_id: input.product_id.clone(),
+            project_id: input.project_id.clone(),
+            ticket_id: input.ticket_id.clone(),
+            title,
+            pinned: input.pinned,
+            status: ChatSessionStatus::Active,
+            message_count: 0,
+            last_message_preview: None,
+            created_at: now,
+            updated_at: now,
+            last_message_at: now,
+        })
+    }
+
+    async fn mutate_chat_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        mutation: &ChatSessionMutation,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let next_title_input = match mutation.title.as_deref() {
+            Some(raw) => Some(
+                validate_chat_session_title(raw)
+                    .map_err(|_| OwnerError::BadRequest("invalid chat session title"))?,
+            ),
+            None => None,
+        };
+
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
+        // to preserve top-down lock order (`products` -> `agent_chat_sessions`).
+        let lookup =
+            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
+                .bind(org_id.as_str())
+                .bind(session_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(lookup) = lookup else {
+            return Ok(None);
+        };
+        let lookup_product_id: Option<ProductId> = lookup
+            .try_get::<Option<String>, _>("product_id")
+            .map_err(|e| map_db_err(e.into()))?
+            .map(ProductId::new)
+            .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+
+        if let Some(ref pid) = lookup_product_id {
+            let Some(product_rec) =
+                crate::db::policy::lock_product_for_share_in_tx(&mut tx, org_id, pid)
+                    .await
+                    .map_err(map_db_err)?
+            else {
+                return Err(OwnerError::NotFound("product not found in organization"));
+            };
+            if product_rec.product.status().is_archived() && !mutation.is_defensive_archive_only() {
+                return Err(OwnerError::Conflict(
+                    "cannot modify chat sessions under an archived product except to archive them",
+                ));
+            }
+        }
+
+        let existing = sqlx::query(
+            r#"
+            SELECT product_id, title, pinned, status
+            FROM agent_chat_sessions
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+
+        let locked_product_id: Option<String> = existing
+            .try_get("product_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        if locked_product_id.as_deref() != lookup_product_id.as_ref().map(ProductId::as_str) {
+            return Err(OwnerError::Conflict(
+                "chat session product binding changed concurrently",
+            ));
+        }
+
+        let current_title: String = existing
+            .try_get("title")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_pinned: bool = existing
+            .try_get("pinned")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_status_raw: String = existing
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_status: ChatSessionStatus = current_status_raw
+            .parse()
+            .map_err(|e: dispatch_core::ChatError| map_db_err(e.into()))?;
+
+        let final_title = next_title_input.unwrap_or(current_title);
+        let final_pinned = mutation.pinned.unwrap_or(current_pinned);
+        let final_status = mutation.status.unwrap_or(current_status);
+        let now = Utc::now();
+
+        sqlx::query(
+            r#"
+            UPDATE agent_chat_sessions
+            SET title = $3,
+                pinned = $4,
+                status = $5,
+                updated_at = $6
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(&final_title)
+        .bind(final_pinned)
+        .bind(final_status.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let updated = fetch_chat_session_in_tx(&mut tx, org_id, session_id)
+            .await
+            .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(updated)
+    }
+
+    async fn append_owner_chat_message(
+        &self,
+        input: &AppendChatMessageInput,
+    ) -> Result<(AgentChatSessionRecord, AgentChatMessageRecord), OwnerError> {
+        let content = validate_chat_message_content(&input.content)
+            .map_err(|_| OwnerError::BadRequest("invalid chat message content"))?;
+
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
+        // to preserve strict top-down lock order (`products` -> `agent_chat_sessions` -> `agents`).
+        let lookup =
+            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
+                .bind(input.org_id.as_str())
+                .bind(input.session_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(lookup) = lookup else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let lookup_product_id: Option<ProductId> = lookup
+            .try_get::<Option<String>, _>("product_id")
+            .map_err(|e| map_db_err(e.into()))?
+            .map(ProductId::new)
+            .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+
+        if let Some(ref pid) = lookup_product_id {
+            let Some(product_rec) =
+                crate::db::policy::lock_product_for_share_in_tx(&mut tx, &input.org_id, pid)
+                    .await
+                    .map_err(map_db_err)?
+            else {
+                return Err(OwnerError::NotFound("product not found in organization"));
+            };
+            if product_rec.product.status().is_archived() {
+                return Err(OwnerError::Conflict(
+                    "cannot post messages to a chat session under an archived product",
+                ));
+            }
+        }
+
+        let session_row = sqlx::query(
+            r#"
+            SELECT agent_id, product_id, status
+            FROM agent_chat_sessions
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(session_row) = session_row else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        let locked_product_id: Option<String> = session_row
+            .try_get("product_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        if locked_product_id.as_deref() != lookup_product_id.as_ref().map(ProductId::as_str) {
+            return Err(OwnerError::Conflict(
+                "chat session product binding changed concurrently",
+            ));
+        }
+
+        let status_raw: String = session_row
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let status: ChatSessionStatus = status_raw
+            .parse()
+            .map_err(|e: dispatch_core::ChatError| map_db_err(e.into()))?;
+        if status.is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot post messages to an archived chat session",
+            ));
+        }
+
+        let agent_id_raw: String = session_row
+            .try_get("agent_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let agent_row =
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(input.org_id.as_str())
+                .bind(&agent_id_raw)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(agent_row) = agent_row else {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        };
+        let agent_status_raw: String = agent_row
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let agent_status = agent_status_from_str(&agent_status_raw).map_err(map_db_err)?;
+        if agent_status == AgentStatus::Disabled {
+            return Err(OwnerError::Conflict(
+                "cannot post messages to a disabled agent",
+            ));
+        }
+
+        let (updated_session, message) =
+            insert_chat_message_in_locked_tx(&mut tx, input, &content).await?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok((updated_session, message))
+    }
+
+    async fn append_agent_chat_reply(
+        &self,
+        input: &AppendChatMessageInput,
+    ) -> Result<(AgentChatSessionRecord, AgentChatMessageRecord), OwnerError> {
+        let content = validate_chat_message_content(&input.content)
+            .map_err(|_| OwnerError::BadRequest("invalid chat message content"))?;
+
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Lock the session row exclusively to serialize sequence allocation.
+        let exists = sqlx::query(
+            "SELECT id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        if exists.is_none() {
+            return Err(OwnerError::NotFound("chat session not found"));
+        }
+
+        let (updated_session, message) =
+            insert_chat_message_in_locked_tx(&mut tx, input, &content).await?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok((updated_session, message))
+    }
+}
+
+async fn insert_chat_message_in_locked_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    input: &AppendChatMessageInput,
+    validated_content: &str,
+) -> Result<(AgentChatSessionRecord, AgentChatMessageRecord), OwnerError> {
+    let seq_row = sqlx::query(
+        r#"
+        SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
+        FROM agent_chat_messages
+        WHERE org_id = $1 AND session_id = $2
+        "#,
+    )
+    .bind(input.org_id.as_str())
+    .bind(input.session_id.as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(e.into()))?;
+    let next_seq: i64 = seq_row
+        .try_get("next_seq")
+        .map_err(|e| map_db_err(e.into()))?;
+
+    let now = Utc::now();
+    sqlx::query(
+        r#"
+        INSERT INTO agent_chat_messages (
+            id,
+            org_id,
+            session_id,
+            seq,
+            role,
+            content,
+            model,
+            status,
+            created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "#,
+    )
+    .bind(input.id.as_str())
+    .bind(input.org_id.as_str())
+    .bind(input.session_id.as_str())
+    .bind(next_seq)
+    .bind(input.role.as_str())
+    .bind(validated_content)
+    .bind(input.model.as_deref())
+    .bind(input.status.as_str())
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(map_write_error(e)))?;
+
+    sqlx::query(
+        r#"
+        UPDATE agent_chat_sessions
+        SET last_message_at = GREATEST(last_message_at, $3),
+            updated_at = $3
+        WHERE org_id = $1 AND id = $2
+        "#,
+    )
+    .bind(input.org_id.as_str())
+    .bind(input.session_id.as_str())
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(map_write_error(e)))?;
+
+    let updated_session = fetch_chat_session_in_tx(tx, &input.org_id, &input.session_id)
+        .await
+        .map_err(map_db_err)?
+        .ok_or(OwnerError::NotFound("chat session not found"))?;
+
+    let msg = AgentChatMessageRecord {
+        id: input.id.clone(),
+        org_id: input.org_id.clone(),
+        session_id: input.session_id.clone(),
+        seq: next_seq,
+        role: input.role,
+        content: validated_content.to_string(),
+        model: input.model.clone(),
+        status: input.status,
+        created_at: now,
+    };
+    Ok((updated_session, msg))
+}
+
+async fn fetch_chat_session_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    session_id: &ChatSessionId,
+) -> Result<Option<AgentChatSessionRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            s.id,
+            s.org_id,
+            s.agent_id,
+            s.scope_kind,
+            s.product_id,
+            s.project_id,
+            s.ticket_id,
+            s.title,
+            s.pinned,
+            s.status,
+            s.created_at,
+            s.updated_at,
+            s.last_message_at,
+            COALESCE(stats.message_count, 0) AS message_count,
+            last_msg.content AS last_message_content
+        FROM agent_chat_sessions s
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*)::BIGINT AS message_count
+            FROM agent_chat_messages m
+            WHERE m.org_id = s.org_id AND m.session_id = s.id
+        ) stats ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT m.content
+            FROM agent_chat_messages m
+            WHERE m.org_id = s.org_id AND m.session_id = s.id
+            ORDER BY m.seq DESC
+            LIMIT 1
+        ) last_msg ON TRUE
+        WHERE s.org_id = $1 AND s.id = $2
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(session_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    row.as_ref().map(map_chat_session_row).transpose()
+}
+
+fn map_chat_session_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatSessionRecord, DbError> {
+    let id = ChatSessionId::new(row.try_get::<String, _>("id")?)?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let agent_id = AgentId::new(row.try_get::<String, _>("agent_id")?)?;
+    let scope_kind: ChatScopeKind = row.try_get::<String, _>("scope_kind")?.parse()?;
+    let product_id = row
+        .try_get::<Option<String>, _>("product_id")?
+        .map(ProductId::new)
+        .transpose()?;
+    let project_id = row
+        .try_get::<Option<String>, _>("project_id")?
+        .map(ProjectId::new)
+        .transpose()?;
+    let ticket_id = row
+        .try_get::<Option<String>, _>("ticket_id")?
+        .map(TicketId::new)
+        .transpose()?;
+    let title: String = row.try_get("title")?;
+    let pinned: bool = row.try_get("pinned")?;
+    let status: ChatSessionStatus = row.try_get::<String, _>("status")?.parse()?;
+    let message_count_raw: i64 = row.try_get("message_count")?;
+    let message_count = u64::try_from(message_count_raw.max(0)).unwrap_or(0);
+    let last_message_content: Option<String> = row.try_get("last_message_content")?;
+    let last_message_preview = last_message_content
+        .as_deref()
+        .and_then(format_chat_message_preview);
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+    let last_message_at: DateTime<Utc> = row.try_get("last_message_at")?;
+
+    Ok(AgentChatSessionRecord {
+        id,
+        org_id,
+        agent_id,
+        scope_kind,
+        product_id,
+        project_id,
+        ticket_id,
+        title,
+        pinned,
+        status,
+        message_count,
+        last_message_preview,
+        created_at,
+        updated_at,
+        last_message_at,
+    })
+}
+
+fn map_chat_message_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatMessageRecord, DbError> {
+    let id = ChatMessageId::new(row.try_get::<String, _>("id")?)?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let session_id = ChatSessionId::new(row.try_get::<String, _>("session_id")?)?;
+    let seq: i64 = row.try_get("seq")?;
+    let role: ChatMessageRole = row.try_get::<String, _>("role")?.parse()?;
+    let content: String = row.try_get("content")?;
+    let model: Option<String> = row.try_get("model")?;
+    let status: ChatMessageStatus = row.try_get::<String, _>("status")?.parse()?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+
+    Ok(AgentChatMessageRecord {
+        id,
+        org_id,
+        session_id,
+        seq,
+        role,
+        content,
+        model,
+        status,
+        created_at,
+    })
 }
 
 const fn card_kind_str(kind: &DecisionCardKind) -> &'static str {

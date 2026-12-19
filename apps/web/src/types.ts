@@ -124,6 +124,27 @@ export type WorkspaceAiChatStatus =
 export type WorkspaceAiChatResponse =
   components["schemas"]["WorkspaceAiChatResponse"];
 
+export type ChatScopeKind = components["schemas"]["ChatScopeKind"];
+export type ChatSessionStatus = components["schemas"]["ChatSessionStatus"];
+export type ChatMessageRole = components["schemas"]["ChatMessageRole"];
+export type ChatMessageStatus = components["schemas"]["ChatMessageStatus"];
+export type AgentChatSessionSummary =
+  components["schemas"]["AgentChatSessionSummary"];
+export type AgentChatMessageItem =
+  components["schemas"]["AgentChatMessageItem"];
+export type ChatSessionListResponse =
+  components["schemas"]["ChatSessionListResponse"];
+export type CreateChatSessionRequest =
+  components["schemas"]["CreateChatSessionRequest"];
+export type AgentChatSessionDetailResponse =
+  components["schemas"]["AgentChatSessionDetailResponse"];
+export type UpdateChatSessionRequest =
+  components["schemas"]["UpdateChatSessionRequest"];
+export type PostChatMessageRequest =
+  components["schemas"]["PostChatMessageRequest"];
+export type PostChatMessageResponse =
+  components["schemas"]["PostChatMessageResponse"];
+
 export const ALL_ACTION_TYPES: readonly ActionType[] = [
   "read_repo",
   "create_branch",

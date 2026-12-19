@@ -2,11 +2,12 @@
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    ActionType, AgentId, AgentStatus, BlockerState, CredentialId, DecisionCardId,
-    ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, HostId, ObjectStoreBackend,
-    OrgId, ProductId, ProductStatus, ProjectGuardrailStatus, ProjectGuardrails, ProjectId,
-    ProjectUsage, RuntimeKind, Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome,
-    TicketId, TicketKind, TicketStage,
+    ActionType, AgentId, AgentStatus, BlockerState, ChatMessageId, ChatMessageRole,
+    ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus, CredentialId,
+    DecisionCardId, ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, HostId,
+    ObjectStoreBackend, OrgId, ProductId, ProductStatus, ProjectGuardrailStatus, ProjectGuardrails,
+    ProjectId, ProjectUsage, RuntimeKind, Sha256Digest, StopScope, TargetEnvironment, TeamId,
+    TerminalOutcome, TicketId, TicketKind, TicketStage,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -1478,4 +1479,155 @@ pub struct WorkspaceAiChatResponse {
     pub model: Option<String>,
     pub grounded_entities: Vec<String>,
     pub redaction_applied: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Agent Chat Sessions (`/api/v1/chat/sessions*`)
+// ---------------------------------------------------------------------------
+
+/// Query filters for `GET /api/v1/chat/sessions`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatSessionListQuery {
+    /// Optional organization identifier. Defaults to the primary organization when omitted.
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Filter chat sessions attached to a specific roster agent.
+    #[param(value_type = Option<String>)]
+    pub agent_id: Option<String>,
+    /// Filter chat sessions by entity scope kind (`workspace`, `product`, `project`, or `ticket`).
+    pub scope_kind: Option<ChatScopeKind>,
+    /// Filter chat sessions attached to a specific product.
+    #[param(value_type = Option<String>)]
+    pub product_id: Option<String>,
+    /// Filter chat sessions attached to a specific project.
+    #[param(value_type = Option<String>)]
+    pub project_id: Option<String>,
+    /// Filter chat sessions attached to a specific ticket.
+    #[param(value_type = Option<String>)]
+    pub ticket_id: Option<String>,
+    /// When `true`, include archived sessions alongside active sessions (default `false`).
+    pub include_archived: Option<bool>,
+}
+
+/// Summary metadata for a persistent interactive agent chat session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentChatSessionSummary {
+    pub id: ChatSessionId,
+    pub org_id: OrgId,
+    pub agent_id: AgentId,
+    pub agent_name: String,
+    pub agent_role: String,
+    pub agent_runtime_kind: RuntimeKind,
+    pub agent_status: OwnerAgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub agent_model: Option<String>,
+    pub scope_kind: ChatScopeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_id: Option<ProductId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub product_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub project_id: Option<ProjectId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub ticket_id: Option<TicketId>,
+    pub title: String,
+    pub pinned: bool,
+    pub status: ChatSessionStatus,
+    pub message_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub last_message_preview: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_message_at: DateTime<Utc>,
+}
+
+/// Single persisted message turn within an interactive agent chat session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentChatMessageItem {
+    pub id: ChatMessageId,
+    pub session_id: ChatSessionId,
+    pub seq: i64,
+    pub role: ChatMessageRole,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub model: Option<String>,
+    pub status: ChatMessageStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Response returned by `GET /api/v1/chat/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSessionListResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub org_id: Option<OrgId>,
+    pub sessions: Vec<AgentChatSessionSummary>,
+}
+
+/// Request body for `POST /api/v1/chat/sessions`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateChatSessionRequest {
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
+    pub agent_id: AgentId,
+    #[serde(default)]
+    pub scope_kind: ChatScopeKind,
+    #[serde(default)]
+    pub product_id: Option<ProductId>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub ticket_id: Option<TicketId>,
+    /// Optional human-readable title; auto-generated from agent and scope when omitted.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Pin this session to the top of its scope list (default `false`).
+    #[serde(default)]
+    pub pinned: Option<bool>,
+}
+
+/// Session metadata paired with its ordered message transcript returned by
+/// `POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentChatSessionDetailResponse {
+    pub session: AgentChatSessionSummary,
+    pub messages: Vec<AgentChatMessageItem>,
+}
+
+/// Request body for `PATCH /api/v1/chat/sessions/{session_id}`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateChatSessionRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub status: Option<ChatSessionStatus>,
+}
+
+/// Request body for `POST /api/v1/chat/sessions/{session_id}/messages`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostChatMessageRequest {
+    pub content: String,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PostChatMessageResponse {
+    pub session: AgentChatSessionSummary,
+    pub owner_message: AgentChatMessageItem,
+    pub agent_message: AgentChatMessageItem,
+    pub assistant_status: WorkspaceAiChatStatus,
 }

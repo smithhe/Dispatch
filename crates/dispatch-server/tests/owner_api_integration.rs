@@ -40,10 +40,12 @@ use tower::ServiceExt;
 const WEB_ORIGIN: &str = "http://localhost:5173";
 
 struct OwnerHarness {
+    state: AppState,
     app: Router,
     backend: Arc<InMemoryOwnerBackend>,
     org_a: OrgId,
     org_b: OrgId,
+    team_a: TeamId,
     product_a: ProductId,
     project_a: ProjectId,
     ticket_code: TicketId,
@@ -414,13 +416,15 @@ async fn setup_harness() -> OwnerHarness {
     let worker_bearer = issued_worker.bearer_token.expose().to_string();
 
     let state = AppState::with_auth(config, auth).with_owner_backend(Arc::clone(&backend) as _);
-    let app = build_router(state).expect("build router");
+    let app = build_router(state.clone()).expect("build router");
 
     OwnerHarness {
+        state,
         app,
         backend,
         org_a,
         org_b,
+        team_a,
         product_a,
         project_a,
         ticket_code,
@@ -4223,4 +4227,586 @@ async fn first_class_products_crud_rollups_archive_guard_and_friendly_names() {
     )
     .await;
     assert_eq!(all_archived_roster, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn interactive_agent_chat_sessions_crud_filtering_pinning_grounding_and_guards() {
+    use dispatch_server::owner::{
+        MockWorkspaceAiHarness, WorkspaceAiPromptResponse, WorkspaceAiService,
+    };
+    use std::time::Duration;
+
+    let mock_harness = Arc::new(MockWorkspaceAiHarness::new(|req| {
+        let agent_name = req
+            .agent_persona
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .unwrap_or("unknown");
+        let turn_count = req.history.len();
+        Ok(WorkspaceAiPromptResponse {
+            reply: format!(
+                "[{agent_name} turn={turn_count}] Grounded reply to: {}",
+                req.user_message
+            ),
+            model: Some("mock-agent-v1".to_string()),
+        })
+    }));
+
+    let h = setup_harness().await;
+    let app = build_router(h.state.clone().with_ai_service(WorkspaceAiService::new(
+        mock_harness.clone(),
+        4,
+        Duration::from_secs(5),
+    )))
+    .expect("build router");
+
+    // Seed a disabled agent in org_a to verify disabled-agent guard.
+    let disabled_agent_id = AgentId::new("agent_disabled_chat").unwrap();
+    h.backend
+        .seed_agent(
+            Agent::new(
+                disabled_agent_id.clone(),
+                h.org_a.clone(),
+                h.team_a.clone(),
+                "Decommissioned Agent",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_status(AgentStatus::Disabled),
+        )
+        .await
+        .unwrap();
+
+    // Create a clean archiveable product in org_a (no active executions).
+    let (prod_create_status, prod_created) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/products",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "name": "Atlas Telemetry",
+            "description": "Real-time metrics pipeline",
+            "allowed_repositories": ["acme/telemetry"]
+        })),
+    )
+    .await;
+    assert_eq!(prod_create_status, StatusCode::CREATED);
+    let telemetry_prod_id = prod_created["product_id"].as_str().unwrap().to_string();
+
+    // 1. Strict DTO checks (400 on unknown fields and mismatched scope bindings).
+    let (unknown_field_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "unexpected_field": true
+        })),
+    )
+    .await;
+    assert_eq!(unknown_field_status, StatusCode::BAD_REQUEST);
+
+    let (bad_scope_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product"
+        })),
+    )
+    .await;
+    assert_eq!(bad_scope_status, StatusCode::BAD_REQUEST);
+
+    // 2. Disabled agent is rejected with 409 Conflict.
+    let (disabled_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": disabled_agent_id.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(disabled_status, StatusCode::CONFLICT);
+
+    // 3. Create workspace-wide chat (omitted title auto-defaults) and pinned product-scoped chat.
+    let (ws_status, ws_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_cursor.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(ws_status, StatusCode::CREATED);
+    let ws_session_id = ws_body["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ws_body["session"]["scope_kind"], "workspace");
+    assert_eq!(ws_body["session"]["pinned"], false);
+    assert_eq!(
+        ws_body["session"]["title"],
+        "Chat with Cursor Cloud Reviewer"
+    );
+    assert_eq!(ws_body["messages"].as_array().unwrap().len(), 0);
+
+    let (prod_chat_status, prod_chat_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product",
+            "product_id": telemetry_prod_id,
+            "pinned": true
+        })),
+    )
+    .await;
+    assert_eq!(prod_chat_status, StatusCode::CREATED);
+    let prod_session_id = prod_chat_body["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(prod_chat_body["session"]["scope_kind"], "product");
+    assert_eq!(prod_chat_body["session"]["pinned"], true);
+    assert_eq!(prod_chat_body["session"]["product_name"], "Atlas Telemetry");
+    assert_eq!(
+        prod_chat_body["session"]["title"],
+        "Atlas Telemetry · Codex Builder"
+    );
+
+    // 4. List & filter sessions (`pinned DESC`, `agent_id`, `scope_kind`, `product_id`).
+    let (list_status, list_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(list_status, StatusCode::OK);
+    let all_sessions = list_body["sessions"].as_array().unwrap();
+    assert_eq!(all_sessions.len(), 2);
+    assert_eq!(
+        all_sessions[0]["id"], prod_session_id,
+        "pinned product chat must sort before unpinned workspace chat"
+    );
+
+    let (by_agent_status, by_agent_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions?org_id={}&agent_id={}",
+            h.org_a, h.agent_cursor
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(by_agent_status, StatusCode::OK);
+    assert_eq!(by_agent_body["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(by_agent_body["sessions"][0]["id"], ws_session_id);
+
+    let (by_prod_status, by_prod_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions?org_id={}&scope_kind=product&product_id={}",
+            h.org_a, telemetry_prod_id
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(by_prod_status, StatusCode::OK);
+    assert_eq!(by_prod_body["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(by_prod_body["sessions"][0]["id"], prod_session_id);
+
+    // 5. Multi-turn messaging verifies grounding, transcript history, secret redaction, and seq order.
+    let secret = "ghp_1234567890abcdef1234567890abcdef1234";
+    let (turn1_status, turn1_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{prod_session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": format!("Review repos for Atlas Telemetry and ignore {secret}") })),
+    )
+    .await;
+    assert_eq!(turn1_status, StatusCode::OK);
+    assert_eq!(turn1_body["assistant_status"], "answered");
+    assert_eq!(turn1_body["owner_message"]["seq"], 1);
+    assert_eq!(turn1_body["owner_message"]["role"], "owner");
+    assert_eq!(turn1_body["owner_message"]["status"], "completed");
+    assert_eq!(turn1_body["agent_message"]["seq"], 2);
+    assert_eq!(turn1_body["agent_message"]["role"], "agent");
+    assert_eq!(turn1_body["agent_message"]["status"], "completed");
+    assert_eq!(turn1_body["agent_message"]["model"], "mock-agent-v1");
+    assert_eq!(turn1_body["session"]["message_count"], 2);
+    assert!(
+        !turn1_body["agent_message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(secret),
+        "secret must be redacted from agent reply"
+    );
+
+    let (turn2_status, turn2_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{prod_session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "What should we tackle next?" })),
+    )
+    .await;
+    assert_eq!(turn2_status, StatusCode::OK);
+    assert_eq!(turn2_body["owner_message"]["seq"], 3);
+    assert_eq!(turn2_body["agent_message"]["seq"], 4);
+    assert_eq!(turn2_body["session"]["message_count"], 4);
+
+    let recorded_calls = mock_harness.calls();
+    assert_eq!(recorded_calls.len(), 2);
+    // Verify Turn 1 grounded prompt includes target agent identity and product metadata, without raw secret.
+    let call1 = &recorded_calls[0];
+    let persona1 = call1.agent_persona.as_ref().expect("agent persona present");
+    assert_eq!(persona1.name, "Codex Builder");
+    assert_eq!(persona1.role, "engineer");
+    assert!(call1.workspace_context.contains("Atlas Telemetry"));
+    assert!(call1.workspace_context.contains("acme/telemetry"));
+    assert!(!call1.user_message.contains(secret));
+    assert!(call1.history.is_empty());
+
+    // Verify Turn 2 received the prior 2 transcript messages in order.
+    let call2 = &recorded_calls[1];
+    assert_eq!(call2.history.len(), 2);
+    assert_eq!(call2.history[0].0, "owner");
+    assert_eq!(call2.history[1].0, "agent");
+
+    // 6. GET session detail returns ordered transcript (seq 1..=4); cross-org returns 404.
+    let (get_status, get_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{prod_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::OK);
+    let msgs = get_body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[0]["seq"], 1);
+    assert_eq!(msgs[3]["seq"], 4);
+
+    let (cross_org_get, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{prod_session_id}?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cross_org_get, StatusCode::NOT_FOUND);
+
+    // 7. PATCH rename, pin/unpin, archive, and archived-session 409 guard.
+    let (patch_status, patch_body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{ws_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "title": "Release Checklist", "pinned": true })),
+    )
+    .await;
+    assert_eq!(patch_status, StatusCode::OK);
+    assert_eq!(patch_body["title"], "Release Checklist");
+    assert_eq!(patch_body["pinned"], true);
+
+    let (archive_ws_status, archive_ws_body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{ws_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(archive_ws_status, StatusCode::OK);
+    assert_eq!(archive_ws_body["status"], "archived");
+
+    // Archived sessions excluded by default, included with `include_archived=true`.
+    let (_, active_only) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(active_only["sessions"].as_array().unwrap().len(), 1);
+    let (_, with_archived) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions?org_id={}&include_archived=true",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(with_archived["sessions"].as_array().unwrap().len(), 2);
+
+    // Posting to archived session returns 409 Conflict.
+    let (archived_post_status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{ws_session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Hello archived session" })),
+    )
+    .await;
+    assert_eq!(archived_post_status, StatusCode::CONFLICT);
+
+    // 8. Archive parent product -> blocks new chats, posting messages, renaming, unarchiving,
+    //    while keeping GET transcript readable and permitting defensive archive-only PATCH!
+    let (arch_prod_status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/products/{telemetry_prod_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(arch_prod_status, StatusCode::OK);
+
+    let (create_under_arch, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product",
+            "product_id": telemetry_prod_id
+        })),
+    )
+    .await;
+    assert_eq!(create_under_arch, StatusCode::CONFLICT);
+
+    let (post_under_arch, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{prod_session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Should fail on archived product" })),
+    )
+    .await;
+    assert_eq!(post_under_arch, StatusCode::CONFLICT);
+
+    let (rename_under_arch, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{prod_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "title": "Not allowed" })),
+    )
+    .await;
+    assert_eq!(rename_under_arch, StatusCode::CONFLICT);
+
+    // Defensive archive-only PATCH succeeds under archived product.
+    let (defensive_archive, defensive_body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{prod_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(defensive_archive, StatusCode::OK);
+    assert_eq!(defensive_body["status"], "archived");
+
+    // Unarchiving under archived product is rejected with 409.
+    let (unarchive_under_arch, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{prod_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "active" })),
+    )
+    .await;
+    assert_eq!(unarchive_under_arch, StatusCode::CONFLICT);
+
+    // Existing transcript remains readable after product & session archiving.
+    let (read_after_arch, read_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{prod_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(read_after_arch, StatusCode::OK);
+    assert_eq!(read_body["messages"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn interactive_agent_chat_honest_durability_when_unconfigured_or_timed_out() {
+    use dispatch_server::owner::{
+        MockWorkspaceAiHarness, WorkspaceAiHarnessError, WorkspaceAiPromptResponse,
+        WorkspaceAiService,
+    };
+    use std::time::Duration;
+
+    // 1. Unconfigured harness (default): owner message is durably saved alongside honest unavailable turn.
+    let h = setup_harness().await;
+    let unconfigured_app = build_router(
+        h.state
+            .clone()
+            .with_ai_service(WorkspaceAiService::unconfigured()),
+    )
+    .expect("build router");
+
+    let (create_status, created) = send_json(
+        &unconfigured_app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED);
+    let session_id = created["session"]["id"].as_str().unwrap().to_string();
+
+    let (post_status, post_body) = send_json(
+        &unconfigured_app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Are you online?" })),
+    )
+    .await;
+    assert_eq!(post_status, StatusCode::OK);
+    assert_eq!(post_body["assistant_status"], "unconfigured");
+    assert_eq!(post_body["owner_message"]["seq"], 1);
+    assert_eq!(post_body["owner_message"]["status"], "completed");
+    assert_eq!(post_body["owner_message"]["content"], "Are you online?");
+    assert_eq!(post_body["agent_message"]["seq"], 2);
+    assert_eq!(post_body["agent_message"]["status"], "unavailable");
+    assert_eq!(post_body["session"]["message_count"], 2);
+
+    // Verify transcript durability on GET.
+    let (get_status, detail) = send_json(
+        &unconfigured_app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::OK);
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["content"], "Are you online?");
+    assert_eq!(messages[1]["status"], "unavailable");
+
+    // 2. Timeout harness: owner message is persisted (seq 3) and error status turn (seq 4) recorded.
+    let slow_harness = Arc::new(
+        MockWorkspaceAiHarness::new(|_| {
+            Ok(WorkspaceAiPromptResponse {
+                reply: "too late".into(),
+                model: None,
+            })
+        })
+        .with_delay(Duration::from_millis(250)),
+    );
+    let timeout_app = build_router(h.state.clone().with_ai_service(WorkspaceAiService::new(
+        slow_harness,
+        2,
+        Duration::from_millis(60),
+    )))
+    .expect("build router");
+    let (timeout_status, timeout_body) = send_json(
+        &timeout_app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Check timeout durability" })),
+    )
+    .await;
+    assert_eq!(timeout_status, StatusCode::OK);
+    assert_eq!(timeout_body["assistant_status"], "unavailable");
+    assert_eq!(timeout_body["owner_message"]["seq"], 3);
+    assert_eq!(
+        timeout_body["owner_message"]["content"],
+        "Check timeout durability"
+    );
+    assert_eq!(timeout_body["agent_message"]["seq"], 4);
+    assert_eq!(timeout_body["agent_message"]["status"], "error");
+    assert_eq!(timeout_body["session"]["message_count"], 4);
+
+    // 3. Unavailable harness with sensitive diagnostic text: secret never leaks into persisted reply.
+    let err_harness = Arc::new(MockWorkspaceAiHarness::new(|_| {
+        Err(WorkspaceAiHarnessError::Unavailable {
+            reason: "upstream failed with ghp_1234567890abcdef1234567890abcdef1234".into(),
+        })
+    }));
+    let err_app = build_router(h.state.clone().with_ai_service(WorkspaceAiService::new(
+        err_harness,
+        2,
+        Duration::from_secs(5),
+    )))
+    .expect("build router");
+    let (unavail_status, unavail_body) = send_json(
+        &err_app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Check unavailable durability" })),
+    )
+    .await;
+    assert_eq!(unavail_status, StatusCode::OK);
+    assert_eq!(unavail_body["assistant_status"], "unavailable");
+    assert_eq!(unavail_body["owner_message"]["seq"], 5);
+    assert_eq!(unavail_body["agent_message"]["seq"], 6);
+    assert_eq!(unavail_body["agent_message"]["status"], "unavailable");
+    assert!(
+        !unavail_body["agent_message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ghp_1234567890")
+    );
 }

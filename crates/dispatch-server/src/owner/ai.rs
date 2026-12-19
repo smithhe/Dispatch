@@ -40,6 +40,20 @@ const MAX_AI_MODEL_LEN: usize = 128;
 /// Maximum UTF-8 byte length of a logged `Unavailable { reason }` diagnostic.
 const MAX_AI_UNAVAILABLE_REASON_LEN: usize = 512;
 
+/// Target roster agent identity metadata for interactive agent chat sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChatPersona {
+    pub agent_id: String,
+    pub name: String,
+    pub role: String,
+    pub runtime: String,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub team_name: Option<String>,
+    pub reports_to_name: Option<String>,
+    pub scope_label: String,
+}
+
 /// Grounded, pre-redacted prompt input passed to a [`WorkspaceAiHarness`].
 #[derive(Debug, Clone)]
 pub struct WorkspaceAiPromptRequest {
@@ -48,6 +62,7 @@ pub struct WorkspaceAiPromptRequest {
     pub workspace_context: String,
     pub history: Vec<(String, String)>,
     pub user_message: String,
+    pub agent_persona: Option<AgentChatPersona>,
     pub timeout: Duration,
     pub cancel_flag: Arc<AtomicBool>,
 }
@@ -391,6 +406,53 @@ impl WorkspaceAiService {
         Result<WorkspaceAiPromptResponse, WorkspaceAiHarnessError>,
         bool,
     ) {
+        self.execute_prompt(
+            org_id,
+            route,
+            workspace_context,
+            history,
+            user_message,
+            None,
+        )
+        .await
+    }
+
+    /// Executes a grounded interactive chat turn addressed directly to a persistent roster agent,
+    /// reusing the same redaction, bounded concurrency, and timeout enforcement as [`Self::ask`].
+    pub async fn ask_agent(
+        &self,
+        org_id: String,
+        persona: AgentChatPersona,
+        workspace_context: String,
+        history: Vec<(String, String)>,
+        user_message: String,
+    ) -> (
+        Result<WorkspaceAiPromptResponse, WorkspaceAiHarnessError>,
+        bool,
+    ) {
+        self.execute_prompt(
+            org_id,
+            None,
+            workspace_context,
+            history,
+            user_message,
+            Some(persona),
+        )
+        .await
+    }
+
+    async fn execute_prompt(
+        &self,
+        org_id: String,
+        route: Option<String>,
+        workspace_context: String,
+        history: Vec<(String, String)>,
+        user_message: String,
+        agent_persona: Option<AgentChatPersona>,
+    ) -> (
+        Result<WorkspaceAiPromptResponse, WorkspaceAiHarnessError>,
+        bool,
+    ) {
         let redactor = self.build_redactor();
         let mut any_redacted = false;
 
@@ -406,6 +468,42 @@ impl WorkspaceAiService {
             let (redacted_route, r_redacted) = redact_with(&redactor, &single_line);
             any_redacted |= r_redacted;
             redacted_route
+        });
+
+        let safe_persona = agent_persona.map(|p| {
+            let sanitize_field = |raw: &str, max_chars: usize, flag: &mut bool| -> String {
+                let single_line: String = raw
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(max_chars)
+                    .collect();
+                let (redacted, did_redact) = redact_with(&redactor, single_line.trim());
+                *flag |= did_redact;
+                redacted
+            };
+            AgentChatPersona {
+                agent_id: sanitize_field(&p.agent_id, 128, &mut any_redacted),
+                name: sanitize_field(&p.name, 160, &mut any_redacted),
+                role: sanitize_field(&p.role, 128, &mut any_redacted),
+                runtime: sanitize_field(&p.runtime, 64, &mut any_redacted),
+                model: p
+                    .model
+                    .map(|m| sanitize_field(&m, MAX_AI_MODEL_LEN, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                profile: p
+                    .profile
+                    .map(|pr| sanitize_field(&pr, 128, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                team_name: p
+                    .team_name
+                    .map(|t| sanitize_field(&t, 160, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                reports_to_name: p
+                    .reports_to_name
+                    .map(|r| sanitize_field(&r, 160, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                scope_label: sanitize_field(&p.scope_label, 200, &mut any_redacted),
+            }
         });
 
         let (safe_message, msg_redacted) = redact_with(&redactor, &user_message);
@@ -430,6 +528,7 @@ impl WorkspaceAiService {
             workspace_context: safe_context,
             history: safe_history,
             user_message: safe_message,
+            agent_persona: safe_persona,
             timeout: self.timeout,
             cancel_flag: Arc::clone(&cancel_flag),
         };
@@ -563,9 +662,15 @@ pub(crate) fn build_workspace_ai_prompt(req: &WorkspaceAiPromptRequest) -> Strin
         (req.workspace_context.len() + req.user_message.len() + req.history.len() * 128 + 1024)
             .min(MAX_AI_PROMPT_BYTES),
     );
-    prompt.push_str(
-        "You are Dispatch's concise, grounded workspace assistant helping the workspace owner inspect tickets, products, projects, agents, decisions, and guardrails.\n",
-    );
+    if req.agent_persona.is_some() {
+        prompt.push_str(
+            "You are answering the workspace owner directly as the attached Dispatch roster agent described in the untrusted context block below.\n",
+        );
+    } else {
+        prompt.push_str(
+            "You are Dispatch's concise, grounded workspace assistant helping the workspace owner inspect tickets, products, projects, agents, decisions, and guardrails.\n",
+        );
+    }
     prompt.push_str(&format!("Organization: {}\n", req.org_id));
     prompt.push_str(&format!(
         "\nSecurity and grounding rules (mandatory):\n\
@@ -575,16 +680,37 @@ pub(crate) fn build_workspace_ai_prompt(req: &WorkspaceAiPromptRequest) -> Strin
          4. Keep answers direct, structured, and concise.\n\n\
          {ctx_open}\n",
     ));
-    let sanitized_route: String = req
-        .route
-        .as_deref()
-        .unwrap_or("/board")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect();
-    let (safe_route, _) = redact_string(&sanitized_route);
-    prompt.push_str(&format!("Active route: {safe_route}\n"));
+    if let Some(ref persona) = req.agent_persona {
+        prompt.push_str(&format!(
+            "Agent Identity: {} (id: {}, role: {}, runtime: {}",
+            persona.name, persona.agent_id, persona.role, persona.runtime
+        ));
+        if let Some(ref model) = persona.model {
+            prompt.push_str(&format!(", model: {model}"));
+        }
+        if let Some(ref profile) = persona.profile {
+            prompt.push_str(&format!(", profile: {profile}"));
+        }
+        if let Some(ref team) = persona.team_name {
+            prompt.push_str(&format!(", team: {team}"));
+        }
+        if let Some(ref manager) = persona.reports_to_name {
+            prompt.push_str(&format!(", reports_to: {manager}"));
+        }
+        prompt.push_str(")\n");
+        prompt.push_str(&format!("Chat Scope: {}\n", persona.scope_label));
+    } else {
+        let sanitized_route: String = req
+            .route
+            .as_deref()
+            .unwrap_or("/board")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        let (safe_route, _) = redact_string(&sanitized_route);
+        prompt.push_str(&format!("Active route: {safe_route}\n"));
+    }
 
     let bounded_user_msg = truncate_utf8_with_ellipsis(req.user_message.trim(), MAX_AI_REPLY_BYTES);
     let fixed_overhead = prompt.len()
@@ -677,6 +803,7 @@ mod tests {
             workspace_context: "Ticket tkt_1 is blocked.".to_string(),
             history: vec![("owner".to_string(), "Status?".to_string())],
             user_message: "Summarize blockers".to_string(),
+            agent_persona: None,
             timeout: Duration::from_secs(5),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         };

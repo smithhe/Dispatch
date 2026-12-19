@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { AgentChatPanel } from "../components/AgentChatPanel";
 import {
   formatProductStatusLabel,
   productStatusPillClass,
@@ -542,10 +543,14 @@ function ProductPolicyDrawer({
 
 function ProductOverviewCard({
   product,
+  chatCount,
+  onOpenChats,
   onEditProduct,
   onOpenPolicy,
 }: {
   product: OwnerProductDetail;
+  chatCount: number;
+  onOpenChats: (product: OwnerProductDetail) => void;
   onEditProduct: (product: OwnerProductDetail) => void;
   onOpenPolicy: (product: OwnerProductDetail) => void;
 }) {
@@ -602,6 +607,21 @@ function ProductOverviewCard({
         </div>
 
         <div className="prod-head-actions">
+          <button
+            type="button"
+            className="inbox-btn roster-btn-sm prod-chats-btn"
+            onClick={() => onOpenChats(product)}
+          >
+            <span>Chats</span>
+            {chatCount > 0 ? (
+              <span
+                className="prod-chat-count-badge"
+                aria-label={`${chatCount} active ${chatCount === 1 ? "chat" : "chats"}`}
+              >
+                {chatCount}
+              </span>
+            ) : null}
+          </button>
           <button
             type="button"
             className="inbox-btn roster-btn-sm"
@@ -727,6 +747,14 @@ export function ProductsView() {
     retry: false,
   });
 
+  const productChatsQuery = useQuery({
+    queryKey: ["chat-sessions", { scopeKind: "product", includeArchived: false }],
+    queryFn: ({ signal }) =>
+      api.listChatSessions({ scope_kind: "product" }, signal),
+    staleTime: 15_000,
+    retry: false,
+  });
+
   // + New Product modal state
   const [newProductOpen, setNewProductOpen] = useState(false);
   const [newName, setNewName] = useState("");
@@ -753,6 +781,9 @@ export function ProductsView() {
   // Secondary Policy & Safety drawer state (track by product_id so cache refreshes stay live)
   const [policyProductId, setPolicyProductId] = useState<string | null>(null);
 
+  // Product-scoped Agent Chat drawer state (tracked by product_id so cache refreshes stay live)
+  const [chatProductId, setChatProductId] = useState<string | null>(null);
+
   // Page-level status banner
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
@@ -766,6 +797,19 @@ export function ProductsView() {
     policyProductId !== null
       ? (products.find((p) => p.product_id === policyProductId) ?? null)
       : null;
+  const chatProduct =
+    chatProductId !== null
+      ? (products.find((p) => p.product_id === chatProductId) ?? null)
+      : null;
+  const activeChatCountByProduct = new Map<string, number>();
+  for (const session of productChatsQuery.data?.sessions ?? []) {
+    if (session.product_id && session.status === "active") {
+      activeChatCountByProduct.set(
+        session.product_id,
+        (activeChatCountByProduct.get(session.product_id) ?? 0) + 1,
+      );
+    }
+  }
 
   function openNewProductModal() {
     createModalSessionRef.current += 1;
@@ -1074,6 +1118,8 @@ export function ProductsView() {
             <ProductOverviewCard
               key={product.product_id}
               product={product}
+              chatCount={activeChatCountByProduct.get(product.product_id) ?? 0}
+              onOpenChats={(target) => setChatProductId(target.product_id)}
               onEditProduct={openEditModal}
               onOpenPolicy={(target) => setPolicyProductId(target.product_id)}
             />
@@ -1408,6 +1454,24 @@ export function ProductsView() {
           key={policyProduct.product_id}
           product={policyProduct}
           onClose={() => setPolicyProductId(null)}
+        />
+      ) : null}
+
+      {/* Product-Scoped Interactive Agent Chat Drawer */}
+      {chatProduct ? (
+        <AgentChatPanel
+          key={chatProduct.product_id}
+          variant="drawer"
+          orgId={productsQuery.data?.org_id}
+          scopeKind="product"
+          productId={chatProduct.product_id}
+          productName={resolveProductName(
+            chatProduct.product_id,
+            chatProduct.name,
+          )}
+          defaultPinned
+          isScopeArchived={chatProduct.status === "archived"}
+          onClose={() => setChatProductId(null)}
         />
       ) : null}
     </div>
