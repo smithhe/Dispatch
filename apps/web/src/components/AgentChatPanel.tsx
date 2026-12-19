@@ -137,7 +137,7 @@ function isRecentUnpairedOwnerMessage(
     return false;
   }
   const ageMs = Date.now() - createdMs;
-  return ageMs >= -60_000 && ageMs <= SERVER_TURN_PENDING_WINDOW_MS;
+  return ageMs >= -60_000 && ageMs < SERVER_TURN_PENDING_WINDOW_MS;
 }
 
 export function AgentChatPanel({
@@ -178,6 +178,7 @@ export function AgentChatPanel({
   // Composer state
   const [messageDraft, setMessageDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
+  const [, setServerTurnExpiryTick] = useState(0);
 
   // Refs for mount lifecycle, active scope/session targeting, and synchronous double-submit guarding.
   const isMountedRef = useRef(true);
@@ -384,6 +385,25 @@ export function AgentChatPanel({
     refetchInterval: (query) => {
       const data = query.state.data;
       if (!data || data.session.status === "archived" || isScopeArchived) {
+        return false;
+      }
+      const targetKey = sendFlightKey(orgId ?? null, data.session.id);
+      const hasPendingClientSend = queryClient
+        .getMutationCache()
+        .findAll({
+          mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY,
+          status: "pending",
+        })
+        .some((mutation) => {
+          const vars = mutation.state.variables as
+            | { requestOrgId: string | null; sessionId: string }
+            | undefined;
+          return (
+            vars !== undefined &&
+            sendFlightKey(vars.requestOrgId, vars.sessionId) === targetKey
+          );
+        });
+      if (hasPendingClientSend) {
         return false;
       }
       const lastMsg = data.messages[data.messages.length - 1];
@@ -603,12 +623,15 @@ export function AgentChatPanel({
         { content: payload.content },
         { orgId: payload.requestOrgId ?? undefined },
       ),
-    onSuccess: (res, variables) => {
+    onSuccess: async (res, variables) => {
       const detailKey = [
         "chat-session-detail",
         variables.sessionId,
         variables.requestOrgId,
       ] as const;
+      // Cancel any in-flight detail GET before writing the owner+agent pair so a stale
+      // pre-reply poll cannot overwrite the completed transcript.
+      await queryClient.cancelQueries({ queryKey: detailKey });
       let needsDetailRefetch = false;
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         detailKey,
@@ -637,19 +660,8 @@ export function AgentChatPanel({
         void queryClient.invalidateQueries({ queryKey: detailKey });
       }
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      if (
-        !isMountedRef.current ||
-        activeOrgIdRef.current !== variables.requestOrgId ||
-        activeSessionIdRef.current !== variables.sessionId
-      ) {
-        return;
-      }
-      setSendError(null);
-      setMessageDraft((prev) =>
-        prev.trim() === variables.content ? "" : prev,
-      );
     },
-    onError: (err, variables) => {
+    onError: (_err, variables) => {
       // Owner message (or a detached agent reply) may have been persisted before failure;
       // resync both detail and list caches so the UI reflects durable server state.
       void queryClient.invalidateQueries({
@@ -660,18 +672,6 @@ export function AgentChatPanel({
         ],
       });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      if (
-        !isMountedRef.current ||
-        activeOrgIdRef.current !== variables.requestOrgId ||
-        activeSessionIdRef.current !== variables.sessionId
-      ) {
-        return;
-      }
-      setSendError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to send message to agent.",
-      );
     },
     onSettled: (_data, _error, variables) => {
       const key = sendFlightKey(variables.requestOrgId, variables.sessionId);
@@ -683,6 +683,49 @@ export function AgentChatPanel({
       }
     },
   });
+
+  // Observe send mutation transitions from MutationCache so whichever mounted panel is
+  // currently viewing `(requestOrgId, sessionId)` surfaces errors (even after drawer
+  // unmount/remount or A -> B -> A switches) and clears sent drafts cleanly.
+  useEffect(() => {
+    const cache = queryClient.getMutationCache();
+    return cache.subscribe((event) => {
+      if (event.type !== "updated" || !isMountedRef.current) {
+        return;
+      }
+      const mutation = event.mutation;
+      if (
+        mutation.options.mutationKey?.[0] !== SEND_CHAT_MESSAGE_MUTATION_KEY[0]
+      ) {
+        return;
+      }
+      const vars = mutation.state.variables as
+        | { requestOrgId: string | null; sessionId: string; content: string }
+        | undefined;
+      if (
+        !vars ||
+        vars.requestOrgId !== activeOrgIdRef.current ||
+        vars.sessionId !== activeSessionIdRef.current
+      ) {
+        return;
+      }
+      if (event.action.type === "error") {
+        const err = event.action.error;
+        setSendError(
+          err instanceof ApiError
+            ? err.message
+            : "Failed to send message to agent.",
+        );
+      } else if (event.action.type === "success") {
+        setSendError(null);
+        setMessageDraft((prev) =>
+          prev.trim() === vars.content ? "" : prev,
+        );
+      } else if (event.action.type === "pending") {
+        setSendError(null);
+      }
+    });
+  }, [queryClient]);
 
   // Read pending sends from TanStack Query's MutationCache so in-flight state survives
   // drawer unmount/remount within the same QueryClient without leaking across sessions.
@@ -747,13 +790,63 @@ export function AgentChatPanel({
   const isClientSendPending =
     activeSendKey !== null && pendingSendKeys.includes(activeSendKey);
   const lastTranscriptMessage = messages[messages.length - 1];
-  const isServerTurnPending = Boolean(
+  const isActiveScopeForServerTurn = Boolean(
     activeSession &&
       activeSession.status === "active" &&
-      !isScopeArchived &&
-      isRecentUnpairedOwnerMessage(lastTranscriptMessage),
+      !isScopeArchived,
   );
+  const serverTurnCreatedMs =
+    isActiveScopeForServerTurn && lastTranscriptMessage?.role === "owner"
+      ? Date.parse(lastTranscriptMessage.created_at)
+      : Number.NaN;
+  const isServerTurnPending =
+    !Number.isNaN(serverTurnCreatedMs) &&
+    isRecentUnpairedOwnerMessage(lastTranscriptMessage);
   const isSendingCurrentSession = isClientSendPending || isServerTurnPending;
+
+  // Deterministically re-render when the 120s unpaired-owner window expires so the
+  // composer and Archive button always unlock even if polls return an identical payload.
+  useEffect(() => {
+    if (Number.isNaN(serverTurnCreatedMs)) {
+      return;
+    }
+    const remainingMs =
+      serverTurnCreatedMs + SERVER_TURN_PENDING_WINDOW_MS - Date.now();
+    if (remainingMs <= 0) {
+      return;
+    }
+    const timerId = window.setTimeout(() => {
+      setServerTurnExpiryTick((tick) => tick + 1);
+    }, remainingMs);
+    return () => window.clearTimeout(timerId);
+  }, [serverTurnCreatedMs]);
+
+  // Clear stale send errors once a paired agent reply arrives in the active session
+  // (e.g., after background polling recovers a detached server turn).
+  const prevLastTranscriptRef = useRef<{
+    sessionId: string | null;
+    messageId: string | null;
+  }>({ sessionId: null, messageId: null });
+  const detailSessionId = detailQuery.data?.session.id ?? null;
+  const lastTranscriptMessageId = lastTranscriptMessage?.id ?? null;
+  const lastTranscriptMessageRole = lastTranscriptMessage?.role ?? null;
+
+  useEffect(() => {
+    const prev = prevLastTranscriptRef.current;
+    if (
+      prev.sessionId === detailSessionId &&
+      detailSessionId !== null &&
+      lastTranscriptMessageId !== null &&
+      lastTranscriptMessageId !== prev.messageId &&
+      lastTranscriptMessageRole === "agent"
+    ) {
+      setSendError(null);
+    }
+    prevLastTranscriptRef.current = {
+      sessionId: detailSessionId,
+      messageId: lastTranscriptMessageId,
+    };
+  }, [detailSessionId, lastTranscriptMessageId, lastTranscriptMessageRole]);
   const isTranscriptReady = Boolean(
     activeSession &&
       !detailQuery.isLoading &&

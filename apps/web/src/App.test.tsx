@@ -4445,7 +4445,8 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       within(reopenedDrawer).getByRole("button", { name: "Archive" }),
     ).toBeDisabled();
 
-    // 3. Switch A -> B -> A while A's send is pending, then reject A: error banner must surface on A!
+    // 3. Switch A -> B -> A on the reopened drawer, then reject the ORIGINAL pre-remount
+    //    request directly (without resending): error banner must surface on A!
     await user.click(
       within(reopenedDrawer).getByRole("button", { name: /Session B Bounce/ }),
     );
@@ -4455,36 +4456,6 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       }),
     );
 
-    // Trigger a fresh rejection while mounted on A after an A -> B -> A epoch bump.
-    pendingPost.reject?.(
-      new ApiError(502, "bad_gateway", "upstream chat runtime failed"),
-    );
-    // Re-send once on the mounted instance, bounce A -> B -> A, then reject to verify onError surfaces.
-    await waitFor(() => {
-      expect(
-        within(reopenedDrawer).queryByText(
-          /Waiting for Codex Builder to reply/i,
-        ),
-      ).not.toBeInTheDocument();
-    });
-    const reopenedComposer = within(reopenedDrawer).getByLabelText(
-      "Message Codex Builder",
-    );
-    await user.type(reopenedComposer, "Retry after remount{Enter}");
-    expect(
-      await within(reopenedDrawer).findByText(
-        /Waiting for Codex Builder to reply/i,
-      ),
-    ).toBeInTheDocument();
-
-    await user.click(
-      within(reopenedDrawer).getByRole("button", { name: /Session B Bounce/ }),
-    );
-    await user.click(
-      within(reopenedDrawer).getByRole("button", {
-        name: /Dispatch Core · Codex Builder/,
-      }),
-    );
     pendingPost.reject?.(
       new ApiError(502, "bad_gateway", "upstream chat runtime failed"),
     );
@@ -4492,5 +4463,69 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await within(reopenedDrawer).findByText("upstream chat runtime failed"),
     ).toBeInTheDocument();
+    expect(client.postChatMessage).toHaveBeenCalledTimes(1);
+    expect(
+      within(reopenedDrawer).queryByText(/Waiting for Codex Builder to reply/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("deterministically unlocks composer and Archive when an unchanged unpaired owner message expires past 120s", async () => {
+    const { client } = createMockClient();
+    const baseDetail = await client.getChatSession("chat_prod_core_1");
+    // Seed an unpaired owner message ~119.75s old so it starts inside the 120s window
+    // and expires cleanly via the scheduled setTimeout even with identical poll payloads.
+    const nearExpiryCreatedAt = new Date(Date.now() - 119_750).toISOString();
+    const stuckDetail = {
+      ...baseDetail,
+      messages: [
+        ...baseDetail.messages,
+        {
+          id: "cmsg_unpaired_owner_3",
+          session_id: "chat_prod_core_1",
+          seq: 3,
+          role: "owner" as const,
+          content: "Orphaned owner turn",
+          status: "completed" as const,
+          created_at: nearExpiryCreatedAt,
+        },
+      ],
+    };
+    client.getChatSession = vi.fn(async () => stuckDetail);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceApiProvider client={client}>
+          <AgentChatPanel
+            variant="embedded"
+            scopeKind="product"
+            productId="prod_core"
+            productName="Dispatch Core"
+          />
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+
+    // Initially locked while inside the 120s unpaired-owner window.
+    expect(
+      await screen.findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Message Codex Builder")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Archive" })).toBeDisabled();
+
+    // After the scheduled expiry timeout (~250ms), composer & Archive unlock with no new data.
+    await waitFor(
+      () => {
+        expect(
+          screen.queryByText(/Waiting for Codex Builder to reply/i),
+        ).not.toBeInTheDocument();
+      },
+      { timeout: 2_000 },
+    );
+    expect(screen.getByLabelText("Message Codex Builder")).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Archive" })).not.toBeDisabled();
   });
 });
