@@ -177,7 +177,6 @@ export function AgentChatPanel({
 
   // Composer state
   const [messageDraft, setMessageDraft] = useState("");
-  const [sendError, setSendError] = useState<string | null>(null);
   const [serverTurnExpiryTick, setServerTurnExpiryTick] = useState(0);
 
   // Refs for mount lifecycle, active scope/session targeting, and synchronous double-submit guarding.
@@ -202,7 +201,6 @@ export function AgentChatPanel({
     setRenaming(false);
     setRenameDraft("");
     setActionError(null);
-    setSendError(null);
     setMessageDraft("");
   }
 
@@ -685,13 +683,16 @@ export function AgentChatPanel({
     },
   });
 
-  // Observe send mutation transitions from MutationCache so whichever mounted panel is
-  // currently viewing `(requestOrgId, sessionId)` surfaces errors (even after drawer
-  // unmount/remount or A -> B -> A switches) and clears sent drafts cleanly.
+  // Observe send success transitions from MutationCache so sent drafts clear even after
+  // `+ New Chat -> Cancel` bumps `interactionEpochRef`, without clobbering unrelated text.
   useEffect(() => {
     const cache = queryClient.getMutationCache();
     return cache.subscribe((event) => {
-      if (event.type !== "updated" || !isMountedRef.current) {
+      if (
+        event.type !== "updated" ||
+        event.action.type !== "success" ||
+        !isMountedRef.current
+      ) {
         return;
       }
       const mutation = event.mutation;
@@ -710,36 +711,31 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      if (event.action.type === "error") {
-        const err = event.action.error;
-        setSendError(
-          err instanceof ApiError
-            ? err.message
-            : "Failed to send message to agent.",
-        );
-      } else if (event.action.type === "success") {
-        setSendError(null);
-        setMessageDraft((prev) =>
-          prev.trim() === vars.content ? "" : prev,
-        );
-      } else if (event.action.type === "pending") {
-        setSendError(null);
-      }
+      setMessageDraft((prev) => (prev.trim() === vars.content ? "" : prev));
     });
   }, [queryClient]);
 
-  // Read pending sends from TanStack Query's MutationCache so in-flight state survives
-  // drawer unmount/remount within the same QueryClient without leaking across sessions.
-  const pendingSendKeys = useMutationState({
+  // Read send mutations reactively from TanStack Query's MutationCache as the single
+  // source of truth for both pending state and unrecovered send errors across remounts.
+  const sendMutations = useMutationState({
     filters: {
       mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY,
-      status: "pending",
     },
     select: (mutation) => {
       const vars = mutation.state.variables as
-        | { requestOrgId: string | null; sessionId: string }
+        | {
+            requestOrgId: string | null;
+            sessionId: string;
+            baselineSeq: number;
+          }
         | undefined;
-      return vars ? sendFlightKey(vars.requestOrgId, vars.sessionId) : null;
+      return {
+        id: mutation.mutationId,
+        status: mutation.state.status,
+        error: mutation.state.error,
+        flightKey: vars ? sendFlightKey(vars.requestOrgId, vars.sessionId) : null,
+        baselineSeq: vars?.baselineSeq ?? 0,
+      };
     },
   });
 
@@ -789,8 +785,25 @@ export function AgentChatPanel({
     ? sendFlightKey(orgId ?? null, activeSession.id)
     : null;
   const isClientSendPending =
-    activeSendKey !== null && pendingSendKeys.includes(activeSendKey);
+    activeSendKey !== null &&
+    sendMutations.some(
+      (m) => m.status === "pending" && m.flightKey === activeSendKey,
+    );
+  const latestActiveSendMutation =
+    activeSendKey === null
+      ? null
+      : sendMutations.reduce<(typeof sendMutations)[number] | null>(
+          (best, curr) => {
+            if (curr.flightKey !== activeSendKey) {
+              return best;
+            }
+            return !best || curr.id > best.id ? curr : best;
+          },
+          null,
+        );
+  const detailSessionId = detailQuery.data?.session.id ?? null;
   const lastTranscriptMessage = messages[messages.length - 1];
+  const lastTranscriptMessageSeq = lastTranscriptMessage?.seq ?? 0;
   const isActiveScopeForServerTurn = Boolean(
     activeSession &&
       activeSession.status === "active" &&
@@ -820,69 +833,31 @@ export function AgentChatPanel({
     return () => window.clearTimeout(timerId);
   }, [isServerTurnPending, serverTurnCreatedMs, serverTurnExpiryTick]);
 
-  // Reconcile the latest failed send mutation against the loaded transcript's monotonic
-  // tail sequence (`baselineSeq`). Using monotonic `seq` avoids client/server clock skew,
-  // rehydrates unrecovered off-screen errors on mount/session switch, and clears stale
-  // errors automatically once a detached agent reply lands (on cold-cache load or poll).
-  const detailSessionId = detailQuery.data?.session.id ?? null;
-  const lastTranscriptMessageSeq = lastTranscriptMessage?.seq ?? 0;
-  const lastTranscriptMessageRole = lastTranscriptMessage?.role ?? null;
+  // Derive sendError purely from the latest send mutation for the active session and the
+  // loaded transcript. Every persisted turn allocates an owner message (>= baselineSeq + 1)
+  // before its paired agent reply (>= baselineSeq + 2), so scanning `messages` for any
+  // agent message with `seq >= baselineSeq + 2` handles reject-after-refetch races,
+  // subsequent turns from other tabs, and expired-unpaired-owner 409 conflicts cleanly.
+  const hasRecoveredLatestSend = Boolean(
+    latestActiveSendMutation &&
+      latestActiveSendMutation.status === "error" &&
+      detailSessionId === activeSession?.id &&
+      messages.some(
+        (m) =>
+          m.role === "agent" &&
+          m.seq >= latestActiveSendMutation.baselineSeq + 2,
+      ),
+  );
+  const sendError =
+    activeSession !== null &&
+    detailSessionId === activeSession.id &&
+    latestActiveSendMutation?.status === "error" &&
+    !hasRecoveredLatestSend
+      ? latestActiveSendMutation.error instanceof ApiError
+        ? latestActiveSendMutation.error.message
+        : "Failed to send message to agent."
+      : null;
 
-  useEffect(() => {
-    if (!activeSessionId || detailSessionId !== activeSessionId) {
-      return;
-    }
-    const targetOrgId = orgId ?? null;
-    const matching = queryClient
-      .getMutationCache()
-      .findAll({ mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY })
-      .filter((mutation) => {
-        const vars = mutation.state.variables as
-          | {
-              requestOrgId: string | null;
-              sessionId: string;
-              baselineSeq: number;
-            }
-          | undefined;
-        return (
-          vars !== undefined &&
-          vars.requestOrgId === targetOrgId &&
-          vars.sessionId === activeSessionId
-        );
-      });
-    const latest = matching.reduce<(typeof matching)[number] | null>(
-      (best, curr) =>
-        !best || curr.mutationId > best.mutationId ? curr : best,
-      null,
-    );
-    if (!latest || latest.state.status !== "error") {
-      return;
-    }
-    const latestVars = latest.state.variables as
-      | { baselineSeq: number }
-      | undefined;
-    const baselineSeq = latestVars?.baselineSeq ?? 0;
-    if (
-      lastTranscriptMessageRole === "agent" &&
-      lastTranscriptMessageSeq > baselineSeq
-    ) {
-      setSendError(null);
-      return;
-    }
-    const err = latest.state.error;
-    setSendError(
-      err instanceof ApiError
-        ? err.message
-        : "Failed to send message to agent.",
-    );
-  }, [
-    activeSessionId,
-    detailSessionId,
-    lastTranscriptMessageRole,
-    lastTranscriptMessageSeq,
-    orgId,
-    queryClient,
-  ]);
   const isTranscriptReady = Boolean(
     activeSession &&
       !detailQuery.isLoading &&
@@ -912,7 +887,6 @@ export function AgentChatPanel({
     }
     inFlightSendRef.current[sendKey] =
       (inFlightSendRef.current[sendKey] ?? 0) + 1;
-    setSendError(null);
     sendMessageMutation.mutate({
       requestOrgId,
       sessionId: activeSession.id,

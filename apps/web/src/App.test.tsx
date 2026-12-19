@@ -4541,6 +4541,15 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
               status: "completed" as const,
               created_at: "2020-01-01T00:00:01Z",
             },
+            {
+              id: "cmsg_other_tab_5",
+              session_id: "chat_prod_core_1",
+              seq: 5,
+              role: "owner" as const,
+              content: "Subsequent turn from another tab",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:02Z",
+            },
           ],
         };
       }
