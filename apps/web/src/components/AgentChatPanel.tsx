@@ -102,11 +102,20 @@ function compareChatSessions(
   if (a.pinned !== b.pinned) {
     return a.pinned ? -1 : 1;
   }
-  const timeDiff = b.last_message_at.localeCompare(a.last_message_at);
+  const aMs = Date.parse(a.last_message_at);
+  const bMs = Date.parse(b.last_message_at);
+  const timeDiff =
+    Number.isNaN(aMs) || Number.isNaN(bMs)
+      ? b.last_message_at.localeCompare(a.last_message_at)
+      : bMs - aMs;
   if (timeDiff !== 0) {
     return timeDiff;
   }
   return b.id.localeCompare(a.id);
+}
+
+function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
+  return `${requestOrgId ?? ""}:${sessionId}`;
 }
 
 export function AgentChatPanel({
@@ -147,6 +156,7 @@ export function AgentChatPanel({
   // Composer state
   const [messageDraft, setMessageDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
+  const [inFlightSends, setInFlightSends] = useState<Record<string, number>>({});
 
   // Monotonic guard preventing stale mutation callbacks from updating state after switch/unmount.
   const interactionEpochRef = useRef(0);
@@ -420,12 +430,16 @@ export function AgentChatPanel({
   const createSessionMutation = useMutation({
     mutationFn: (payload: {
       epoch: number;
+      requestOrgId: string | null;
       agent_id: string;
       title?: string;
       pinned: boolean;
     }) =>
       api.createChatSession({
-        org_id: orgId ?? sessionsQuery.data?.org_id ?? agentsQuery.data?.org_id,
+        org_id:
+          payload.requestOrgId ??
+          sessionsQuery.data?.org_id ??
+          agentsQuery.data?.org_id,
         agent_id: payload.agent_id,
         scope_kind: scopeKind ?? "workspace",
         product_id: scopeKind && scopeKind !== "workspace" ? productId : undefined,
@@ -441,10 +455,12 @@ export function AgentChatPanel({
       // Seed detail cache and synchronously insert into the active list cache BEFORE selecting
       // so the auto-select effect never bounces off the newly created session on slow networks.
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", created.session.id, orgId ?? null],
+        ["chat-session-detail", created.session.id, variables.requestOrgId],
         created,
       );
       const matchesCurrentList =
+        interactionEpochRef.current === variables.epoch &&
+        (!orgId || created.session.org_id === orgId) &&
         (!listFilterAgentId || created.session.agent_id === listFilterAgentId) &&
         (!scopeKind || created.session.scope_kind === scopeKind) &&
         (!productId || created.session.product_id === productId) &&
@@ -492,6 +508,7 @@ export function AgentChatPanel({
   const updateSessionMutation = useMutation({
     mutationFn: (payload: {
       epoch: number;
+      requestOrgId: string | null;
       sessionId: string;
       title?: string;
       pinned?: boolean;
@@ -504,11 +521,11 @@ export function AgentChatPanel({
           pinned: payload.pinned,
           status: payload.status,
         },
-        { orgId },
+        { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: (updated, variables) => {
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", updated.id, orgId ?? null],
+        ["chat-session-detail", updated.id, variables.requestOrgId],
         (prev) => (prev ? { ...prev, session: updated } : prev),
       );
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
@@ -542,19 +559,27 @@ export function AgentChatPanel({
   const sendMessageMutation = useMutation({
     mutationFn: (payload: {
       epoch: number;
+      requestOrgId: string | null;
       sessionId: string;
       content: string;
     }) =>
       api.postChatMessage(
         payload.sessionId,
         { content: payload.content },
-        { orgId },
+        { orgId: payload.requestOrgId ?? undefined },
       ),
+    onMutate: (variables) => {
+      const key = sendFlightKey(variables.requestOrgId, variables.sessionId);
+      setInFlightSends((prev) => ({
+        ...prev,
+        [key]: (prev[key] ?? 0) + 1,
+      }));
+    },
     onSuccess: (res, variables) => {
       const detailKey = [
         "chat-session-detail",
         variables.sessionId,
-        orgId ?? null,
+        variables.requestOrgId,
       ] as const;
       let needsDetailRefetch = false;
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
@@ -597,7 +622,11 @@ export function AgentChatPanel({
       // Owner message (or a detached agent reply) may have been persisted before failure;
       // resync both detail and list caches so the UI reflects durable server state.
       void queryClient.invalidateQueries({
-        queryKey: ["chat-session-detail", variables.sessionId, orgId ?? null],
+        queryKey: [
+          "chat-session-detail",
+          variables.sessionId,
+          variables.requestOrgId,
+        ],
       });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (
@@ -611,6 +640,18 @@ export function AgentChatPanel({
           ? err.message
           : "Failed to send message to agent.",
       );
+    },
+    onSettled: (_data, _error, variables) => {
+      const key = sendFlightKey(variables.requestOrgId, variables.sessionId);
+      setInFlightSends((prev) => {
+        const nextCount = (prev[key] ?? 0) - 1;
+        if (nextCount <= 0) {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        }
+        return { ...prev, [key]: nextCount };
+      });
     },
   });
 
@@ -630,6 +671,7 @@ export function AgentChatPanel({
     setCreateError(null);
     createSessionMutation.mutate({
       epoch: interactionEpochRef.current,
+      requestOrgId: orgId ?? null,
       agent_id: newAgentId,
       title: newTitle.trim() || undefined,
       pinned: newPinned,
@@ -649,15 +691,17 @@ export function AgentChatPanel({
     setActionError(null);
     updateSessionMutation.mutate({
       epoch: interactionEpochRef.current,
+      requestOrgId: orgId ?? null,
       sessionId: activeSession.id,
       title: trimmed,
     });
   }
 
+  const activeSendKey = activeSession
+    ? sendFlightKey(orgId ?? null, activeSession.id)
+    : null;
   const isSendingCurrentSession =
-    sendMessageMutation.isPending &&
-    activeSession !== null &&
-    sendMessageMutation.variables?.sessionId === activeSession.id;
+    activeSendKey !== null && (inFlightSends[activeSendKey] ?? 0) > 0;
   const isTranscriptReady = Boolean(
     activeSession &&
       !detailQuery.isLoading &&
@@ -683,6 +727,7 @@ export function AgentChatPanel({
     setSendError(null);
     sendMessageMutation.mutate({
       epoch: interactionEpochRef.current,
+      requestOrgId: orgId ?? null,
       sessionId: activeSession.id,
       content: trimmed,
     });
@@ -1048,6 +1093,7 @@ export function AgentChatPanel({
                       setActionError(null);
                       updateSessionMutation.mutate({
                         epoch: interactionEpochRef.current,
+                        requestOrgId: orgId ?? null,
                         sessionId: activeSession.id,
                         pinned: !activeSession.pinned,
                       });
@@ -1067,6 +1113,7 @@ export function AgentChatPanel({
                       setActionError(null);
                       updateSessionMutation.mutate({
                         epoch: interactionEpochRef.current,
+                        requestOrgId: orgId ?? null,
                         sessionId: activeSession.id,
                         status:
                           activeSession.status === "archived"

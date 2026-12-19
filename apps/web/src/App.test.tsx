@@ -3798,8 +3798,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const drawer = await screen.findByRole("dialog", {
       name: "Chat with Codex Builder",
     });
+    const initialTranscript = await within(drawer).findByRole("log");
     expect(
-      await within(drawer).findByText("All core checks are green."),
+      await within(initialTranscript).findByText("All core checks are green."),
     ).toBeInTheDocument();
 
     // Create a brand new chat session from inside the drawer.
@@ -3944,8 +3945,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const drawer = await screen.findByRole("dialog", {
       name: "Dispatch Core Chats",
     });
+    const initialTranscript = await within(drawer).findByRole("log");
     expect(
-      await within(drawer).findByText("All core checks are green."),
+      await within(initialTranscript).findByText("All core checks are green."),
     ).toBeInTheDocument();
 
     // Creating a new Product chat defaults `pinned` to true and passes `scope_kind: "product"`.
@@ -3974,12 +3976,15 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     await user.type(composer, "Review product roadmap{Enter}");
 
+    const activeTranscript = await within(drawer).findByRole("log");
     expect(
-      await within(drawer).findByText("Review product roadmap"),
+      await within(activeTranscript).findByText("Review product roadmap"),
     ).toBeInTheDocument();
-    expect(await within(drawer).findByText("Unavailable")).toBeInTheDocument();
     expect(
-      await within(drawer).findByText(/not configured on this server/i),
+      await within(activeTranscript).findByText("Unavailable"),
+    ).toBeInTheDocument();
+    expect(
+      await within(activeTranscript).findByText(/not configured on this server/i),
     ).toBeInTheDocument();
   });
 
@@ -4009,8 +4014,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
 
     // Existing transcript remains readable.
+    const archivedTranscript = await within(drawer).findByRole("log");
     expect(
-      await within(drawer).findByText("All core checks are green."),
+      await within(archivedTranscript).findByText("All core checks are green."),
     ).toBeInTheDocument();
 
     // Archived-product banner shown; + New Chat, Rename, Unpin, and composer are disabled.
@@ -4083,7 +4089,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const drawer = await screen.findByRole("dialog", {
       name: "Chat with Codex Builder",
     });
-    await within(drawer).findByText("All core checks are green.");
+    await within(drawer).findByText("How is Dispatch Core looking?");
 
     // Create a second session while list refetch is stalled.
     delayList = true;
@@ -4210,7 +4216,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
 
     expect(
-      await screen.findByText("All core checks are green."),
+      await screen.findByText("How is Dispatch Core looking?"),
     ).toBeInTheDocument();
 
     // Start renaming and type draft; pressing Escape while an aria-modal dialog is open must NOT cancel rename.
@@ -4242,5 +4248,126 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await screen.findByText("Other Product Chats"),
     ).toBeInTheDocument();
+  });
+
+  it("tracks per-session in-flight sends across overlapping A -> B -> A switches when B settles first", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Seed a second session for the same agent so we can overlap sends in Session A and Session B.
+    const sessionB = await client.createChatSession({
+      agent_id: "agent_codex",
+      scope_kind: "workspace",
+      title: "Session B Parallel",
+      pinned: false,
+    });
+
+    const originalPost = client.postChatMessage;
+    const postGates = new Map<string, () => void>();
+    client.postChatMessage = vi.fn(async (sessionId, body, opts) => {
+      await new Promise<void>((resolve) => {
+        postGates.set(sessionId, resolve);
+      });
+      return originalPost(sessionId, body, opts);
+    });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    // Session A ("Dispatch Core · Codex Builder", pinned) is selected first.
+    await within(drawer).findByText("How is Dispatch Core looking?");
+
+    // 1. Send in Session A and leave it in flight.
+    const composerA = within(drawer).getByLabelText("Message Codex Builder");
+    await user.type(composerA, "Slow turn in A{Enter}");
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(composerA).toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // 2. Switch to Session B — B is idle, so composer and Archive are enabled.
+    await user.click(
+      within(drawer).getByRole("button", { name: /Session B Parallel/ }),
+    );
+    expect(
+      within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+    ).not.toBeInTheDocument();
+    const composerB = within(drawer).getByLabelText("Message Codex Builder");
+    await waitFor(() => {
+      expect(composerB).not.toBeDisabled();
+    });
+
+    // 3. Send in Session B and resolve B FIRST while A is still pending.
+    await user.type(composerB, "Fast turn in B{Enter}");
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(postGates.has(sessionB.session.id)).toBe(true);
+    });
+    postGates.get(sessionB.session.id)?.();
+
+    await waitFor(() => {
+      expect(
+        within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(drawer).findByText("Fast turn in B"),
+    ).toBeInTheDocument();
+
+    // 4. Switch back to Session A — A is STILL in flight, so its waiting banner,
+    //    disabled composer, and disabled Archive button must all remain active!
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Dispatch Core · Codex Builder/,
+      }),
+    );
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(
+      within(drawer).getByLabelText("Message Codex Builder"),
+    ).toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // 5. Resolve Session A — A clears its in-flight state cleanly.
+    const sessionAGate = Array.from(postGates.entries()).find(
+      ([id]) => id !== sessionB.session.id,
+    )?.[1];
+    expect(sessionAGate).toBeDefined();
+    sessionAGate?.();
+
+    await waitFor(() => {
+      expect(
+        within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(drawer).findByText("Slow turn in A"),
+    ).toBeInTheDocument();
+    expect(
+      within(drawer).getByLabelText("Message Codex Builder"),
+    ).not.toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).not.toBeDisabled();
   });
 });
