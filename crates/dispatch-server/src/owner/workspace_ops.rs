@@ -2,6 +2,7 @@
 //! Projects & Routines, Products & Settings, and grounded Workspace AI Chat.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
 use dispatch_core::{
@@ -2564,7 +2565,24 @@ impl OwnerService {
             return Err(OwnerError::NotFound("chat session not found"));
         };
 
-        // 1. Durably persist the owner's message first with atomic monotonic sequence allocation.
+        // Serialize turns per `(org_id, session_id)` so overlapping concurrent `POST /messages`
+        // requests cannot interleave owner/agent messages in the transcript. The guard is moved
+        // into the spawned turn-completion task so it stays held until the paired agent reply is
+        // durably persisted (even if the HTTP caller disconnects mid-inference).
+        let turn_guard =
+            ChatTurnGuard::try_acquire(&self.in_flight_chat_turns, &org_id, session_id).ok_or(
+                OwnerError::Conflict("a chat turn is already in progress for this session"),
+            )?;
+
+        // Redact secrets BEFORE durable persistence so raw credentials never enter
+        // `agent_chat_messages.content`, `owner_message`, `GET` transcripts, or previews.
+        let (redacted_owner_content, _) = ai_service.redact_text(&content);
+        let safe_owner_content = truncate_utf8_bytes(
+            redacted_owner_content.replace('\0', "").trim(),
+            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+        );
+
+        // 1. Durably persist the redacted owner's message first with atomic monotonic sequence allocation.
         let owner_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
             .map_err(|_| OwnerError::Internal)?;
         let (session_after_owner, owner_msg_rec) = self
@@ -2574,20 +2592,25 @@ impl OwnerService {
                 org_id: org_id.clone(),
                 session_id: session_id.clone(),
                 role: ChatMessageRole::Owner,
-                content: content.clone(),
+                content: safe_owner_content.clone(),
                 model: None,
                 status: ChatMessageStatus::Completed,
             })
             .await?;
 
-        // 2. Assemble bounded prior transcript + grounded agent & scope context.
+        // 2. Assemble bounded prior transcript (excluding synthetic failed/unavailable agent turns,
+        //    redacting before truncation) + grounded agent & scope context.
         let all_messages = self
             .backend
             .list_chat_messages_for_session(&org_id, session_id)
             .await?;
         let history: Vec<(String, String)> = all_messages
             .iter()
-            .filter(|m| m.seq < owner_msg_rec.seq)
+            .filter(|m| {
+                m.seq < owner_msg_rec.seq
+                    && !(m.role == ChatMessageRole::Agent
+                        && m.status != ChatMessageStatus::Completed)
+            })
             .rev()
             .take(MAX_AGENT_CHAT_HISTORY_TURNS)
             .collect::<Vec<_>>()
@@ -2599,84 +2622,98 @@ impl OwnerService {
                     ChatMessageRole::Agent => "agent",
                     ChatMessageRole::System => "system",
                 };
+                let (safe_hist_content, _) = ai_service.redact_text(&m.content);
                 (
                     role_label.to_string(),
-                    truncate_utf8_bytes(&m.content, MAX_AI_HISTORY_TURN_LEN),
+                    truncate_utf8_bytes(&safe_hist_content, MAX_AI_HISTORY_TURN_LEN),
                 )
             })
             .collect();
 
         let (persona, grounded_context) = self
-            .build_agent_chat_grounding(&org_id, &org_name, &session_after_owner)
+            .build_agent_chat_grounding(ai_service, &org_id, &org_name, &session_after_owner)
             .await?;
 
-        // 3. Invoke the sandboxed AI harness.
-        let (ai_result, _redacted) = ai_service
-            .ask_agent(
-                org_id.as_str().to_string(),
-                persona,
-                grounded_context,
-                history,
-                content,
-            )
-            .await;
+        // 3 & 4. Execute the sandboxed AI turn and persist the paired agent reply inside a
+        // detached tokio task holding `turn_guard`. If the HTTP client disconnects mid-turn,
+        // the task still completes within `ask_agent`'s bounded timeout, persists the reply or
+        // honest status turn, and releases the per-session turn lock cleanly.
+        let task_ai = ai_service.clone();
+        let task_backend = Arc::clone(&self.backend);
+        let task_org_id = org_id.clone();
+        let task_session_id = session_id.clone();
+        let completion_handle = tokio::spawn(async move {
+            let _turn_guard = turn_guard;
+            let (ai_result, _redacted) = task_ai
+                .ask_agent(
+                    task_org_id.as_str().to_string(),
+                    persona,
+                    grounded_context,
+                    history,
+                    safe_owner_content,
+                )
+                .await;
 
-        let (assistant_status, reply_status, reply_text, reply_model) = match ai_result {
-            Ok(resp) => (
-                WorkspaceAiChatStatus::Answered,
-                ChatMessageStatus::Completed,
-                resp.reply,
-                resp.model,
-            ),
-            Err(WorkspaceAiHarnessError::Unconfigured) => (
-                WorkspaceAiChatStatus::Unconfigured,
-                ChatMessageStatus::Unavailable,
-                "Interactive agent chat is not configured on this server. Set DISPATCH_AI_CHAT_ENABLED=true with a local ACP binary to enable live agent replies.".to_string(),
-                None,
-            ),
-            Err(WorkspaceAiHarnessError::Saturated) => (
-                WorkspaceAiChatStatus::Unavailable,
-                ChatMessageStatus::Unavailable,
-                "The agent chat runtime is currently busy handling other requests. Your message was saved; please retry shortly.".to_string(),
-                None,
-            ),
-            Err(WorkspaceAiHarnessError::Timeout) => (
-                WorkspaceAiChatStatus::Unavailable,
-                ChatMessageStatus::Error,
-                "The agent timed out before completing a reply. Your message was saved; please try again with a shorter prompt.".to_string(),
-                None,
-            ),
-            Err(WorkspaceAiHarnessError::Unavailable { reason }) => {
-                tracing::warn!(
-                    org_id = %org_id,
-                    session_id = %session_id,
-                    reason = %reason,
-                    "interactive agent chat harness unavailable"
-                );
-                (
+            let (assistant_status, reply_status, reply_text, reply_model) = match ai_result {
+                Ok(resp) => (
+                    WorkspaceAiChatStatus::Answered,
+                    ChatMessageStatus::Completed,
+                    resp.reply,
+                    resp.model,
+                ),
+                Err(WorkspaceAiHarnessError::Unconfigured) => (
+                    WorkspaceAiChatStatus::Unconfigured,
+                    ChatMessageStatus::Unavailable,
+                    "Interactive agent chat is not configured on this server. Set DISPATCH_AI_CHAT_ENABLED=true with a local ACP binary to enable live agent replies.".to_string(),
+                    None,
+                ),
+                Err(WorkspaceAiHarnessError::Saturated) => (
                     WorkspaceAiChatStatus::Unavailable,
                     ChatMessageStatus::Unavailable,
-                    "The agent chat runtime is temporarily unavailable. Your message was saved; check server ACP harness configuration and logs.".to_string(),
+                    "The agent chat runtime is currently busy handling other requests. Your message was saved; please retry shortly.".to_string(),
                     None,
-                )
-            }
-        };
+                ),
+                Err(WorkspaceAiHarnessError::Timeout) => (
+                    WorkspaceAiChatStatus::Unavailable,
+                    ChatMessageStatus::Error,
+                    "The agent timed out before completing a reply. Your message was saved; please try again with a shorter prompt.".to_string(),
+                    None,
+                ),
+                Err(WorkspaceAiHarnessError::Unavailable { reason }) => {
+                    tracing::warn!(
+                        org_id = %task_org_id,
+                        session_id = %task_session_id,
+                        reason = %reason,
+                        "interactive agent chat harness unavailable"
+                    );
+                    (
+                        WorkspaceAiChatStatus::Unavailable,
+                        ChatMessageStatus::Unavailable,
+                        "The agent chat runtime is temporarily unavailable. Your message was saved; check server ACP harness configuration and logs.".to_string(),
+                        None,
+                    )
+                }
+            };
 
-        // 4. Durably persist the agent reply or honest unavailable/error turn.
-        let agent_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
-            .map_err(|_| OwnerError::Internal)?;
-        let (final_session, agent_msg_rec) = self
-            .backend
-            .append_agent_chat_reply(&AppendChatMessageInput {
-                id: agent_msg_id,
-                org_id: org_id.clone(),
-                session_id: session_id.clone(),
-                role: ChatMessageRole::Agent,
-                content: reply_text,
-                model: reply_model,
-                status: reply_status,
-            })
-            .await?;
+            let agent_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+                .map_err(|_| OwnerError::Internal)?;
+            let (final_session, agent_msg_rec) = task_backend
+                .append_agent_chat_reply(&AppendChatMessageInput {
+                    id: agent_msg_id,
+                    org_id: task_org_id,
+                    session_id: task_session_id,
+                    role: ChatMessageRole::Agent,
+                    content: reply_text,
+                    model: reply_model,
+                    status: reply_status,
+                })
+                .await?;
+            Ok::<_, OwnerError>((final_session, agent_msg_rec, assistant_status))
+        });
+
+        let (final_session, agent_msg_rec, assistant_status) = completion_handle
+            .await
+            .map_err(|_| OwnerError::Internal)??;
 
         let enrichment = self.load_chat_enrichment(&org_id).await?;
         Ok(PostChatMessageResponse {
@@ -2711,6 +2748,7 @@ impl OwnerService {
 
     async fn build_agent_chat_grounding(
         &self,
+        ai_service: &WorkspaceAiService,
         org_id: &OrgId,
         org_name: &str,
         session: &AgentChatSessionRecord,
@@ -2786,8 +2824,10 @@ impl OwnerService {
                 let mut label = "Product".to_string();
                 if let Some(ref product_id) = session.product_id {
                     self.append_product_grounding_lines(
+                        ai_service,
                         org_id,
                         product_id,
+                        None,
                         &mut context_lines,
                         &mut label,
                     )
@@ -2797,16 +2837,9 @@ impl OwnerService {
             }
             ChatScopeKind::Project => {
                 let mut label = "Project".to_string();
-                if let Some(ref product_id) = session.product_id {
-                    let mut prod_label = String::new();
-                    self.append_product_grounding_lines(
-                        org_id,
-                        product_id,
-                        &mut context_lines,
-                        &mut prod_label,
-                    )
-                    .await?;
-                }
+                let mut loaded_tickets: Option<Vec<TicketRecord>> = None;
+                // Place the most specific scoped entity (Project) FIRST so 8 KiB context
+                // truncation preserves the active project details over broader product rollups.
                 if let Some(ref project_id) = session.project_id
                     && let Some(project) = self.backend.get_project(org_id, project_id).await?
                 {
@@ -2821,7 +2854,8 @@ impl OwnerService {
                         project.usage.review_rounds
                     ));
                     if !project.description.trim().is_empty() {
-                        let snippet: String = project.description.chars().take(600).collect();
+                        let (safe_desc, _) = ai_service.redact_text(&project.description);
+                        let snippet: String = safe_desc.chars().take(600).collect();
                         context_lines.push(format!("Project Description: {snippet}"));
                     }
                     let tickets = self.backend.list_tickets_for_org(org_id).await?;
@@ -2856,29 +2890,25 @@ impl OwnerService {
                             tkt.title
                         ));
                     }
+                    loaded_tickets = Some(tickets);
                 }
-                label
-            }
-            ChatScopeKind::Ticket => {
-                let mut label = "Ticket".to_string();
                 if let Some(ref product_id) = session.product_id {
                     let mut prod_label = String::new();
                     self.append_product_grounding_lines(
+                        ai_service,
                         org_id,
                         product_id,
+                        loaded_tickets.as_deref(),
                         &mut context_lines,
                         &mut prod_label,
                     )
                     .await?;
                 }
-                if let Some(ref project_id) = session.project_id
-                    && let Some(project) = self.backend.get_project(org_id, project_id).await?
-                {
-                    context_lines.push(format!(
-                        "Scoped Project {} ('{}', status={:?})",
-                        project.id, project.title, project.status
-                    ));
-                }
+                label
+            }
+            ChatScopeKind::Ticket => {
+                let mut label = "Ticket".to_string();
+                // Place most specific entity first: Ticket -> Project -> Product.
                 if let Some(ref ticket_id) = session.ticket_id
                     && let Some(ticket) = self.backend.get_ticket(org_id, ticket_id).await?
                 {
@@ -2900,9 +2930,30 @@ impl OwnerService {
                         ));
                     }
                     if !ticket.description.trim().is_empty() {
-                        let snippet: String = ticket.description.chars().take(600).collect();
+                        let (safe_desc, _) = ai_service.redact_text(&ticket.description);
+                        let snippet: String = safe_desc.chars().take(600).collect();
                         context_lines.push(format!("Ticket Description: {snippet}"));
                     }
+                }
+                if let Some(ref project_id) = session.project_id
+                    && let Some(project) = self.backend.get_project(org_id, project_id).await?
+                {
+                    context_lines.push(format!(
+                        "Scoped Project {} ('{}', status={:?})",
+                        project.id, project.title, project.status
+                    ));
+                }
+                if let Some(ref product_id) = session.product_id {
+                    let mut prod_label = String::new();
+                    self.append_product_grounding_lines(
+                        ai_service,
+                        org_id,
+                        product_id,
+                        None,
+                        &mut context_lines,
+                        &mut prod_label,
+                    )
+                    .await?;
                 }
                 label
             }
@@ -2919,21 +2970,31 @@ impl OwnerService {
             reports_to_name,
             scope_label,
         };
-        let grounded_context = truncate_utf8_bytes(&context_lines.join("\n"), MAX_AI_CONTEXT_BYTES);
+        let (safe_context_joined, _) = ai_service.redact_text(&context_lines.join("\n"));
+        let grounded_context = truncate_utf8_bytes(&safe_context_joined, MAX_AI_CONTEXT_BYTES);
         Ok((persona, grounded_context))
     }
 
     async fn append_product_grounding_lines(
         &self,
+        ai_service: &WorkspaceAiService,
         org_id: &OrgId,
         product_id: &ProductId,
+        preloaded_tickets: Option<&[TicketRecord]>,
         context_lines: &mut Vec<String>,
         scope_label: &mut String,
     ) -> Result<(), OwnerError> {
         let product_record = self.backend.get_product(org_id, product_id).await?;
         let policy = self.backend.get_product_policy(org_id, product_id).await?;
         let projects = self.backend.list_projects_for_org(org_id).await?;
-        let tickets = self.backend.list_tickets_for_org(org_id).await?;
+        let owned_tickets;
+        let tickets: &[TicketRecord] = match preloaded_tickets {
+            Some(existing) => existing,
+            None => {
+                owned_tickets = self.backend.list_tickets_for_org(org_id).await?;
+                &owned_tickets
+            }
+        };
 
         let repos_summary = match policy {
             Some(ref p) => {
@@ -2966,7 +3027,8 @@ impl OwnerService {
                 repos_summary
             ));
             if !prod.description().trim().is_empty() {
-                let snippet: String = prod.description().chars().take(600).collect();
+                let (safe_desc, _) = ai_service.redact_text(prod.description());
+                let snippet: String = safe_desc.chars().take(600).collect();
                 context_lines.push(format!("Product Description: {snippet}"));
             }
         } else {
@@ -3081,6 +3143,36 @@ impl OwnerService {
             agent_name_by_id,
             artifacts_by_ticket,
         })
+    }
+}
+
+struct ChatTurnGuard {
+    in_flight: Arc<StdMutex<HashSet<(OrgId, ChatSessionId)>>>,
+    key: (OrgId, ChatSessionId),
+}
+
+impl ChatTurnGuard {
+    fn try_acquire(
+        in_flight: &Arc<StdMutex<HashSet<(OrgId, ChatSessionId)>>>,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Option<Self> {
+        let key = (org_id.clone(), session_id.clone());
+        let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(Self {
+            in_flight: Arc::clone(in_flight),
+            key,
+        })
+    }
+}
+
+impl Drop for ChatTurnGuard {
+    fn drop(&mut self) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
     }
 }
 

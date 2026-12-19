@@ -2383,7 +2383,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Strict top-down lock order: acquire `products FOR SHARE` FIRST when product-scoped.
+        // Strict top-down lock order: `products` -> `projects` -> `tickets` -> `agents`.
         if let Some(ref product_id) = input.product_id {
             let Some(product_rec) =
                 crate::db::policy::lock_product_for_share_in_tx(&mut tx, &input.org_id, product_id)
@@ -2397,27 +2397,6 @@ impl OwnerBackend for PostgresOwnerBackend {
                     "cannot create chat session under an archived product",
                 ));
             }
-        }
-
-        // Validate target agent exists in org_id and is not disabled.
-        let agent_row =
-            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
-                .bind(input.org_id.as_str())
-                .bind(input.agent_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
-        let Some(agent_row) = agent_row else {
-            return Err(OwnerError::NotFound("agent not found in organization"));
-        };
-        let agent_status_raw: String = agent_row
-            .try_get("status")
-            .map_err(|e| map_db_err(e.into()))?;
-        let agent_status = agent_status_from_str(&agent_status_raw).map_err(map_db_err)?;
-        if agent_status == AgentStatus::Disabled {
-            return Err(OwnerError::Conflict(
-                "cannot create chat session with a disabled agent",
-            ));
         }
 
         if let Some(ref project_id) = input.project_id {
@@ -2467,6 +2446,27 @@ impl OwnerBackend for PostgresOwnerBackend {
                     "ticket does not belong to the specified product and project",
                 ));
             }
+        }
+
+        // Validate target agent exists in org_id and is not disabled.
+        let agent_row =
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(input.org_id.as_str())
+                .bind(input.agent_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(agent_row) = agent_row else {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        };
+        let agent_status_raw: String = agent_row
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let agent_status = agent_status_from_str(&agent_status_raw).map_err(map_db_err)?;
+        if agent_status == AgentStatus::Disabled {
+            return Err(OwnerError::Conflict(
+                "cannot create chat session with a disabled agent",
+            ));
         }
 
         let now = Utc::now();
@@ -2615,9 +2615,12 @@ impl OwnerBackend for PostgresOwnerBackend {
         let current_status_raw: String = existing
             .try_get("status")
             .map_err(|e| map_db_err(e.into()))?;
-        let current_status: ChatSessionStatus = current_status_raw
-            .parse()
-            .map_err(|e: dispatch_core::ChatError| map_db_err(e.into()))?;
+        let current_status: ChatSessionStatus =
+            current_status_raw
+                .parse()
+                .map_err(|e: dispatch_core::ChatError| {
+                    map_db_err(DbError::InvalidData(e.to_string()))
+                })?;
 
         let final_title = next_title_input.unwrap_or(current_title);
         let final_pinned = mutation.pinned.unwrap_or(current_pinned);
@@ -2729,9 +2732,10 @@ impl OwnerBackend for PostgresOwnerBackend {
         let status_raw: String = session_row
             .try_get("status")
             .map_err(|e| map_db_err(e.into()))?;
-        let status: ChatSessionStatus = status_raw
-            .parse()
-            .map_err(|e: dispatch_core::ChatError| map_db_err(e.into()))?;
+        let status: ChatSessionStatus =
+            status_raw.parse().map_err(|e: dispatch_core::ChatError| {
+                map_db_err(DbError::InvalidData(e.to_string()))
+            })?;
         if status.is_archived() {
             return Err(OwnerError::Conflict(
                 "cannot post messages to an archived chat session",
@@ -2824,6 +2828,13 @@ async fn insert_chat_message_in_locked_tx(
         .try_get("next_seq")
         .map_err(|e| map_db_err(e.into()))?;
 
+    let normalized_model = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let now = Utc::now();
     sqlx::query(
         r#"
@@ -2847,7 +2858,7 @@ async fn insert_chat_message_in_locked_tx(
     .bind(next_seq)
     .bind(input.role.as_str())
     .bind(validated_content)
-    .bind(input.model.as_deref())
+    .bind(normalized_model.as_deref())
     .bind(input.status.as_str())
     .bind(now)
     .execute(&mut **tx)
@@ -2881,7 +2892,7 @@ async fn insert_chat_message_in_locked_tx(
         seq: next_seq,
         role: input.role,
         content: validated_content.to_string(),
-        model: input.model.clone(),
+        model: normalized_model,
         status: input.status,
         created_at: now,
     };
@@ -2939,7 +2950,10 @@ fn map_chat_session_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatSessionR
     let id = ChatSessionId::new(row.try_get::<String, _>("id")?)?;
     let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
     let agent_id = AgentId::new(row.try_get::<String, _>("agent_id")?)?;
-    let scope_kind: ChatScopeKind = row.try_get::<String, _>("scope_kind")?.parse()?;
+    let scope_kind: ChatScopeKind = row
+        .try_get::<String, _>("scope_kind")?
+        .parse()
+        .map_err(|e: dispatch_core::ChatError| DbError::InvalidData(e.to_string()))?;
     let product_id = row
         .try_get::<Option<String>, _>("product_id")?
         .map(ProductId::new)
@@ -2954,7 +2968,10 @@ fn map_chat_session_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatSessionR
         .transpose()?;
     let title: String = row.try_get("title")?;
     let pinned: bool = row.try_get("pinned")?;
-    let status: ChatSessionStatus = row.try_get::<String, _>("status")?.parse()?;
+    let status: ChatSessionStatus = row
+        .try_get::<String, _>("status")?
+        .parse()
+        .map_err(|e: dispatch_core::ChatError| DbError::InvalidData(e.to_string()))?;
     let message_count_raw: i64 = row.try_get("message_count")?;
     let message_count = u64::try_from(message_count_raw.max(0)).unwrap_or(0);
     let last_message_content: Option<String> = row.try_get("last_message_content")?;
@@ -2989,10 +3006,16 @@ fn map_chat_message_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatMessageR
     let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
     let session_id = ChatSessionId::new(row.try_get::<String, _>("session_id")?)?;
     let seq: i64 = row.try_get("seq")?;
-    let role: ChatMessageRole = row.try_get::<String, _>("role")?.parse()?;
+    let role: ChatMessageRole = row
+        .try_get::<String, _>("role")?
+        .parse()
+        .map_err(|e: dispatch_core::ChatError| DbError::InvalidData(e.to_string()))?;
     let content: String = row.try_get("content")?;
     let model: Option<String> = row.try_get("model")?;
-    let status: ChatMessageStatus = row.try_get::<String, _>("status")?.parse()?;
+    let status: ChatMessageStatus = row
+        .try_get::<String, _>("status")?
+        .parse()
+        .map_err(|e: dispatch_core::ChatError| DbError::InvalidData(e.to_string()))?;
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
 
     Ok(AgentChatMessageRecord {

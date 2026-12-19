@@ -1400,6 +1400,11 @@ async fn new_owner_workspace_endpoints_enforce_auth_csrf_and_no_store() {
         (Method::GET, "/api/v1/settings"),
         (Method::PATCH, "/api/v1/settings/linear-mappings/team_core"),
         (Method::POST, "/api/v1/ai/chat"),
+        (Method::GET, "/api/v1/chat/sessions"),
+        (Method::POST, "/api/v1/chat/sessions"),
+        (Method::GET, "/api/v1/chat/sessions/chat_1"),
+        (Method::PATCH, "/api/v1/chat/sessions/chat_1"),
+        (Method::POST, "/api/v1/chat/sessions/chat_1/messages"),
     ] {
         let (unauth_status, _) = send_json(&h.app, method.clone(), path, None, None).await;
         assert_eq!(
@@ -4458,6 +4463,20 @@ async fn interactive_agent_chat_sessions_crud_filtering_pinning_grounding_and_gu
     assert_eq!(turn1_body["agent_message"]["model"], "mock-agent-v1");
     assert_eq!(turn1_body["session"]["message_count"], 2);
     assert!(
+        !turn1_body["owner_message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(secret),
+        "secret must be redacted BEFORE persisting owner_message"
+    );
+    assert!(
+        !turn1_body["session"]["last_message_preview"]
+            .as_str()
+            .unwrap()
+            .contains(secret),
+        "secret must not leak in session last_message_preview"
+    );
+    assert!(
         !turn1_body["agent_message"]["content"]
             .as_str()
             .unwrap()
@@ -4499,7 +4518,7 @@ async fn interactive_agent_chat_sessions_crud_filtering_pinning_grounding_and_gu
     assert_eq!(call2.history[0].0, "owner");
     assert_eq!(call2.history[1].0, "agent");
 
-    // 6. GET session detail returns ordered transcript (seq 1..=4); cross-org returns 404.
+    // 6. GET session detail returns ordered transcript (seq 1..=4) with zero raw secrets; cross-org returns 404.
     let (get_status, get_body) = send_json(
         &app,
         Method::GET,
@@ -4512,6 +4531,7 @@ async fn interactive_agent_chat_sessions_crud_filtering_pinning_grounding_and_gu
     let msgs = get_body["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 4);
     assert_eq!(msgs[0]["seq"], 1);
+    assert!(!msgs[0]["content"].as_str().unwrap().contains(secret));
     assert_eq!(msgs[3]["seq"], 4);
 
     let (cross_org_get, _) = send_json(
@@ -4809,4 +4829,268 @@ async fn interactive_agent_chat_honest_durability_when_unconfigured_or_timed_out
             .unwrap()
             .contains("ghp_1234567890")
     );
+
+    // 4. Subsequent answered turn must exclude prior synthetic non-completed agent error/unavailable turns from history.
+    let inspect_harness = Arc::new(MockWorkspaceAiHarness::new(|req| {
+        assert!(
+            req.history.iter().all(|(role, _)| role != "agent"),
+            "synthetic unavailable/error agent turns must be excluded from LLM history"
+        );
+        assert_eq!(
+            req.history.len(),
+            3,
+            "only the 3 prior owner turns should be in history"
+        );
+        Ok(WorkspaceAiPromptResponse {
+            reply: "Recovered cleanly".into(),
+            model: Some("recovery-v1".into()),
+        })
+    }));
+    let ok_app = build_router(h.state.clone().with_ai_service(WorkspaceAiService::new(
+        inspect_harness,
+        2,
+        Duration::from_secs(5),
+    )))
+    .expect("build router");
+    let (rec_status, rec_body) = send_json(
+        &ok_app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Back online now?" })),
+    )
+    .await;
+    assert_eq!(rec_status, StatusCode::OK);
+    assert_eq!(rec_body["assistant_status"], "answered");
+}
+
+#[tokio::test]
+async fn interactive_agent_chat_enforces_concurrent_turn_409_disconnect_durability_nul_400_post_disable_409_and_project_ticket_scopes()
+ {
+    use dispatch_server::owner::{
+        MockWorkspaceAiHarness, WorkspaceAiPromptResponse, WorkspaceAiService,
+    };
+    use std::time::Duration;
+
+    let slow_mock = Arc::new(
+        MockWorkspaceAiHarness::new(|req| {
+            Ok(WorkspaceAiPromptResponse {
+                reply: format!("Answered: {}", req.user_message),
+                model: Some("slow-v1".into()),
+            })
+        })
+        .with_delay(Duration::from_millis(120)),
+    );
+    let h = setup_harness().await;
+    let app = build_router(h.state.clone().with_ai_service(WorkspaceAiService::new(
+        slow_mock.clone(),
+        4,
+        Duration::from_secs(5),
+    )))
+    .expect("build router");
+
+    // 1. NUL byte in title or message returns 400 Bad Request.
+    let (nul_title_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "title": "Bad\u{0000}Title"
+        })),
+    )
+    .await;
+    assert_eq!(nul_title_status, StatusCode::BAD_REQUEST);
+
+    // 2. Project-scoped and ticket-scoped chat sessions work end-to-end with specific-first grounding & filtering.
+    let (proj_status, proj_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "project",
+            "product_id": h.product_a.as_str(),
+            "project_id": h.project_a.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(proj_status, StatusCode::CREATED);
+    let proj_session_id = proj_body["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(proj_body["session"]["scope_kind"], "project");
+
+    let (tkt_status, tkt_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "ticket",
+            "product_id": h.product_a.as_str(),
+            "project_id": h.project_a.as_str(),
+            "ticket_id": h.ticket_code.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(tkt_status, StatusCode::CREATED);
+    let tkt_session_id = tkt_body["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(tkt_body["session"]["scope_kind"], "ticket");
+
+    let (tkt_filter_status, tkt_filter_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions?org_id={}&scope_kind=ticket&ticket_id={}",
+            h.org_a, h.ticket_code
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(tkt_filter_status, StatusCode::OK);
+    assert_eq!(tkt_filter_body["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(tkt_filter_body["sessions"][0]["id"], tkt_session_id);
+
+    // NUL byte in message content returns 400 Bad Request.
+    let (nul_msg_status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{proj_session_id}/messages?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Hello\u{0000}World" })),
+    )
+    .await;
+    assert_eq!(nul_msg_status, StatusCode::BAD_REQUEST);
+
+    // 3. Overlapping concurrent POST /messages on the same session returns 409 Conflict;
+    //    guard releases cleanly after the first turn completes.
+    let app_a = app.clone();
+    let app_b = app.clone();
+    let bearer_a = h.owner_bearer.clone();
+    let bearer_b = h.owner_bearer.clone();
+    let url = format!(
+        "/api/v1/chat/sessions/{tkt_session_id}/messages?org_id={}",
+        h.org_a
+    );
+    let url_b = url.clone();
+    let ((s1, _), (s2, _)) = tokio::join!(
+        send_json(
+            &app_a,
+            Method::POST,
+            &url,
+            Some(&bearer_a),
+            Some(json!({ "content": "Turn A" }))
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            send_json(
+                &app_b,
+                Method::POST,
+                &url_b,
+                Some(&bearer_b),
+                Some(json!({ "content": "Turn B overlapping" })),
+            )
+            .await
+        }
+    );
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(
+        s2,
+        StatusCode::CONFLICT,
+        "overlapping concurrent turn on same session must fail with 409 Conflict"
+    );
+
+    // Verify specific-first grounding order for ticket-scoped session: Ticket appears before Product!
+    let calls = slow_mock.calls();
+    let tkt_ctx = &calls[0].workspace_context;
+    let ticket_pos = tkt_ctx
+        .find("Scoped Ticket")
+        .expect("Scoped Ticket present");
+    let product_pos = tkt_ctx
+        .find("Scoped Product")
+        .expect("Scoped Product present");
+    assert!(
+        ticket_pos < product_pos,
+        "Scoped Ticket must precede Scoped Product in grounded context"
+    );
+
+    // 4. Client disconnect mid-inference (dropped handler future) still completes the detached turn,
+    //    persists the paired agent reply, and releases the per-session turn lock!
+    let dropped_req = send_json(
+        &app,
+        Method::POST,
+        &url,
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Client disconnects mid-turn" })),
+    );
+    let timed_out = tokio::time::timeout(Duration::from_millis(25), dropped_req).await;
+    assert!(
+        timed_out.is_err(),
+        "simulate client disconnect mid-inference"
+    );
+    // Wait for the detached turn task to finish persisting the paired agent reply.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    let (after_disconnect_status, after_disconnect_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{tkt_session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(after_disconnect_status, StatusCode::OK);
+    let msgs_after_dc = after_disconnect_body["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs_after_dc.len(),
+        4,
+        "detached turn must persist paired agent reply after client disconnect"
+    );
+    assert_eq!(msgs_after_dc[2]["role"], "owner");
+    assert_eq!(msgs_after_dc[3]["role"], "agent");
+    assert_eq!(msgs_after_dc[3]["status"], "completed");
+
+    // Follow-up turn succeeds immediately (proving turn lock was released cleanly).
+    let (s3, _) = send_json(
+        &app,
+        Method::POST,
+        &url,
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Turn C after disconnect completion" })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+
+    // 5. Disabling the target agent after session creation rejects new messages with 409 Conflict.
+    let (disable_status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_codex, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "availability": "disabled" })),
+    )
+    .await;
+    assert_eq!(disable_status, StatusCode::OK);
+
+    let (post_disabled_status, _) = send_json(
+        &app,
+        Method::POST,
+        &url,
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Should be rejected after agent disabled" })),
+    )
+    .await;
+    assert_eq!(post_disabled_status, StatusCode::CONFLICT);
 }

@@ -927,6 +927,8 @@ export function ProductsView() {
       void queryClient.invalidateQueries({ queryKey: ["workspace-search"] });
       void queryClient.invalidateQueries({ queryKey: ["routines"] });
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });
     },
     onError: (err, variables) => {
       if (editModalSessionRef.current !== variables.sessionId) return;
@@ -1019,7 +1021,10 @@ export function ProductsView() {
             className={`dash-action-icon${productsQuery.isFetching ? " is-spinning" : ""}`}
             aria-label="Refresh"
             title="Refresh products"
-            onClick={() => void productsQuery.refetch()}
+            onClick={() => {
+              void productsQuery.refetch();
+              void productChatsQuery.refetch();
+            }}
           >
             <svg
               width="14"

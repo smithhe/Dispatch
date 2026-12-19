@@ -6156,7 +6156,7 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
         Some("23503")
     );
 
-    // 3. Backend rejects disabled agent and mismatched project/product cleanly with 409 Conflict.
+    // 3. Backend rejects disabled agent and mismatched project/product or ticket/project hierarchy with 409 Conflict.
     assert!(matches!(
         backend
             .create_chat_session(&NewChatSessionInput {
@@ -6168,6 +6168,38 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                 project_id: None,
                 ticket_id: None,
                 title: "Cannot talk to disabled".into(),
+                pinned: false,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+    assert!(matches!(
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ChatSessionId::new("chat_bad_proj_hier").unwrap(),
+                org_id: org_a.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Project,
+                product_id: Some(prod_a2.clone()),
+                project_id: Some(proj_a.clone()),
+                ticket_id: None,
+                title: "Mismatched project/product".into(),
+                pinned: false,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+    assert!(matches!(
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ChatSessionId::new("chat_bad_tkt_hier").unwrap(),
+                org_id: org_a.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Ticket,
+                product_id: Some(prod_a2.clone()),
+                project_id: Some(proj_a.clone()),
+                ticket_id: Some(tkt_a.clone()),
+                title: "Mismatched ticket hierarchy".into(),
                 pinned: false,
             })
             .await,
@@ -6460,6 +6492,126 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                 session_id: ws_id.clone(),
                 role: ChatMessageRole::Owner,
                 content: "Blocked on archived session".into(),
+                model: None,
+                status: ChatMessageStatus::Completed,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // 8. Concurrent appends to the same active session serialize cleanly with contiguous 1..=N seq,
+    //    and unpinned sessions sort by `last_message_at DESC`.
+    let ws_a = ChatSessionId::new("chat_pg_unpinned_a").unwrap();
+    let ws_b = ChatSessionId::new("chat_pg_unpinned_b").unwrap();
+    for (sid, title) in [(&ws_a, "Unpinned A"), (&ws_b, "Unpinned B")] {
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sid.clone(),
+                org_id: org_a.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: title.into(),
+                pinned: false,
+            })
+            .await
+            .unwrap();
+    }
+    let conc_in_1 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_1").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 1".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let conc_in_2 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_2").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 2".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let conc_in_3 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_3").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 3".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let conc_in_4 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_4").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 4".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let (r1, r2, r3, r4) = tokio::join!(
+        backend.append_owner_chat_message(&conc_in_1),
+        backend.append_owner_chat_message(&conc_in_2),
+        backend.append_owner_chat_message(&conc_in_3),
+        backend.append_owner_chat_message(&conc_in_4),
+    );
+    r1.expect("concurrent append 1");
+    r2.expect("concurrent append 2");
+    r3.expect("concurrent append 3");
+    r4.expect("concurrent append 4");
+    let conc_msgs = backend
+        .list_chat_messages_for_session(&org_a, &ws_a)
+        .await
+        .unwrap();
+    let seqs: Vec<i64> = conc_msgs.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4],
+        "concurrent appends must yield contiguous seq 1..=4"
+    );
+
+    // Because `ws_a` received messages more recently than `ws_b`, `ws_a` must sort ahead of `ws_b`.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    backend
+        .append_owner_chat_message(&AppendChatMessageInput {
+            id: ChatMessageId::new("cmsg_ws_b_latest").unwrap(),
+            org_id: org_a.clone(),
+            session_id: ws_b.clone(),
+            role: ChatMessageRole::Owner,
+            content: "Newest unpinned message".into(),
+            model: None,
+            status: ChatMessageStatus::Completed,
+        })
+        .await
+        .unwrap();
+    let reordered = backend.list_chat_sessions_for_org(&org_a).await.unwrap();
+    let pos_a = reordered.iter().position(|s| s.id == ws_a).unwrap();
+    let pos_b = reordered.iter().position(|s| s.id == ws_b).unwrap();
+    assert!(
+        pos_b < pos_a,
+        "unpinned session with newer last_message_at must sort first"
+    );
+
+    // 9. Disabling an agent AFTER session creation blocks subsequent owner messages with Conflict.
+    repos
+        .roster()
+        .update_agent_status(&org_a, &agent_a, AgentStatus::Disabled)
+        .await
+        .expect("disable agent_a");
+    assert!(matches!(
+        backend
+            .append_owner_chat_message(&AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_after_disable").unwrap(),
+                org_id: org_a.clone(),
+                session_id: ws_b.clone(),
+                role: ChatMessageRole::Owner,
+                content: "Blocked after agent disabled".into(),
                 model: None,
                 status: ChatMessageStatus::Completed,
             })

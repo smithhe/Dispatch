@@ -28,6 +28,8 @@ pub enum ChatError {
     InvalidMessageRole(String),
     #[error("unknown chat message status `{0}`")]
     InvalidMessageStatus(String),
+    #[error("{field} contains disallowed control characters")]
+    InvalidCharacters { field: &'static str },
     #[error("{0}")]
     InvalidScopeBinding(&'static str),
 }
@@ -241,10 +243,23 @@ impl FromStr for ChatMessageStatus {
 }
 
 /// Validates and trims a chat session title (1..=[`MAX_CHAT_SESSION_TITLE_LEN`] characters).
+///
+/// Rejects NUL bytes and ASCII/Unicode control characters so titles remain single-line and
+/// PostgreSQL UTF-8 safe.
 pub fn validate_chat_session_title(raw: &str) -> Result<String, ChatError> {
+    if raw.contains('\0') {
+        return Err(ChatError::InvalidCharacters {
+            field: "chat session title",
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ChatError::EmptyField {
+            field: "chat session title",
+        });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ChatError::InvalidCharacters {
             field: "chat session title",
         });
     }
@@ -257,9 +272,14 @@ pub fn validate_chat_session_title(raw: &str) -> Result<String, ChatError> {
     Ok(trimmed.to_string())
 }
 
-/// Validates and trims chat message content (non-empty, bounded to
+/// Validates and trims chat message content (non-empty, NUL-free, bounded to
 /// [`MAX_CHAT_MESSAGE_CONTENT_LEN`] UTF-8 bytes and characters).
 pub fn validate_chat_message_content(raw: &str) -> Result<String, ChatError> {
+    if raw.contains('\0') {
+        return Err(ChatError::InvalidCharacters {
+            field: "chat message content",
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ChatError::EmptyField {
@@ -319,9 +339,21 @@ pub fn validate_chat_scope_binding(
 
 /// Builds a bounded default chat session title when the caller omits `title`.
 pub fn default_chat_session_title(agent_name: &str, scope_label: Option<&str>) -> String {
-    let agent = agent_name.trim();
-    let agent_part = if agent.is_empty() { "Agent" } else { agent };
-    let candidate = match scope_label.map(str::trim).filter(|s| !s.is_empty()) {
+    let sanitize = |raw: &str| -> String {
+        raw.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let agent_clean = sanitize(agent_name);
+    let agent_part = if agent_clean.is_empty() {
+        "Agent"
+    } else {
+        agent_clean.as_str()
+    };
+    let scope_clean = scope_label.map(sanitize).filter(|s| !s.is_empty());
+    let candidate = match scope_clean.as_deref() {
         Some(label) => format!("{label} · {agent_part}"),
         None => format!("Chat with {agent_part}"),
     };
@@ -402,11 +434,23 @@ mod tests {
             validate_chat_session_title(&"a".repeat(MAX_CHAT_SESSION_TITLE_LEN + 1)),
             Err(ChatError::TooLong { .. })
         ));
+        assert!(matches!(
+            validate_chat_session_title("Bad\0Title"),
+            Err(ChatError::InvalidCharacters { .. })
+        ));
+        assert!(matches!(
+            validate_chat_session_title("Line1\nLine2"),
+            Err(ChatError::InvalidCharacters { .. })
+        ));
 
         assert_eq!(
             validate_chat_message_content("  Check blockers\nplease  ").unwrap(),
             "Check blockers\nplease"
         );
+        assert!(matches!(
+            validate_chat_message_content("bad\0body"),
+            Err(ChatError::InvalidCharacters { .. })
+        ));
         assert!(matches!(
             validate_chat_message_content("\n\t  "),
             Err(ChatError::EmptyField { .. })

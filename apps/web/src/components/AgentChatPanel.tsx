@@ -20,6 +20,7 @@ import type {
   AgentChatSessionDetailResponse,
   AgentChatSessionSummary,
   ChatScopeKind,
+  ChatSessionListResponse,
   OwnerAgentDetail,
 } from "../types";
 
@@ -40,7 +41,7 @@ export interface AgentChatPanelProps {
   ticketId?: string;
   /** Default agent to pre-select when creating a new chat session. */
   defaultAgentId?: string;
-  /** When true, filter the listed chat sessions to `defaultAgentId`. */
+  /** When true, filter the listed chat sessions and new-chat picker to `defaultAgentId`. */
   filterByDefaultAgent?: boolean;
   /** Default pin state for newly created chat sessions (e.g. `true` for Product chats). */
   defaultPinned?: boolean;
@@ -94,6 +95,20 @@ function formatMessageStatusLabel(
   }
 }
 
+function compareChatSessions(
+  a: AgentChatSessionSummary,
+  b: AgentChatSessionSummary,
+): number {
+  if (a.pinned !== b.pinned) {
+    return a.pinned ? -1 : 1;
+  }
+  const timeDiff = b.last_message_at.localeCompare(a.last_message_at);
+  if (timeDiff !== 0) {
+    return timeDiff;
+  }
+  return b.id.localeCompare(a.id);
+}
+
 export function AgentChatPanel({
   variant = "drawer",
   orgId,
@@ -137,6 +152,7 @@ export function AgentChatPanel({
   const interactionEpochRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const didMountScopeEffectRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -144,8 +160,41 @@ export function AgentChatPanel({
     };
   }, []);
 
+  function resetSessionTransientState() {
+    setRenaming(false);
+    setRenameDraft("");
+    setActionError(null);
+    setSendError(null);
+    setMessageDraft("");
+  }
+
   const listFilterAgentId =
     filterByDefaultAgent && defaultAgentId ? defaultAgentId : undefined;
+
+  // Reset transient state whenever the panel's scope props change (crucial for embedded reuse).
+  useEffect(() => {
+    if (!didMountScopeEffectRef.current) {
+      didMountScopeEffectRef.current = true;
+      return;
+    }
+    interactionEpochRef.current += 1;
+    setActiveSessionId(null);
+    setCreatingNew(false);
+    setCreateError(null);
+    setNewTitle("");
+    setNewPinned(defaultPinned);
+    setNewAgentId(defaultAgentId ?? "");
+    resetSessionTransientState();
+  }, [
+    orgId,
+    scopeKind,
+    productId,
+    projectId,
+    ticketId,
+    listFilterAgentId,
+    defaultAgentId,
+    defaultPinned,
+  ]);
 
   const sessionsQueryKey = useMemo(
     () =>
@@ -191,8 +240,13 @@ export function AgentChatPanel({
     retry: false,
   });
 
+  const agentsQueryKey = useMemo(
+    () => (orgId ? (["agents-teams", orgId] as const) : (["agents-teams"] as const)),
+    [orgId],
+  );
+
   const agentsQuery = useQuery({
-    queryKey: ["agents-teams"],
+    queryKey: agentsQueryKey,
     queryFn: ({ signal }) => api.listAgentsAndTeams(orgId, signal),
     staleTime: 15_000,
     retry: false,
@@ -206,13 +260,26 @@ export function AgentChatPanel({
     () => agentsQuery.data?.agents ?? [],
     [agentsQuery.data?.agents],
   );
+  const scopedAgents = useMemo(
+    () =>
+      listFilterAgentId
+        ? agents.filter((a) => a.id === listFilterAgentId)
+        : agents,
+    [agents, listFilterAgentId],
+  );
   const selectableAgents = useMemo(
-    () => agents.filter((a) => a.status !== "disabled"),
-    [agents],
+    () => scopedAgents.filter((a) => a.status !== "disabled"),
+    [scopedAgents],
   );
 
-  // Keep default agent selection synchronized as agents load.
+  // Keep default agent selection synchronized as agents load; clear when none are selectable.
   useEffect(() => {
+    if (selectableAgents.length === 0) {
+      if (newAgentId !== "") {
+        setNewAgentId("");
+      }
+      return;
+    }
     if (
       newAgentId &&
       selectableAgents.some((agent) => agent.id === newAgentId)
@@ -233,6 +300,7 @@ export function AgentChatPanel({
   }, [defaultAgentId, newAgentId, selectableAgents]);
 
   // Auto-select the top session when sessions load or the active session disappears from view.
+  // Skip resetting while a refetch is in flight so a newly created session is never bounced.
   useEffect(() => {
     if (creatingNew) {
       return;
@@ -243,16 +311,34 @@ export function AgentChatPanel({
     ) {
       return;
     }
+    if (sessionsQuery.isFetching) {
+      return;
+    }
     const firstSession = sessions[0];
     if (firstSession) {
-      setActiveSessionId(firstSession.id);
+      if (activeSessionId !== firstSession.id) {
+        resetSessionTransientState();
+        setActiveSessionId(firstSession.id);
+      }
     } else if (activeSessionId !== null && !sessionsQuery.isLoading) {
+      resetSessionTransientState();
       setActiveSessionId(null);
     }
-  }, [activeSessionId, creatingNew, sessions, sessionsQuery.isLoading]);
+  }, [
+    activeSessionId,
+    creatingNew,
+    sessions,
+    sessionsQuery.isFetching,
+    sessionsQuery.isLoading,
+  ]);
+
+  const detailQueryKey = useMemo(
+    () => ["chat-session-detail", activeSessionId, orgId ?? null] as const,
+    [activeSessionId, orgId],
+  );
 
   const detailQuery = useQuery({
-    queryKey: ["chat-session-detail", activeSessionId],
+    queryKey: detailQueryKey,
     queryFn: ({ signal }) =>
       api.getChatSession(activeSessionId!, orgId, signal),
     enabled: Boolean(activeSessionId),
@@ -267,15 +353,23 @@ export function AgentChatPanel({
   const messages: AgentChatMessageItem[] = detailQuery.data?.messages ?? [];
 
   // Escape-key handling for rename -> new chat -> drawer close.
+  // In embedded mode, defer Escape when any modal dialog is open above the page.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) {
+        return;
+      }
+      if (
+        variant === "embedded" &&
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
         return;
       }
       if (renaming) {
         event.preventDefault();
         setRenaming(false);
         setRenameDraft("");
+        setActionError(null);
         return;
       }
       if (creatingNew) {
@@ -296,10 +390,7 @@ export function AgentChatPanel({
   function selectSession(sessionId: string) {
     interactionEpochRef.current += 1;
     setCreatingNew(false);
-    setRenaming(false);
-    setRenameDraft("");
-    setActionError(null);
-    setSendError(null);
+    resetSessionTransientState();
     setActiveSessionId(sessionId);
   }
 
@@ -315,8 +406,13 @@ export function AgentChatPanel({
       selectableAgents.some((a) => a.id === defaultAgentId)
     ) {
       setNewAgentId(defaultAgentId);
-    } else if (!newAgentId && selectableAgents[0]) {
+    } else if (
+      (!newAgentId || !selectableAgents.some((a) => a.id === newAgentId)) &&
+      selectableAgents[0]
+    ) {
       setNewAgentId(selectableAgents[0].id);
+    } else if (selectableAgents.length === 0) {
+      setNewAgentId("");
     }
     setCreatingNew(true);
   }
@@ -342,10 +438,35 @@ export function AgentChatPanel({
         pinned: payload.pinned,
       }),
     onSuccess: (created, variables) => {
+      // Seed detail cache and synchronously insert into the active list cache BEFORE selecting
+      // so the auto-select effect never bounces off the newly created session on slow networks.
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", created.session.id],
+        ["chat-session-detail", created.session.id, orgId ?? null],
         created,
       );
+      const matchesCurrentList =
+        (!listFilterAgentId || created.session.agent_id === listFilterAgentId) &&
+        (!scopeKind || created.session.scope_kind === scopeKind) &&
+        (!productId || created.session.product_id === productId) &&
+        (!projectId || created.session.project_id === projectId) &&
+        (!ticketId || created.session.ticket_id === ticketId) &&
+        (includeArchived || created.session.status === "active");
+      if (matchesCurrentList) {
+        queryClient.setQueryData<ChatSessionListResponse>(
+          sessionsQueryKey,
+          (prev) => {
+            const existing = prev?.sessions ?? [];
+            const deduped = existing.filter((s) => s.id !== created.session.id);
+            const merged = [created.session, ...deduped].sort(
+              compareChatSessions,
+            );
+            return {
+              org_id: prev?.org_id ?? created.session.org_id,
+              sessions: merged,
+            };
+          },
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (interactionEpochRef.current !== variables.epoch) {
         return;
@@ -353,6 +474,7 @@ export function AgentChatPanel({
       setCreateError(null);
       setCreatingNew(false);
       setNewTitle("");
+      resetSessionTransientState();
       setActiveSessionId(created.session.id);
     },
     onError: (err, variables) => {
@@ -386,7 +508,7 @@ export function AgentChatPanel({
       ),
     onSuccess: (updated, variables) => {
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", updated.id],
+        ["chat-session-detail", updated.id, orgId ?? null],
         (prev) => (prev ? { ...prev, session: updated } : prev),
       );
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
@@ -429,20 +551,38 @@ export function AgentChatPanel({
         { orgId },
       ),
     onSuccess: (res, variables) => {
+      const detailKey = [
+        "chat-session-detail",
+        variables.sessionId,
+        orgId ?? null,
+      ] as const;
+      let needsDetailRefetch = false;
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", variables.sessionId],
+        detailKey,
         (prev) => {
+          if (!prev) {
+            needsDetailRefetch = true;
+          }
           const existing = prev?.messages ?? [];
           const byId = new Map(existing.map((m) => [m.id, m]));
           byId.set(res.owner_message.id, res.owner_message);
           byId.set(res.agent_message.id, res.agent_message);
           const merged = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+          if (
+            merged.length < res.agent_message.seq ||
+            merged.some((m, idx) => m.seq !== idx + 1)
+          ) {
+            needsDetailRefetch = true;
+          }
           return {
             session: res.session,
             messages: merged,
           };
         },
       );
+      if (needsDetailRefetch) {
+        void queryClient.invalidateQueries({ queryKey: detailKey });
+      }
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (
         interactionEpochRef.current !== variables.epoch ||
@@ -454,6 +594,12 @@ export function AgentChatPanel({
       setMessageDraft("");
     },
     onError: (err, variables) => {
+      // Owner message (or a detached agent reply) may have been persisted before failure;
+      // resync both detail and list caches so the UI reflects durable server state.
+      void queryClient.invalidateQueries({
+        queryKey: ["chat-session-detail", variables.sessionId, orgId ?? null],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (
         interactionEpochRef.current !== variables.epoch ||
         activeSessionIdRef.current !== variables.sessionId
@@ -468,13 +614,17 @@ export function AgentChatPanel({
     },
   });
 
+  const selectedAgentIsEligible = selectableAgents.some(
+    (agent) => agent.id === newAgentId,
+  );
+
   function handleCreateSubmit(event: FormEvent) {
     event.preventDefault();
     if (isScopeArchived || createSessionMutation.isPending) {
       return;
     }
-    if (!newAgentId) {
-      setCreateError("Select an attached agent to start a chat.");
+    if (!selectedAgentIsEligible) {
+      setCreateError("Select an active attached agent to start a chat.");
       return;
     }
     setCreateError(null);
@@ -504,9 +654,19 @@ export function AgentChatPanel({
     });
   }
 
+  const isSendingCurrentSession =
+    sendMessageMutation.isPending &&
+    activeSession !== null &&
+    sendMessageMutation.variables?.sessionId === activeSession.id;
+  const isTranscriptReady = Boolean(
+    activeSession &&
+      !detailQuery.isLoading &&
+      detailQuery.data?.session.id === activeSession.id,
+  );
+
   function handleSendSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!activeSession || sendMessageMutation.isPending) {
+    if (!activeSession || !isTranscriptReady || isSendingCurrentSession) {
       return;
     }
     const trimmed = messageDraft.trim();
@@ -529,7 +689,11 @@ export function AgentChatPanel({
   }
 
   function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.nativeEvent.isComposing
+    ) {
       event.preventDefault();
       handleSendSubmit(event);
     }
@@ -550,10 +714,11 @@ export function AgentChatPanel({
   const isAgentDisabled = activeSession?.agent_status === "disabled";
   const composerDisabled =
     !activeSession ||
+    !isTranscriptReady ||
     isScopeArchived ||
     isSessionArchived ||
     isAgentDisabled ||
-    sendMessageMutation.isPending;
+    isSendingCurrentSession;
 
   const panelBody = (
     <div className="agent-chat-shell">
@@ -715,13 +880,17 @@ export function AgentChatPanel({
                   id={`${headingId}-agent-select`}
                   className="field-select inbox-field-control"
                   value={newAgentId}
-                  disabled={isScopeArchived || selectableAgents.length === 0}
+                  disabled={
+                    Boolean(listFilterAgentId) ||
+                    isScopeArchived ||
+                    selectableAgents.length === 0
+                  }
                   onChange={(e) => setNewAgentId(e.target.value)}
                 >
-                  {agents.length === 0 ? (
+                  {scopedAgents.length === 0 ? (
                     <option value="">No agents available</option>
                   ) : (
-                    agents.map((agent) => (
+                    scopedAgents.map((agent) => (
                       <option
                         key={agent.id}
                         value={agent.id}
@@ -771,7 +940,7 @@ export function AgentChatPanel({
                   className="inbox-btn inbox-btn-primary roster-btn-sm"
                   disabled={
                     isScopeArchived ||
-                    !newAgentId ||
+                    !selectedAgentIsEligible ||
                     createSessionMutation.isPending
                   }
                 >
@@ -800,13 +969,14 @@ export function AgentChatPanel({
                           className="field-input inbox-field-control agent-chat-rename-input"
                           value={renameDraft}
                           maxLength={160}
+                          disabled={isScopeArchived || updateSessionMutation.isPending}
                           autoFocus
                           onChange={(e) => setRenameDraft(e.target.value)}
                         />
                         <button
                           type="submit"
                           className="inbox-btn inbox-btn-primary roster-btn-sm"
-                          disabled={updateSessionMutation.isPending}
+                          disabled={isScopeArchived || updateSessionMutation.isPending}
                         >
                           Save
                         </button>
@@ -890,6 +1060,7 @@ export function AgentChatPanel({
                     className="btn btn-sm btn-ghost"
                     disabled={
                       updateSessionMutation.isPending ||
+                      isSendingCurrentSession ||
                       (isScopeArchived && activeSession.status === "archived")
                     }
                     onClick={() => {
@@ -986,7 +1157,7 @@ export function AgentChatPanel({
                   })
                 )}
 
-                {sendMessageMutation.isPending ? (
+                {isSendingCurrentSession ? (
                   <div className="ai-note" role="status">
                     <span>
                       Waiting for {activeSession.agent_name} to reply...
@@ -1022,6 +1193,7 @@ export function AgentChatPanel({
                     className="field-textarea agent-chat-textarea"
                     aria-label={`Message ${activeSession.agent_name}`}
                     rows={2}
+                    maxLength={8192}
                     placeholder={
                       isScopeArchived
                         ? "Product is archived — messaging disabled"
@@ -1043,7 +1215,7 @@ export function AgentChatPanel({
                       composerDisabled || messageDraft.trim().length === 0
                     }
                   >
-                    {sendMessageMutation.isPending ? "Sending..." : "Send"}
+                    {isSendingCurrentSession ? "Sending..." : "Send"}
                   </button>
                 </form>
               </div>
@@ -1056,7 +1228,9 @@ export function AgentChatPanel({
               <p className="agent-chat-empty-sub">
                 {isScopeArchived
                   ? "This product is archived and has no active chat sessions."
-                  : "Start a persistent conversation with any attached roster agent."}
+                  : selectableAgents.length === 0
+                    ? "No active attached agent is available to start a new chat."
+                    : "Start a persistent conversation with any attached roster agent."}
               </p>
               {!isScopeArchived && selectableAgents.length > 0 ? (
                 <button

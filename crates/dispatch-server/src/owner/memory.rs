@@ -1857,7 +1857,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
 
         let key = (input.org_id.clone(), input.id.clone());
-        if guard.chat_sessions.contains_key(&key) {
+        if guard.chat_sessions.keys().any(|(_, id)| id == &input.id) {
             return Err(OwnerError::Conflict("chat session already exists"));
         }
 
@@ -1972,6 +1972,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
             ));
         }
 
+        if guard
+            .chat_messages
+            .values()
+            .flatten()
+            .any(|m| m.id == input.id)
+        {
+            return Err(OwnerError::Conflict("chat message already exists"));
+        }
+
+        let normalized_model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let now = Utc::now();
         let messages = guard.chat_messages.entry(key.clone()).or_default();
         let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
@@ -1982,7 +1998,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             seq,
             role: input.role,
             content: content.clone(),
-            model: input.model.clone(),
+            model: normalized_model,
             status: input.status,
             created_at: now,
         };
@@ -2015,6 +2031,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Err(OwnerError::NotFound("chat session not found"));
         }
 
+        if guard
+            .chat_messages
+            .values()
+            .flatten()
+            .any(|m| m.id == input.id)
+        {
+            return Err(OwnerError::Conflict("chat message already exists"));
+        }
+
+        let normalized_model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let now = Utc::now();
         let messages = guard.chat_messages.entry(key.clone()).or_default();
         let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
@@ -2025,7 +2057,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             seq,
             role: input.role,
             content: content.clone(),
-            model: input.model.clone(),
+            model: normalized_model,
             status: input.status,
             created_at: now,
         };

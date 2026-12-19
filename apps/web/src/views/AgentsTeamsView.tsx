@@ -239,6 +239,8 @@ export function AgentsTeamsView() {
       }
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });
     },
     onError: (err, variables) => {
       if (

@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiError, type DispatchApiClient } from "./api/client";
 import { WorkspaceApiProvider } from "./api/workspace";
 import { App } from "./App";
+import { AgentChatPanel } from "./components/AgentChatPanel";
 import { TicketDetailPane } from "./components/TicketDetailPane";
 import type {
   AgentChatMessageItem,
@@ -4038,5 +4039,208 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       expect.objectContaining({ status: "archived" }),
       expect.anything(),
     );
+  });
+
+  it("keeps newly created session active across delayed list refetches and isolates drafts/pending state across session switches", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Delay listChatSessions refetch after createChatSession to prove synchronous cache insert prevents bouncing.
+    const originalList = client.listChatSessions;
+    let delayList = false;
+    const delayedListGate: { resolve: (() => void) | null } = { resolve: null };
+    client.listChatSessions = vi.fn(async (params, signal) => {
+      if (delayList) {
+        await new Promise<void>((resolve) => {
+          delayedListGate.resolve = resolve;
+        });
+      }
+      return originalList(params, signal);
+    });
+
+    // Make postChatMessage controllable so we can switch sessions mid-flight.
+    const originalPost = client.postChatMessage;
+    const slowPostGate: { resolve: (() => void) | null } = { resolve: null };
+    client.postChatMessage = vi.fn(async (sessionId, body, opts) => {
+      await new Promise<void>((resolve) => {
+        slowPostGate.resolve = resolve;
+      });
+      return originalPost(sessionId, body, opts);
+    });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    await within(drawer).findByText("All core checks are green.");
+
+    // Create a second session while list refetch is stalled.
+    delayList = true;
+    await user.click(
+      within(drawer).getByRole("button", { name: "+ New Chat" }),
+    );
+    await user.type(
+      within(drawer).getByLabelText("Title (optional)"),
+      "Slow Network Session",
+    );
+    await user.click(
+      within(drawer).getByRole("button", { name: "Start Chat" }),
+    );
+
+    // Must immediately show and stay on "Slow Network Session" even before refetch settles!
+    expect(
+      await within(drawer).findByRole("heading", {
+        name: "Slow Network Session",
+      }),
+    ).toBeInTheDocument();
+    delayList = false;
+    delayedListGate.resolve?.();
+
+    // Start sending a message in "Slow Network Session", then immediately switch back to the first session.
+    const composer = within(drawer).getByLabelText("Message Codex Builder");
+    await user.type(composer, "Pending message{Enter}");
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    // Archive button is disabled while a turn is in flight on the active session.
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // Switch to the first session while Slow Network Session's send is still in flight.
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Dispatch Core · Codex Builder/,
+      }),
+    );
+
+    // Pending banner and draft must NOT leak into the other session, and its composer stays enabled!
+    expect(
+      within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+    ).not.toBeInTheDocument();
+    const otherComposer = within(drawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    expect(otherComposer).toHaveValue("");
+    expect(otherComposer).not.toBeDisabled();
+
+    // Finish the slow post cleanly.
+    slowPostGate.resolve?.();
+  });
+
+  it("constrains filterByDefaultAgent picker to the target agent and blocks disabled agents from starting new chats", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Disable Codex Builder so opening its /agents chat drawer must disable + New Chat.
+    await client.updateAgentConfig("agent_codex", { availability: "disabled" });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    // 1. Opening chat on disabled Codex Builder disables + New Chat even though other agents are active.
+    const disabledCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(
+      within(disabledCard).getByRole("button", { name: "Chat" }),
+    );
+    const disabledDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    expect(
+      within(disabledDrawer).getByRole("button", { name: "+ New Chat" }),
+    ).toBeDisabled();
+    await user.keyboard("{Escape}");
+
+    // 2. Opening chat on active CursorCloud Reviewer constrains the agent <select> strictly to that agent.
+    const activeCard = await screen.findByRole("article", {
+      name: "Agent CursorCloud Reviewer",
+    });
+    await user.click(within(activeCard).getByRole("button", { name: "Chat" }));
+    const activeDrawer = await screen.findByRole("dialog", {
+      name: "Chat with CursorCloud Reviewer",
+    });
+    const rail = within(activeDrawer).getByLabelText("Agent chat sessions list");
+    await user.click(within(rail).getByRole("button", { name: "+ New Chat" }));
+    const agentSelect = within(activeDrawer).getByLabelText(
+      "Agent",
+    ) as HTMLSelectElement;
+    expect(agentSelect).toBeDisabled();
+    expect(agentSelect.options).toHaveLength(1);
+    expect(agentSelect.value).toBe("agent_cursor");
+  });
+
+  it("resets transient state on scope changes in embedded mode and defers Escape when a modal dialog is open", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceApiProvider client={client}>
+          <AgentChatPanel
+            variant="embedded"
+            scopeKind="product"
+            productId="prod_core"
+            productName="Dispatch Core"
+          />
+          <div role="dialog" aria-modal="true" aria-label="Overlay Modal">
+            Modal content
+          </div>
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("All core checks are green."),
+    ).toBeInTheDocument();
+
+    // Start renaming and type draft; pressing Escape while an aria-modal dialog is open must NOT cancel rename.
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    const renameInput = screen.getByLabelText("Rename chat session");
+    await user.type(renameInput, " Draft");
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("Rename chat session")).toBeInTheDocument();
+
+    // Switching productId scope in embedded mode must cleanly reset rename/draft/active session state.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceApiProvider client={client}>
+          <AgentChatPanel
+            variant="embedded"
+            scopeKind="product"
+            productId="prod_other"
+            productName="Other Product"
+          />
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.queryByLabelText("Rename chat session"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText("Other Product Chats"),
+    ).toBeInTheDocument();
   });
 });
