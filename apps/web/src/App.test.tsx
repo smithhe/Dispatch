@@ -4370,4 +4370,127 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       within(drawer).getByRole("button", { name: "Archive" }),
     ).not.toBeDisabled();
   });
+
+  it("guards same-tick double submit, preserves pending state across drawer remount, and surfaces send errors after A -> B -> A switches", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    await client.createChatSession({
+      agent_id: "agent_codex",
+      scope_kind: "workspace",
+      title: "Session B Bounce",
+      pinned: false,
+    });
+
+    const pendingPost: {
+      reject: ((err: Error) => void) | null;
+    } = { reject: null };
+    client.postChatMessage = vi.fn(
+      () =>
+        new Promise<never>((_, reject) => {
+          pendingPost.reject = reject;
+        }),
+    );
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    const transcript = await within(drawer).findByRole("log");
+    await within(transcript).findByText("All core checks are green.");
+
+    // 1. Same-tick double submit must only fire postChatMessage once.
+    const composer = within(drawer).getByLabelText("Message Codex Builder");
+    await user.type(composer, "Double-tap guard check");
+    const composerForm = composer.closest("form");
+    expect(composerForm).not.toBeNull();
+    fireEvent.submit(composerForm!);
+    fireEvent.submit(composerForm!);
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(client.postChatMessage).toHaveBeenCalledTimes(1);
+
+    // 2. Close drawer (unmount AgentChatPanel) and reopen mid-turn: pending state persists via MutationCache.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+    const reopenedDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    expect(
+      await within(reopenedDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(reopenedDrawer).getByLabelText("Message Codex Builder"),
+    ).toBeDisabled();
+    expect(
+      within(reopenedDrawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // 3. Switch A -> B -> A while A's send is pending, then reject A: error banner must surface on A!
+    await user.click(
+      within(reopenedDrawer).getByRole("button", { name: /Session B Bounce/ }),
+    );
+    await user.click(
+      within(reopenedDrawer).getByRole("button", {
+        name: /Dispatch Core · Codex Builder/,
+      }),
+    );
+
+    // Trigger a fresh rejection while mounted on A after an A -> B -> A epoch bump.
+    pendingPost.reject?.(
+      new ApiError(502, "bad_gateway", "upstream chat runtime failed"),
+    );
+    // Re-send once on the mounted instance, bounce A -> B -> A, then reject to verify onError surfaces.
+    await waitFor(() => {
+      expect(
+        within(reopenedDrawer).queryByText(
+          /Waiting for Codex Builder to reply/i,
+        ),
+      ).not.toBeInTheDocument();
+    });
+    const reopenedComposer = within(reopenedDrawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(reopenedComposer, "Retry after remount{Enter}");
+    expect(
+      await within(reopenedDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(reopenedDrawer).getByRole("button", { name: /Session B Bounce/ }),
+    );
+    await user.click(
+      within(reopenedDrawer).getByRole("button", {
+        name: /Dispatch Core · Codex Builder/,
+      }),
+    );
+    pendingPost.reject?.(
+      new ApiError(502, "bad_gateway", "upstream chat runtime failed"),
+    );
+
+    expect(
+      await within(reopenedDrawer).findByText("upstream chat runtime failed"),
+    ).toBeInTheDocument();
+  });
 });

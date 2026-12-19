@@ -7,7 +7,12 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useMutationState,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
@@ -114,8 +119,25 @@ function compareChatSessions(
   return b.id.localeCompare(a.id);
 }
 
+const SEND_CHAT_MESSAGE_MUTATION_KEY = ["chat-send-message"] as const;
+const SERVER_TURN_PENDING_WINDOW_MS = 120_000;
+
 function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
   return `${requestOrgId ?? ""}:${sessionId}`;
+}
+
+function isRecentUnpairedOwnerMessage(
+  msg: AgentChatMessageItem | undefined,
+): boolean {
+  if (!msg || msg.role !== "owner") {
+    return false;
+  }
+  const createdMs = Date.parse(msg.created_at);
+  if (Number.isNaN(createdMs)) {
+    return false;
+  }
+  const ageMs = Date.now() - createdMs;
+  return ageMs >= -60_000 && ageMs <= SERVER_TURN_PENDING_WINDOW_MS;
 }
 
 export function AgentChatPanel({
@@ -156,16 +178,21 @@ export function AgentChatPanel({
   // Composer state
   const [messageDraft, setMessageDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
-  const [inFlightSends, setInFlightSends] = useState<Record<string, number>>({});
 
-  // Monotonic guard preventing stale mutation callbacks from updating state after switch/unmount.
+  // Refs for mount lifecycle, active scope/session targeting, and synchronous double-submit guarding.
+  const isMountedRef = useRef(true);
   const interactionEpochRef = useRef(0);
+  const activeOrgIdRef = useRef<string | null>(orgId ?? null);
+  activeOrgIdRef.current = orgId ?? null;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const inFlightSendRef = useRef<Record<string, number>>({});
   const didMountScopeEffectRef = useRef(false);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       interactionEpochRef.current += 1;
     };
   }, []);
@@ -354,6 +381,14 @@ export function AgentChatPanel({
     enabled: Boolean(activeSessionId),
     staleTime: 5_000,
     retry: false,
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data || data.session.status === "archived" || isScopeArchived) {
+        return false;
+      }
+      const lastMsg = data.messages[data.messages.length - 1];
+      return isRecentUnpairedOwnerMessage(lastMsg) ? 1_500 : false;
+    },
   });
 
   const activeSession: AgentChatSessionSummary | null =
@@ -557,8 +592,8 @@ export function AgentChatPanel({
   });
 
   const sendMessageMutation = useMutation({
+    mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY,
     mutationFn: (payload: {
-      epoch: number;
       requestOrgId: string | null;
       sessionId: string;
       content: string;
@@ -568,13 +603,6 @@ export function AgentChatPanel({
         { content: payload.content },
         { orgId: payload.requestOrgId ?? undefined },
       ),
-    onMutate: (variables) => {
-      const key = sendFlightKey(variables.requestOrgId, variables.sessionId);
-      setInFlightSends((prev) => ({
-        ...prev,
-        [key]: (prev[key] ?? 0) + 1,
-      }));
-    },
     onSuccess: (res, variables) => {
       const detailKey = [
         "chat-session-detail",
@@ -610,13 +638,16 @@ export function AgentChatPanel({
       }
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (
-        interactionEpochRef.current !== variables.epoch ||
+        !isMountedRef.current ||
+        activeOrgIdRef.current !== variables.requestOrgId ||
         activeSessionIdRef.current !== variables.sessionId
       ) {
         return;
       }
       setSendError(null);
-      setMessageDraft("");
+      setMessageDraft((prev) =>
+        prev.trim() === variables.content ? "" : prev,
+      );
     },
     onError: (err, variables) => {
       // Owner message (or a detached agent reply) may have been persisted before failure;
@@ -630,7 +661,8 @@ export function AgentChatPanel({
       });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (
-        interactionEpochRef.current !== variables.epoch ||
+        !isMountedRef.current ||
+        activeOrgIdRef.current !== variables.requestOrgId ||
         activeSessionIdRef.current !== variables.sessionId
       ) {
         return;
@@ -643,15 +675,27 @@ export function AgentChatPanel({
     },
     onSettled: (_data, _error, variables) => {
       const key = sendFlightKey(variables.requestOrgId, variables.sessionId);
-      setInFlightSends((prev) => {
-        const nextCount = (prev[key] ?? 0) - 1;
-        if (nextCount <= 0) {
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        }
-        return { ...prev, [key]: nextCount };
-      });
+      const nextCount = (inFlightSendRef.current[key] ?? 0) - 1;
+      if (nextCount <= 0) {
+        delete inFlightSendRef.current[key];
+      } else {
+        inFlightSendRef.current[key] = nextCount;
+      }
+    },
+  });
+
+  // Read pending sends from TanStack Query's MutationCache so in-flight state survives
+  // drawer unmount/remount within the same QueryClient without leaking across sessions.
+  const pendingSendKeys = useMutationState({
+    filters: {
+      mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY,
+      status: "pending",
+    },
+    select: (mutation) => {
+      const vars = mutation.state.variables as
+        | { requestOrgId: string | null; sessionId: string }
+        | undefined;
+      return vars ? sendFlightKey(vars.requestOrgId, vars.sessionId) : null;
     },
   });
 
@@ -700,8 +744,16 @@ export function AgentChatPanel({
   const activeSendKey = activeSession
     ? sendFlightKey(orgId ?? null, activeSession.id)
     : null;
-  const isSendingCurrentSession =
-    activeSendKey !== null && (inFlightSends[activeSendKey] ?? 0) > 0;
+  const isClientSendPending =
+    activeSendKey !== null && pendingSendKeys.includes(activeSendKey);
+  const lastTranscriptMessage = messages[messages.length - 1];
+  const isServerTurnPending = Boolean(
+    activeSession &&
+      activeSession.status === "active" &&
+      !isScopeArchived &&
+      isRecentUnpairedOwnerMessage(lastTranscriptMessage),
+  );
+  const isSendingCurrentSession = isClientSendPending || isServerTurnPending;
   const isTranscriptReady = Boolean(
     activeSession &&
       !detailQuery.isLoading &&
@@ -724,10 +776,16 @@ export function AgentChatPanel({
     ) {
       return;
     }
+    const requestOrgId = orgId ?? null;
+    const sendKey = sendFlightKey(requestOrgId, activeSession.id);
+    if ((inFlightSendRef.current[sendKey] ?? 0) > 0) {
+      return;
+    }
+    inFlightSendRef.current[sendKey] =
+      (inFlightSendRef.current[sendKey] ?? 0) + 1;
     setSendError(null);
     sendMessageMutation.mutate({
-      epoch: interactionEpochRef.current,
-      requestOrgId: orgId ?? null,
+      requestOrgId,
       sessionId: activeSession.id,
       content: trimmed,
     });

@@ -2583,35 +2583,35 @@ impl OwnerService {
             dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
         );
 
-        // 1. Durably persist the redacted owner's message first with atomic monotonic sequence allocation.
+        // 1-4. Execute owner persistence, bounded history/grounding assembly, sandboxed AI turn,
+        // and paired agent reply persistence inside a single detached tokio task holding
+        // `turn_guard`. Running `append_owner_chat_message` inside the spawned task eliminates
+        // the cancellation window between committing the owner row and spawning the completion
+        // task: validation/404/409 errors return immediately without persisting anything, while
+        // any committed owner message always completes with a paired reply (or honest error turn)
+        // before `turn_guard` is released.
         let owner_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
             .map_err(|_| OwnerError::Internal)?;
-        let (session_after_owner, owner_msg_rec) = self
-            .backend
-            .append_owner_chat_message(&AppendChatMessageInput {
-                id: owner_msg_id,
-                org_id: org_id.clone(),
-                session_id: session_id.clone(),
-                role: ChatMessageRole::Owner,
-                content: safe_owner_content.clone(),
-                model: None,
-                status: ChatMessageStatus::Completed,
-            })
-            .await?;
-
-        // 2, 3 & 4. Assemble bounded prior transcript + grounded context, execute the sandboxed
-        // AI turn, and persist the paired agent reply inside a detached tokio task holding
-        // `turn_guard`. Moving post-persist reads into the task ensures a client disconnect or
-        // history/grounding error after persisting the owner message cannot drop `turn_guard`
-        // early or leave an orphaned owner message without a paired terminal turn.
         let task_ai = ai_service.clone();
         let task_backend = Arc::clone(&self.backend);
         let task_org_id = org_id.clone();
         let task_org_name = org_name.clone();
         let task_session_id = session_id.clone();
-        let owner_msg_seq = owner_msg_rec.seq;
         let completion_handle = tokio::spawn(async move {
             let _turn_guard = turn_guard;
+
+            let (session_after_owner, owner_msg_rec) = task_backend
+                .append_owner_chat_message(&AppendChatMessageInput {
+                    id: owner_msg_id,
+                    org_id: task_org_id.clone(),
+                    session_id: task_session_id.clone(),
+                    role: ChatMessageRole::Owner,
+                    content: safe_owner_content.clone(),
+                    model: None,
+                    status: ChatMessageStatus::Completed,
+                })
+                .await?;
+            let owner_msg_seq = owner_msg_rec.seq;
 
             struct PreparedAgentChatTurn {
                 history: Vec<(String, String)>,
@@ -2775,10 +2775,15 @@ impl OwnerService {
                     return Err(err);
                 }
             };
-            Ok::<_, OwnerError>((final_session, agent_msg_rec, assistant_status))
+            Ok::<_, OwnerError>((
+                owner_msg_rec,
+                final_session,
+                agent_msg_rec,
+                assistant_status,
+            ))
         });
 
-        let (final_session, agent_msg_rec, assistant_status) = completion_handle
+        let (owner_msg_rec, final_session, agent_msg_rec, assistant_status) = completion_handle
             .await
             .map_err(|_| OwnerError::Internal)??;
 
