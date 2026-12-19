@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use dispatch_core::{
     ActionType, AgentStatus, DecisionError, DigestError, EnvironmentTier, ExecutionError,
-    ExecutionOutcome, GuardrailError, IdError, PolicyError, ReviewGateError, ReviewVerdict,
-    RosterError, RuntimeKind, StopScope, TicketKind, TicketStage, WorkflowError,
+    ExecutionOutcome, GuardrailError, IdError, PolicyError, ProductError, ReviewGateError,
+    ReviewVerdict, RosterError, RuntimeKind, StopScope, TicketKind, TicketStage, WorkflowError,
 };
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -30,7 +30,7 @@ pub use artifacts::{ArtifactReference, ArtifactRepository};
 pub use auth::{PostgresSessionStore, PostgresWorkerTokenStore};
 pub use decisions::{DecisionRepository, PendingQuestionRecord, PendingQuestionStatus};
 pub use linear_mappings::{LinearStatusMappingRepository, LinearTeamStatusMapping};
-pub use policy::PolicyRepository;
+pub use policy::{PolicyRepository, ProductRecord};
 pub use review::ReviewGateRepository;
 pub use roster::RosterRepository;
 pub use saved_views::{BoardLayoutMode, SavedViewFilters, SavedViewRecord, SavedViewRepository};
@@ -85,6 +85,8 @@ pub enum DbError {
     Roster(#[from] RosterError),
     #[error(transparent)]
     Policy(#[from] PolicyError),
+    #[error(transparent)]
+    Product(#[from] ProductError),
     #[error(transparent)]
     Execution(#[from] ExecutionError),
     #[error(transparent)]

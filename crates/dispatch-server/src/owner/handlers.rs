@@ -15,19 +15,19 @@ use crate::auth::{ErrorResponse, OwnerPrincipal};
 
 use super::OwnerError;
 use super::types::{
-    AgentsTeamsResponse, CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse,
-    CreateRoutineRequest, CreateSavedViewRequest, CreateTicketRequest, DashboardResponse,
-    DeleteSavedViewResponse, InboxListQuery, InboxListResponse, OrgScopeQuery, OwnerAgentDetail,
-    OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse,
-    OwnerTicketDetailResponse, OwnerTicketSummary, ProductListResponse, ProjectListQuery,
-    ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse, ResumeProjectResponse,
-    ResumeTicketResponse, RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse,
-    SavedViewItem, SavedViewListResponse, StopProjectRequest, StopProjectResponse,
-    StopTicketRequest, StopTicketResponse, TeamLinearMappingsItem, TicketListQuery,
-    TicketListResponse, TransitionTicketStageRequest, UpdateAgentConfigRequest,
-    UpdateLinearMappingsRequest, UpdateProductPolicyRequest, UpdateRoutineRequest,
-    UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse, WorkspaceSearchQuery,
-    WorkspaceSearchResponse,
+    AgentsTeamsResponse, CreateProductRequest, CreateProjectRequest, CreateRosterRequest,
+    CreateRosterRequestResponse, CreateRoutineRequest, CreateSavedViewRequest, CreateTicketRequest,
+    DashboardResponse, DeleteSavedViewResponse, InboxListQuery, InboxListResponse, OrgScopeQuery,
+    OwnerAgentDetail, OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem,
+    OwnerSettingsResponse, OwnerTicketDetailResponse, OwnerTicketSummary, ProductListResponse,
+    ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
+    ResumeProjectResponse, ResumeTicketResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
+    RoutineListResponse, SavedViewItem, SavedViewListResponse, StopProjectRequest,
+    StopProjectResponse, StopTicketRequest, StopTicketResponse, TeamLinearMappingsItem,
+    TicketListQuery, TicketListResponse, TransitionTicketStageRequest, UpdateAgentConfigRequest,
+    UpdateLinearMappingsRequest, UpdateProductPolicyRequest, UpdateProductRequest,
+    UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
+    WorkspaceSearchQuery, WorkspaceSearchResponse,
 };
 
 fn parse_ticket_id(path: Result<Path<String>, PathRejection>) -> Result<TicketId, OwnerError> {
@@ -164,7 +164,7 @@ pub async fn list_tickets(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Organization, product, project, or parent ticket not found", body = ErrorResponse),
-        (status = 409, description = "Target project is completed or cancelled", body = ErrorResponse)
+        (status = 409, description = "Target product is archived or target project is completed or cancelled", body = ErrorResponse)
     )
 )]
 pub async fn create_ticket(
@@ -234,7 +234,7 @@ pub async fn get_ticket_detail(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Ticket or organization not found", body = ErrorResponse),
-        (status = 409, description = "Requested workflow transition violates domain rules", body = ErrorResponse)
+        (status = 409, description = "Parent product is archived or requested workflow transition violates domain rules", body = ErrorResponse)
     )
 )]
 pub async fn update_ticket(
@@ -275,7 +275,7 @@ pub async fn update_ticket(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Ticket or organization not found", body = ErrorResponse),
-        (status = 409, description = "Workflow transition or completion gate rejected", body = ErrorResponse)
+        (status = 409, description = "Parent product is archived or workflow transition or completion gate rejected", body = ErrorResponse)
     )
 )]
 pub async fn transition_ticket_stage(
@@ -353,7 +353,8 @@ pub async fn stop_ticket(
         (status = 400, description = "Invalid ticket identifier", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Ticket or organization not found", body = ErrorResponse)
+        (status = 404, description = "Ticket or organization not found", body = ErrorResponse),
+        (status = 409, description = "Parent product is archived", body = ErrorResponse)
     )
 )]
 pub async fn resume_ticket(
@@ -696,7 +697,8 @@ pub async fn rotate_agent_token(
         (status = 400, description = "Invalid roster change request payload", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Organization, product, team, or target agent not found", body = ErrorResponse)
+        (status = 404, description = "Organization, product, team, or target agent not found", body = ErrorResponse),
+        (status = 409, description = "Target product is archived or all organization products are archived", body = ErrorResponse)
     )
 )]
 pub async fn create_roster_request(
@@ -757,7 +759,8 @@ pub async fn list_projects(
         (status = 400, description = "Invalid project payload or scope widening rejected", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Organization or product not found", body = ErrorResponse)
+        (status = 404, description = "Organization or product not found", body = ErrorResponse),
+        (status = 409, description = "Target product is archived", body = ErrorResponse)
     )
 )]
 pub async fn create_project(
@@ -828,7 +831,8 @@ pub async fn stop_project(
         (status = 400, description = "Invalid project identifier", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
-        (status = 404, description = "Project or organization not found", body = ErrorResponse)
+        (status = 404, description = "Project or organization not found", body = ErrorResponse),
+        (status = 409, description = "Parent product is archived", body = ErrorResponse)
     )
 )]
 pub async fn resume_project(
@@ -890,7 +894,7 @@ pub async fn list_routines(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Organization, product, or project not found", body = ErrorResponse),
-        (status = 409, description = "Target project is completed or cancelled", body = ErrorResponse)
+        (status = 409, description = "Target product is archived or routine references a completed or cancelled project", body = ErrorResponse)
     )
 )]
 pub async fn create_routine(
@@ -923,7 +927,7 @@ pub async fn create_routine(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Routine, project, or organization not found", body = ErrorResponse),
-        (status = 409, description = "Routine references a completed or cancelled project", body = ErrorResponse)
+        (status = 409, description = "Parent product is archived or routine references a completed or cancelled project", body = ErrorResponse)
     )
 )]
 pub async fn update_routine(
@@ -947,7 +951,8 @@ pub async fn update_routine(
 // Products & Settings Handlers (`/api/v1/products*`, `/api/v1/settings*`)
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/products` — lists product scope policies and per-repo auto-merge opt-in settings.
+/// `GET /api/v1/products` — lists first-class products with identity, work rollups, and attached
+/// safety policy settings.
 #[utoipa::path(
     get,
     path = "/api/v1/products",
@@ -958,7 +963,7 @@ pub async fn update_routine(
     ),
     params(OrgScopeQuery),
     responses(
-        (status = 200, description = "Organization product policies", body = ProductListResponse),
+        (status = 200, description = "Organization products with rollups and attached safety policies", body = ProductListResponse),
         (status = 400, description = "Invalid organization query parameter", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 404, description = "Requested organization not found", body = ErrorResponse)
@@ -974,7 +979,79 @@ pub async fn list_products(
     Ok(no_store_json(StatusCode::OK, response))
 }
 
-/// `PATCH /api/v1/products/{product_id}/policy` — updates a product's scope policy, guardrails,
+/// `POST /api/v1/products` — creates a first-class product with optional initial safety policy
+/// overrides (defaulting to an empty policy scope and server default guardrails).
+#[utoipa::path(
+    post,
+    path = "/api/v1/products",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = CreateProductRequest,
+    responses(
+        (status = 201, description = "Product created with initial attached safety policy", body = OwnerProductDetail),
+        (status = 400, description = "Invalid product name, slug, description, or initial policy payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse),
+        (status = 409, description = "A product with the same slug already exists in the organization", body = ErrorResponse)
+    )
+)]
+pub async fn create_product(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    payload: Result<Json<CreateProductRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let body = parse_json(payload)?;
+    let response = state.owner.create_product(body).await?;
+    Ok(no_store_json(StatusCode::CREATED, response))
+}
+
+/// `PATCH /api/v1/products/{product_id}` — updates a product's identity (`name`, `description`)
+/// and lifecycle `status` (`active`, `paused`, `archived`), refusing archive while projects or
+/// tickets have active or held executions.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/products/{product_id}",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("product_id" = ProductId, Path, description = "Product identifier to update"),
+        OrgScopeQuery
+    ),
+    request_body = UpdateProductRequest,
+    responses(
+        (status = 200, description = "Updated product", body = OwnerProductDetail),
+        (status = 400, description = "Invalid product name or description", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Product or organization not found", body = ErrorResponse),
+        (status = 409, description = "Cannot archive a product while active or held executions exist", body = ErrorResponse)
+    )
+)]
+pub async fn update_product(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateProductRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let product_id = parse_product_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .owner
+        .update_product(query.org_id.as_deref(), &product_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `PATCH /api/v1/products/{product_id}/policy` — updates a product's safety policy, guardrails,
 /// and generic per-repo auto-merge opt-in flags without stranding child project scopes.
 #[utoipa::path(
     patch,
@@ -995,7 +1072,7 @@ pub async fn list_products(
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Product or organization not found", body = ErrorResponse),
-        (status = 409, description = "Policy narrowing would invalidate existing child project scopes", body = ErrorResponse)
+        (status = 409, description = "Product is archived or policy narrowing would invalidate existing child project scopes", body = ErrorResponse)
     )
 )]
 pub async fn update_product_policy(

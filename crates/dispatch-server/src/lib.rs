@@ -448,6 +448,12 @@ define_api_routes!(
         owner::handlers::update_routine
     ),
     (get, "/api/v1/products", owner::handlers::list_products),
+    (post, "/api/v1/products", owner::handlers::create_product),
+    (
+        patch,
+        "/api/v1/products/{product_id}",
+        owner::handlers::update_product
+    ),
     (
         patch,
         "/api/v1/products/{product_id}/policy",

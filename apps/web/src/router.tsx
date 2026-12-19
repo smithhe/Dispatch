@@ -124,7 +124,13 @@ const goalsLegacyRoute = createRoute({
 const projectsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/projects",
-  component: ProjectsView,
+  validateSearch: (search: Record<string, unknown>): { productId?: string } => ({
+    productId: parseOptionalString(search.productId),
+  }),
+  component: function ProjectsRouteComponent() {
+    const search = projectsRoute.useSearch();
+    return <ProjectsView initialProductId={search.productId} />;
+  },
 });
 
 const routinesRoute = createRoute({

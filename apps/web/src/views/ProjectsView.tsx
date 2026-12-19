@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
-  formatProductLabel,
   formatRelativeTime,
+  resolveProductName,
   summarizeAgentScope,
 } from "../lib/format";
 import { formatElapsedOverLimit, formatGuardrailDuration } from "../lib/meta";
@@ -80,14 +80,22 @@ function formatCeilingHoursInput(secs: number): string {
   return String(exact);
 }
 
-export function ProjectsView() {
+export function ProjectsView({
+  initialProductId,
+}: {
+  initialProductId?: string;
+} = {}) {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const projectsQuery = useQuery({
-    queryKey: ["projects"],
-    queryFn: ({ signal }) => api.listProjects(undefined, signal),
+    queryKey: ["projects", initialProductId ?? ""],
+    queryFn: ({ signal }) =>
+      api.listProjects(
+        initialProductId ? { product_id: initialProductId } : undefined,
+        signal,
+      ),
     staleTime: 15_000,
     retry: false,
   });
@@ -122,20 +130,41 @@ export function ProjectsView() {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const stopModalSessionRef = useRef(0);
 
-  const products = productsQuery.data?.products ?? [];
+  const products = useMemo(
+    () => productsQuery.data?.products ?? [],
+    [productsQuery.data?.products],
+  );
+  const activeProducts = useMemo(
+    () => products.filter((p) => p.status !== "archived"),
+    [products],
+  );
+  const selectableProducts = activeProducts;
+  const allProductsArchived =
+    products.length > 0 && selectableProducts.length === 0;
   const selectedProduct =
-    products.find((p) => p.product_id === projectProductId) ?? products[0] ?? null;
+    selectableProducts.find((p) => p.product_id === projectProductId) ??
+    selectableProducts[0] ??
+    null;
 
   // Sync default product when `products` finishes loading while `+ New Project` is open.
   // Scope and guardrails stay explicitly unselected until the owner chooses them.
   useEffect(() => {
-    const first = products[0];
-    if (!newProjectOpen || !first) return;
+    if (!newProjectOpen) return;
+    const preferred =
+      (initialProductId
+        ? selectableProducts.find((p) => p.product_id === initialProductId)
+        : undefined) ?? selectableProducts[0];
+    if (!preferred) {
+      if (projectProductId !== "") {
+        setProjectProductId("");
+      }
+      return;
+    }
     if (
       !projectProductId ||
-      !products.some((p) => p.product_id === projectProductId)
+      !selectableProducts.some((p) => p.product_id === projectProductId)
     ) {
-      setProjectProductId(first.product_id);
+      setProjectProductId(preferred.product_id);
       setSelectedRepos([]);
       setSelectedEnvNames([]);
       setSelectedActions([]);
@@ -144,12 +173,15 @@ export function ProjectsView() {
       setProjectMaxAttempts("");
       setProjectMaxReviewRounds("");
     }
-  }, [newProjectOpen, products, projectProductId]);
+  }, [newProjectOpen, selectableProducts, projectProductId, initialProductId]);
 
   function openNewProjectModal() {
     projectModalSessionRef.current += 1;
-    const first = products[0];
-    setProjectProductId(first?.product_id ?? "");
+    const preferred =
+      (initialProductId
+        ? selectableProducts.find((p) => p.product_id === initialProductId)
+        : undefined) ?? selectableProducts[0];
+    setProjectProductId(preferred?.product_id ?? "");
     setSelectedRepos([]);
     setSelectedEnvNames([]);
     setSelectedActions([]);
@@ -226,6 +258,7 @@ export function ProjectsView() {
       setStatusBanner(`Created project "${created.title}".`);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
     },
     onError: (err, variables) => {
       if (projectModalSessionRef.current !== variables.sessionId) {
@@ -257,6 +290,7 @@ export function ProjectsView() {
       );
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
     },
@@ -282,6 +316,7 @@ export function ProjectsView() {
       );
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["products"] });
       void queryClient.invalidateQueries({ queryKey: ["tickets"] });
       void queryClient.invalidateQueries({ queryKey: ["ticket-detail"] });
     },
@@ -478,6 +513,27 @@ export function ProjectsView() {
         </div>
       ) : null}
 
+      {initialProductId ? (
+        <div className="proj-filter-chip-bar" role="status">
+          <span>
+            Filtered to product:{" "}
+            <strong>
+              {resolveProductName(
+                initialProductId,
+                products.find((p) => p.product_id === initialProductId)?.name,
+              )}
+            </strong>
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => void navigate({ to: "/projects", search: {} })}
+          >
+            Show all products
+          </button>
+        </div>
+      ) : null}
+
       {resumeError ? (
         <div className="error-banner" role="alert">
           <span>{resumeError}</span>
@@ -568,7 +624,10 @@ export function ProjectsView() {
                           strokeLinejoin="round"
                         />
                       </svg>
-                      {formatProductLabel(project.product_id)}
+                      {resolveProductName(
+                        project.product_id,
+                        project.product_name,
+                      )}
                     </span>
                     <div className="proj-status-badges">
                       <span
@@ -885,14 +944,24 @@ export function ProjectsView() {
                   id="project-product"
                   className="field-select inbox-field-control"
                   value={projectProductId}
+                  disabled={selectableProducts.length === 0}
                   onChange={(e) => handleSelectProjectProduct(e.target.value)}
                 >
-                  {products.map((p) => (
+                  {selectableProducts.length === 0 ? (
+                    <option value="">No active products available</option>
+                  ) : null}
+                  {selectableProducts.map((p) => (
                     <option key={p.product_id} value={p.product_id}>
-                      {formatProductLabel(p.product_id)}
+                      {resolveProductName(p.product_id, p.name)}
                     </option>
                   ))}
                 </select>
+                {allProductsArchived ? (
+                  <span className="field-hint" role="status">
+                    All products are archived. Unarchive or create a product to
+                    start a new project.
+                  </span>
+                ) : null}
               </div>
 
               <div className="form-field">
@@ -926,7 +995,11 @@ export function ProjectsView() {
                         <div className="proj-subcard-label">Project Scope</div>
                         <span className="goal-scope-hint">
                           Choose what this project is allowed to access from{" "}
-                          {formatProductLabel(selectedProduct.product_id)}.
+                          {resolveProductName(
+                            selectedProduct.product_id,
+                            selectedProduct.name,
+                          )}
+                          .
                         </span>
                       </div>
                       <button
@@ -1179,7 +1252,10 @@ export function ProjectsView() {
               <button
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
-                disabled={createProjectMutation.isPending}
+                disabled={
+                  createProjectMutation.isPending ||
+                  selectableProducts.length === 0
+                }
               >
                 Create Project
               </button>

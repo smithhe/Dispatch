@@ -4,9 +4,9 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
-  formatProductLabel,
   formatRuntimeLabel,
   formatStageLabel,
+  resolveProductName,
 } from "../lib/format";
 
 export function GlobalSearch() {
@@ -212,7 +212,12 @@ export function GlobalSearch() {
                       }}
                     >
                       <span>{project.title}</span>
-                      <span className="search-result-meta">{project.id}</span>
+                      <span className="search-result-meta">
+                        {project.product_name
+                          ? `${project.product_name} · `
+                          : ""}
+                        {project.id}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -234,7 +239,9 @@ export function GlobalSearch() {
                         });
                       }}
                     >
-                      <span>{formatProductLabel(product.product_id)}</span>
+                      <span>
+                        {resolveProductName(product.product_id, product.name)}
+                      </span>
                       <span className="search-result-meta">
                         {product.allowed_repositories.length} repos
                       </span>
