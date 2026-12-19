@@ -4495,6 +4495,74 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await within(thirdDrawer).findByText("off-screen runtime error"),
     ).toBeInTheDocument();
+
+    // 5. Send again, close drawer, simulate server committing a detached reply (seq > baselineSeq
+    //    with a clock-skewed past timestamp) while the HTTP call rejects off-screen, then reopen:
+    //    the recovered reply renders and the stale off-screen error is cleared by monotonic seq.
+    const thirdComposer = within(thirdDrawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(thirdComposer, "Detached recovery turn{Enter}");
+    expect(
+      await within(thirdDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+
+    const originalGetSession = client.getChatSession;
+    const baseSessionDetail = await originalGetSession("chat_prod_core_1");
+    client.getChatSession = vi.fn(async (sessionId, orgIdArg, signal) => {
+      if (sessionId === "chat_prod_core_1") {
+        return {
+          ...baseSessionDetail,
+          messages: [
+            ...baseSessionDetail.messages,
+            {
+              id: "cmsg_recovered_3",
+              session_id: "chat_prod_core_1",
+              seq: 3,
+              role: "owner" as const,
+              content: "Detached recovery turn",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:00Z",
+            },
+            {
+              id: "cmsg_recovered_4",
+              session_id: "chat_prod_core_1",
+              seq: 4,
+              role: "agent" as const,
+              content: "Recovered detached reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:01Z",
+            },
+          ],
+        };
+      }
+      return originalGetSession(sessionId, orgIdArg, signal);
+    });
+    pendingPost.reject?.(
+      new ApiError(504, "gateway_timeout", "proxy timeout during detached turn"),
+    );
+
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+    const fourthDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    const fourthLog = await within(fourthDrawer).findByRole("log");
+    expect(
+      await within(fourthLog).findByText("Recovered detached reply"),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(fourthDrawer).queryByText("proxy timeout during detached turn"),
+      ).not.toBeInTheDocument();
+    });
   });
 
   it("deterministically unlocks composer and Archive when an unchanged unpaired owner message expires past 120s", async () => {
