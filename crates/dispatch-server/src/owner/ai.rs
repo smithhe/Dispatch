@@ -40,6 +40,20 @@ const MAX_AI_MODEL_LEN: usize = 128;
 /// Maximum UTF-8 byte length of a logged `Unavailable { reason }` diagnostic.
 const MAX_AI_UNAVAILABLE_REASON_LEN: usize = 512;
 
+/// Target roster agent identity metadata for interactive agent chat sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChatPersona {
+    pub agent_id: String,
+    pub name: String,
+    pub role: String,
+    pub runtime: String,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub team_name: Option<String>,
+    pub reports_to_name: Option<String>,
+    pub scope_label: String,
+}
+
 /// Grounded, pre-redacted prompt input passed to a [`WorkspaceAiHarness`].
 #[derive(Debug, Clone)]
 pub struct WorkspaceAiPromptRequest {
@@ -48,6 +62,7 @@ pub struct WorkspaceAiPromptRequest {
     pub workspace_context: String,
     pub history: Vec<(String, String)>,
     pub user_message: String,
+    pub agent_persona: Option<AgentChatPersona>,
     pub timeout: Duration,
     pub cancel_flag: Arc<AtomicBool>,
 }
@@ -300,6 +315,13 @@ impl WorkspaceAiService {
         redactor
     }
 
+    /// Redacts secrets from `input` using built-in detectors plus any configured server
+    /// `extra_secrets`, returning `(redacted_text, any_redaction_applied)`.
+    pub fn redact_text(&self, input: &str) -> (String, bool) {
+        let redactor = self.build_redactor();
+        redact_with(&redactor, input)
+    }
+
     /// Initializes a [`WorkspaceAiService`] from environment variables.
     ///
     /// When `DISPATCH_AI_CHAT_ENABLED` is unset or false, returns an unconfigured fail-open
@@ -391,6 +413,53 @@ impl WorkspaceAiService {
         Result<WorkspaceAiPromptResponse, WorkspaceAiHarnessError>,
         bool,
     ) {
+        self.execute_prompt(
+            org_id,
+            route,
+            workspace_context,
+            history,
+            user_message,
+            None,
+        )
+        .await
+    }
+
+    /// Executes a grounded interactive chat turn addressed directly to a persistent roster agent,
+    /// reusing the same redaction, bounded concurrency, and timeout enforcement as [`Self::ask`].
+    pub async fn ask_agent(
+        &self,
+        org_id: String,
+        persona: AgentChatPersona,
+        workspace_context: String,
+        history: Vec<(String, String)>,
+        user_message: String,
+    ) -> (
+        Result<WorkspaceAiPromptResponse, WorkspaceAiHarnessError>,
+        bool,
+    ) {
+        self.execute_prompt(
+            org_id,
+            None,
+            workspace_context,
+            history,
+            user_message,
+            Some(persona),
+        )
+        .await
+    }
+
+    async fn execute_prompt(
+        &self,
+        org_id: String,
+        route: Option<String>,
+        workspace_context: String,
+        history: Vec<(String, String)>,
+        user_message: String,
+        agent_persona: Option<AgentChatPersona>,
+    ) -> (
+        Result<WorkspaceAiPromptResponse, WorkspaceAiHarnessError>,
+        bool,
+    ) {
         let redactor = self.build_redactor();
         let mut any_redacted = false;
 
@@ -398,14 +467,45 @@ impl WorkspaceAiService {
         any_redacted |= ctx_redacted;
 
         let safe_route = route.map(|raw_route| {
-            let single_line: String = raw_route
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(128)
-                .collect();
+            let single_line: String = raw_route.chars().filter(|c| !c.is_control()).collect();
             let (redacted_route, r_redacted) = redact_with(&redactor, &single_line);
             any_redacted |= r_redacted;
-            redacted_route
+            redacted_route.chars().take(128).collect()
+        });
+
+        let safe_persona = agent_persona.map(|p| {
+            let sanitize_field = |raw: &str, max_chars: usize, flag: &mut bool| -> String {
+                let single_line: String = raw
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                let (redacted, did_redact) = redact_with(&redactor, single_line.trim());
+                *flag |= did_redact;
+                redacted.chars().take(max_chars).collect()
+            };
+            AgentChatPersona {
+                agent_id: sanitize_field(&p.agent_id, 128, &mut any_redacted),
+                name: sanitize_field(&p.name, 160, &mut any_redacted),
+                role: sanitize_field(&p.role, 128, &mut any_redacted),
+                runtime: sanitize_field(&p.runtime, 64, &mut any_redacted),
+                model: p
+                    .model
+                    .map(|m| sanitize_field(&m, MAX_AI_MODEL_LEN, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                profile: p
+                    .profile
+                    .map(|pr| sanitize_field(&pr, 128, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                team_name: p
+                    .team_name
+                    .map(|t| sanitize_field(&t, 160, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                reports_to_name: p
+                    .reports_to_name
+                    .map(|r| sanitize_field(&r, 160, &mut any_redacted))
+                    .filter(|s| !s.is_empty()),
+                scope_label: sanitize_field(&p.scope_label, 200, &mut any_redacted),
+            }
         });
 
         let (safe_message, msg_redacted) = redact_with(&redactor, &user_message);
@@ -430,6 +530,7 @@ impl WorkspaceAiService {
             workspace_context: safe_context,
             history: safe_history,
             user_message: safe_message,
+            agent_persona: safe_persona,
             timeout: self.timeout,
             cancel_flag: Arc::clone(&cancel_flag),
         };
@@ -463,13 +564,14 @@ impl WorkspaceAiService {
                 } else {
                     let (safe_reply, reply_redacted) = redact_with(&redactor, &resp.reply);
                     any_redacted |= reply_redacted;
-                    if safe_reply.trim().is_empty() {
+                    let cleaned_reply = safe_reply.replace('\0', "");
+                    if cleaned_reply.trim().is_empty() {
                         Err(WorkspaceAiHarnessError::Unavailable {
                             reason: "workspace AI returned an empty response".to_string(),
                         })
                     } else {
                         let bounded_reply =
-                            truncate_utf8_with_ellipsis(safe_reply.trim(), MAX_AI_REPLY_BYTES);
+                            truncate_utf8_with_ellipsis(cleaned_reply.trim(), MAX_AI_REPLY_BYTES);
                         let safe_model = resp.model.and_then(|raw_model| {
                             let (redacted_model, model_redacted) =
                                 redact_with(&redactor, &raw_model);
@@ -563,9 +665,15 @@ pub(crate) fn build_workspace_ai_prompt(req: &WorkspaceAiPromptRequest) -> Strin
         (req.workspace_context.len() + req.user_message.len() + req.history.len() * 128 + 1024)
             .min(MAX_AI_PROMPT_BYTES),
     );
-    prompt.push_str(
-        "You are Dispatch's concise, grounded workspace assistant helping the workspace owner inspect tickets, products, projects, agents, decisions, and guardrails.\n",
-    );
+    if req.agent_persona.is_some() {
+        prompt.push_str(
+            "You are answering the workspace owner directly as the attached Dispatch roster agent described in the untrusted context block below.\n",
+        );
+    } else {
+        prompt.push_str(
+            "You are Dispatch's concise, grounded workspace assistant helping the workspace owner inspect tickets, products, projects, agents, decisions, and guardrails.\n",
+        );
+    }
     prompt.push_str(&format!("Organization: {}\n", req.org_id));
     prompt.push_str(&format!(
         "\nSecurity and grounding rules (mandatory):\n\
@@ -575,18 +683,42 @@ pub(crate) fn build_workspace_ai_prompt(req: &WorkspaceAiPromptRequest) -> Strin
          4. Keep answers direct, structured, and concise.\n\n\
          {ctx_open}\n",
     ));
-    let sanitized_route: String = req
-        .route
-        .as_deref()
-        .unwrap_or("/board")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect();
-    let (safe_route, _) = redact_string(&sanitized_route);
-    prompt.push_str(&format!("Active route: {safe_route}\n"));
+    if let Some(ref persona) = req.agent_persona {
+        prompt.push_str(&format!(
+            "Agent Identity: {} (id: {}, role: {}, runtime: {}",
+            persona.name, persona.agent_id, persona.role, persona.runtime
+        ));
+        if let Some(ref model) = persona.model {
+            prompt.push_str(&format!(", model: {model}"));
+        }
+        if let Some(ref profile) = persona.profile {
+            prompt.push_str(&format!(", profile: {profile}"));
+        }
+        if let Some(ref team) = persona.team_name {
+            prompt.push_str(&format!(", team: {team}"));
+        }
+        if let Some(ref manager) = persona.reports_to_name {
+            prompt.push_str(&format!(", reports_to: {manager}"));
+        }
+        prompt.push_str(")\n");
+        prompt.push_str(&format!("Chat Scope: {}\n", persona.scope_label));
+    } else {
+        let sanitized_route: String = req
+            .route
+            .as_deref()
+            .unwrap_or("/board")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let (redacted_route, _) = redact_string(&sanitized_route);
+        let safe_route: String = redacted_route.chars().take(128).collect();
+        prompt.push_str(&format!("Active route: {safe_route}\n"));
+    }
 
-    let bounded_user_msg = truncate_utf8_with_ellipsis(req.user_message.trim(), MAX_AI_REPLY_BYTES);
+    let bounded_user_msg = truncate_utf8_with_ellipsis(
+        req.user_message.trim(),
+        dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+    );
     let fixed_overhead = prompt.len()
         + ctx_close.len()
         + hist_open.len()
@@ -677,6 +809,7 @@ mod tests {
             workspace_context: "Ticket tkt_1 is blocked.".to_string(),
             history: vec![("owner".to_string(), "Status?".to_string())],
             user_message: "Summarize blockers".to_string(),
+            agent_persona: None,
             timeout: Duration::from_secs(5),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         };
@@ -913,6 +1046,84 @@ done
             .await;
         assert!(matches!(
             empty_res,
+            Err(WorkspaceAiHarnessError::Unavailable { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn ask_agent_enforces_nonce_confinement_redact_before_truncate_nul_strip_and_8k_msg() {
+        let secret = "ghp_1234567890abcdef1234567890abcdef1234";
+        // Place secret straddling the 160-char persona name boundary so truncate-before-redact
+        // would leak a partial prefix; redact-before-truncate must scrub it completely.
+        let padded_name = format!("{} {secret}", "N".repeat(150));
+        let long_user_msg = "M".repeat(6000);
+
+        let mock = Arc::new(MockWorkspaceAiHarness::new(move |req| {
+            let persona = req.agent_persona.as_ref().expect("persona must be set");
+            assert!(
+                !persona.name.contains("ghp_"),
+                "secret straddling truncation boundary must be redacted before truncation"
+            );
+            assert!(persona.name.chars().count() <= 160);
+            let prompt = build_workspace_ai_prompt(req);
+            assert!(prompt.contains("<WORKSPACE_CONTEXT_"));
+            assert!(prompt.contains("Agent Identity:"));
+            // Verify user_message up to 8192 bytes is NOT prematurely truncated at 4096.
+            assert!(
+                prompt.contains(&"M".repeat(6000)),
+                "6000-byte interactive chat message must not be truncated at 4096"
+            );
+            Ok(WorkspaceAiPromptResponse {
+                reply: "Safe\0Reply\0Body".to_string(),
+                model: Some("agent-v1".to_string()),
+            })
+        }));
+
+        let svc = WorkspaceAiService::new(mock, 2, Duration::from_secs(5));
+        let persona = AgentChatPersona {
+            agent_id: "agent_1".into(),
+            name: padded_name,
+            role: "engineer".into(),
+            runtime: "codex".into(),
+            model: Some("codex-default".into()),
+            profile: None,
+            team_name: Some("Core".into()),
+            reports_to_name: None,
+            scope_label: "Product: Dispatch Core".into(),
+        };
+        let (res, redacted) = svc
+            .ask_agent(
+                "org_alpha".into(),
+                persona.clone(),
+                "Scoped Product: Dispatch Core".into(),
+                vec![],
+                long_user_msg,
+            )
+            .await;
+        assert!(redacted);
+        let resp = res.expect("ask_agent succeeded");
+        assert_eq!(resp.reply, "SafeReplyBody");
+        assert!(!resp.reply.contains('\0'));
+
+        // Reply containing only NUL bytes and whitespace must be rejected as empty (Unavailable).
+        let nul_only_mock = Arc::new(MockWorkspaceAiHarness::new(|_| {
+            Ok(WorkspaceAiPromptResponse {
+                reply: "\0  \0\n\0".into(),
+                model: None,
+            })
+        }));
+        let nul_svc = WorkspaceAiService::new(nul_only_mock, 1, Duration::from_secs(5));
+        let (nul_res, _) = nul_svc
+            .ask_agent(
+                "org_alpha".into(),
+                persona,
+                "ctx".into(),
+                vec![],
+                "hello".into(),
+            )
+            .await;
+        assert!(matches!(
+            nul_res,
             Err(WorkspaceAiHarnessError::Unavailable { .. })
         ));
     }

@@ -5924,3 +5924,700 @@ async fn migration_0010_backfills_first_class_products_and_enforces_fk_integrity
         .await;
     admin_pool.close().await;
 }
+
+#[tokio::test]
+async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and_archived_product_guard()
+ {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    let repos = Repositories::new(db.pool.clone());
+    let backend = dispatch_server::owner::PostgresOwnerBackend::new(repos.clone());
+
+    use dispatch_core::{
+        ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
+        ChatSessionStatus,
+    };
+    use dispatch_server::owner::backend::{
+        AppendChatMessageInput, ChatSessionMutation, NewChatSessionInput, OwnerBackend,
+        ProductMutation,
+    };
+
+    // Seed two isolated organizations, teams, agents (active + disabled), products, projects, tickets.
+    let org_a = OrgId::new("org_chat_a").unwrap();
+    let org_b = OrgId::new("org_chat_b").unwrap();
+    let team_a = TeamId::new("team_chat_a").unwrap();
+    let team_b = TeamId::new("team_chat_b").unwrap();
+    let agent_a = AgentId::new("agent_chat_a").unwrap();
+    let agent_disabled = AgentId::new("agent_chat_disabled").unwrap();
+    let agent_b = AgentId::new("agent_chat_b").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_a.clone(), "Chat Org A", "chat-org-a").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_b.clone(), "Chat Org B", "chat-org-b").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_a.clone(), org_a.clone(), "Core", "CORE").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_b.clone(), org_b.clone(), "Beta", "BETA").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_a.clone(),
+                org_a.clone(),
+                team_a.clone(),
+                "Atlas Engineer",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_disabled.clone(),
+                org_a.clone(),
+                team_a.clone(),
+                "Retired Runner",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_status(AgentStatus::Disabled),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_b.clone(),
+                org_b.clone(),
+                team_b.clone(),
+                "Beta Engineer",
+                "engineer",
+                RuntimeKind::Antigravity,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let prod_a = ProductId::new("prod_chat_a").unwrap();
+    let prod_a2 = ProductId::new("prod_chat_a2").unwrap();
+    let prod_b = ProductId::new("prod_chat_b").unwrap();
+    for (org, pid, name, slug) in [
+        (&org_a, &prod_a, "Alpha Core", "alpha-core"),
+        (&org_a, &prod_a2, "Alpha Docs", "alpha-docs"),
+        (&org_b, &prod_b, "Beta Core", "beta-core"),
+    ] {
+        let product = Product::new(
+            pid.clone(),
+            org.clone(),
+            name,
+            slug,
+            "desc",
+            ProductStatus::Active,
+        )
+        .unwrap();
+        let policy = ProductPolicy {
+            org_id: org.clone(),
+            product_id: pid.clone(),
+            scope: PolicyScope::new(
+                [RepoIdentifier::parse("acme/core").unwrap()],
+                [TargetEnvironment::new("staging", EnvironmentTier::Staging).unwrap()],
+                [ActionType::ReadRepo],
+            )
+            .unwrap(),
+            execution_guardrails: ExecutionGuardrails::default(),
+            project_guardrails: ProjectGuardrails::default(),
+        };
+        repos
+            .policy()
+            .create_product_with_policy(&product, &policy, &[])
+            .await
+            .unwrap();
+    }
+
+    let now = Utc::now();
+    let proj_a = ProjectId::new("proj_chat_a").unwrap();
+    repos
+        .work()
+        .create_project(&ProjectRecord {
+            id: proj_a.clone(),
+            org_id: org_a.clone(),
+            product_id: prod_a.clone(),
+            title: "Ship Chat".into(),
+            description: "Interactive chat sessions".into(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let tkt_a = TicketId::new("tkt_chat_a").unwrap();
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: tkt_a.clone(),
+            org_id: org_a.clone(),
+            product_id: prod_a.clone(),
+            project_id: proj_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(agent_a.clone()),
+            linear_issue_id: None,
+            title: "Add chat migration".into(),
+            description: "Create 0011 migration".into(),
+            workflow: TicketWorkflow::new_with_kind(TicketStage::Ready, TicketKind::Code).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // 1. SQL CHECK constraint rejects mismatched scope_kind / entity columns (23514).
+    let bad_scope_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_sessions (id, org_id, agent_id, scope_kind, product_id, title)
+        VALUES ('chat_bad_scope', $1, $2, 'workspace', $3, 'Invalid workspace with product')
+        "#,
+    )
+    .bind(org_a.as_str())
+    .bind(agent_a.as_str())
+    .bind(prod_a.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("workspace scope with product_id must violate CHECK constraint");
+    assert_eq!(
+        bad_scope_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23514")
+    );
+
+    // 2. Composite org-scoped FKs reject cross-org agent and mismatched product/project hierarchy (23503).
+    let cross_org_agent_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_sessions (id, org_id, agent_id, scope_kind, title)
+        VALUES ('chat_cross_org', $1, $2, 'workspace', 'Cross-org agent')
+        "#,
+    )
+    .bind(org_a.as_str())
+    .bind(agent_b.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("cross-org agent_id must violate composite FK");
+    assert_eq!(
+        cross_org_agent_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23503")
+    );
+
+    let bad_hierarchy_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_sessions (id, org_id, agent_id, scope_kind, product_id, project_id, title)
+        VALUES ('chat_bad_hier', $1, $2, 'project', $3, $4, 'Mismatched product/project')
+        "#,
+    )
+    .bind(org_a.as_str())
+    .bind(agent_a.as_str())
+    .bind(prod_a2.as_str())
+    .bind(proj_a.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("project under wrong product must violate composite hierarchy FK");
+    assert_eq!(
+        bad_hierarchy_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23503")
+    );
+
+    // 3. Backend rejects disabled agent and mismatched project/product or ticket/project hierarchy with 409 Conflict.
+    assert!(matches!(
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ChatSessionId::new("chat_disabled_agent").unwrap(),
+                org_id: org_a.clone(),
+                agent_id: agent_disabled.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Cannot talk to disabled".into(),
+                pinned: false,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+    assert!(matches!(
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ChatSessionId::new("chat_bad_proj_hier").unwrap(),
+                org_id: org_a.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Project,
+                product_id: Some(prod_a2.clone()),
+                project_id: Some(proj_a.clone()),
+                ticket_id: None,
+                title: "Mismatched project/product".into(),
+                pinned: false,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+    assert!(matches!(
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ChatSessionId::new("chat_bad_tkt_hier").unwrap(),
+                org_id: org_a.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Ticket,
+                product_id: Some(prod_a2.clone()),
+                project_id: Some(proj_a.clone()),
+                ticket_id: Some(tkt_a.clone()),
+                title: "Mismatched ticket hierarchy".into(),
+                pinned: false,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // 4. Create workspace, product (pinned), project, and ticket scoped sessions via PostgresOwnerBackend.
+    let ws_id = ChatSessionId::new("chat_pg_ws").unwrap();
+    let prod_chat_id = ChatSessionId::new("chat_pg_prod").unwrap();
+    let proj_chat_id = ChatSessionId::new("chat_pg_proj").unwrap();
+    let tkt_chat_id = ChatSessionId::new("chat_pg_tkt").unwrap();
+
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: ws_id.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "General Ops".into(),
+            pinned: false,
+        })
+        .await
+        .expect("create workspace chat");
+
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: prod_chat_id.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Product,
+            product_id: Some(prod_a.clone()),
+            project_id: None,
+            ticket_id: None,
+            title: "Alpha Core Architecture".into(),
+            pinned: true,
+        })
+        .await
+        .expect("create pinned product chat");
+
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: proj_chat_id.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Project,
+            product_id: Some(prod_a.clone()),
+            project_id: Some(proj_a.clone()),
+            ticket_id: None,
+            title: "Ship Chat Plan".into(),
+            pinned: false,
+        })
+        .await
+        .expect("create project chat");
+
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: tkt_chat_id.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Ticket,
+            product_id: Some(prod_a.clone()),
+            project_id: Some(proj_a.clone()),
+            ticket_id: Some(tkt_a.clone()),
+            title: "Migration Review".into(),
+            pinned: false,
+        })
+        .await
+        .expect("create ticket chat");
+
+    // 5. Monotonic seq allocation and UNIQUE (session_id, seq) enforcement.
+    let (sess_1, msg_1) = backend
+        .append_owner_chat_message(&AppendChatMessageInput {
+            id: ChatMessageId::new("cmsg_pg_1").unwrap(),
+            org_id: org_a.clone(),
+            session_id: prod_chat_id.clone(),
+            role: ChatMessageRole::Owner,
+            content: "Summarize Alpha Core priorities.".into(),
+            model: None,
+            status: ChatMessageStatus::Completed,
+        })
+        .await
+        .expect("append owner msg 1");
+    assert_eq!(msg_1.seq, 1);
+    assert_eq!(sess_1.message_count, 1);
+    assert_eq!(
+        sess_1.last_message_preview.as_deref(),
+        Some("Summarize Alpha Core priorities.")
+    );
+
+    let (sess_2, msg_2) = backend
+        .append_agent_chat_reply(&AppendChatMessageInput {
+            id: ChatMessageId::new("cmsg_pg_2").unwrap(),
+            org_id: org_a.clone(),
+            session_id: prod_chat_id.clone(),
+            role: ChatMessageRole::Agent,
+            content: "Alpha Core has 1 active project and 1 code ticket.".into(),
+            model: Some("codex-test".into()),
+            status: ChatMessageStatus::Completed,
+        })
+        .await
+        .expect("append agent reply 2");
+    assert_eq!(msg_2.seq, 2);
+    assert_eq!(sess_2.message_count, 2);
+    assert_eq!(
+        sess_2.last_message_preview.as_deref(),
+        Some("Alpha Core has 1 active project and 1 code ticket.")
+    );
+
+    // Duplicate (session_id, seq) fails at Postgres UNIQUE constraint (23505).
+    let dup_seq_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_messages (id, org_id, session_id, seq, role, content, status)
+        VALUES ('cmsg_dup_seq', $1, $2, 1, 'owner', 'Duplicate seq', 'completed')
+        "#,
+    )
+    .bind(org_a.as_str())
+    .bind(prod_chat_id.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("duplicate (session_id, seq) must fail with 23505");
+    assert_eq!(
+        dup_seq_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23505")
+    );
+
+    // 6. Pinned-first ordering and cross-org isolation.
+    let listed_a = backend.list_chat_sessions_for_org(&org_a).await.unwrap();
+    assert_eq!(listed_a.len(), 4);
+    assert_eq!(
+        listed_a[0].id, prod_chat_id,
+        "pinned session must sort first"
+    );
+
+    let listed_b = backend.list_chat_sessions_for_org(&org_b).await.unwrap();
+    assert!(listed_b.is_empty(), "org_b must not see org_a sessions");
+    assert!(
+        backend
+            .get_chat_session(&org_b, &prod_chat_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 7. Archive parent product `prod_a` -> verifies `products FOR SHARE` archived-product guard,
+    //    transcript readability, and defensive archive-only update!
+    backend
+        .mutate_product(
+            &org_a,
+            &prod_a,
+            &ProductMutation {
+                status: Some(ProductStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("archive prod_a");
+
+    // Transcript remains readable.
+    assert!(
+        backend
+            .get_chat_session(&org_a, &prod_chat_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let msgs = backend
+        .list_chat_messages_for_session(&org_a, &prod_chat_id)
+        .await
+        .unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].seq, 1);
+    assert_eq!(msgs[1].seq, 2);
+
+    // Creating new session under archived product -> Conflict.
+    assert!(matches!(
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ChatSessionId::new("chat_under_archived_prod").unwrap(),
+                org_id: org_a.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Product,
+                product_id: Some(prod_a.clone()),
+                project_id: None,
+                ticket_id: None,
+                title: "Blocked".into(),
+                pinned: false,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // Posting new owner message under archived product -> Conflict.
+    assert!(matches!(
+        backend
+            .append_owner_chat_message(&AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_archived_prod").unwrap(),
+                org_id: org_a.clone(),
+                session_id: prod_chat_id.clone(),
+                role: ChatMessageRole::Owner,
+                content: "Should be rejected".into(),
+                model: None,
+                status: ChatMessageStatus::Completed,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // Renaming or unpinning under archived product -> Conflict.
+    assert!(matches!(
+        backend
+            .mutate_chat_session(
+                &org_a,
+                &prod_chat_id,
+                &ChatSessionMutation {
+                    title: Some("Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+    assert!(matches!(
+        backend
+            .mutate_chat_session(
+                &org_a,
+                &prod_chat_id,
+                &ChatSessionMutation {
+                    status: Some(ChatSessionStatus::Archived),
+                    pinned: Some(false),
+                    title: None,
+                },
+            )
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // Defensive archive-only update (`status: Archived` alone) succeeds!
+    let archived_sess = backend
+        .mutate_chat_session(
+            &org_a,
+            &prod_chat_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("defensive archive-only update must succeed")
+        .expect("session exists");
+    assert_eq!(archived_sess.status, ChatSessionStatus::Archived);
+
+    // Unarchiving under archived product -> Conflict.
+    assert!(matches!(
+        backend
+            .mutate_chat_session(
+                &org_a,
+                &prod_chat_id,
+                &ChatSessionMutation {
+                    status: Some(ChatSessionStatus::Active),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // Archiving a workspace session blocks new messages with Conflict.
+    backend
+        .mutate_chat_session(
+            &org_a,
+            &ws_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend
+            .append_owner_chat_message(&AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_archived_sess").unwrap(),
+                org_id: org_a.clone(),
+                session_id: ws_id.clone(),
+                role: ChatMessageRole::Owner,
+                content: "Blocked on archived session".into(),
+                model: None,
+                status: ChatMessageStatus::Completed,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // 8. Concurrent appends to the same active session serialize cleanly with contiguous 1..=N seq,
+    //    and unpinned sessions sort by `last_message_at DESC`.
+    let ws_a = ChatSessionId::new("chat_pg_unpinned_a").unwrap();
+    let ws_b = ChatSessionId::new("chat_pg_unpinned_b").unwrap();
+    for (sid, title) in [(&ws_a, "Unpinned A"), (&ws_b, "Unpinned B")] {
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sid.clone(),
+                org_id: org_a.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: title.into(),
+                pinned: false,
+            })
+            .await
+            .unwrap();
+    }
+    let conc_in_1 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_1").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 1".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let conc_in_2 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_2").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 2".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let conc_in_3 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_3").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 3".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let conc_in_4 = AppendChatMessageInput {
+        id: ChatMessageId::new("cmsg_conc_4").unwrap(),
+        org_id: org_a.clone(),
+        session_id: ws_a.clone(),
+        role: ChatMessageRole::Owner,
+        content: "Concurrent 4".into(),
+        model: None,
+        status: ChatMessageStatus::Completed,
+    };
+    let (r1, r2, r3, r4) = tokio::join!(
+        backend.append_owner_chat_message(&conc_in_1),
+        backend.append_owner_chat_message(&conc_in_2),
+        backend.append_owner_chat_message(&conc_in_3),
+        backend.append_owner_chat_message(&conc_in_4),
+    );
+    r1.expect("concurrent append 1");
+    r2.expect("concurrent append 2");
+    r3.expect("concurrent append 3");
+    r4.expect("concurrent append 4");
+    let conc_msgs = backend
+        .list_chat_messages_for_session(&org_a, &ws_a)
+        .await
+        .unwrap();
+    let seqs: Vec<i64> = conc_msgs.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4],
+        "concurrent appends must yield contiguous seq 1..=4"
+    );
+
+    // Because `ws_a` received messages more recently than `ws_b`, `ws_a` must sort ahead of `ws_b`.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    backend
+        .append_owner_chat_message(&AppendChatMessageInput {
+            id: ChatMessageId::new("cmsg_ws_b_latest").unwrap(),
+            org_id: org_a.clone(),
+            session_id: ws_b.clone(),
+            role: ChatMessageRole::Owner,
+            content: "Newest unpinned message".into(),
+            model: None,
+            status: ChatMessageStatus::Completed,
+        })
+        .await
+        .unwrap();
+    let reordered = backend.list_chat_sessions_for_org(&org_a).await.unwrap();
+    let pos_a = reordered.iter().position(|s| s.id == ws_a).unwrap();
+    let pos_b = reordered.iter().position(|s| s.id == ws_b).unwrap();
+    assert!(
+        pos_b < pos_a,
+        "unpinned session with newer last_message_at must sort first"
+    );
+
+    // 9. Disabling an agent AFTER session creation blocks subsequent owner messages with Conflict.
+    repos
+        .roster()
+        .update_agent_status(&org_a, &agent_a, AgentStatus::Disabled)
+        .await
+        .expect("disable agent_a");
+    assert!(matches!(
+        backend
+            .append_owner_chat_message(&AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_after_disable").unwrap(),
+                org_id: org_a.clone(),
+                session_id: ws_b.clone(),
+                role: ChatMessageRole::Owner,
+                content: "Blocked after agent disabled".into(),
+                model: None,
+                status: ChatMessageStatus::Completed,
+            })
+            .await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    db.cleanup().await;
+}

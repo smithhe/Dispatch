@@ -2,6 +2,7 @@
 //! workflow transitions, guardrails, Decision Inbox cards, SHA-bound review gates,
 //! and configuration shared across Dispatch services and tooling.
 
+pub mod chat;
 pub mod config;
 pub mod decision;
 pub mod domain;
@@ -17,6 +18,11 @@ pub mod workflow;
 #[cfg(kani)]
 mod kani_proofs;
 
+pub use chat::{
+    ChatError, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionStatus,
+    MAX_CHAT_MESSAGE_CONTENT_LEN, MAX_CHAT_SESSION_TITLE_LEN, default_chat_session_title,
+    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
+};
 pub use config::{ConfigError, ObjectStoreBackend, ObjectStoreConfig, OidcConfig, ServerConfig};
 pub use decision::{
     DecisionActor, DecisionCard, DecisionCardKind, DecisionError, DecisionResolution,
@@ -33,8 +39,9 @@ pub use guardrails::{
     ProjectGuardrails, ProjectLimitExceeded, ProjectUsage,
 };
 pub use ids::{
-    AgentId, CredentialId, DecisionCardId, DigestError, ExecutionId, GitCommitSha, HostId, IdError,
-    OrgId, ProductId, ProjectId, ReviewId, Sha256Digest, TeamId, TicketId,
+    AgentId, ChatMessageId, ChatSessionId, CredentialId, DecisionCardId, DigestError, ExecutionId,
+    GitCommitSha, HostId, IdError, OrgId, ProductId, ProjectId, ReviewId, Sha256Digest, TeamId,
+    TicketId,
 };
 pub use org::{Agent, AgentStatus, OrgRoster, Organization, RosterError, Team};
 pub use policy::{

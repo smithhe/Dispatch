@@ -12,8 +12,11 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiError, type DispatchApiClient } from "./api/client";
 import { WorkspaceApiProvider } from "./api/workspace";
 import { App } from "./App";
+import { AgentChatPanel } from "./components/AgentChatPanel";
 import { TicketDetailPane } from "./components/TicketDetailPane";
 import type {
+  AgentChatMessageItem,
+  AgentChatSessionSummary,
   AgentsTeamsResponse,
   DashboardResponse,
   InboxCardItem,
@@ -250,6 +253,54 @@ function createMockClient() {
       updated_at: now,
     },
   ];
+
+  let chatSessionsState: AgentChatSessionSummary[] = [
+    {
+      id: "chat_prod_core_1",
+      org_id: "org_demo",
+      agent_id: "agent_codex",
+      agent_name: "Codex Builder",
+      agent_role: "engineer",
+      agent_runtime_kind: "codex",
+      agent_status: "active",
+      agent_model: "codex-default",
+      scope_kind: "product",
+      product_id: "prod_core",
+      product_name: "Dispatch Core",
+      title: "Dispatch Core · Codex Builder",
+      pinned: true,
+      status: "active",
+      message_count: 2,
+      last_message_preview: "All core checks are green.",
+      created_at: now,
+      updated_at: now,
+      last_message_at: now,
+    },
+  ];
+
+  const chatMessagesBySession: Record<string, AgentChatMessageItem[]> = {
+    chat_prod_core_1: [
+      {
+        id: "cmsg_seed_1",
+        session_id: "chat_prod_core_1",
+        seq: 1,
+        role: "owner",
+        content: "How is Dispatch Core looking?",
+        status: "completed",
+        created_at: now,
+      },
+      {
+        id: "cmsg_seed_2",
+        session_id: "chat_prod_core_1",
+        seq: 2,
+        role: "agent",
+        content: "All core checks are green.",
+        model: "codex-default",
+        status: "completed",
+        created_at: now,
+      },
+    ],
+  };
 
   let productsState: OwnerProductDetail[] = [
     {
@@ -1024,6 +1075,153 @@ function createMockClient() {
         : [],
       redaction_applied: false,
     })),
+    listChatSessions: vi.fn<DispatchApiClient["listChatSessions"]>(
+      async (params) => {
+        const filtered = chatSessionsState
+          .filter((s) => {
+            if (!params?.include_archived && s.status === "archived") {
+              return false;
+            }
+            if (params?.agent_id && s.agent_id !== params.agent_id) {
+              return false;
+            }
+            if (params?.scope_kind && s.scope_kind !== params.scope_kind) {
+              return false;
+            }
+            if (params?.product_id && s.product_id !== params.product_id) {
+              return false;
+            }
+            if (params?.project_id && s.project_id !== params.project_id) {
+              return false;
+            }
+            if (params?.ticket_id && s.ticket_id !== params.ticket_id) {
+              return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+            const tDiff = b.last_message_at.localeCompare(a.last_message_at);
+            return tDiff !== 0 ? tDiff : b.id.localeCompare(a.id);
+          });
+        return {
+          org_id: "org_demo",
+          sessions: filtered,
+        };
+      },
+    ),
+    createChatSession: vi.fn<DispatchApiClient["createChatSession"]>(
+      async (body) => {
+        const agent = agentsState.agents.find((a) => a.id === body.agent_id)!;
+        const product = body.product_id
+          ? productsState.find((p) => p.product_id === body.product_id)
+          : undefined;
+        const scopeKind = body.scope_kind ?? "workspace";
+        const id = `chat_created_${chatSessionsState.length + 1}`;
+        const title =
+          body.title?.trim() ||
+          (product ? `${product.name} · ${agent.name}` : `Chat with ${agent.name}`);
+        const created: AgentChatSessionSummary = {
+          id,
+          org_id: body.org_id ?? "org_demo",
+          agent_id: agent.id,
+          agent_name: agent.name,
+          agent_role: agent.role,
+          agent_runtime_kind: agent.runtime,
+          agent_status: agent.status,
+          agent_model: agent.model,
+          scope_kind: scopeKind,
+          product_id: body.product_id ?? undefined,
+          product_name: product?.name,
+          project_id: body.project_id ?? undefined,
+          ticket_id: body.ticket_id ?? undefined,
+          title,
+          pinned: body.pinned ?? false,
+          status: "active",
+          message_count: 0,
+          created_at: now,
+          updated_at: now,
+          last_message_at: now,
+        };
+        chatSessionsState = [created, ...chatSessionsState];
+        chatMessagesBySession[id] = [];
+        return { session: created, messages: [] };
+      },
+    ),
+    getChatSession: vi.fn<DispatchApiClient["getChatSession"]>(
+      async (sessionId) => {
+        const session = chatSessionsState.find((s) => s.id === sessionId);
+        if (!session) {
+          throw new ApiError(404, "not_found", "chat session not found");
+        }
+        return {
+          session,
+          messages: chatMessagesBySession[sessionId] ?? [],
+        };
+      },
+    ),
+    updateChatSession: vi.fn<DispatchApiClient["updateChatSession"]>(
+      async (sessionId, body) => {
+        const existing = chatSessionsState.find((s) => s.id === sessionId)!;
+        const updated: AgentChatSessionSummary = {
+          ...existing,
+          title: body.title ?? existing.title,
+          pinned: body.pinned ?? existing.pinned,
+          status: body.status ?? existing.status,
+          updated_at: now,
+        };
+        chatSessionsState = chatSessionsState.map((s) =>
+          s.id === sessionId ? updated : s,
+        );
+        return updated;
+      },
+    ),
+    postChatMessage: vi.fn<DispatchApiClient["postChatMessage"]>(
+      async (sessionId, body) => {
+        const existing = chatSessionsState.find((s) => s.id === sessionId)!;
+        const prior = chatMessagesBySession[sessionId] ?? [];
+        const ownerSeq = prior.length + 1;
+        const agentSeq = ownerSeq + 1;
+        const ownerMsg: AgentChatMessageItem = {
+          id: `cmsg_${sessionId}_${ownerSeq}`,
+          session_id: sessionId,
+          seq: ownerSeq,
+          role: "owner",
+          content: body.content,
+          status: "completed",
+          created_at: now,
+        };
+        const agentReplyText = `Reply from ${existing.agent_name}: "${body.content}"`;
+        const agentMsg: AgentChatMessageItem = {
+          id: `cmsg_${sessionId}_${agentSeq}`,
+          session_id: sessionId,
+          seq: agentSeq,
+          role: "agent",
+          content: agentReplyText,
+          model: existing.agent_model ?? "mock-agent-v1",
+          status: "completed",
+          created_at: now,
+        };
+        const updatedMsgs = [...prior, ownerMsg, agentMsg];
+        chatMessagesBySession[sessionId] = updatedMsgs;
+        const updatedSession: AgentChatSessionSummary = {
+          ...existing,
+          message_count: updatedMsgs.length,
+          last_message_preview: agentReplyText,
+          last_message_at: now,
+          updated_at: now,
+        };
+        chatSessionsState = chatSessionsState.map((s) =>
+          s.id === sessionId ? updatedSession : s,
+        );
+        return {
+          session: updatedSession,
+          owner_message: ownerMsg,
+          agent_message: agentMsg,
+          assistant_status: "answered",
+        };
+      },
+    ),
   };
 
   return { client, transitionTicketStage, stopTicket, createTicket };
@@ -3577,5 +3775,954 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       within(projectModal).getByRole("button", { name: "Create Project" }),
     ).toBeDisabled();
     projectsRender.unmount();
+  });
+});
+
+describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
+  it("opens direct agent chat from /agents, creates a session, sends multi-turn messages, renames, pins, and archives", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    const initialTranscript = await within(drawer).findByRole("log");
+    expect(
+      await within(initialTranscript).findByText("All core checks are green."),
+    ).toBeInTheDocument();
+
+    // Create a brand new chat session from inside the drawer.
+    await user.click(
+      within(drawer).getByRole("button", { name: "+ New Chat" }),
+    );
+    await user.type(
+      within(drawer).getByLabelText("Title (optional)"),
+      "Incident Triage",
+    );
+    await user.click(
+      within(drawer).getByRole("button", { name: "Start Chat" }),
+    );
+
+    expect(
+      await within(drawer).findByRole("heading", { name: "Incident Triage" }),
+    ).toBeInTheDocument();
+
+    // Send multi-turn messages via composer (Enter sends).
+    const transcript = within(drawer).getByRole("log");
+    const composer = within(drawer).getByLabelText("Message Codex Builder");
+    await user.type(composer, "Summarize open blockers{Enter}");
+    expect(
+      await within(transcript).findByText(
+        'Reply from Codex Builder: "Summarize open blockers"',
+      ),
+    ).toBeInTheDocument();
+
+    await user.type(composer, "Draft next steps");
+    await user.click(within(drawer).getByRole("button", { name: "Send" }));
+    expect(
+      await within(transcript).findByText(
+        'Reply from Codex Builder: "Draft next steps"',
+      ),
+    ).toBeInTheDocument();
+
+    // Inline rename + pin + archive + restore via Archived toggle.
+    await user.click(within(drawer).getByRole("button", { name: "Rename" }));
+    const renameInput = within(drawer).getByLabelText("Rename chat session");
+    await user.clear(renameInput);
+    await user.type(renameInput, "Blocker Triage Plan");
+    await user.click(within(drawer).getByRole("button", { name: "Save" }));
+    expect(
+      await within(drawer).findByRole("heading", {
+        name: "Blocker Triage Plan",
+      }),
+    ).toBeInTheDocument();
+
+    await user.click(within(drawer).getByRole("button", { name: "Pin" }));
+    expect(
+      await within(drawer).findByRole("button", { name: "Unpin" }),
+    ).toBeInTheDocument();
+
+    await user.click(within(drawer).getByRole("button", { name: "Archive" }));
+    await user.click(within(drawer).getByLabelText("Archived"));
+    const archivedItem = await within(drawer).findByRole("button", {
+      name: /Blocker Triage Plan/,
+    });
+    await user.click(archivedItem);
+    expect(
+      await within(drawer).findByText(/This chat session is archived/i),
+    ).toBeInTheDocument();
+    expect(
+      within(drawer).getByLabelText("Message Codex Builder"),
+    ).toBeDisabled();
+
+    // Restore re-enables the composer.
+    await user.click(within(drawer).getByRole("button", { name: "Restore" }));
+    await waitFor(() => {
+      expect(
+        within(drawer).getByLabelText("Message Codex Builder"),
+      ).not.toBeDisabled();
+    });
+
+    // Escape closes the drawer cleanly.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("opens Product-scoped pinned chats from /products with count badge and honest unavailable state", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Override postChatMessage to simulate an unconfigured/unavailable harness reply while preserving owner message.
+    client.postChatMessage = vi.fn(async (sessionId, body) => {
+      const detail = await client.getChatSession(sessionId);
+      const seq = detail.messages.length + 1;
+      const ownerMsg: AgentChatMessageItem = {
+        id: `cmsg_unavail_${seq}`,
+        session_id: sessionId,
+        seq,
+        role: "owner",
+        content: body.content,
+        status: "completed",
+        created_at: "2026-12-13T18:00:00Z",
+      };
+      const agentMsg: AgentChatMessageItem = {
+        id: `cmsg_unavail_${seq + 1}`,
+        session_id: sessionId,
+        seq: seq + 1,
+        role: "agent",
+        content:
+          "Interactive agent chat is not configured on this server. Your message was saved.",
+        status: "unavailable",
+        created_at: "2026-12-13T18:00:00Z",
+      };
+      return {
+        session: {
+          ...detail.session,
+          message_count: detail.messages.length + 2,
+          last_message_preview: agentMsg.content,
+        },
+        owner_message: ownerMsg,
+        agent_message: agentMsg,
+        assistant_status: "unconfigured" as const,
+      };
+    });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/products"] })}
+      />,
+    );
+
+    const productCard = await screen.findByRole("article", {
+      name: "Product Dispatch Core",
+    });
+    // Pre-seeded active product chat displays count badge = 1.
+    expect(
+      await within(productCard).findByLabelText("1 active chat"),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(productCard).getByRole("button", { name: /Chats/i }),
+    );
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Dispatch Core Chats",
+    });
+    const initialTranscript = await within(drawer).findByRole("log");
+    expect(
+      await within(initialTranscript).findByText("All core checks are green."),
+    ).toBeInTheDocument();
+
+    // Creating a new Product chat defaults `pinned` to true and passes `scope_kind: "product"`.
+    await user.click(
+      within(drawer).getByRole("button", { name: "+ New Chat" }),
+    );
+    const pinCheckbox = within(drawer).getByRole("checkbox", {
+      name: /Pin this chat/i,
+    });
+    expect(pinCheckbox).toBeChecked();
+    await user.click(
+      within(drawer).getByRole("button", { name: "Start Chat" }),
+    );
+
+    expect(client.createChatSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope_kind: "product",
+        product_id: "prod_core",
+        pinned: true,
+      }),
+    );
+
+    // Send a message and verify owner message + honest Unavailable status badge render.
+    const composer = await within(drawer).findByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(composer, "Review product roadmap{Enter}");
+
+    const activeTranscript = await within(drawer).findByRole("log");
+    expect(
+      await within(activeTranscript).findByText("Review product roadmap"),
+    ).toBeInTheDocument();
+    expect(
+      await within(activeTranscript).findByText("Unavailable"),
+    ).toBeInTheDocument();
+    expect(
+      await within(activeTranscript).findByText(/not configured on this server/i),
+    ).toBeInTheDocument();
+  });
+
+  it("disables composer and non-archive actions on archived Product chats while keeping transcript readable and defensive archive enabled", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Mark Dispatch Core as archived.
+    await client.updateProduct("prod_core", { status: "archived" });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/products"] })}
+      />,
+    );
+
+    const productCard = await screen.findByRole("article", {
+      name: "Product Dispatch Core",
+    });
+    await user.click(
+      within(productCard).getByRole("button", { name: /Chats/i }),
+    );
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Dispatch Core Chats",
+    });
+
+    // Existing transcript remains readable.
+    const archivedTranscript = await within(drawer).findByRole("log");
+    expect(
+      await within(archivedTranscript).findByText("All core checks are green."),
+    ).toBeInTheDocument();
+
+    // Archived-product banner shown; + New Chat, Rename, Unpin, and composer are disabled.
+    expect(
+      within(drawer).getByText(/This product is archived/i),
+    ).toBeInTheDocument();
+    expect(
+      within(drawer).getByRole("button", { name: "+ New Chat" }),
+    ).toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Rename" }),
+    ).toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Unpin" }),
+    ).toBeDisabled();
+    expect(
+      within(drawer).getByLabelText("Message Codex Builder"),
+    ).toBeDisabled();
+
+    // Defensive Archive remains enabled on an active session under an archived product!
+    const archiveBtn = within(drawer).getByRole("button", { name: "Archive" });
+    expect(archiveBtn).not.toBeDisabled();
+    await user.click(archiveBtn);
+    expect(client.updateChatSession).toHaveBeenCalledWith(
+      "chat_prod_core_1",
+      expect.objectContaining({ status: "archived" }),
+      expect.anything(),
+    );
+  });
+
+  it("keeps newly created session active across delayed list refetches and isolates drafts/pending state across session switches", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Delay listChatSessions refetch after createChatSession to prove synchronous cache insert prevents bouncing.
+    const originalList = client.listChatSessions;
+    let delayList = false;
+    const delayedListGate: { resolve: (() => void) | null } = { resolve: null };
+    client.listChatSessions = vi.fn(async (params, signal) => {
+      if (delayList) {
+        await new Promise<void>((resolve) => {
+          delayedListGate.resolve = resolve;
+        });
+      }
+      return originalList(params, signal);
+    });
+
+    // Make postChatMessage controllable so we can switch sessions mid-flight.
+    const originalPost = client.postChatMessage;
+    const slowPostGate: { resolve: (() => void) | null } = { resolve: null };
+    client.postChatMessage = vi.fn(async (sessionId, body, opts) => {
+      await new Promise<void>((resolve) => {
+        slowPostGate.resolve = resolve;
+      });
+      return originalPost(sessionId, body, opts);
+    });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    await within(drawer).findByText("How is Dispatch Core looking?");
+
+    // Create a second session while list refetch is stalled.
+    delayList = true;
+    await user.click(
+      within(drawer).getByRole("button", { name: "+ New Chat" }),
+    );
+    await user.type(
+      within(drawer).getByLabelText("Title (optional)"),
+      "Slow Network Session",
+    );
+    await user.click(
+      within(drawer).getByRole("button", { name: "Start Chat" }),
+    );
+
+    // Must immediately show and stay on "Slow Network Session" even before refetch settles!
+    expect(
+      await within(drawer).findByRole("heading", {
+        name: "Slow Network Session",
+      }),
+    ).toBeInTheDocument();
+    delayList = false;
+    delayedListGate.resolve?.();
+
+    // Start sending a message in "Slow Network Session", then immediately switch back to the first session.
+    const composer = within(drawer).getByLabelText("Message Codex Builder");
+    await user.type(composer, "Pending message{Enter}");
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    // Archive button is disabled while a turn is in flight on the active session.
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // Switch to the first session while Slow Network Session's send is still in flight.
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Dispatch Core · Codex Builder/,
+      }),
+    );
+
+    // Pending banner and draft must NOT leak into the other session, and its composer stays enabled!
+    expect(
+      within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+    ).not.toBeInTheDocument();
+    const otherComposer = within(drawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    expect(otherComposer).toHaveValue("");
+    expect(otherComposer).not.toBeDisabled();
+
+    // Finish the slow post cleanly.
+    slowPostGate.resolve?.();
+  });
+
+  it("constrains filterByDefaultAgent picker to the target agent and blocks disabled agents from starting new chats", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Disable Codex Builder so opening its /agents chat drawer must disable + New Chat.
+    await client.updateAgentConfig("agent_codex", { availability: "disabled" });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    // 1. Opening chat on disabled Codex Builder disables + New Chat even though other agents are active.
+    const disabledCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(
+      within(disabledCard).getByRole("button", { name: "Chat" }),
+    );
+    const disabledDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    expect(
+      within(disabledDrawer).getByRole("button", { name: "+ New Chat" }),
+    ).toBeDisabled();
+    await user.keyboard("{Escape}");
+
+    // 2. Opening chat on active CursorCloud Reviewer constrains the agent <select> strictly to that agent.
+    const activeCard = await screen.findByRole("article", {
+      name: "Agent CursorCloud Reviewer",
+    });
+    await user.click(within(activeCard).getByRole("button", { name: "Chat" }));
+    const activeDrawer = await screen.findByRole("dialog", {
+      name: "Chat with CursorCloud Reviewer",
+    });
+    const rail = within(activeDrawer).getByLabelText("Agent chat sessions list");
+    await user.click(within(rail).getByRole("button", { name: "+ New Chat" }));
+    const agentSelect = within(activeDrawer).getByLabelText(
+      "Agent",
+    ) as HTMLSelectElement;
+    expect(agentSelect).toBeDisabled();
+    expect(agentSelect.options).toHaveLength(1);
+    expect(agentSelect.value).toBe("agent_cursor");
+  });
+
+  it("resets transient state on scope changes in embedded mode and defers Escape when a modal dialog is open", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceApiProvider client={client}>
+          <AgentChatPanel
+            variant="embedded"
+            scopeKind="product"
+            productId="prod_core"
+            productName="Dispatch Core"
+          />
+          <div role="dialog" aria-modal="true" aria-label="Overlay Modal">
+            Modal content
+          </div>
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("How is Dispatch Core looking?"),
+    ).toBeInTheDocument();
+
+    // Start renaming and type draft; pressing Escape while an aria-modal dialog is open must NOT cancel rename.
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    const renameInput = screen.getByLabelText("Rename chat session");
+    await user.type(renameInput, " Draft");
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("Rename chat session")).toBeInTheDocument();
+
+    // Switching productId scope in embedded mode must cleanly reset rename/draft/active session state.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceApiProvider client={client}>
+          <AgentChatPanel
+            variant="embedded"
+            scopeKind="product"
+            productId="prod_other"
+            productName="Other Product"
+          />
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.queryByLabelText("Rename chat session"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText("Other Product Chats"),
+    ).toBeInTheDocument();
+  });
+
+  it("tracks per-session in-flight sends across overlapping A -> B -> A switches when B settles first", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Seed a second session for the same agent so we can overlap sends in Session A and Session B.
+    const sessionB = await client.createChatSession({
+      agent_id: "agent_codex",
+      scope_kind: "workspace",
+      title: "Session B Parallel",
+      pinned: false,
+    });
+
+    const originalPost = client.postChatMessage;
+    const postGates = new Map<string, () => void>();
+    client.postChatMessage = vi.fn(async (sessionId, body, opts) => {
+      await new Promise<void>((resolve) => {
+        postGates.set(sessionId, resolve);
+      });
+      return originalPost(sessionId, body, opts);
+    });
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    // Session A ("Dispatch Core · Codex Builder", pinned) is selected first.
+    await within(drawer).findByText("How is Dispatch Core looking?");
+
+    // 1. Send in Session A and leave it in flight.
+    const composerA = within(drawer).getByLabelText("Message Codex Builder");
+    await user.type(composerA, "Slow turn in A{Enter}");
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(composerA).toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // 2. Switch to Session B — B is idle, so composer and Archive are enabled.
+    await user.click(
+      within(drawer).getByRole("button", { name: /Session B Parallel/ }),
+    );
+    expect(
+      within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+    ).not.toBeInTheDocument();
+    const composerB = within(drawer).getByLabelText("Message Codex Builder");
+    await waitFor(() => {
+      expect(composerB).not.toBeDisabled();
+    });
+
+    // 3. Send in Session B and resolve B FIRST while A is still pending.
+    await user.type(composerB, "Fast turn in B{Enter}");
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(postGates.has(sessionB.session.id)).toBe(true);
+    });
+    postGates.get(sessionB.session.id)?.();
+
+    await waitFor(() => {
+      expect(
+        within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(drawer).findByText("Fast turn in B"),
+    ).toBeInTheDocument();
+
+    // 4. Switch back to Session A — A is STILL in flight, so its waiting banner,
+    //    disabled composer, and disabled Archive button must all remain active!
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Dispatch Core · Codex Builder/,
+      }),
+    );
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(
+      within(drawer).getByLabelText("Message Codex Builder"),
+    ).toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // 5. Resolve Session A — A clears its in-flight state cleanly.
+    const sessionAGate = Array.from(postGates.entries()).find(
+      ([id]) => id !== sessionB.session.id,
+    )?.[1];
+    expect(sessionAGate).toBeDefined();
+    sessionAGate?.();
+
+    await waitFor(() => {
+      expect(
+        within(drawer).queryByText(/Waiting for Codex Builder to reply/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await within(drawer).findByText("Slow turn in A"),
+    ).toBeInTheDocument();
+    expect(
+      within(drawer).getByLabelText("Message Codex Builder"),
+    ).not.toBeDisabled();
+    expect(
+      within(drawer).getByRole("button", { name: "Archive" }),
+    ).not.toBeDisabled();
+  });
+
+  it("guards same-tick double submit, preserves pending state across drawer remount, and surfaces send errors after A -> B -> A switches", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    await client.createChatSession({
+      agent_id: "agent_codex",
+      scope_kind: "workspace",
+      title: "Session B Bounce",
+      pinned: false,
+    });
+
+    const pendingPost: {
+      reject: ((err: Error) => void) | null;
+    } = { reject: null };
+    client.postChatMessage = vi.fn(
+      () =>
+        new Promise<never>((_, reject) => {
+          pendingPost.reject = reject;
+        }),
+    );
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    const transcript = await within(drawer).findByRole("log");
+    await within(transcript).findByText("All core checks are green.");
+
+    // 1. Same-tick double submit must only fire postChatMessage once.
+    const composer = within(drawer).getByLabelText("Message Codex Builder");
+    await user.type(composer, "Double-tap guard check");
+    const composerForm = composer.closest("form");
+    expect(composerForm).not.toBeNull();
+    fireEvent.submit(composerForm!);
+    fireEvent.submit(composerForm!);
+    expect(
+      await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(client.postChatMessage).toHaveBeenCalledTimes(1);
+
+    // 2. Close drawer (unmount AgentChatPanel) and reopen mid-turn: pending state persists via MutationCache.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+    const reopenedDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    expect(
+      await within(reopenedDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(reopenedDrawer).getByLabelText("Message Codex Builder"),
+    ).toBeDisabled();
+    expect(
+      within(reopenedDrawer).getByRole("button", { name: "Archive" }),
+    ).toBeDisabled();
+
+    // 3. Switch A -> B -> A on the reopened drawer, then reject the ORIGINAL pre-remount
+    //    request directly (without resending): error banner must surface on A!
+    await user.click(
+      within(reopenedDrawer).getByRole("button", { name: /Session B Bounce/ }),
+    );
+    await user.click(
+      within(reopenedDrawer).getByRole("button", {
+        name: /Dispatch Core · Codex Builder/,
+      }),
+    );
+
+    pendingPost.reject?.(
+      new ApiError(502, "bad_gateway", "upstream chat runtime failed"),
+    );
+
+    expect(
+      await within(reopenedDrawer).findByText("upstream chat runtime failed"),
+    ).toBeInTheDocument();
+    expect(client.postChatMessage).toHaveBeenCalledTimes(1);
+    expect(
+      within(reopenedDrawer).queryByText(/Waiting for Codex Builder to reply/i),
+    ).not.toBeInTheDocument();
+
+    // 4. Send again, close drawer so it rejects OFF-SCREEN while unmounted, then reopen:
+    //    the unrecovered send error must still surface on reopen!
+    const retryComposer = within(reopenedDrawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(retryComposer, "Off-screen error check{Enter}");
+    expect(
+      await within(reopenedDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+    pendingPost.reject?.(
+      new ApiError(503, "service_unavailable", "off-screen runtime error"),
+    );
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+    const thirdDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    expect(
+      await within(thirdDrawer).findByText("off-screen runtime error"),
+    ).toBeInTheDocument();
+
+    // 5. Send again, close drawer, simulate server committing a detached reply (seq > baselineSeq
+    //    with a clock-skewed past timestamp) while the HTTP call rejects off-screen, then reopen:
+    //    the recovered reply renders and the stale off-screen error is cleared by monotonic seq.
+    const thirdComposer = within(thirdDrawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(thirdComposer, "Detached recovery turn{Enter}");
+    expect(
+      await within(thirdDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+
+    const originalGetSession = client.getChatSession;
+    const baseSessionDetail = await originalGetSession("chat_prod_core_1");
+    client.getChatSession = vi.fn(async (sessionId, orgIdArg, signal) => {
+      if (sessionId === "chat_prod_core_1") {
+        return {
+          ...baseSessionDetail,
+          messages: [
+            ...baseSessionDetail.messages,
+            {
+              id: "cmsg_recovered_3",
+              session_id: "chat_prod_core_1",
+              seq: 3,
+              role: "owner" as const,
+              content: "Detached recovery turn",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:00Z",
+            },
+            {
+              id: "cmsg_recovered_4",
+              session_id: "chat_prod_core_1",
+              seq: 4,
+              role: "agent" as const,
+              content: "Recovered detached reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:01Z",
+            },
+            {
+              id: "cmsg_other_tab_5",
+              session_id: "chat_prod_core_1",
+              seq: 5,
+              role: "owner" as const,
+              content: "Subsequent turn from another tab",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:02Z",
+            },
+          ],
+        };
+      }
+      return originalGetSession(sessionId, orgIdArg, signal);
+    });
+    pendingPost.reject?.(
+      new ApiError(504, "gateway_timeout", "proxy timeout during detached turn"),
+    );
+
+    await user.click(within(agentCard).getByRole("button", { name: "Chat" }));
+    const fourthDrawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    const fourthLog = await within(fourthDrawer).findByRole("log");
+    expect(
+      await within(fourthLog).findByText("Recovered detached reply"),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(fourthDrawer).queryByText("proxy timeout during detached turn"),
+      ).not.toBeInTheDocument();
+    });
+
+    // 6. A deterministic 4xx rejection (e.g., 409 Conflict from a stale tab) must NOT be
+    //    suppressed even when refetch loads another tab's agent reply at seq >= baselineSeq + 2.
+    client.getChatSession = vi.fn(async (sessionId, orgIdArg, signal) => {
+      if (sessionId === "chat_prod_core_1") {
+        return {
+          ...baseSessionDetail,
+          messages: [
+            ...baseSessionDetail.messages,
+            {
+              id: "cmsg_recovered_3",
+              session_id: "chat_prod_core_1",
+              seq: 3,
+              role: "owner" as const,
+              content: "Detached recovery turn",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:00Z",
+            },
+            {
+              id: "cmsg_recovered_4",
+              session_id: "chat_prod_core_1",
+              seq: 4,
+              role: "agent" as const,
+              content: "Recovered detached reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:01Z",
+            },
+            {
+              id: "cmsg_other_tab_5",
+              session_id: "chat_prod_core_1",
+              seq: 5,
+              role: "owner" as const,
+              content: "Subsequent turn from another tab",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:02Z",
+            },
+            {
+              id: "cmsg_other_tab_6",
+              session_id: "chat_prod_core_1",
+              seq: 6,
+              role: "agent" as const,
+              content: "Other tab agent reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:03Z",
+            },
+            {
+              id: "cmsg_other_tab_7",
+              session_id: "chat_prod_core_1",
+              seq: 7,
+              role: "owner" as const,
+              content: "Another tab turn in progress",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:04Z",
+            },
+            {
+              id: "cmsg_other_tab_8",
+              session_id: "chat_prod_core_1",
+              seq: 8,
+              role: "agent" as const,
+              content: "Other tab second reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:05Z",
+            },
+          ],
+        };
+      }
+      return originalGetSession(sessionId, orgIdArg, signal);
+    });
+    const fourthComposer = within(fourthDrawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(fourthComposer, "Stale tab conflict{Enter}");
+    expect(
+      await within(fourthDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    pendingPost.reject?.(
+      new ApiError(
+        409,
+        "conflict",
+        "a chat turn is already in progress for this session",
+      ),
+    );
+    expect(
+      await within(fourthLog).findByText("Other tab second reply"),
+    ).toBeInTheDocument();
+    expect(
+      await within(fourthDrawer).findByText(
+        "a chat turn is already in progress for this session",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("deterministically unlocks composer and Archive when an unchanged unpaired owner message expires past 120s", async () => {
+    const { client } = createMockClient();
+    const baseDetail = await client.getChatSession("chat_prod_core_1");
+    // Seed an unpaired owner message ~119.1s old (~900ms remaining) so initial render +
+    // query waterfall have wide headroom under CI load while expiry still runs quickly.
+    const nearExpiryCreatedAt = new Date(Date.now() - 119_100).toISOString();
+    const stuckDetail = {
+      ...baseDetail,
+      messages: [
+        ...baseDetail.messages,
+        {
+          id: "cmsg_unpaired_owner_3",
+          session_id: "chat_prod_core_1",
+          seq: 3,
+          role: "owner" as const,
+          content: "Orphaned owner turn",
+          status: "completed" as const,
+          created_at: nearExpiryCreatedAt,
+        },
+      ],
+    };
+    client.getChatSession = vi.fn(async () => stuckDetail);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceApiProvider client={client}>
+          <AgentChatPanel
+            variant="embedded"
+            scopeKind="product"
+            productId="prod_core"
+            productName="Dispatch Core"
+          />
+        </WorkspaceApiProvider>
+      </QueryClientProvider>,
+    );
+
+    // Initially locked while inside the 120s unpaired-owner window.
+    expect(
+      await screen.findByText(/Waiting for Codex Builder to reply/i),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Message Codex Builder")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Archive" })).toBeDisabled();
+
+    // After the scheduled expiry timeout (~900ms), composer & Archive unlock with no new data.
+    await waitFor(
+      () => {
+        expect(
+          screen.queryByText(/Waiting for Codex Builder to reply/i),
+        ).not.toBeInTheDocument();
+      },
+      { timeout: 3_000 },
+    );
+    expect(screen.getByLabelText("Message Codex Builder")).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Archive" })).not.toBeDisabled();
   });
 });

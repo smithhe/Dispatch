@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { AgentChatPanel } from "../components/AgentChatPanel";
 import {
   formatAgentInitials,
   formatOutcomeLabel,
@@ -120,6 +121,9 @@ export function AgentsTeamsView() {
   const rotateSessionRef = useRef(0);
   const rotateTargetAgentIdRef = useRef<string | null>(null);
 
+  // Interactive agent chat drawer state (tracked by agent ID so live roster refreshes stay current)
+  const [chatAgentId, setChatAgentId] = useState<string | null>(null);
+
   // Roster Change Request modal state
   const [rosterModalOpen, setRosterModalOpen] = useState(false);
   const [rosterAction, setRosterAction] = useState<RosterChangeAction>("hire");
@@ -235,6 +239,8 @@ export function AgentsTeamsView() {
       }
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });
     },
     onError: (err, variables) => {
       if (
@@ -445,6 +451,8 @@ export function AgentsTeamsView() {
   const agents = data?.agents ?? [];
   const teams = data?.teams ?? [];
   const agentsById = new Map(agents.map((a) => [a.id, a]));
+  const chatAgent =
+    chatAgentId !== null ? (agentsById.get(chatAgentId) ?? null) : null;
   const busyCount = agents.filter((a) => a.presence === "busy").length;
   const holdCount = agents.filter(
     (a) => a.active_execution?.outcome === "unknown_hold",
@@ -1059,6 +1067,13 @@ export function AgentsTeamsView() {
                             <div className="roster-card-footer">
                               <button
                                 type="button"
+                                className="roster-action-btn roster-action-chat"
+                                onClick={() => setChatAgentId(agent.id)}
+                              >
+                                Chat
+                              </button>
+                              <button
+                                type="button"
                                 className="roster-action-btn"
                                 onClick={() => startEditing(agent)}
                               >
@@ -1388,6 +1403,20 @@ export function AgentsTeamsView() {
             </div>
           </form>
         </div>
+      ) : null}
+
+      {/* Interactive Agent Chat Drawer */}
+      {chatAgent ? (
+        <AgentChatPanel
+          key={chatAgent.id}
+          variant="drawer"
+          orgId={data?.org_id}
+          defaultAgentId={chatAgent.id}
+          filterByDefaultAgent
+          heading={`Chat with ${chatAgent.name}`}
+          subheading={`${formatRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
+          onClose={() => setChatAgentId(null)}
+        />
       ) : null}
     </div>
   );

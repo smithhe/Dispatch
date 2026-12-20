@@ -2,13 +2,14 @@
 //! TicketWorkflow stage transitions, Stop Ticket controls, Global Search, and Saved Views.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
 use dispatch_core::{
-    Agent, AgentId, AgentStatus, ExecutionOutcome, OrgId, ProductId, ProjectGuardrails, ProjectId,
-    ReviewGate, ReviewGateBlockReason, ReviewGateDecision, RuntimeKind, ServerConfig, StopControl,
-    StopScope, TicketId, TicketKind, TicketStage, TicketWorkflow,
+    Agent, AgentId, AgentStatus, ChatSessionId, ExecutionOutcome, OrgId, ProductId,
+    ProjectGuardrails, ProjectId, ReviewGate, ReviewGateBlockReason, ReviewGateDecision,
+    RuntimeKind, ServerConfig, StopControl, StopScope, TicketId, TicketKind, TicketStage,
+    TicketWorkflow,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -51,6 +52,7 @@ pub struct OwnerService {
     pub(super) backend: Arc<dyn OwnerBackend>,
     pub(super) config: Arc<ServerConfig>,
     pub(super) supervisor: Option<Arc<ExecutionSupervisor>>,
+    pub(super) in_flight_chat_turns: Arc<StdMutex<HashSet<(OrgId, ChatSessionId)>>>,
 }
 
 impl OwnerService {
@@ -59,6 +61,7 @@ impl OwnerService {
             backend,
             config,
             supervisor: None,
+            in_flight_chat_turns: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 

@@ -5,12 +5,13 @@ use std::collections::{BTreeSet, HashMap};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    ActionType, Agent, AgentId, AgentStatus, BlockerState, DecisionCard, DecisionCardId,
-    DecisionCardKind, DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId, HostId,
-    OrgId, Organization, PolicyScope, Product, ProductId, ProductPolicy, ProductStatus,
-    ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RuntimeKind,
-    StopControl, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind,
-    TicketStage, TicketWorkflow, WorkflowError,
+    ActionType, Agent, AgentId, AgentStatus, BlockerState, ChatMessageId, ChatMessageRole,
+    ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus, DecisionCard,
+    DecisionCardId, DecisionCardKind, DecisionError, DecisionResolution, ExecutionGuardrails,
+    ExecutionId, HostId, OrgId, Organization, PolicyScope, Product, ProductId, ProductPolicy,
+    ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, ReviewGate,
+    RuntimeKind, StopControl, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId,
+    TicketKind, TicketStage, TicketWorkflow, WorkflowError,
 };
 use serde_json::{Value, json};
 
@@ -588,6 +589,45 @@ pub trait OwnerBackend: Send + Sync {
         team_id: &TeamId,
         mappings: &[LinearTeamStatusMapping],
     ) -> Result<(), OwnerError>;
+
+    async fn list_chat_sessions_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<AgentChatSessionRecord>, OwnerError>;
+
+    async fn get_chat_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
+
+    async fn list_chat_messages_for_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatMessageRecord>, OwnerError>;
+
+    async fn create_chat_session(
+        &self,
+        input: &NewChatSessionInput,
+    ) -> Result<AgentChatSessionRecord, OwnerError>;
+
+    async fn mutate_chat_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        mutation: &ChatSessionMutation,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
+
+    async fn append_owner_chat_message(
+        &self,
+        input: &AppendChatMessageInput,
+    ) -> Result<(AgentChatSessionRecord, AgentChatMessageRecord), OwnerError>;
+
+    async fn append_agent_chat_reply(
+        &self,
+        input: &AppendChatMessageInput,
+    ) -> Result<(AgentChatSessionRecord, AgentChatMessageRecord), OwnerError>;
 }
 
 /// Optional runtime metadata persisted alongside an agent row.
@@ -680,6 +720,100 @@ pub struct ProductMutation {
     pub name: Option<String>,
     pub description: Option<String>,
     pub status: Option<ProductStatus>,
+}
+
+/// Persisted interactive agent chat session paired with computed transcript rollup metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChatSessionRecord {
+    pub id: ChatSessionId,
+    pub org_id: OrgId,
+    pub agent_id: AgentId,
+    pub scope_kind: ChatScopeKind,
+    pub product_id: Option<ProductId>,
+    pub project_id: Option<ProjectId>,
+    pub ticket_id: Option<TicketId>,
+    pub title: String,
+    pub pinned: bool,
+    pub status: ChatSessionStatus,
+    pub message_count: u64,
+    pub last_message_preview: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_message_at: DateTime<Utc>,
+}
+
+/// Persisted interactive agent chat message belonging to a single session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChatMessageRecord {
+    pub id: ChatMessageId,
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub seq: i64,
+    pub role: ChatMessageRole,
+    pub content: String,
+    pub model: Option<String>,
+    pub status: ChatMessageStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Validated input for creating a new persistent interactive agent chat session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewChatSessionInput {
+    pub id: ChatSessionId,
+    pub org_id: OrgId,
+    pub agent_id: AgentId,
+    pub scope_kind: ChatScopeKind,
+    pub product_id: Option<ProductId>,
+    pub project_id: Option<ProjectId>,
+    pub ticket_id: Option<TicketId>,
+    pub title: String,
+    pub pinned: bool,
+}
+
+/// Atomic partial update for a persistent interactive agent chat session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatSessionMutation {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
+    pub status: Option<ChatSessionStatus>,
+}
+
+impl ChatSessionMutation {
+    /// Returns `true` when the mutation strictly archives (`status == Some(Archived)`) without
+    /// changing `title` or `pinned`, mirroring defensive pause semantics under an archived product.
+    pub fn is_defensive_archive_only(&self) -> bool {
+        self.status == Some(ChatSessionStatus::Archived)
+            && self.title.is_none()
+            && self.pinned.is_none()
+    }
+}
+
+/// Validated input for appending a message to a persistent interactive agent chat session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendChatMessageInput {
+    pub id: ChatMessageId,
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub role: ChatMessageRole,
+    pub content: String,
+    pub model: Option<String>,
+    pub status: ChatMessageStatus,
+}
+
+/// Builds a concise single-line preview (up to 140 characters) for session list summaries.
+pub fn format_chat_message_preview(content: &str) -> Option<String> {
+    let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    const MAX_PREVIEW_CHARS: usize = 140;
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{}…", head.trim_end()))
+    } else {
+        Some(head)
+    }
 }
 
 /// Atomic partial product policy update evaluated inside a single DB transaction (`FOR UPDATE`)

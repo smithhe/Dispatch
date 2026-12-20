@@ -21,9 +21,9 @@ use thiserror::Error;
 use crate::auth::ErrorResponse;
 
 pub use ai::{
-    AcpWorkspaceAiHarness, MockWorkspaceAiHarness, UnconfiguredWorkspaceAiHarness,
-    WorkspaceAiHarness, WorkspaceAiHarnessError, WorkspaceAiPromptRequest,
-    WorkspaceAiPromptResponse, WorkspaceAiService,
+    AcpWorkspaceAiHarness, AgentChatPersona, MockWorkspaceAiHarness,
+    UnconfiguredWorkspaceAiHarness, WorkspaceAiHarness, WorkspaceAiHarnessError,
+    WorkspaceAiPromptRequest, WorkspaceAiPromptResponse, WorkspaceAiService,
 };
 pub use backend::OwnerBackend;
 pub use memory::InMemoryOwnerBackend;

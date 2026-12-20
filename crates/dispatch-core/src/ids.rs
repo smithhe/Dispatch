@@ -182,6 +182,16 @@ define_id!(
     ReviewId,
     "review ID"
 );
+define_id!(
+    /// Strongly typed interactive agent chat session identifier.
+    ChatSessionId,
+    "chat session ID"
+);
+define_id!(
+    /// Strongly typed interactive agent chat message identifier.
+    ChatMessageId,
+    "chat message ID"
+);
 
 /// Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]

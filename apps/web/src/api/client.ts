@@ -93,6 +93,16 @@ export interface ProjectListParams {
   status?: components["schemas"]["OwnerProjectStatus"];
 }
 
+export interface ChatSessionListParams {
+  org_id?: string;
+  agent_id?: string;
+  scope_kind?: components["schemas"]["ChatScopeKind"];
+  product_id?: string;
+  project_id?: string;
+  ticket_id?: string;
+  include_archived?: boolean;
+}
+
 function isErrorResponse(value: unknown): value is ErrorResponse {
   return (
     typeof value === "object" &&
@@ -367,6 +377,33 @@ export interface DispatchApiClient {
     body: JsonRequestBody<"/api/v1/ai/chat", "post">,
     options?: MutationRequestOptions,
   ): Promise<JsonResponse<"/api/v1/ai/chat", "post">>;
+
+  // Interactive Agent Chat Sessions
+  listChatSessions(
+    params?: ChatSessionListParams,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/chat/sessions", "get">>;
+  createChatSession(
+    body: JsonRequestBody<"/api/v1/chat/sessions", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/chat/sessions", "post", 201>>;
+  getChatSession(
+    sessionId: components["schemas"]["ChatSessionId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}", "get">>;
+  updateChatSession(
+    sessionId: components["schemas"]["ChatSessionId"],
+    body: JsonRequestBody<"/api/v1/chat/sessions/{session_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}", "patch">>;
+  postChatMessage(
+    sessionId: components["schemas"]["ChatSessionId"],
+    body: JsonRequestBody<"/api/v1/chat/sessions/{session_id}/messages", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<"/api/v1/chat/sessions/{session_id}/messages", "post">
+  >;
 }
 
 export function createApiClient(
@@ -955,6 +992,72 @@ export function createApiClient(
         csrfToken: opts?.csrfToken,
         signal: opts?.signal,
       });
+    },
+
+    listChatSessions(params, signal) {
+      const qs = buildQueryString({
+        org_id: params?.org_id,
+        agent_id: params?.agent_id,
+        scope_kind: params?.scope_kind,
+        product_id: params?.product_id,
+        project_id: params?.project_id,
+        ticket_id: params?.ticket_id,
+        include_archived: params?.include_archived ? true : undefined,
+      });
+      return requestJson(`/api/v1/chat/sessions${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    createChatSession(body, opts) {
+      return requestJson("/api/v1/chat/sessions", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async getChatSession(sessionId, orgId, signal) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    async updateChatSession(sessionId, body, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}${qs}`,
+        {
+          method: "PATCH",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async postChatMessage(sessionId, body, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/messages${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
     },
   };
 }
